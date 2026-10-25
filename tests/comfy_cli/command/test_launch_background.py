@@ -8,6 +8,8 @@ implicit main-thread loop creation was removed. `background_launch` now uses
 
 from unittest.mock import AsyncMock, patch
 
+import os
+
 import pytest
 import typer
 
@@ -175,6 +177,7 @@ def test_background_launch_refuses_when_already_running(mock_config_manager, moc
 
 @patch("comfy_cli.command.launch.os._exit")
 @patch("comfy_cli.command.launch.launch_and_monitor", new_callable=AsyncMock)
+<<<<<<< HEAD
 @patch("comfy_cli.command.launch.ConfigManager")
 def test_background_launch_refuses_port_held_by_https_listener(mock_config_manager, mock_monitor, mock_exit):
     """A plain-http probe cannot talk to a TLS listener; the configured-address
@@ -190,3 +193,31 @@ def test_background_launch_refuses_port_held_by_https_listener(mock_config_manag
     assert [c.kwargs for c in mock_probe.call_args_list] == [{"plain": True}, {}]
     mock_monitor.assert_not_awaited()
     mock_exit.assert_not_called()
+=======
+@patch("comfy_cli.command.launch.check_comfy_server_running", return_value=False)
+@patch("comfy_cli.command.launch.ConfigManager")
+def test_background_launch_threads_log_file_to_monitor(
+    mock_config_manager, mock_check_running, mock_monitor, mock_exit
+):
+    """#692: --log-file rides down to the monitor, which truncates and records
+    that path instead of the workspace default."""
+    mock_config_manager.return_value.background = None
+    mock_monitor.return_value = None
+
+    launch.background_launch(extra=[], log_file="/tmp/supervisor/comfy.log")
+
+    assert mock_monitor.call_args[1]["log_file"] == "/tmp/supervisor/comfy.log"
+
+
+def test_background_log_path_override_env_and_default(tmp_path, monkeypatch):
+    """#692: --log-file and COMFY_CLI_BACKGROUND_LOG replace the whole path
+    verbatim; with neither set, the workspace default is unchanged."""
+    monkeypatch.delenv("COMFY_CLI_BACKGROUND_LOG", raising=False)
+    assert launch.background_log_path(8188, str(tmp_path)) == str(tmp_path / "user" / "comfyui_8188.log")
+
+    monkeypatch.setenv("COMFY_CLI_BACKGROUND_LOG", "env-placed.log")
+    assert launch.background_log_path(8188, str(tmp_path)) == os.path.abspath("env-placed.log")
+
+    monkeypatch.delenv("COMFY_CLI_BACKGROUND_LOG")
+    assert launch.background_log_path(8188, str(tmp_path), override="given.log") == os.path.abspath("given.log")
+>>>>>>> bed5fbe87 (launch --background: honor --log-file and COMFY_CLI_BACKGROUND_LOG for the log path)
