@@ -30,7 +30,7 @@ from comfy_cli import jobs_state
 from comfy_cli.comfy_client import Client, Unauthenticated, extract_output_entries, extract_text_outputs
 from comfy_cli.credentials import DataPlaneToken
 from comfy_cli.host_port import report_usage_error, validate_host
-from comfy_cli.http import NoRedirectHandler, build_http_only_opener, same_origin
+from comfy_cli.http import NoRedirectHandler, build_http_only_opener
 from comfy_cli.http import target_auth_headers as _auth_headers
 from comfy_cli.output import get_renderer
 from comfy_cli.output import rprint as pprint
@@ -143,6 +143,26 @@ def _assert_download_url(url: str) -> None:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"refusing to download from non-HTTP URL: {url}")
+
+
+def _auth_for_url(url: str, auth_hdrs: dict[str, str], base_url: str) -> dict[str, str]:
+    """Credentials ride only to the target's own origin.
+
+    Output URLs can arrive from untrusted metadata (a piped stdin envelope's
+    ``data.outputs``). Shipping the cloud token to whatever host that
+    metadata names is the one gap vs deploy_download, which refuses unknown
+    output origins outright; this pipe accepts third-party JSON by contract,
+    so it degrades instead of rejecting: a foreign origin gets the fetch,
+    never the credentials. Signed-URL outputs (the common case) work
+    credential-free anyway.
+    """
+    if not auth_hdrs:
+        return auth_hdrs
+    url_parts = urllib.parse.urlsplit(url)
+    base_parts = urllib.parse.urlsplit(base_url)
+    if (url_parts.scheme, url_parts.hostname) == (base_parts.scheme, base_parts.hostname):
+        return auth_hdrs
+    return {}
 
 
 def _declared_content_length(resp: Any) -> int | None:
@@ -1032,7 +1052,7 @@ def execute_download(
             item_counters=item_counters,
             short_id=short_id,
             is_local_job=is_local_job,
-            auth_hdrs=auth_hdrs if same_origin(url, target.base_url) else {},
+            auth_hdrs=_auth_for_url(url, auth_hdrs, target.base_url),
             renderer=renderer,
         )
         saved_files.append(entry)
