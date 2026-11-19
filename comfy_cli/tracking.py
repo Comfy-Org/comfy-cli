@@ -135,6 +135,9 @@ _SENSITIVE_EXACT = frozenset(
         "out_dir",
         "custom_nodes_dir",
         "project_dir",
+        # `comfy launch --log-file` and COMFY_CLI_BACKGROUND_LOG name where a
+        # local log is written; the path stays on the machine.
+        "log_file",
         "input_path",
         "lib",
         "ops_file",

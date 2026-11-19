@@ -443,6 +443,13 @@ def launch(
         if launch_extras != "":
             extra = launch_extras.split(" ")
 
+    # Anchor a relative --log-file (or COMFY_CLI_BACKGROUND_LOG) to the caller's
+    # cwd BEFORE the chdir below; after it, "comfy.log" would silently land in
+    # the workspace instead of where the supervisor asked for it.
+    log_override = log_file or os.environ.get("COMFY_CLI_BACKGROUND_LOG")
+    if log_override:
+        log_file = os.path.abspath(log_override)
+
     print(f"\nLaunching ComfyUI from: {resolved_workspace}\n")
 
     try:
