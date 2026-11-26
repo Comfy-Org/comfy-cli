@@ -14,6 +14,7 @@ not array index. See ``workflow_ops``.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import stat
@@ -1308,6 +1309,16 @@ def apply_cmd(
         renderer.error(code="workflow_edit_invalid", message=str(e))
         raise typer.Exit(code=1) from e
 
+    own_models = _cloud_own_models(input_path, where)
+    source = workflow
+
+    def attempt():
+        # ``apply_specs`` edits the document in place and leaves a failed batch
+        # half-applied for the caller to discard, so a retry after admitting an
+        # uploaded model starts again from a fresh copy.
+        doc = copy.deepcopy(source) if own_models is not None else source
+        return workflow_ops.apply_specs(doc, graph, specs, actor=actor, base_version=base_version)
+
     try:
         # Batchable-but-deferred kinds (define_subgraph) cannot be persisted by
         # a local apply. Standalone-only deferred kinds (insert_workflow) fall
@@ -1321,9 +1332,7 @@ def apply_cmd(
         ]
         if deferred:
             raise ValueError(f"local apply cannot persist deferred operation(s): {', '.join(deferred)}")
-        workflow, ops, aliases = workflow_ops.apply_specs(
-            workflow, graph, specs, actor=actor, base_version=base_version
-        )
+        workflow, ops, aliases = _admitting_own_models(graph, own_models, attempt)
     except workflow_ops.NotBatchableError as e:
         # A standalone-only op (clear) inside the batch: its own registered code,
         # with the hint naming the standalone command to run instead.
@@ -1534,6 +1543,7 @@ def foreach_cmd(
     out = Path(out_dir).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
+    own_models = _cloud_own_models(input_path, where)
     try:
         _reject_deferred_specs(specs_template)
         for i, pset in enumerate(param_sets):
@@ -1544,8 +1554,19 @@ def foreach_cmd(
             # The op kind itself may be a `${param}`, so the template check above
             # cannot see a kind that only becomes deferred for this param-set.
             _reject_deferred_specs(specs)
-            wf: dict = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
-            wf, _ops, _aliases = workflow_ops.apply_specs(wf, graph, specs, actor=actor, base_version=base_version)
+            # Every attempt starts from an empty document: a retry after admitting
+            # an uploaded model must not see the failed attempt's half-applied ops.
+            wf, _ops, _aliases = _admitting_own_models(
+                graph,
+                own_models,
+                lambda specs=specs: workflow_ops.apply_specs(
+                    {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0},
+                    graph,
+                    specs,
+                    actor=actor,
+                    base_version=base_version,
+                ),
+            )
             workflow_ops.strip_internal(wf)
             target = out / f"{name}_{i:03d}.json"
             _atomic_write_text(target, json.dumps(wf, indent=2))
@@ -1580,15 +1601,20 @@ def foreach_cmd(
         # foreach writes one file per param-set as it goes, so a mid-batch failure
         # leaves the earlier files on disk. Surface them (in the hint AND machine-
         # readable details) so the caller isn't blind to the partial output.
-        renderer.error(
-            code="workflow_edit_invalid",
-            message=f"foreach failed: {e}",
-            hint=(
+        hints = []
+        library = e.finding.get("library") if isinstance(e, workflow_ops.FatalFindingError) else None
+        if library:
+            # What the workspace's Comfy Cloud model library said about a refused model value.
+            hints.append(library)
+        if written:
+            hints.append(
                 f"{len(written)} workflow(s) were written to {out} before the failure — "
                 "delete them or fix the failing param-set and re-run"
             )
-            if written
-            else None,
+        renderer.error(
+            code="workflow_edit_invalid",
+            message=f"foreach failed: {e}",
+            hint="; ".join(hints) or None,
             details={"written": written} if written else None,
         )
         raise typer.Exit(code=1) from e

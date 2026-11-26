@@ -1,6 +1,7 @@
-"""`set-widget --where cloud` accepts a model the workspace uploaded to its Comfy Cloud library.
+"""`set-widget`, `apply` and `foreach` on ``--where cloud`` accept a model the
+workspace uploaded to its Comfy Cloud library.
 
-Cloud's ``object_info`` lists Cloud's own models only, so the edit refused every
+Cloud's ``object_info`` lists Cloud's own models only, so these edits refused every
 upload with ``unknown_enum_value``. The refusal now asks the library first (see
 ``comfy_cli.cloud_own_models``); a value nobody holds is still refused, and the
 hint says the library was checked.
@@ -117,3 +118,98 @@ def test_cloud_set_widget_admits_an_upload_into_a_promoted_subgraph_widget(tmp_p
     assert env["ok"] is True, env
     host = next(n for n in json.loads(path.read_text())["nodes"] if n["id"] == 57)
     assert "my_unet.safetensors" in host["widgets_values"]
+
+
+# --- apply / foreach --------------------------------------------------------------
+
+
+def _checkpoint_graph(monkeypatch) -> Graph:
+    graph = Graph.from_object_info({"CheckpointLoaderSimple": CHECKPOINT_LOADER})
+    monkeypatch.setattr(workflow_edit, "_get_graph", lambda *a, **kw: graph)
+    return graph
+
+
+RECIPE = {
+    "recipe": "ckpt",
+    "params": {"ckpt": {"type": "string"}},
+    "ops": [
+        {"op": "add_node", "class_type": "CheckpointLoaderSimple", "as": "loader"},
+        {"op": "set_widget", "node": "loader", "widget": "ckpt_name", "value": "${ckpt}"},
+    ],
+}
+
+
+def _apply(tmp_path, capsys, ckpt: str, *catalog: str) -> tuple[dict, Path, str]:
+    path = tmp_path / "wf.json"
+    path.write_text(json.dumps({"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0, "version": 0.4}))
+    before = path.read_text()
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(json.dumps(RECIPE))
+    env = _run(["apply", str(path), "--ops", str(recipe), "--param", f"ckpt={ckpt}", *catalog], capsys)
+    return env, path, before
+
+
+def test_cloud_apply_writes_an_upload_the_library_holds(tmp_path, capsys, monkeypatch, library):
+    _checkpoint_graph(monkeypatch)
+    env, path, _ = _apply(tmp_path, capsys, UPLOAD["name"], "--where", "cloud")
+    assert env["ok"] is True, env
+    nodes = json.loads(path.read_text())["nodes"]
+    # The retry started from the untouched document: the failed attempt's
+    # add_node is not left behind as a second loader.
+    assert [n["widgets_values"] for n in nodes] == [[UPLOAD["name"]]]
+    assert env["data"]["count"] == 2
+    assert library.asked == [UPLOAD["name"]]
+
+
+def test_cloud_apply_refuses_a_model_nobody_holds(tmp_path, capsys, monkeypatch, library):
+    _checkpoint_graph(monkeypatch)
+    env, path, before = _apply(tmp_path, capsys, "nobody.safetensors", "--where", "cloud")
+    assert env["ok"] is False
+    err = env["error"]
+    assert err["code"] == "unknown_enum_value"
+    assert err["hint"].startswith("no model in your Comfy Cloud model library is named 'nobody.safetensors'"), err
+    assert "comfy model upload" in err["details"]["library"]
+    assert path.read_text() == before
+
+
+def test_apply_on_the_local_catalog_reads_no_library(tmp_path, capsys, monkeypatch, library):
+    _checkpoint_graph(monkeypatch)
+    env, path, before = _apply(tmp_path, capsys, UPLOAD["name"], "--where", "local")
+    assert env["error"]["code"] == "unknown_enum_value"
+    assert path.read_text() == before
+    assert library.asked == []
+
+
+def _foreach(tmp_path, capsys, *ckpts: str) -> tuple[dict, Path]:
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(json.dumps(RECIPE))
+    params = tmp_path / "params.json"
+    params.write_text(json.dumps([{"ckpt": c} for c in ckpts]))
+    out = tmp_path / "out"
+    env = _run(
+        ["foreach", str(recipe), "--params", str(params), "--out-dir", str(out), "--where", "cloud"],
+        capsys,
+    )
+    return env, out
+
+
+def test_cloud_foreach_materializes_uploads_and_clouds_own_models(tmp_path, capsys, monkeypatch, library):
+    _checkpoint_graph(monkeypatch)
+    env, out = _foreach(tmp_path, capsys, UPLOAD["name"], "sd_xl_base_1.0.safetensors", UPLOAD["name"])
+    assert env["ok"] is True, env
+    written = [json.loads(Path(f).read_text())["nodes"] for f in env["data"]["written"]]
+    assert [[n["widgets_values"] for n in nodes] for nodes in written] == [
+        [[UPLOAD["name"]]],
+        [["sd_xl_base_1.0.safetensors"]],
+        [[UPLOAD["name"]]],
+    ]
+    # Asked once: the admitted option and the answer both last the whole command.
+    assert library.asked == [UPLOAD["name"]]
+
+
+def test_cloud_foreach_refuses_a_model_nobody_holds(tmp_path, capsys, monkeypatch, library):
+    _checkpoint_graph(monkeypatch)
+    env, _out = _foreach(tmp_path, capsys, "nobody.safetensors")
+    assert env["ok"] is False
+    assert env["error"]["code"] == "workflow_edit_invalid"
+    assert "no model in your Comfy Cloud model library is named 'nobody.safetensors'" in env["error"]["hint"]
