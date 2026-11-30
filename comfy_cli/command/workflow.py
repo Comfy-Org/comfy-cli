@@ -1628,20 +1628,27 @@ def _cloud_saved_record(target, name: str) -> tuple[dict | None, str | None]:
     return rows[0], None
 
 
-def _cloud_record_holds(target, workflow_id: str, data: bytes) -> bool:
-    """Whether the record's latest version is the workflow ``data`` holds.
+def _cloud_link_resolves(target, workflow_id: str, filename: str) -> bool:
+    """Whether Cloud resolves the record ``workflow_id`` to the sidebar file ``filename``.
 
     Cloud answers a file write 200 even when its copy into the record of the
-    file's name fails, and the editor refuses a ``workflowId`` link whose record
-    differs from the file. A failed or odd read answers False.
+    file's name fails. A ``workflowId`` link opens only what
+    ``GET /api/workflows/{id}/sidebar-file`` answers 200 for, and that check
+    compares the file's bytes, so asking it is the one test that matches what
+    the link will do: a parsed-JSON comparison passes a record that differs
+    from the file only in whitespace, key order or escapes, which the resolver
+    refuses with 409 ``WORKFLOW_OUT_OF_SYNC``. Any other answer, a path other
+    than ``filename``, or a failed read answers False.
     """
     import urllib.parse
 
     try:
-        _, content = _http_request(target.url("workflows", urllib.parse.quote(workflow_id, safe=""), "content"), target)
-        return isinstance(content, dict) and content.get("workflow_json") == json.loads(data)
+        _, body = _http_request(
+            target.url("workflows", urllib.parse.quote(workflow_id, safe=""), "sidebar-file"), target
+        )
     except (*_request_errors(), RecursionError):
         return False
+    return isinstance(body, dict) and body.get("path") == filename
 
 
 def _cloud_link_id(value: Any) -> str | None:
@@ -1927,8 +1934,10 @@ def _emit_cloud_sidebar_save(
     workspace_id = _cloud_workspace_id(target)
     link_workflow_id = workflow_id if workflow_links else None
     # A replace adds a version to a record that already exists, and Cloud's copy
-    # into it can fail behind a 200: link the record only once it shows the bytes.
-    record_stale = bool(replaced and link_workflow_id and not _cloud_record_holds(target, link_workflow_id, data))
+    # into it can fail behind a 200: link the record only once Cloud's own link
+    # resolver answers it with this file.
+    filename = f"{_WORKFLOWS_DIR}/{key}"
+    record_stale = bool(replaced and link_workflow_id and not _cloud_link_resolves(target, link_workflow_id, filename))
     if record_stale:
         link_workflow_id = None
     url = _cloud_save_link(
@@ -1952,7 +1961,7 @@ def _emit_cloud_sidebar_save(
         "workflow_id": workflow_id,
         "name": record_name,
         "latest_version": latest_version,
-        "filename": f"{_WORKFLOWS_DIR}/{key}",
+        "filename": filename,
         "folder": folder,
         "replaced": replaced,
         "sha256": hashlib.sha256(data).hexdigest(),
@@ -1986,8 +1995,8 @@ def _emit_cloud_sidebar_save(
         warnings.append(
             {
                 "code": "workflow_record_stale",
-                "message": "the file is replaced, but Cloud's workflow record of its name does not show the new "
-                "content, so the link opens the folder",
+                "message": "the file is replaced, but Cloud does not resolve the workflow record of its name to "
+                "this file, so the link opens the folder",
             }
         )
     if workflow_id is None:

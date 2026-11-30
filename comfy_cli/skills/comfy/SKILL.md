@@ -749,7 +749,7 @@ workflow (`workflowId=<data.workflow_id>`) instead; `data.url_opens` is
 `workflow` or `folder`, and for a folder link `data.folder_link_reason` says
 why (`workflow_links_off`, `record_not_found`, `record_ambiguous`,
 `record_lookup_failed`, or `record_stale` after a `--replace` whose record Cloud
-did not update); treat a value not listed here as `folder`. Hand back
+does not resolve to the file); treat a value not listed here as `folder`. Hand back
 `data.url` as returned. The link opens
 Comfy Cloud itself unless `--deployment <id>` names a build. `data.warnings[]`
 may carry `description_ignored`, `workspace_unknown` or

@@ -77,8 +77,8 @@ Decision above stands as written.
   race: an edit that lands between the read and the write is lost. The window
   is one round trip.
 - Cloud answers the write 200 even when its copy into the record fails, so a
-  replace links the record only when it shows the new content
-  (ADR-SIDEBAR-0013, "A replaced file").
+  replace links the record only when Cloud's link resolver answers it with the
+  replaced file (ADR-SIDEBAR-0013, "A replaced file").
 
 ## Alternatives considered
 

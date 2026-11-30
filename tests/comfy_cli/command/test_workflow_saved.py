@@ -1419,14 +1419,15 @@ _REPLACE_FILE_URL = "https://cloud.example.com/api/userdata/workflows%2Fflux%2Ff
 _OLD_BYTES = json.dumps({"nodes": [], "links": [], "version": 0.4}).encode()
 
 
-def _replace_cloud(features=_FLAG_ON, *, files=None, ids=None, read_error=None, record_content=None):
+def _replace_cloud(features=_FLAG_ON, *, files=None, ids=None, read_error=None, sidebar_file=None):
     """A fake Cloud holding sidebar ``files`` (key under ``workflows/`` -> bytes).
 
     Each file is mirrored into a live record named after its path, as Cloud
-    does; ``ids`` maps a record name to its id (default ``rec-<name>``). A
-    record's content is its file's, unless ``record_content`` is set: then
-    every record answers that (a dict, or an error to raise), as when Cloud's
-    copy into the record failed. A file write must say ``overwrite=true``,
+    does; ``ids`` maps a record name to its id (default ``rec-<name>``).
+    Cloud's link resolver (``GET /api/workflows/{id}/sidebar-file``) answers a
+    record with its file's path, unless ``sidebar_file`` is set: then every
+    record answers that (a dict, or an error to raise), as when Cloud's copy
+    into the record failed. A file write must say ``overwrite=true``,
     and a file read takes no query. ``read_error``, when set, is raised by
     the file read.
     """
@@ -1460,14 +1461,14 @@ def _replace_cloud(features=_FLAG_ON, *, files=None, ids=None, read_error=None, 
                 {"id": ids.get(n, f"rec-{n}"), "name": n, "latest_version": 2} for n in names if needle in n.lower()
             ]
             return {"data": rows, "pagination": {"total": len(rows), "limit": 100, "offset": 0}}
-        if parsed.path.startswith("/api/workflows/") and parsed.path.endswith("/content") and method == "GET":
-            if record_content is not None:
-                return record_content
-            record_id = urllib.parse.unquote(parsed.path.removeprefix("/api/workflows/").removesuffix("/content"))
+        if parsed.path.startswith("/api/workflows/") and parsed.path.endswith("/sidebar-file") and method == "GET":
+            if sidebar_file is not None:
+                return sidebar_file
+            record_id = urllib.parse.unquote(parsed.path.removeprefix("/api/workflows/").removesuffix("/sidebar-file"))
             for key, raw in files.items():
                 name = key.removesuffix(".json")
                 if ids.get(name, f"rec-{name}") == record_id:
-                    return {"version": 2, "workflow_json": json.loads(raw)}
+                    return {"path": f"workflows/{key}", "size": len(raw), "modified": 1700000000001}
             return _http_error(404)
         raise AssertionError(f"unexpected {method} {url}")
 
@@ -1532,22 +1533,33 @@ class TestSaveReplace:
         (post,) = _posts(calls)
         assert post["body"] == wf_path.read_bytes()
         assert not any(c["method"] in ("PUT", "DELETE") for c in calls)
+        # Only a workflow link asks Cloud's link resolver, once.
+        resolver = [c["url"] for c in calls if c["url"].endswith("/sidebar-file")]
+        assert len(resolver) == (1 if url_opens == "workflow" else 0)
 
     @pytest.mark.parametrize(
-        "record_content",
+        "sidebar_file",
         [
-            pytest.param({"version": 1, "workflow_json": json.loads(_OLD_BYTES)}, id="record-kept-the-old-content"),
-            pytest.param(_http_error(500), id="record-read-failed"),
+            # The record kept other bytes: even JSON equal to the file but spelled
+            # differently is refused, since the resolver compares bytes.
+            pytest.param(_http_error(409), id="resolver-out-of-sync"),
+            pytest.param(_http_error(404), id="resolver-not-found"),
+            pytest.param(_http_error(500), id="resolver-failed"),
+            pytest.param(
+                {"path": "workflows/flux/other.json", "size": 1, "modified": 1700000000001},
+                id="resolver-names-another-file",
+            ),
+            pytest.param({"size": 1}, id="resolver-answers-no-path"),
         ],
     )
-    def test_links_the_folder_when_the_record_does_not_show_the_replace(
-        self, cloud_target, wf_path, monkeypatch, capsys, record_content
+    def test_links_the_folder_unless_cloud_resolves_the_record_to_the_file(
+        self, cloud_target, wf_path, monkeypatch, capsys, sidebar_file
     ):
         # Cloud answers the file write 200 even when its copy into the record
-        # fails; the editor would refuse a workflowId link to that record.
-        _patch_cloud(
+        # fails; a workflowId link opens only what the resolver answers 200 for.
+        calls = _patch_cloud(
             monkeypatch,
-            _replace_cloud(_LINKS_ON, ids={"flux/flux": _WORKFLOW_UUID}, record_content=record_content),
+            _replace_cloud(_LINKS_ON, ids={"flux/flux": _WORKFLOW_UUID}, sidebar_file=sidebar_file),
         )
         env = self._replace(wf_path, capsys)
         assert env["ok"] is True
@@ -1558,6 +1570,10 @@ class TestSaveReplace:
         assert data["url_opens"] == "folder"
         assert data["folder_link_reason"] == "record_stale"
         assert [w["code"] for w in data["warnings"]] == ["workflow_record_stale"]
+        resolver = [c["url"] for c in calls if c["url"].endswith("/sidebar-file")]
+        assert resolver == [f"https://cloud.example.com/api/workflows/{_WORKFLOW_UUID}/sidebar-file"]
+        # The record's content is never compared by the CLI itself.
+        assert not any(c["url"].endswith("/content") for c in calls)
 
     def test_the_workflows_prefix_is_optional(self, cloud_target, wf_path, monkeypatch, capsys):
         calls = _patch_cloud(monkeypatch, _replace_cloud())

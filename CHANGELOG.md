@@ -22,8 +22,9 @@ history.
   (only an existing file; `workflow_replace_missing` otherwise), and
   `--expected-sha256 <data.sha256>` refuses with `workflow_replace_changed`
   when it was edited on Cloud since. Sidebar saves now return `replaced` and
-  `sha256`. A replace links the workflow only when Cloud's record of it shows
-  the new content; otherwise the link opens the folder (`record_stale`, with a
+  `sha256`. A replace links the workflow only when Cloud's link resolver
+  (`GET /api/workflows/{id}/sidebar-file`) answers with the replaced file;
+  otherwise the link opens the folder (`record_stale`, with a
   `workflow_record_stale` warning).
 - `comfy workflow define-subgraph <file> <definition-file> [--id <uuid>]`
   emits one `define_subgraph` op for the cloud merge consumer without touching

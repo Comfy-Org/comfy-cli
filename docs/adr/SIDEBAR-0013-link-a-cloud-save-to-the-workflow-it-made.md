@@ -57,17 +57,24 @@ open the file.
 
 ### A replaced file (`--replace`)
 
-Amended 2026-11-25 for ADR-SIDEBAR-0009's `--replace`. The amendment is
-accepted on merge of the pull request that makes it (comfy-cli#1197), after
-its review.
+Amended 2026-11-25 for ADR-SIDEBAR-0009's `--replace`, and revised
+2026-11-30 in its review. The amendment is accepted on merge of the pull
+request that makes it (comfy-cli#1197), after its review.
 
 - A replace adds a version to a record that already exists, and Cloud answers
   the file write 200 even when that copy fails. So after a replace the CLI
-  reads the record's latest content (`GET /api/workflows/{id}/content`) and
-  prints the `workflowId` link only when it equals the bytes written.
-- Otherwise, or when that read fails, the link is the folder link with
-  `folder_link_reason` `record_stale` and a `workflow_record_stale` warning.
-  `workflow_id` still names the record.
+  asks Cloud's own link resolver (`GET /api/workflows/{id}/sidebar-file`),
+  the check a `workflowId` link makes when it opens, and prints that link only
+  when the resolver answers 200 with `path` equal to `data.filename`.
+- The CLI does not compare the record's content itself. The resolver compares
+  bytes, so a record whose JSON equals the file but is spelled differently
+  (whitespace, key order, escapes, number spelling) passes a parsed-JSON
+  comparison and still fails the link with 409 `WORKFLOW_OUT_OF_SYNC`.
+- Any other answer (409, 404, a failed read, a body without that `path`) gives
+  the folder link with `folder_link_reason` `record_stale` and a
+  `workflow_record_stale` warning. `workflow_id` still names the record.
+- The answer holds when it is read. A writer that changes the file or the
+  record after it can still break the link, as it can a new save's.
 
 ## Alternatives considered
 
@@ -120,8 +127,9 @@ split across pages, a failed or unreadable search and a search past the page
 cap each keep the folder link with their reason; deployment and an unknown
 workspace follow the folder link's rules. `TestSaveFlagOffKeepsTheRecordSave`
 keeps the record-only save when sidebar saving is off and workflow links are
-on. `TestSaveReplace` covers a replace whose record kept its old content, or
-whose content read failed: each links the folder with `record_stale`.
+on. `TestSaveReplace` covers a replace whose link resolver answers 409, 404, a
+failed read, another file's path or no path: each links the folder with
+`record_stale`, and the CLI never reads the record's content itself.
 
 ## Revisit triggers
 
