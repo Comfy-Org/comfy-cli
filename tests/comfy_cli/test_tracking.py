@@ -592,6 +592,34 @@ class TestTrackCommandWorkspace:
         for call in tracking_module.provider.track.call_args_list:
             assert "workspace_id" not in call.kwargs["properties"]
 
+    def test_readonly_config_does_not_block_or_send_workspace(self, tracking_module):
+        cfg = tracking_module.config_manager
+        cfg.config["DEFAULT"].pop(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, None)
+        cfg.write_config()
+        path = cfg.get_config_file_path()
+        os.chmod(path, 0o444)
+        try:
+            with (
+                patch.object(tracking_module.sys.stdin, "isatty", return_value=True),
+                patch.object(tracking_module.sys.stdout, "isatty", return_value=True),
+                patch("comfy_cli.ui.prompt_confirm_action", return_value=True),
+            ):
+                tracking_module.prompt_tracking_consent()
+            assert tracking_module.config_manager.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) is None
+            assert tracking_module._workspace_tracking_consented() is False
+            self._cache_session(claims={"workspace_id": "ws-signed-in", "exp": int(time.time()) + 3600})
+
+            @tracking_module.track_command("build")
+            def push():
+                return "pushed"
+
+            assert push() == "pushed"
+            _command_tracked_once(tracking_module.provider)
+            for call in tracking_module.provider.track.call_args_list:
+                assert "workspace_id" not in call.kwargs["properties"]
+        finally:
+            os.chmod(path, 0o644)
+
     def test_legacy_consent_omits_workspace_and_does_not_read_session(self, tracking_module, monkeypatch):
         tracking_module.config_manager.config["DEFAULT"].pop(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, None)
         monkeypatch.setattr(credentials, "get_session", lambda **_: pytest.fail("legacy consent read session"))

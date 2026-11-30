@@ -691,8 +691,34 @@ def _tracking_consent_version(store: ConfigManager | None = None) -> int | None:
         return None
 
 
+def _restore_tracking_consent_version(store: ConfigManager, previous: str | None) -> None:
+    """Put the in-memory disclosure back after a failed write.
+
+    ``ConfigManager.set`` updates memory before it opens the file. A read-only
+    ``config.ini`` must not leave a version that was never persisted, or the
+    process would send a workspace id the disk does not record.
+    """
+    section = store.config["DEFAULT"]
+    key = constants.CONFIG_KEY_TRACKING_CONSENT_VERSION
+    if previous is None:
+        section.pop(key, None)
+    else:
+        section[key] = previous
+
+
 def _set_tracking_consent_version(version: int, store: ConfigManager | None = None) -> None:
-    (config_manager if store is None else store).set(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, str(version))
+    """Persist the disclosure version. An ``OSError`` leaves the previous answer.
+
+    This runs from the root callback. A config directory the process can read
+    but not write must not stop the command the user asked for. A failed write
+    also does not count as workspace consent.
+    """
+    cfg = config_manager if store is None else store
+    previous = cfg.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION)
+    try:
+        cfg.set(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, str(version))
+    except OSError:
+        _restore_tracking_consent_version(cfg, previous)
 
 
 def workspace_disclosure_pending(store: ConfigManager | None = None) -> bool:
@@ -710,7 +736,12 @@ def workspace_disclosure_pending(store: ConfigManager | None = None) -> bool:
 
 
 def record_workspace_disclosure(accepted: bool, store: ConfigManager | None = None) -> None:
-    """Remember the workspace-id disclosure without changing the anonymous opt-in."""
+    """Remember the workspace-id disclosure without changing the anonymous opt-in.
+
+    Persistence is best-effort, like the non-interactive user-id write. If
+    ``config.ini`` cannot be updated, the call returns and the unsaved answer
+    does not cover ``workspace_id``.
+    """
     _set_tracking_consent_version(WORKSPACE_TRACKING_CONSENT_VERSION if accepted else 0, store)
 
 
