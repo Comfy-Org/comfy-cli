@@ -668,17 +668,93 @@ def _get_providers() -> list[TelemetryProvider]:
 
 app = typer.Typer()
 
+# Disclosure added with consent version 2. Version is absent on installs that
+# opted into "anonymous usage analytics" before workspace ids were sent; that
+# older consent does not cover this property. "0" means the new disclosure was
+# shown and declined. Only version 2 (or newer) may attach a workspace id.
+WORKSPACE_TRACKING_CONSENT_VERSION = 2
+WORKSPACE_ANALYTICS_CLAUSE = "Build and deploy events may include the workspace id of the credential the command uses."
+TRACKING_OPT_IN_HELP = f"Opt in to usage analytics. {WORKSPACE_ANALYTICS_CLAUSE}"
+TRACKING_OPT_OUT_HELP = "Opt out of usage analytics."
+TRACKING_CONSENT_PROMPT = f"Do you agree to enable tracking to improve the application? {WORKSPACE_ANALYTICS_CLAUSE}"
+WORKSPACE_DISCLOSURE_PROMPT = f"{WORKSPACE_ANALYTICS_CLAUSE} Include it?"
 
-@app.command(help="Opt in to anonymous usage analytics.")
+
+def _tracking_consent_version(store: ConfigManager | None = None) -> int | None:
+    """Recorded disclosure version, or ``None`` when this install has not answered it."""
+    raw = (config_manager if store is None else store).get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION)
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        return None
+
+
+def _set_tracking_consent_version(version: int, store: ConfigManager | None = None) -> None:
+    (config_manager if store is None else store).set(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, str(version))
+
+
+def workspace_disclosure_pending(store: ConfigManager | None = None) -> bool:
+    """True when anonymous tracking is on but the workspace disclosure is unanswered.
+
+    Opted-out installs are not pending: they send nothing. A recorded ``0``
+    (declined) or ``2`` (accepted) is an answer, so the prompt is not repeated.
+    ``store`` is the config ``comfy setup`` already consulted; the tracking
+    module's own manager is the default everywhere else.
+    """
+    cfg = config_manager if store is None else store
+    if not cfg.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING):
+        return False
+    return _tracking_consent_version(cfg) is None
+
+
+def record_workspace_disclosure(accepted: bool, store: ConfigManager | None = None) -> None:
+    """Remember the workspace-id disclosure without changing the anonymous opt-in."""
+    _set_tracking_consent_version(WORKSPACE_TRACKING_CONSENT_VERSION if accepted else 0, store)
+
+
+def _workspace_tracking_consented() -> bool:
+    """True only when persisted consent explicitly covers workspace-linked analytics.
+
+    Session-only tracking and a pre-disclosure ``enable_tracking`` flag do not.
+    An env opt-out blocks it even if the version was recorded.
+    """
+    if _telemetry_disabled_by_env():
+        return False
+    if not config_manager.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING):
+        return False
+    version = _tracking_consent_version()
+    return version is not None and version >= WORKSPACE_TRACKING_CONSENT_VERSION
+
+
+def _maybe_reprompt_workspace_disclosure(*, skip_prompt: bool) -> None:
+    """Ask an already-opted-in install about workspace ids, once, on a TTY.
+
+    Declining keeps anonymous tracking and records the answer so later commands
+    do not ask again. Non-interactive runs leave the version unset.
+    """
+    if skip_prompt or not workspace_disclosure_pending():
+        return
+    if not stream_is_tty(getattr(sys, "stdin", None)) or not stream_is_tty(getattr(sys, "stdout", None)):
+        return
+    record_workspace_disclosure(ui.prompt_confirm_action(WORKSPACE_DISCLOSURE_PROMPT, False))
+
+
+@app.command(help=TRACKING_OPT_IN_HELP)
 def enable():
-    """Opt in to anonymous usage analytics."""
+    """Opt in to usage analytics.
+
+    Build and deploy events may include the workspace id of the credential
+    the command uses. Other events stay anonymous.
+    """
     init_tracking(True)
     typer.echo("Tracking is now enabled.")
 
 
-@app.command(help="Opt out of anonymous usage analytics.")
+@app.command(help=TRACKING_OPT_OUT_HELP)
 def disable():
-    """Opt out of anonymous usage analytics."""
+    """Opt out of usage analytics."""
     init_tracking(False)
     typer.echo("Tracking is now disabled.")
 
@@ -891,11 +967,11 @@ def track_command(sub_command: str | None = None):
             command_name = f"{sub_command}:{func.__name__}" if sub_command is not None else func.__name__
             filtered_kwargs = filter_command_kwargs(kwargs)
             finished = {"command": command_name}
-            if sub_command in {"build", "deploy"} and _consent_enabled():
-                from comfy_cli.credentials import cached_workspace_id
+            if sub_command in {"build", "deploy"} and _workspace_tracking_consented():
+                from comfy_cli.credentials import command_workspace_id
 
-                workspace_id = cached_workspace_id()
-                # Only the signed-in workspace bypasses kwarg redaction; a
+                workspace_id = command_workspace_id(sub_command)
+                # Only the credential's workspace bypasses kwarg redaction; a
                 # user-typed workspace_id must never become a funnel identifier.
                 filtered_kwargs.pop("workspace_id", None)
                 if workspace_id is not None:
@@ -944,6 +1020,8 @@ def prompt_tracking_consent(skip_prompt: bool = False, default_value: bool = Fal
 
     tracking_enabled = config_manager.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING)
     if tracking_enabled is not None:
+        if tracking_enabled:
+            _maybe_reprompt_workspace_disclosure(skip_prompt=skip_prompt)
         return
 
     if skip_prompt:
@@ -967,7 +1045,7 @@ def prompt_tracking_consent(skip_prompt: bool = False, default_value: bool = Fal
                 pass
         return
 
-    enable_tracking = ui.prompt_confirm_action("Do you agree to enable tracking to improve the application?", False)
+    enable_tracking = ui.prompt_confirm_action(TRACKING_CONSENT_PROMPT, False)
     init_tracking(enable_tracking)
 
 
@@ -980,6 +1058,10 @@ def init_tracking(enable_tracking: bool):
     config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, str(enable_tracking))
     if not enable_tracking:
         return
+    # Opting in through this function is the disclosed consent: the enable
+    # command, the first-run prompt, and `comfy setup` all state that build
+    # and deploy events may include a workspace id.
+    _set_tracking_consent_version(WORKSPACE_TRACKING_CONSENT_VERSION)
 
     curr_user_id = config_manager.get(constants.CONFIG_KEY_USER_ID)
     logging.debug(f'User identifier for tracking user_id found: {curr_user_id}."')

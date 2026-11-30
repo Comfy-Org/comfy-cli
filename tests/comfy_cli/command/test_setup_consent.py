@@ -15,7 +15,7 @@ from unittest.mock import MagicMock
 import pytest
 import questionary
 
-from comfy_cli import tracking
+from comfy_cli import constants, tracking
 from comfy_cli.command import setup as setup_inner
 from comfy_cli.config_manager import ConfigManager
 
@@ -48,9 +48,42 @@ def test_env_optout_never_writes_or_asks(monkeypatch, consent_spies):
 def test_already_recorded_is_reported_not_reasked(monkeypatch, consent_spies):
     monkeypatch.setattr(tracking, "_telemetry_disabled_by_env", lambda: False)
     consent_spies.set_recorded(True)
+    ConfigManager().set(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, str(tracking.WORKSPACE_TRACKING_CONSENT_VERSION))
     setup_inner._do_consent(None, non_interactive=False)
     consent_spies.init.assert_not_called()
     consent_spies.confirm.assert_not_called()
+
+
+def test_legacy_consent_asks_for_the_workspace_disclosure(monkeypatch, consent_spies):
+    monkeypatch.setattr(tracking, "_telemetry_disabled_by_env", lambda: False)
+    consent_spies.set_recorded(True)
+    consent_spies.set_answer(True)
+    setup_inner._do_consent(None, non_interactive=False)
+    consent_spies.init.assert_not_called()
+    consent_spies.confirm.assert_called_once()
+    prompt = consent_spies.confirm.call_args.args[0]
+    assert tracking.WORKSPACE_ANALYTICS_CLAUSE in prompt
+    assert ConfigManager().get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == str(
+        tracking.WORKSPACE_TRACKING_CONSENT_VERSION
+    )
+
+
+def test_legacy_consent_can_decline_workspace_disclosure(monkeypatch, consent_spies):
+    monkeypatch.setattr(tracking, "_telemetry_disabled_by_env", lambda: False)
+    consent_spies.set_recorded(True)
+    consent_spies.set_answer(False)
+    setup_inner._do_consent(None, non_interactive=False)
+    consent_spies.init.assert_not_called()
+    assert ConfigManager().get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == "0"
+
+
+def test_legacy_consent_is_not_asked_when_non_interactive(monkeypatch, consent_spies):
+    monkeypatch.setattr(tracking, "_telemetry_disabled_by_env", lambda: False)
+    consent_spies.set_recorded(True)
+    setup_inner._do_consent(None, non_interactive=True)
+    consent_spies.init.assert_not_called()
+    consent_spies.confirm.assert_not_called()
+    assert ConfigManager().get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) is None
 
 
 def test_non_interactive_leaves_flag_unset(monkeypatch, consent_spies):
@@ -67,6 +100,7 @@ def test_interactive_yes_enables(monkeypatch, consent_spies):
     consent_spies.set_answer(True)
     setup_inner._do_consent(None, non_interactive=False)
     consent_spies.init.assert_called_once_with(True)
+    assert tracking.WORKSPACE_ANALYTICS_CLAUSE in consent_spies.confirm.call_args.args[0]
 
 
 def test_interactive_no_disables(monkeypatch, consent_spies):

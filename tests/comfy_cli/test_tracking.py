@@ -457,8 +457,18 @@ def test_feedback_persists_user_id_with_consent(monkeypatch):
 class TestTrackCommandWorkspace:
     @pytest.fixture(autouse=True)
     def _consented(self, tracking_module, monkeypatch):
+        # Version 2 is the disclosure that build/deploy events may include a workspace id.
+        # A bare enable_tracking flag is the older anonymous opt-in and must not send one.
         tracking_module.config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        tracking_module.config_manager.set(
+            constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, str(tracking_module.WORKSPACE_TRACKING_CONSENT_VERSION)
+        )
         monkeypatch.setattr(oauth, "ensure_fresh_session", lambda **_: pytest.fail("telemetry refreshed a session"))
+
+    @staticmethod
+    def _jwt(claims: dict) -> str:
+        payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+        return f"header.{payload}.signature"
 
     @staticmethod
     def _cache_session(*, claims=None, token=None, base_url="https://cloud.comfy.org", expired=False):
@@ -581,6 +591,177 @@ class TestTrackCommandWorkspace:
         _command_tracked_once(tracking_module.provider)
         for call in tracking_module.provider.track.call_args_list:
             assert "workspace_id" not in call.kwargs["properties"]
+
+    def test_legacy_consent_omits_workspace_and_does_not_read_session(self, tracking_module, monkeypatch):
+        tracking_module.config_manager.config["DEFAULT"].pop(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, None)
+        monkeypatch.setattr(credentials, "get_session", lambda **_: pytest.fail("legacy consent read session"))
+        self._cache_session(claims={"workspace_id": "ws-signed-in", "exp": int(time.time()) + 3600})
+
+        @tracking_module.track_command("build")
+        def push():
+            return "pushed"
+
+        assert push() == "pushed"
+        _command_tracked_once(tracking_module.provider)
+        for call in tracking_module.provider.track.call_args_list:
+            assert "workspace_id" not in call.kwargs["properties"]
+
+    def test_init_tracking_consent_sends_workspace(self, tracking_module):
+        section = tracking_module.config_manager.config["DEFAULT"]
+        section.pop(constants.CONFIG_KEY_ENABLE_TRACKING, None)
+        section.pop(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, None)
+        tracking_module.init_tracking(True)
+        assert tracking_module.config_manager.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == str(
+            tracking_module.WORKSPACE_TRACKING_CONSENT_VERSION
+        )
+        self._cache_session(claims={"workspace_id": "ws-signed-in", "exp": int(time.time()) + 3600})
+
+        @tracking_module.track_command("deploy")
+        def create():
+            pass
+
+        create()
+        events = {
+            (call.args[0] if call.args else call.kwargs.get("event_name")): call.kwargs["properties"]
+            for call in tracking_module.provider.track.call_args_list
+        }
+        assert events["deploy:create"]["workspace_id"] == events["command_finished"]["workspace_id"] == "ws-signed-in"
+
+    def test_declined_workspace_disclosure_omits_workspace(self, tracking_module, monkeypatch):
+        tracking_module.record_workspace_disclosure(False)
+        monkeypatch.setattr(credentials, "get_session", lambda **_: pytest.fail("declined disclosure read session"))
+
+        @tracking_module.track_command("deploy")
+        def create():
+            pass
+
+        create()
+        _command_tracked_once(tracking_module.provider)
+        for call in tracking_module.provider.track.call_args_list:
+            assert "workspace_id" not in call.kwargs["properties"]
+
+    @pytest.mark.parametrize("group", ["build", "deploy"])
+    def test_auth_token_workspace_overrides_the_stored_sign_in(self, tracking_module, monkeypatch, group):
+        self._cache_session(claims={"workspace_id": "ws-session", "exp": int(time.time()) + 3600})
+        monkeypatch.setenv(
+            "COMFY_CLOUD_AUTH_TOKEN",
+            self._jwt({"workspace_id": "ws-auth", "exp": int(time.time()) + 3600}),
+        )
+        monkeypatch.setattr(credentials, "get_session", lambda **_: pytest.fail("env token read the stored session"))
+
+        @tracking_module.track_command(group)
+        def command():
+            pass
+
+        command()
+        _, _, start = _first_track_call(tracking_module.provider)
+        _, _, finish = _newest_track_call(tracking_module.provider)
+        assert start["workspace_id"] == finish["workspace_id"] == "ws-auth"
+
+    def test_builder_token_is_the_build_credential_only(self, tracking_module, monkeypatch):
+        self._cache_session(claims={"workspace_id": "ws-session", "exp": int(time.time()) + 3600})
+        monkeypatch.setenv(
+            "COMFY_BUILDER_TOKEN",
+            self._jwt({"workspace_id": "ws-builder", "exp": int(time.time()) + 3600}),
+        )
+
+        @tracking_module.track_command("build")
+        def build_cmd():
+            pass
+
+        @tracking_module.track_command("deploy")
+        def deploy_cmd():
+            pass
+
+        reads = {"n": 0}
+        real_get_session = credentials.get_session
+
+        def counting_get_session(**kwargs):
+            reads["n"] += 1
+            return real_get_session(**kwargs)
+
+        monkeypatch.setattr(credentials, "get_session", counting_get_session)
+        build_cmd()
+        assert reads["n"] == 0
+        _, _, start = _first_track_call(tracking_module.provider)
+        assert start["workspace_id"] == "ws-builder"
+
+        tracking_module.provider.track.reset_mock()
+        deploy_cmd()
+        assert reads["n"] >= 1
+        _, _, start = _first_track_call(tracking_module.provider)
+        _, _, finish = _newest_track_call(tracking_module.provider)
+        assert start["workspace_id"] == finish["workspace_id"] == "ws-session"
+
+    @pytest.mark.parametrize("group", ["build", "deploy"])
+    def test_api_key_jwt_overrides_the_stored_sign_in(self, tracking_module, monkeypatch, group):
+        self._cache_session(claims={"workspace_id": "ws-session", "exp": int(time.time()) + 3600})
+        monkeypatch.setenv(
+            "COMFY_CLOUD_API_KEY",
+            self._jwt({"workspace_id": "ws-key", "exp": int(time.time()) + 3600}),
+        )
+        monkeypatch.setattr(credentials, "get_session", lambda **_: pytest.fail("api key read the stored session"))
+
+        @tracking_module.track_command(group)
+        def command():
+            pass
+
+        command()
+        _, _, start = _first_track_call(tracking_module.provider)
+        assert start["workspace_id"] == "ws-key"
+
+    @pytest.mark.parametrize(
+        ("group", "env_name", "env_value"),
+        [
+            ("build", "COMFY_BUILDER_TOKEN", "not-a-jwt"),
+            ("build", "COMFY_CLOUD_AUTH_TOKEN", "header.!!!.signature"),
+            ("deploy", "COMFY_CLOUD_AUTH_TOKEN", "not-a-jwt"),
+            ("build", "COMFY_CLOUD_API_KEY", "opaque-workspace-key"),
+            ("deploy", "COMFY_CLOUD_API_KEY", "opaque-workspace-key"),
+        ],
+    )
+    def test_unreadable_selected_credential_is_omitted(self, tracking_module, monkeypatch, group, env_name, env_value):
+        self._cache_session(claims={"workspace_id": "ws-session", "exp": int(time.time()) + 3600})
+        monkeypatch.setenv(env_name, env_value)
+        monkeypatch.setattr(credentials, "get_session", lambda **_: pytest.fail("unreadable credential fell back"))
+
+        @tracking_module.track_command(group)
+        def command():
+            return "ok"
+
+        assert command() == "ok"
+        _command_tracked_once(tracking_module.provider)
+        for call in tracking_module.provider.track.call_args_list:
+            assert "workspace_id" not in call.kwargs["properties"]
+
+    def test_expired_session_does_not_fall_back_to_a_stored_key(self, tracking_module):
+        self._cache_session(claims={"workspace_id": "ws-session"}, expired=True)
+        auth_store.set(
+            credentials.CLOUD_API_KEY_PROVIDER,
+            self._jwt({"workspace_id": "ws-stored-key", "exp": int(time.time()) + 3600}),
+        )
+
+        @tracking_module.track_command("deploy")
+        def create():
+            pass
+
+        create()
+        for call in tracking_module.provider.track.call_args_list:
+            assert "workspace_id" not in call.kwargs["properties"]
+
+    def test_stored_key_is_used_only_when_no_sign_in_is_stored(self, tracking_module):
+        auth_store.set(
+            credentials.CLOUD_API_KEY_PROVIDER,
+            self._jwt({"workspace_id": "ws-stored-key", "exp": int(time.time()) + 3600}),
+        )
+
+        @tracking_module.track_command("build")
+        def push():
+            pass
+
+        push()
+        _, _, start = _first_track_call(tracking_module.provider)
+        assert start["workspace_id"] == "ws-stored-key"
 
 
 class TestTrackCommandRedaction:
@@ -1187,7 +1368,8 @@ class TestPromptTrackingConsent:
             patch("comfy_cli.ui.prompt_confirm_action", return_value=False) as mock_prompt,
         ):
             tracking_module.prompt_tracking_consent()
-        mock_prompt.assert_called_once()
+        mock_prompt.assert_called_once_with(tracking_module.TRACKING_CONSENT_PROMPT, False)
+        assert tracking_module.WORKSPACE_ANALYTICS_CLAUSE in mock_prompt.call_args.args[0]
         assert tracking_module.config_manager.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING) is False
         assert tracking_module._session_only_tracking is False
 
@@ -1212,7 +1394,36 @@ class TestPromptTrackingConsent:
             tracking_module.prompt_tracking_consent()
         mock_prompt.assert_not_called()
         assert tracking_module.config_manager.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING) is True
+        assert tracking_module.config_manager.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) is None
         assert tracking_module._session_only_tracking is False
+
+    def test_legacy_consent_reprompts_once_on_a_tty(self, tracking_module):
+        tracking_module.config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        with (
+            patch.object(tracking_module.sys.stdin, "isatty", return_value=True),
+            patch.object(tracking_module.sys.stdout, "isatty", return_value=True),
+            patch("comfy_cli.ui.prompt_confirm_action", return_value=True) as mock_prompt,
+        ):
+            tracking_module.prompt_tracking_consent()
+            tracking_module.prompt_tracking_consent()
+        mock_prompt.assert_called_once_with(tracking_module.WORKSPACE_DISCLOSURE_PROMPT, False)
+        assert tracking_module.config_manager.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == str(
+            tracking_module.WORKSPACE_TRACKING_CONSENT_VERSION
+        )
+        assert tracking_module.config_manager.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING) is True
+
+    def test_declined_workspace_disclosure_is_not_asked_again(self, tracking_module):
+        tracking_module.config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        with (
+            patch.object(tracking_module.sys.stdin, "isatty", return_value=True),
+            patch.object(tracking_module.sys.stdout, "isatty", return_value=True),
+            patch("comfy_cli.ui.prompt_confirm_action", return_value=False) as mock_prompt,
+        ):
+            tracking_module.prompt_tracking_consent()
+            tracking_module.prompt_tracking_consent()
+        mock_prompt.assert_called_once()
+        assert tracking_module.config_manager.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == "0"
+        assert tracking_module.config_manager.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING) is True
 
     def test_session_only_is_idempotent(self, tracking_module):
         with (

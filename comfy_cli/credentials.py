@@ -140,30 +140,88 @@ def get_session(
     return auth_store.get_cloud_session()
 
 
-def cached_workspace_id() -> str | None:
-    """Read the signed-in Cloud workspace for telemetry, without refreshing or waiting for a lock."""
+# Hosts whose stored sign-in may be attributed. An env credential has no base
+# URL of its own; the command sends it to the builder or deploy host.
+_CLOUD_TELEMETRY_BASE_URLS = frozenset(
+    {
+        "https://cloud.comfy.org",
+        "https://stagingcloud.comfy.org",
+        "https://testcloud.comfy.org",
+    }
+)
+
+
+def _jwt_workspace(token: str | None) -> str | None:
+    """Workspace claim of a locally decoded JWT, or ``None`` when it cannot be read.
+
+    Does not verify the signature and does not refresh. A present ``exp`` must
+    be a finite instant still in the future; a token that omits ``exp`` is
+    accepted because a handed-in credential is sent as-is.
+    """
     import time
 
+    claims = _token_claims(token)
+    if not claims:
+        return None
+    if "exp" in claims:
+        exp = claims.get("exp")
+        if not (isinstance(exp, (int, float)) and not isinstance(exp, bool) and time.time() < exp < float("inf")):
+            return None
+    workspace = claims.get("workspace_id")
+    if isinstance(workspace, str) and workspace.strip():
+        return workspace
+    return None
+
+
+def _stored_sign_in_workspace() -> str | None:
+    """Workspace of the stored credential build/deploy use when no env credential is set.
+
+    The sign-in wins over the saved API key, matching :func:`platform_api_key`.
+    An unreadable sign-in is omitted rather than replaced by that key. The
+    lock is non-blocking: contention skips attribution instead of delaying the
+    command. Never refreshes.
+    """
     from comfy_cli import locking
     from comfy_cli.auth import store as auth_store
 
+    with locking.file_lock(auth_store.lock_path(), timeout=0):
+        session = get_session(refresh=False)
+        stored_key = None
+        if session is None:
+            record = auth_store.get(CLOUD_API_KEY_PROVIDER)
+            stored = getattr(record, "key", None) if record is not None else None
+            if isinstance(stored, str) and stored.strip():
+                stored_key = stored.strip()
+    if session is not None:
+        if session.base_url not in _CLOUD_TELEMETRY_BASE_URLS or session.is_expired(leeway_s=0):
+            return None
+        return _jwt_workspace(session.access_token)
+    return _jwt_workspace(stored_key)
+
+
+def command_workspace_id(group: str) -> str | None:
+    """Workspace of the credential a ``build`` or ``deploy`` command will send.
+
+    Precedence matches that command's client and stops at the first credential
+    it would use. ``build`` checks ``COMFY_BUILDER_TOKEN`` first
+    (:func:`comfy_cli.command.build._builder_client`); ``deploy`` does not.
+    Both then use ``COMFY_CLOUD_AUTH_TOKEN``, then ``COMFY_CLOUD_API_KEY``, then
+    the stored sign-in (and the saved key only when no sign-in is stored).
+    When that credential's workspace cannot be read locally, the result is
+    ``None`` — no later credential is consulted. Any error is swallowed.
+    """
     try:
-        with locking.file_lock(auth_store.lock_path(), timeout=0):
-            session = get_session(refresh=False)
-        if session is None or session.base_url not in {
-            "https://cloud.comfy.org",
-            "https://stagingcloud.comfy.org",
-            "https://testcloud.comfy.org",
-        }:
-            return None
-        if session.is_expired(leeway_s=0):
-            return None
-        claims = _token_claims(session.access_token) or {}
-        exp = claims.get("exp")
-        if "exp" in claims and not (isinstance(exp, (int, float)) and time.time() < exp < float("inf")):
-            return None
-        workspace = claims.get("workspace_id")
-        return workspace if isinstance(workspace, str) and workspace.strip() else None
+        if group == "build":
+            builder_token = _env_value("COMFY_BUILDER_TOKEN")
+            if builder_token is not None:
+                return _jwt_workspace(builder_token)
+        auth_token = _env_value(CLOUD_BEARER_ENV_VAR)
+        if auth_token is not None:
+            return _jwt_workspace(auth_token)
+        api_key = _env_value(_PURPOSES["cloud"][0])
+        if api_key is not None:
+            return _jwt_workspace(api_key)
+        return _stored_sign_in_workspace()
     except Exception:  # noqa: BLE001 — telemetry must never interfere with a command
         return None
 
