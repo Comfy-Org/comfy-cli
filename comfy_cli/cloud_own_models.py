@@ -7,9 +7,10 @@ it validates the job. The CLI's enum check reads those dropdowns, so before this
 module every ``--where cloud`` run and edit refused every upload.
 
 So, before refusing a model file value on Cloud, ``comfy run`` and ``comfy workflow
-set-widget`` ask the library about it, with the lookup and matching rule ``comfy
-workflow check`` uses (:func:`comfy_cli.workflow_coverage._pick_upload`), and admit
-a value the library holds into that input's options for the one command
+validate``, ``set-widget``, ``apply`` and ``foreach`` ask the library about it, with
+the lookup and matching rule ``comfy workflow check`` uses
+(:func:`comfy_cli.workflow_coverage._pick_upload`), and admit a value the library
+holds into that input's options for the one command
 (:meth:`comfy_cli.cql.engine.Graph.admit_combo_value`). A value nobody holds stays a
 hard error, and its hint says the library was checked.
 

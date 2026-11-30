@@ -778,6 +778,7 @@ it and emits a single envelope (no event stream). On a valid workflow `ok` is
 | `spends_credits`       | bool          | `true` iff `partner_nodes` is non-empty — a convenience flag for "will this workflow spend Comfy credits?" |
 | `converted_from_ui`    | bool          | Present and `true` only when the input was a UI export that was lowered to API format before validating |
 | `converted_node_count` | number        | Present only alongside `converted_from_ui`: node count of the converted graph                    |
+| `library_models`       | array of dict | Present only on `--where cloud` (no `--input`) when the workspace's Comfy Cloud model library holds a model value Cloud's dropdown lacks: one `{node_id, class_type, field, value}` per input, accepted rather than reported as `unknown_enum_value`. Cloud's dropdowns never list a workspace's uploads, yet Cloud runs them |
 
 `partner_nodes` / `spends_credits` are **informational only** — they never
 change validate's exit code (validate stays advisory; the credit-spend gate

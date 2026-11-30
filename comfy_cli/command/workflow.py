@@ -2531,10 +2531,23 @@ def validate_api_workflow(
         wf_data = converted
         converted_from_ui = True
 
+    from comfy_cli import cloud_own_models
     from comfy_cli.cql.engine import full_enum_options
 
+    # Cloud's dropdowns never list the models a workspace uploaded, yet Cloud runs
+    # them: ask the library about each model value the catalog refuses, as `run`
+    # does. An offline `--input` catalog asks nothing.
+    own_models = (
+        cloud_own_models.for_cloud() if input_path is None and target is where_module.WhereTarget.CLOUD else None
+    )
+    library_models: list[dict] = []
     with full_enum_options(full_options):
         result = graph.validate_workflow(wf_data)
+        if own_models is not None and not result["valid"]:
+            library_models = cloud_own_models.admit_refused(graph, wf_data, result["errors"], own_models)
+            if library_models:
+                result = graph.validate_workflow(wf_data)
+            cloud_own_models.note_refusals(wf_data, result["errors"], own_models)
 
     # When the caller handed us a CANVAS graph, they have never seen the
     # flattened ids the lowering mints for subgraph interiors (`57:3`) — their
@@ -2543,6 +2556,9 @@ def validate_api_workflow(
     # raw API id alongside for anyone correlating with server node_errors. An
     # already-API input skips this: its ids address the document as given.
     if converted_from_ui:
+        for row in library_models:
+            nid = row["node_id"]
+            row["node_id"] = editable_ids.get(nid, nid.replace(":", "/") if ":" in nid else nid)
         for issue in (*result["errors"], *result["warnings"]):
             nid = str(issue.get("node_id", ""))
             editable = editable_ids.get(nid, nid.replace(":", "/") if ":" in nid else nid)
@@ -2621,6 +2637,8 @@ def validate_api_workflow(
         # literal bytes, and report how many nodes the conversion produced.
         payload["converted_from_ui"] = True
         payload["converted_node_count"] = len(wf_data)
+    if library_models:
+        payload["library_models"] = library_models
 
     if renderer.is_pretty():
         # Workflow-supplied strings (node ids, messages, enum/input values echoed
@@ -2644,6 +2662,11 @@ def validate_api_workflow(
         else:
             where_oi = escape(source["mode"])
         rprint(f"[dim]object_info from {where_oi}[/dim]")
+        for row in library_models:
+            rprint(
+                f"[dim]✓ node {escape(str(row['node_id']))}: {escape(str(row['value']))} "
+                "is in your Comfy Cloud model library[/dim]"
+            )
         if result["valid"]:
             rprint(f"[bold green]✓[/bold green] workflow is valid ({len(wf_data)} nodes)")
             for w in result["warnings"]:
