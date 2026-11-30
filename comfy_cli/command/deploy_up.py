@@ -3,12 +3,15 @@
 import http.client
 import urllib.error
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
-from typing import Final
+from functools import partial
+from typing import Final, TypeVar
 
 import typer
 
+from comfy_cli.builder_api import BuilderAuthError
+from comfy_cli.command import build_quota
 from comfy_cli.command.build_spec import JsonObject
 from comfy_cli.command.deploy_resolve import (
     BuilderReleaseClient,
@@ -26,12 +29,15 @@ from comfy_cli.command.deploy_types import NOT_MOVABLE as _NOT_MOVABLE
 from comfy_cli.command.deploy_types import (
     ComputeRequiredError,
     DeployUpClient,
+    EditorCheck,
     MoveResult,
     UpRequest,
     UpResult,
+    WatchedMove,
     deployment_label,
     deployment_name,
     release_label,
+    watched_move,
 )
 from comfy_cli.command.deploy_types import compute_config as _compute_config
 from comfy_cli.command.deploy_types import move_changed as _move_changed
@@ -40,6 +46,7 @@ from comfy_cli.command.deploy_types import optional_revision as _optional_revisi
 from comfy_cli.command.deploy_types import release_summary as _release_summary
 from comfy_cli.command.deploy_types import required_int as _required_int
 from comfy_cli.command.deploy_types import required_string as _required_string
+from comfy_cli.command.deploy_types import revision_release as _revision_release
 from comfy_cli.deploy_api_errors import DeployAPIError
 from comfy_cli.http import ResponseTooLarge
 
@@ -210,6 +217,50 @@ def _deployments_made(deployments: Sequence[JsonObject], releases: Sequence[Json
     return sum(row.get("releaseId") in build_release_ids for row in deployments)
 
 
+#: The words comfy-deploy gives every refusal at its active-deployment cap, a
+#: create, a start or a move; the same 429 CONCURRENCY_LIMIT also refuses a
+#: create asking more workers than one deployment may have, worded otherwise.
+_ACTIVE_CAP_WORDS: Final = "active deployment limit"
+
+T = TypeVar("T")
+
+
+def _name_active_deployments(
+    builder: BuilderReleaseClient, error: DeployAPIError, deployments: Sequence[JsonObject]
+) -> None:
+    """Add ``details.activeDeployments`` and a stop hint to a refusal at the active-deployment cap.
+
+    The refusal's wording alone says it is that cap. ``deployments`` is the list
+    `up` read; it can count fewer holders than the service does. ``error``
+    changes only at the end, so a failed read leaves it as it was.
+    """
+    if error.status != 429 or (error.details or {}).get("server_code") != "CONCURRENCY_LIMIT":
+        return
+    if _ACTIVE_CAP_WORDS not in str(error).lower():
+        return
+    active = build_quota.active_deployments(deployments)
+    if not active:
+        return
+    build_quota.label_builds(builder, active)
+    error.details = {**(error.details or {}), "activeDeployments": active}
+    error.hint = (
+        "stop one of `details.activeDeployments` with `comfy deploy stop --deployment <id>` to free a slot, "
+        "then retry; `comfy build quota` shows the limit"
+    )
+
+
+def _naming_active_deployments(
+    builder: BuilderReleaseClient, deployments: Sequence[JsonObject], call: Callable[[], T]
+) -> T:
+    """``call()``: a create, start or move. A refusal at the active-deployment cap is
+    re-raised naming the deployments holding a slot, read best effort."""
+    try:
+        return call()
+    except DeployAPIError as error:
+        build_quota.best_effort(partial(_name_active_deployments, builder, error, deployments))
+        raise
+
+
 def _create_live_deployment(
     client: DeployUpClient, request: UpRequest, compute: JsonObject, deployments: Sequence[JsonObject], made: int
 ) -> JsonObject:
@@ -226,6 +277,7 @@ def _create_live_deployment(
                 compute,
                 idempotency_key=key,
                 name=request.name,
+                editor=request.editor,
             )
         except DeployAPIError as error:
             # Concurrent creates in the Build took the default name, and comfy-deploy
@@ -264,6 +316,33 @@ def _create_live_deployment(
         # server-side CAS or delete-intent change and is deliberately out of scope.
         return snapshot
     raise AssertionError("bounded create loop exhausted without returning or raising")
+
+
+def _editor_check(requested: bool | None, answer: JsonObject, *, turns: bool = False) -> EditorCheck | None:
+    """`--editor/--no-editor` as asked, judged by the answer to the request that carried it."""
+    return None if requested is None else EditorCheck(requested, turns=turns).observe(answer)
+
+
+def _confirmed_editor(client: DeployUpClient, deployment_id: str, check: EditorCheck | None) -> EditorCheck | None:
+    """``check`` read again where the answer did not show the value asked for, the other value or none.
+
+    The request it rode on is already accepted, so the read only confirms: one
+    that fails leaves the value unconfirmed, saying why, and the change as made.
+    """
+    if check is None or check.held:
+        return check
+    try:
+        return check.observe(client.get_deployment(deployment_id))
+    except (DeployAPIError, ResponseTooLarge, OSError, http.client.HTTPException) as error:
+        return replace(check, read_error=str(error))
+
+
+def observe_editor(result: UpResult, answer: JsonObject) -> UpResult:
+    """``result`` with the editor value a later answer shows: the latest read that shows one decides."""
+    if result.editor is None:
+        return result
+    editor = result.editor.observe(answer)
+    return replace(result, editor=editor, changed=result.changed or editor.made)
 
 
 def _deployment_holding_name(request: UpRequest, candidates: list[JsonObject]) -> UpRequest:
@@ -307,9 +386,11 @@ def _dropped_bounds(request: UpRequest, compute: JsonObject) -> tuple[str, ...]:
 class MoveFailedError(Exception):
     """A move `up` followed did not land; the deployment serves ``serving_release_id``."""
 
+    outcome = "failed"
+
     def __init__(self, deployment_id: str, release: JsonObject, serving: JsonObject, status: object) -> None:
         super().__init__(
-            f"the update of deployment {deployment_id} to {release_label(release)} failed; "
+            f"the update of deployment {deployment_id} to {release_label(release)} {self.outcome}; "
             f"it still serves {release_label(serving)}"
         )
         self.deployment_id = deployment_id
@@ -318,18 +399,81 @@ class MoveFailedError(Exception):
         self.status = status
 
 
-def raise_unless_landed(watched: JsonObject, release: JsonObject, previous: JsonObject) -> None:
-    """Raise MoveFailedError unless the watched move onto ``release`` landed."""
-    if _move_outcome(watched, _required_string(release, "id")) == "landed":
+class MoveEndedError(MoveFailedError):
+    """A move `up` followed ended with nothing failed: cancelled, dropped, or a move back ended it."""
+
+    outcome = "ended before it landed"
+
+
+class MoveReplacedError(Exception):
+    """A newer update replaced the move `up` followed; ``replacing_release_id`` is the release it moves to."""
+
+    def __init__(self, deployment_id: str, release: JsonObject, replacing_release_id: object) -> None:
+        super().__init__(replaced_message(deployment_id, release, {"id": replacing_release_id}))
+        self.deployment_id = deployment_id
+        self.release = release
+        self.replacing_release_id = replacing_release_id
+
+
+def replaced_message(deployment_id: str, release: JsonObject, replacing: JsonObject) -> str:
+    """What a replaced move says: the release it moved to and the one replacing it."""
+    return (
+        f"the update of deployment {deployment_id} to {release_label(release)} "
+        f"was replaced by an update to {release_label(replacing)}"
+    )
+
+
+class MoveOutcomes:
+    """Each read's outcome for one watched move.
+
+    Where a read shows the deployment gone past the revision the move would
+    make, it reads the deployment's history for the release at that
+    revision, which stays put once there, and keeps it.
+    """
+
+    def __init__(self, client: DeployUpClient, deployment_id: str, move: WatchedMove) -> None:
+        self.client = client
+        self.deployment_id = deployment_id
+        self.move = move
+        self.after_base: str | None = None
+
+    def __call__(self, snapshot: JsonObject) -> str | None:
+        outcome = _move_outcome(snapshot, self.move, self.after_base)
+        if outcome != "past" or self.move.base is None:
+            return outcome
+        try:
+            revisions = self.client.get_deployment_revisions(self.deployment_id).get("items")
+        except (DeployAPIError, ResponseTooLarge, OSError, http.client.HTTPException):
+            # A dropped connection included, as the estimate's read takes it.
+            # The next read asks again; a watch that never gets an answer
+            # ends as a lost watch, never as a landed move.
+            return outcome
+        self.after_base = _revision_release(revisions, self.move.base + 1)
+        return _move_outcome(snapshot, self.move, self.after_base)
+
+
+def raise_unless_landed(watched: JsonObject, release: JsonObject, previous: JsonObject, outcomes: MoveOutcomes) -> None:
+    """Raise MoveFailedError, or MoveReplacedError, unless the watched move onto ``release`` landed."""
+    deployment_id = _required_string(watched, "id")
+    outcome = outcomes(watched)
+    if outcome == "landed":
         return
+    pending = watched.get("pendingUpdate")
     serving_id = watched.get("releaseId")
+    if outcome == "replaced":
+        if outcomes.after_base is not None:
+            replacing = outcomes.after_base
+        else:
+            replacing = pending.get("releaseId") if isinstance(pending, dict) else serving_id
+        raise MoveReplacedError(deployment_id, release, replacing)
     serving = previous if serving_id == previous.get("id") else {"id": serving_id}
-    raise MoveFailedError(_required_string(watched, "id"), release, serving, watched.get("status"))
+    failed = MoveEndedError if outcome == "dropped" else MoveFailedError
+    raise failed(deployment_id, release, serving, watched.get("status"))
 
 
-def landed_result(result: MoveResult, watched: JsonObject) -> MoveResult:
+def landed_result(result: MoveResult, watched: JsonObject, outcomes: MoveOutcomes) -> MoveResult:
     """The watched promote or rollback, once the move it followed landed."""
-    raise_unless_landed(watched, result.release, result.previous_release)
+    raise_unless_landed(watched, result.release, result.previous_release, outcomes)
     return replace(result, deployment=watched)
 
 
@@ -340,7 +484,7 @@ def release_or_id(builder: BuilderReleaseClient, release_id: str) -> JsonObject:
     """
     try:
         return _release_summary(builder.get_release(release_id))
-    except (DeployAPIError, ResponseTooLarge, TimeoutError, urllib.error.URLError, KeyError):
+    except (BuilderAuthError, DeployAPIError, ResponseTooLarge, TimeoutError, urllib.error.URLError, KeyError):
         return {"id": release_id}
 
 
@@ -443,6 +587,7 @@ def _move(
     base_revision: int,
     releases: Sequence[JsonObject],
     supersedes: list[JsonObject],
+    deployments: Sequence[JsonObject],
 ) -> UpResult:
     release_id = _required_string(request.release, "id")
     deployment_id = _required_string(target, "id")
@@ -459,7 +604,11 @@ def _move(
             hint="drop --no-watch, or run `comfy deploy scale` once the update lands",
         )
     previous = _release_of(builder, releases, _required_string(target, "releaseId"))
-    moved = client.move_deployment(deployment_id, base_revision, release_id)
+    moved = _naming_active_deployments(
+        builder,
+        deployments,
+        partial(client.move_deployment, deployment_id, base_revision, release_id, editor=request.editor),
+    )
     changed = _move_changed(moved, base_revision, release_id, previous["id"])
     result = UpResult(
         moved,
@@ -470,22 +619,28 @@ def _move(
         changed,
         previous_release=previous,
         pending_bounds=pending_bounds,
+        editor=_editor_check(request.editor, moved),
     )
+    # The move is taken and kept as answered; the read after it only confirms the editor.
+    result = replace(result, editor=_confirmed_editor(client, deployment_id, result.editor))
     # The service answers at the same revision when the deployment already
     # serves the release, so there is nothing to wait for before the bounds.
-    return result if changed else finish_move(client, result, moved)
+    if changed:
+        return result
+    move = watched_move(result.release, result.previous_release, moved)
+    return finish_move(client, result, moved, MoveOutcomes(client, deployment_id, move))
 
 
-def finish_move(client: DeployUpClient, result: UpResult, watched: JsonObject) -> UpResult:
+def finish_move(client: DeployUpClient, result: UpResult, watched: JsonObject, outcomes: MoveOutcomes) -> UpResult:
     """Confirm the move landed, then apply the bounds it could not carry.
 
     The move has landed by the time the bounds go, so a refused bounds edit is
     reported as bounds that had no effect rather than as a failed `up`.
     """
     deployment_id = _required_string(watched, "id")
-    raise_unless_landed(watched, result.release, result.previous_release or {})
+    raise_unless_landed(watched, result.release, result.previous_release or {}, outcomes)
     bounds = result.pending_bounds
-    result = replace(result, deployment=watched, pending_bounds=None)
+    result = observe_editor(replace(result, deployment=watched, pending_bounds=None), watched)
     if bounds is None:
         return result
     try:
@@ -504,7 +659,31 @@ def finish_move(client: DeployUpClient, result: UpResult, watched: JsonObject) -
         live = result.compute_config
         dropped = tuple(flag for flag, key in (("--min", "min"), ("--max", "max")) if bounds.get(key) != live.get(key))
         return replace(result, dropped_bounds=dropped)
-    return replace(result, deployment=updated, compute_config=bounds)
+    return observe_editor(replace(result, deployment=updated, compute_config=bounds), updated)
+
+
+def _after_editor_edit(
+    error: DeployAPIError | ResponseTooLarge | OSError | http.client.HTTPException,
+    deployment_id: str,
+    editor: bool,
+    what: str,
+) -> Exception:
+    """``error`` from the request after an editor edit that was made, saying the edit was made.
+
+    The editor server bills apart from the workers, so a failure after it
+    never leaves the change unsaid, refused or not: `up` fails as it would
+    have without the flag. A dropped connection or cut-short answer, which the
+    client does not map, still ends as the crash it was, its type named.
+    """
+    turned = "on" if editor else "off"
+    said = f"the editor server was turned {turned} for deployment {deployment_id}, but {what} failed"
+    if isinstance(error, DeployAPIError):
+        return DeployAPIError(
+            error.code, f"{said}: {error}", status=error.status, details=error.details, hint=error.hint
+        )
+    if isinstance(error, ResponseTooLarge):
+        return ResponseTooLarge(f"{said}: {error}")
+    return RuntimeError(f"{said}: {type(error).__name__}: {error}")
 
 
 def reconcile_up(builder: BuilderReleaseClient, client: DeployUpClient, request: UpRequest) -> UpResult:
@@ -534,7 +713,7 @@ def reconcile_up(builder: BuilderReleaseClient, client: DeployUpClient, request:
         if target is not None:
             _refuse_name_on_update(request, target[0])
         if target is not None and target[0].get("releaseId") != release_id:
-            return _move(builder, client, request, *target, releases, supersedes)
+            return _move(builder, client, request, *target, releases, supersedes, deployments)
         if target is not None:
             # Another change moved it onto the release after the list was read.
             existing = target[0]
@@ -570,8 +749,10 @@ def reconcile_up(builder: BuilderReleaseClient, client: DeployUpClient, request:
         }
         estimate = _deploy_estimate(client, release_id, compute)
         made = _deployments_made(deployments, releases)
-        snapshot = _create_live_deployment(client, request, compute, deployments, made)
-        return UpResult(
+        snapshot = _naming_active_deployments(
+            builder, deployments, partial(_create_live_deployment, client, request, compute, deployments, made)
+        )
+        result = UpResult(
             snapshot,
             _release_summary(request.release),
             compute,
@@ -580,23 +761,54 @@ def reconcile_up(builder: BuilderReleaseClient, client: DeployUpClient, request:
             True,
             estimate=estimate,
             requested_name=request.name,
+            # A replay of the key answers with the deployment it made, editor as it has it.
+            editor=_editor_check(request.editor, snapshot),
         )
+        return replace(result, editor=_confirmed_editor(client, _required_string(snapshot, "id"), result.editor))
 
     compute = _compute_config(existing)
     _refuse_compute_change(request, existing, compute)
     deployment_id = _required_string(existing, "id")
     status = _required_string(existing, "status")
     dropped = _dropped_bounds(request, compute)
+    # No move here to carry it, and comfy-deploy refuses `editor` beside a
+    # compute edit, so it goes alone: no new running copy, no compute touched.
+    check: EditorCheck | None = None
+    if request.editor is not None:
+        before = existing.get("editor")
+        if not isinstance(before, bool):
+            # comfy-deploy's list answers no `editor`, and a value not known is
+            # no value: the change is judged against a read of the deployment.
+            before = client.get_deployment(deployment_id).get("editor")
+        existing = client.set_deployment_editor(deployment_id, request.editor)
+        turns = before is not request.editor
+        check = _confirmed_editor(client, deployment_id, _editor_check(request.editor, existing, turns=turns))
+    edited = check is not None and check.made
+    release = _release_summary(request.release)
+    # ``check`` has read the edit's answer and any read after it, so only an
+    # answer to a request made after them is observed on top.
     if status in {"stopped", "failed"}:
-        started = client.start_deployment(deployment_id)
-        return UpResult(started, _release_summary(request.release), compute, supersedes, False, True, dropped)
+        try:
+            started = _naming_active_deployments(builder, deployments, partial(client.start_deployment, deployment_id))
+        except (DeployAPIError, ResponseTooLarge, OSError, http.client.HTTPException) as error:
+            if not edited:
+                raise
+            raise _after_editor_edit(error, deployment_id, request.editor, "the start") from error
+        return observe_editor(
+            UpResult(started, release, compute, supersedes, False, True, dropped, editor=check), started
+        )
     if status == "stop_failed":
-        return UpResult(existing, _release_summary(request.release), compute, supersedes, False, False, dropped)
+        return UpResult(existing, release, compute, supersedes, False, edited, dropped, editor=check)
     desired = _merged_bounds(request, compute)
     if desired != compute:
-        updated = client.update_deployment(deployment_id, desired)
-        return UpResult(updated, _release_summary(request.release), desired, supersedes, False, True)
-    return UpResult(existing, _release_summary(request.release), compute, supersedes, False, False)
+        try:
+            updated = client.update_deployment(deployment_id, desired)
+        except (DeployAPIError, ResponseTooLarge, OSError, http.client.HTTPException) as error:
+            if not edited:
+                raise
+            raise _after_editor_edit(error, deployment_id, request.editor, "the --min/--max edit") from error
+        return observe_editor(UpResult(updated, release, desired, supersedes, False, True, editor=check), updated)
+    return UpResult(existing, release, compute, supersedes, False, edited, editor=check)
 
 
 def move_line(result: UpResult, deployment_id: str) -> str | None:
@@ -674,6 +886,7 @@ def _render_result(renderer, result: UpResult, *, watch: bool) -> None:
             "or use its id wherever a command takes a deployment",
         )
     warn_status(renderer, deployment_id, status, watch=watch)
+    editor_error = _editor_error(renderer, deployment_id, result.editor)
     if result.dropped_bounds:
         joined = " and ".join(result.dropped_bounds)
         renderer.warn(
@@ -697,12 +910,30 @@ def _render_result(renderer, result: UpResult, *, watch: bool) -> None:
             hint=f"run `comfy deploy stop --deployment {old_id}` if you no longer need it",
         )
     terminal = ends_terminal(result.deployment, status, moving=result.previous_release is not None)
-    renderer.emit(
-        result.payload(),
-        command="deploy up",
-        changed=result.changed,
-        ok=not terminal,
-        error=terminal_status_error(deployment_id, status) if terminal else None,
-    )
-    if terminal:
+    error = terminal_status_error(deployment_id, status) if terminal else editor_error
+    renderer.emit(result.payload(), command="deploy up", changed=result.changed, ok=error is None, error=error)
+    if error is not None:
         raise typer.Exit(code=1)
+
+
+def _editor_error(renderer, deployment_id: str, check: EditorCheck | None) -> JsonObject | None:
+    """Warn of an `--editor/--no-editor` value the deployment was not read holding, and return the error block saying so.
+
+    What else `up` did stands, so ``data`` still carries the whole payload.
+    """
+    if check is None or check.held:
+        return None
+    requested = check.requested
+    flag = "--editor" if requested else "--no-editor"
+    unconfirmed = (
+        f"comfy-deploy did not confirm {flag} on deployment {deployment_id}"
+        if check.read_error is None
+        else f"the read to confirm {flag} on deployment {deployment_id} failed ({check.read_error})"
+    )
+    message = f"{unconfirmed}; its editor server may still be {'off' if requested else 'on'}"
+    hint = f"run `comfy deploy up --deployment {deployment_id} {flag}` again"
+    renderer.warn(f"{message}.", hint=hint)
+    details: JsonObject = {"deployment_id": deployment_id, "requested": requested}
+    if check.read_error is not None:
+        details["read_error"] = check.read_error
+    return {"code": "deploy_editor_unchanged", "message": message, "hint": hint, "details": details}

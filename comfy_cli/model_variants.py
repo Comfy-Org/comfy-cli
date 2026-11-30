@@ -19,8 +19,11 @@ folder, two candidate precisions) is not a match.
 
 from __future__ import annotations
 
+import copy
 import re
 from typing import Any
+
+from comfy_cli.cql.engine import _update_named_widget_value, _validate_dynamic_group_layout
 
 #: Precision tags: a token that, on its own, names a numeric format.
 _PRECISION_CORE = frozenset({"int4", "int8", "fp4", "fp8", "fp16", "fp32", "bf16", "nvfp4", "mxfp4"})
@@ -41,6 +44,16 @@ _WORD_TAIL = re.compile(r"(?:^|[_\-.])(?P<tok>[^_\-.]+)$")
 
 #: File extensions a model loader option carries.
 MODEL_FILE = re.compile(r"\.(safetensors|sft|ckpt|pt|pth|bin|gguf|onnx)$", re.IGNORECASE)
+
+# Bound the instance × promoted-input work performed while propagating a
+# model replacement through nested definitions. Real workflows are far below
+# this; malformed multi-megabyte saves fail closed instead of monopolizing a
+# fetch/validation process.
+_MAX_PROMOTED_VARIANT_VISITS = 100_000
+
+
+class ModelVariantResolutionError(RuntimeError):
+    """A malformed promoted-widget graph prevented safe model substitution."""
 
 
 def _parse(name: str) -> tuple[tuple[str, str, str], tuple[str, ...]] | None:
@@ -124,20 +137,31 @@ def _workflow_nodes(workflow: dict) -> list[tuple[dict, str | None]]:
     return out
 
 
-def _model_widgets(node: dict, graph) -> list[tuple[Any, Any, str, Any]]:
-    """``(key, port, field, value)`` for each model-file COMBO value on ``node``,
-    ``key`` indexing its ``widgets_values`` (a position, or a name for the
-    dict form some custom nodes save)."""
+def _model_widgets(node: dict, graph) -> list[tuple[Any, Any, str, Any, list[str]]]:
+    """``(key, port, field, value, order)`` for each model-file COMBO value on
+    ``node``, ``key`` indexing its ``widgets_values`` (a position, or a name
+    for the dict form some custom nodes save). ``order`` is the node's widget
+    name order (``field`` appears in it exactly once for an unambiguous
+    name) — what Amendment A23 (``comfy_cli.cql.engine._update_named_widget_value``)
+    needs to decide whether a ``widgets_values_named`` mirror of ``field`` is
+    still safe to update after a substitution."""
     m = graph.node(str(node.get("type", "")))
     wv = node.get("widgets_values")
     if m is None or not isinstance(wv, list | dict):
         return []
     ports = {p.name: p for p in m.inputs}
     if isinstance(wv, list):
-        names = graph.widget_order_for_node(node["type"], wv)
+        from comfy_cli.cql.engine import saved_widget_order
+
+        saved_names = saved_widget_order(node, graph, str(node["type"]))
+        names = graph.widget_order_for_node(node["type"], wv, saved_names)
         pairs = [(i, names[i]) for i in range(min(len(wv), len(names)))]
+        order = names
     else:
         pairs = [(k, k) for k in wv]
+        # A dict-form save is already name-keyed; each key is its own
+        # one-occurrence "order" for the A23 finality gate.
+        order = list(wv.keys())
     out = []
     for key, field in pairs:
         value, port = wv[key], ports.get(field)
@@ -145,7 +169,7 @@ def _model_widgets(node: dict, graph) -> list[tuple[Any, Any, str, Any]]:
             continue
         if port is None or port.type != "COMBO" or not port.enum_values or port.is_upload_backed:
             continue
-        out.append((key, port, field, value))
+        out.append((key, port, field, value, order))
     return out
 
 
@@ -157,15 +181,39 @@ def resolve_workflow_models(workflow: dict, graph) -> tuple[list[dict], list[dic
     ``model_unavailable`` warning (with the closest options) per model file
     that has no unique sibling and is left as it was. A subgraph instance that
     carries the same filename as a promoted value, and the ``properties.models``
-    download list, follow the rewrite.
+    download list, follow the rewrite. Every replacement is staged on a deep
+    copy so a traversal failure leaves the input intact; on success the
+    workflow's top-level mapping is replaced with that transactional result,
+    so references into its former nested objects are no longer current.
     """
+    from comfy_cli.cql.engine import SavedWidgetLayoutError
+    from comfy_cli.cql.promoted import PromotionTraversalLimitError
+
+    try:
+        candidate = copy.deepcopy(workflow)
+        result = _resolve_workflow_models(candidate, graph)
+    except (PromotionTraversalLimitError, RecursionError, SavedWidgetLayoutError) as exc:
+        raise ModelVariantResolutionError(str(exc)) from exc
+    workflow.clear()
+    workflow.update(candidate)
+    return result
+
+
+def _resolve_workflow_models(workflow: dict, graph) -> tuple[list[dict], list[dict]]:
+    """Transactional implementation for :func:`resolve_workflow_models`."""
+
     subs: list[dict] = []
     unavailable: list[dict] = []
+    nodes = _workflow_nodes(workflow)
+    for node, _sg_id in nodes:
+        m = graph.node(str(node.get("type", "")))
+        if m is not None:
+            _validate_dynamic_group_layout(node, m)
     # Per subgraph definition: (interior node id, widget) -> (old, new). An
     # instance of that definition may carry the value as a promoted widget.
     renamed: dict[str, dict[tuple[str, str], tuple[str, str]]] = {}
-    for node, sg_id in _workflow_nodes(workflow):
-        for key, port, field, value in _model_widgets(node, graph):
+    for node, sg_id in nodes:
+        for key, port, field, value, order in _model_widgets(node, graph):
             if value in {str(o) for o in port.enum_values}:
                 continue
             # A model Cloud loads from its asset library is not missing: keep
@@ -190,6 +238,13 @@ def resolve_workflow_models(workflow: dict, graph) -> tuple[list[dict], list[dic
                 )
                 continue
             node["widgets_values"][key] = sibling
+            # A23: keep a present widgets_values_named register mirroring this
+            # substitution rather than leaving it to name the model the server
+            # just proved it does not have. Same gates as every other writer
+            # (comfy_cli.cql.engine._write_widget): a foreign/non-dict register,
+            # a name the register never carried, or a duplicated name the
+            # write didn't land on the final occurrence of is left untouched.
+            _update_named_widget_value(node, order, field, sibling)
             _rename_download(node, value, sibling)
             if sg_id is not None:
                 renamed.setdefault(sg_id, {})[(str(node.get("id")), field)] = (value, sibling)
@@ -213,7 +268,8 @@ def _rename_download(node: dict, old: str, new: str) -> None:
 
     The download URL and hash describe the replaced file, so they go."""
     props = node.get("properties")
-    for entry in (props.get("models") if isinstance(props, dict) else None) or []:
+    raw_models = props.get("models") if isinstance(props, dict) else None
+    for entry in raw_models if isinstance(raw_models, list) else []:
         if isinstance(entry, dict) and entry.get("name") == old:
             entry["name"] = new
             entry.pop("url", None)
@@ -229,17 +285,29 @@ def _rename_promoted(workflow: dict, renamed: dict[str, dict[tuple[str, str], tu
     A rewritten slot on an instance that itself sits inside a definition is a
     swap of that definition too, so a widget promoted through nested subgraphs
     is followed out to the outermost host."""
-    from comfy_cli.cql.promoted import defs_by_id, promoted_inputs
+    from comfy_cli.cql.promoted import _MAX_NESTED_PROMOTION_DEPTH, defs_by_id, promoted_inputs
 
     defs = defs_by_id(workflow)
-    for _ in range(16):  # nesting depth bound, as the engine's promotion walk
+    promoted_by_def: dict[str, list] = {}
+    remaining_visits = _MAX_PROMOTED_VARIANT_VISITS
+    for _ in range(_MAX_NESTED_PROMOTION_DEPTH + 1):
         grown = False
         for node, sg_loc in _workflow_nodes(workflow):
             sg_id = str(node.get("type", ""))
             swaps, wv = renamed.get(sg_id), node.get("widgets_values")
             if not swaps or not isinstance(wv, list) or sg_id not in defs:
                 continue
-            for pi in promoted_inputs(defs[sg_id], defs):
+            if remaining_visits < 1:
+                raise ModelVariantResolutionError("promoted model propagation exceeded its work safe limit")
+            remaining_visits -= 1
+            promoted = promoted_by_def.get(sg_id)
+            if promoted is None:
+                promoted = promoted_inputs(defs[sg_id], defs)
+                promoted_by_def[sg_id] = promoted
+            if len(promoted) > remaining_visits:
+                raise ModelVariantResolutionError("promoted model propagation exceeded its work safe limit")
+            remaining_visits -= len(promoted)
+            for pi in promoted:
                 if not pi.is_widget:
                     continue
                 key = (str(pi.source_node), f"promoted:{pi.source_input}" if pi.nested else str(pi.source_widget))
@@ -251,3 +319,4 @@ def _rename_promoted(workflow: dict, renamed: dict[str, dict[tuple[str, str], tu
                         grown = True
         if not grown:
             return
+    raise ModelVariantResolutionError("promoted model propagation exceeded its nesting safe limit")

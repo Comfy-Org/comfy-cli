@@ -21,13 +21,14 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 import shlex
 from typing import Annotated, Any
 
 import typer
 
 from comfy_cli import knowledge, tracking
-from comfy_cli.cql.engine import Graph, LoadError
+from comfy_cli.cql.engine import Graph, LoadError, load_error_envelope_fields
 from comfy_cli.output import get_renderer, rprint
 from comfy_cli.output.sanitize import sanitize_markup
 
@@ -61,7 +62,15 @@ def _resolved_where(where: str | None) -> str:
     except ValueError:
         # An invalid persisted where_default shouldn't be fatal; fall back to
         # the flag (if valid) or auto-detect with the bad config value dropped.
-        decision = where_module.resolve(flag=where, config_value=None)
+        try:
+            decision = where_module.resolve(flag=where, config_value=None)
+        except ValueError as exc:
+            # The flag/env/project value itself is bad, so dropping the config
+            # changed nothing and no further fallback can make it valid. Emit
+            # the shared `where_invalid` envelope and exit, exactly as
+            # `resolve_default_or_exit` does for the non-recovering verbs —
+            # a machine consumer must read `error.code`, not a stack trace.
+            raise where_module.where_invalid_exit(exc) from exc
     return decision.target.value  # "local" | "cloud"
 
 
@@ -136,11 +145,12 @@ def _get_graph(
         return graph
     except LoadError as e:
         renderer = get_renderer()
+        hint, details = load_error_envelope_fields(e, "pass --input <path>, or start the server with `comfy launch`")
         renderer.error(
             code="cql_no_graph",
             message=str(e),
-            hint=e.details.get("hint", "pass --input <path>, or start the server with `comfy launch`"),
-            details=e.details,
+            hint=hint,
+            details=details,
         )
         raise typer.Exit(code=1) from e
 
@@ -562,6 +572,28 @@ def show_cmd(
 # ---------------------------------------------------------------------------
 
 
+# Separators inside a word: 'LTX-2.5', 'ltx_2.5' and 'LTX 2.5' name one model.
+_WORD_SEPARATORS = re.compile(r"[-_. ]+")
+
+
+def _all_tokens_in(tokens: list[str], field: str) -> bool:
+    """Every token is in ``field``, as written or with ``- _ . space`` removed
+    from both sides. A token made only of separators keeps its raw meaning, so
+    ``-`` stays a literal rather than squashing to a match-everything ``""``."""
+    squashed_field = None
+    for t in tokens:
+        if t in field:
+            continue
+        st = _WORD_SEPARATORS.sub("", t)
+        if not st:
+            return False
+        if squashed_field is None:
+            squashed_field = _WORD_SEPARATORS.sub("", field)
+        if st not in squashed_field:
+            return False
+    return True
+
+
 @app.command(
     "search",
     help=(
@@ -653,13 +685,13 @@ def search_cmd(
             score = 0
         elif name_l.startswith(q) or name_l.startswith(q_joined):
             score = 1
-        elif all(t in name_l for t in tokens):
+        elif _all_tokens_in(tokens, name_l):
             score = 2
-        elif all(t in display_l for t in tokens):
+        elif _all_tokens_in(tokens, display_l):
             score = 3
-        elif all(t in cat_l for t in tokens):
+        elif _all_tokens_in(tokens, cat_l):
             score = 4
-        elif all(t in blob for t in tokens):
+        elif _all_tokens_in(tokens, blob):
             score = 5
         else:
             continue
@@ -1387,7 +1419,8 @@ def widget_catalog_cmd(
             {
                 "code": "object_info_stale",
                 "message": f"served from cache ({_stale['source']}): {_stale['reason']}",
-            }
+            },
+            *payload.get("warnings", []),
         ]
 
     if select is not None:

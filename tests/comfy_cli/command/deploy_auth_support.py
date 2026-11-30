@@ -32,6 +32,7 @@ class DeployFixtureKind(Enum):
     ROLLBACK = "rollback"
     RENAME = "rename"
     HISTORY = "history"
+    CANCEL = "cancel"
     STATUS = "status"
     LS = "ls"
     SHOW = "show"
@@ -43,6 +44,9 @@ class DeployFixtureKind(Enum):
     DELETE = "delete"
     RUN = "run"
     REFS_COMPUTE = "refs compute"
+    MODELS_ADD = "models add"
+    MODELS_LS = "models ls"
+    MODELS_RM = "models rm"
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +71,10 @@ def _deployment() -> JsonObject:
         "serving": None,
         "revision": 2,
     }
+
+
+def _model() -> JsonObject:
+    return {"id": "model-matrix", "type": "loras", "filename": "lora.safetensors", "status": "ready", "sizeBytes": 7}
 
 
 def _revisions() -> list[JsonObject]:
@@ -109,6 +117,10 @@ class DeployRecordingTransport:
                 200,
                 {"id": DEPLOYMENT_ID, "revision": 2, "releaseId": RELEASE_ID, "kind": "update"},
             ),
+            ("PATCH", f"/v1/deployments/{DEPLOYMENT_ID}/releases/{RELEASE_ID}"): (
+                202,
+                {"releaseId": RELEASE_ID, "status": "stopping"},
+            ),
             ("POST", f"/v1/deployments/{DEPLOYMENT_ID}/stop"): (202, {**row, "status": "stopping"}),
             ("POST", f"/v1/deployments/{DEPLOYMENT_ID}/start"): (202, {**row, "status": "queued"}),
             ("DELETE", f"/v1/deployments/{DEPLOYMENT_ID}"): (204, {}),
@@ -121,6 +133,13 @@ class DeployRecordingTransport:
                 {"deploymentId": DEPLOYMENT_ID, "events": []},
             ),
             ("GET", "/v1/compute-catalog"): (200, {"regions": []}),
+            ("GET", f"/v1/deployments/{DEPLOYMENT_ID}/models"): (200, {"models": [_model()]}),
+            ("POST", f"/v1/deployments/{DEPLOYMENT_ID}/models"): (202, {**_model(), "status": "adding"}),
+            ("DELETE", f"/v1/deployments/{DEPLOYMENT_ID}/models/model-matrix"): (
+                202,
+                {**_model(), "status": "removing"},
+            ),
+            ("GET", "/v1/limits"): (200, {"maxActiveDeployments": 3, "maxModelStorageGb": 100}),
         }
         if method == "PATCH" and path == f"/v1/deployments/{DEPLOYMENT_ID}":
             return 200, copy.deepcopy({**row, **(body or {})})
@@ -172,6 +191,8 @@ def prepare_deploy(kind: DeployFixtureKind, root: Path) -> list[str]:
             return ["deploy", "rename", "--deployment", DEPLOYMENT_ID, "canary"]
         case DeployFixtureKind.HISTORY:
             return ["deploy", "history", "--deployment", DEPLOYMENT_ID]
+        case DeployFixtureKind.CANCEL:
+            return ["deploy", "cancel", "--deployment", DEPLOYMENT_ID]
         case DeployFixtureKind.STATUS:
             write_spec(root, build_id=BUILD_ID, models=[], nodes=[])
             return ["deploy", "status", str(root)]
@@ -203,6 +224,15 @@ def prepare_deploy(kind: DeployFixtureKind, root: Path) -> list[str]:
             ]
         case DeployFixtureKind.REFS_COMPUTE:
             return ["deploy", "refs", "compute"]
+        case DeployFixtureKind.MODELS_ADD:
+            root.mkdir(parents=True, exist_ok=True)
+            model = root / "lora.safetensors"
+            model.write_bytes(b"weights")
+            return ["deploy", "models", "add", DEPLOYMENT_ID, str(model), "--type", "loras", "--no-wait"]
+        case DeployFixtureKind.MODELS_LS:
+            return ["deploy", "models", "ls", DEPLOYMENT_ID]
+        case DeployFixtureKind.MODELS_RM:
+            return ["deploy", "models", "rm", DEPLOYMENT_ID, "lora.safetensors", "--yes"]
         case unreachable:
             assert_never(unreachable)
 

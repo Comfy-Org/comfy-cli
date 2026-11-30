@@ -645,16 +645,23 @@ class TestAddNode:
         assert env["ok"] is True
         assert captured["where"] == "cloud"
 
-    def test_ids_are_large_ints_and_collision_free(self, patched_graph, tmp_path, capsys):
-        """CRDT identity: leaderless, collision-free, int-typed (converter-safe)."""
+    def test_ids_follow_agent_partition(self, patched_graph, tmp_path, capsys, monkeypatch):
+        """Agent IDs set bit 40 and stay below the documented ``2**52`` bound."""
+        draws = iter([0, (1 << 52) - 1])
+
+        def draw(bits: int) -> int:
+            assert bits == 52
+            return next(draws)
+
+        monkeypatch.setattr(workflow_ops.random, "getrandbits", draw)
         path = _write(tmp_path, _base_workflow())
         env1 = _run(["add-node", str(path), "VAEDecode"], capsys)
         env2 = _run(["add-node", str(path), "VAEDecode"], capsys)
         id1, id2 = env1["data"]["op"]["node_id"], env2["data"]["op"]["node_id"]
-        assert isinstance(id1, int) and isinstance(id2, int)
-        assert id1 != id2
-        # Not a small sequential counter value — minted from a large space.
-        assert id1 > 10_000 and id2 > 10_000
+        assert id1 == 1 << 40
+        assert id2 == (1 << 52) - 1
+        assert all(isinstance(node_id, int) for node_id in (id1, id2))
+        assert all(node_id & (1 << 40) for node_id in (id1, id2))
 
     def test_add_node_without_at_does_not_stack(self):
         """No explicit `pos` → the layout-aware cascade default, not the old
@@ -783,7 +790,7 @@ _SG_UUID = "f2fdebf6-dfaf-43b6-9eb2-7f70613cfdc1"
 
 
 def _subgraph_workflow() -> dict:
-    """A minimal LEGACY subgraph template, shaped like the pre-ADR 0009 saves
+    """A minimal LEGACY subgraph template, shaped like the pre-ADR-SUBGRAPH-PROMOTION-0009 saves
     in the gallery (e.g. ``flux_dev_checkpoint_example.json`` node 56 → 52):
     a top-level subgraph instance `57` whose promoted `text`/`seed`/`steps`
     exist ONLY as `properties.proxyWidgets` entries routing to interior
@@ -977,6 +984,7 @@ class TestSetWidgetSubgraph:
         replayed = workflow_ops.apply_op(copy.deepcopy(base), op, _graph())
         for w in (applied, replayed):
             w.pop("_applied_ops", None)
+            w.pop("_applied_op_digests", None)
             w.pop("_widget_stamps", None)
         assert json.dumps(replayed, sort_keys=True) == json.dumps(applied, sort_keys=True)
 
@@ -1076,6 +1084,31 @@ class TestConnect:
         samples = next(i for i in vae["inputs"] if i["name"] == "samples")
         assert samples["link"] == link_id
 
+    def test_disconnect_removes_link_and_both_endpoint_references(self, patched_graph, tmp_path, capsys):
+        path = _write(tmp_path, _base_workflow())
+        env = _run(["disconnect", str(path), "3.latent_image"], capsys)
+        assert env["ok"] is True, env
+        expected = {
+            "op": "disconnect",
+            "link_id": 1,
+            "to_node": 3,
+            "to_slot": 3,
+        }
+        assert expected.items() <= env["data"]["op"].items()
+        on_disk = json.loads(path.read_text())
+        assert on_disk["links"] == []
+        sampler = next(n for n in on_disk["nodes"] if n["id"] == 3)
+        source = next(n for n in on_disk["nodes"] if n["id"] == 7)
+        assert sampler["inputs"][3]["link"] is None
+        assert source["outputs"][0]["links"] == []
+
+    def test_disconnect_rejects_an_empty_input(self, patched_graph, tmp_path, capsys):
+        path = _write(tmp_path, _base_workflow())
+        env = _run(["disconnect", str(path), "3.model"], capsys)
+        assert env["ok"] is False
+        assert "not connected" in env["error"]["message"]
+        assert json.loads(path.read_text()) == _base_workflow()
+
     def test_autogrow_input_grows_a_slot_per_connection(self, patched_graph, tmp_path, capsys):
         """COMFY_AUTOGROW inputs (BatchImagesNode.images) grow images.image0/1… — the
         assembly wiring the CRDT/apply path needs for video."""
@@ -1092,6 +1125,35 @@ class TestConnect:
         grown = [i for i in bn["inputs"] if i["name"].startswith("images.image")]
         assert {i["name"] for i in grown} == {"images.image0", "images.image1"}
         assert all(i["link"] is not None and i["type"] == "IMAGE" for i in grown)
+
+    def test_disconnect_preserves_dynamic_input_identity(self, patched_graph, tmp_path, capsys):
+        path = _write(tmp_path, _autogrow_workflow())
+        connected = _run(["connect", str(path), "20.IMAGE", "10.images"], capsys)
+        grow_id = connected["data"]["op"]["link_id"]
+
+        disconnected = _run(["disconnect", str(path), "10.images.image0"], capsys)
+
+        assert disconnected["ok"] is True, disconnected
+        assert disconnected["data"]["op"]["grow_id"] == grow_id
+
+    def test_disconnect_preserves_widget_converted_input_identity(self, patched_graph):
+        wf = _base_workflow()
+        sampler = next(n for n in wf["nodes"] if n["id"] == 3)
+        sampler["inputs"].append(
+            {
+                "name": "cfg",
+                "type": "FLOAT",
+                "link": 41,
+                "widget": {"name": "cfg"},
+                "grow_id": 41,
+            }
+        )
+        wf["links"].append([41, 7, 0, 3, len(sampler["inputs"]) - 1, "FLOAT"])
+
+        updated, op = workflow_ops.disconnect(wf, patched_graph, 3, "cfg")
+
+        assert op["grow_id"] == 41
+        assert all(link[0] != 41 for link in updated["links"])
 
     def test_autogrow_rejects_malformed_slot_targets(self, patched_graph, tmp_path, capsys):
         """A dotted autogrow target that is not the next sequential slot — an index gap
@@ -1312,6 +1374,31 @@ class TestDelete:
         assert env["ok"] is False
         assert env["error"]["code"] == "workflow_edit_invalid"
 
+    def test_success_and_error_envelopes_name_the_same_command(self, patched_graph, tmp_path, capsys):
+        """Both envelopes must say ``workflow delete-node`` — the invoked command.
+
+        Regression: the success path passed ``"workflow delete"`` to ``_finish``
+        while the error path fell back to ``renderer.command``, so the two
+        envelopes disagreed and the success one named a DIFFERENT, real command
+        (the cloud/local CRUD ``comfy workflow delete``). Because that name is
+        itself registered in ``COMMAND_SCHEMAS``, the discovery ratchet stayed
+        green while agents were routed to the wrong command and schema — a name
+        that only looked registered.
+        """
+        ok = _run(["delete-node", str(_write(tmp_path, _base_workflow(), "ok.json")), "7"], capsys)
+        err = _run(["delete-node", str(_write(tmp_path, _base_workflow(), "err.json")), "999"], capsys)
+        assert ok["ok"] is True, ok
+        assert err["ok"] is False, err
+        assert ok["command"] == "workflow delete-node"
+        assert err["command"] == "workflow delete-node"
+        assert ok["command"] == err["command"]
+
+    def test_delete_node_command_name_resolves_to_a_registered_schema(self):
+        """The emitted name must be the registered one, not a near-miss sibling."""
+        from comfy_cli.discovery import COMMAND_SCHEMAS
+
+        assert COMMAND_SCHEMAS["comfy workflow delete-node"] == "workflow"
+
 
 # ---------------------------------------------------------------------------
 # clear
@@ -1439,6 +1526,31 @@ class TestLsNodes:
         types = {n["type"] for n in env["data"]["nodes"]}
         assert types == {"KSampler", "EmptyLatentImage"}
 
+    def test_pretty_table_surfaces_node_state(self, patched_graph, tmp_path, capsys):
+        workflow = _base_workflow()
+        workflow["nodes"][0]["mode"] = 4
+        workflow["nodes"].append({"id": 20, "type": "Reroute", "inputs": [], "outputs": []})
+        path = _write(tmp_path, workflow)
+
+        out, _err, result = _invoke_raw(["ls-nodes", str(path)], capsys, _force_pretty_renderer)
+
+        assert result.exit_code == 0
+        assert "state" in out
+        assert "bypass" in out
+        assert "ui-only" in out
+
+    def test_pretty_table_treats_workflow_cells_as_literal_text(self, patched_graph, tmp_path, capsys):
+        workflow = _base_workflow()
+        workflow["nodes"][0].update({"id": "[link=https://example.test]3[/link]", "type": "[fp16]", "title": "[/]"})
+        path = _write(tmp_path, workflow)
+
+        out, _err, result = _invoke_raw(["ls-nodes", str(path)], capsys, _force_pretty_renderer)
+
+        assert result.exit_code == 0
+        assert "[link=https://example.test]3[/link]" in out
+        assert "[fp16]" in out
+        assert "[/]" in out
+
 
 # ---------------------------------------------------------------------------
 # apply — batch with aliases
@@ -1491,6 +1603,57 @@ class TestApplyBatch:
         assert env["error"]["code"] == "workflow_edit_invalid"
         assert path.read_text() == before, "failed batch must not write a partial graph"
 
+    def test_deferred_op_batch_is_not_persisted_locally(self, patched_graph, tmp_path, capsys):
+        path = self._empty(tmp_path)
+        before = path.read_text()
+        ops_path = tmp_path / "ops.json"
+        ops_path.write_text(
+            json.dumps(
+                [{"op": "define_subgraph", "subgraph_definition": {"id": "12345678-1234-4123-8123-123456789abc"}}]
+            )
+        )
+
+        env = _run(["apply", str(path), "--ops", str(ops_path)], capsys)
+
+        assert env["ok"] is False
+        assert "deferred operation" in env["error"]["message"]
+        assert path.read_text() == before
+
+    def test_typed_batch_failure_keeps_summary_receipt(self, patched_graph, tmp_path, capsys):
+        path = _write(tmp_path, _base_workflow())
+        before = path.read_text()
+        specs = [
+            {
+                "op": "set_widget",
+                "node": 3,
+                "widget": "sampler_name",
+                "value": "totally_made_up",
+            }
+        ]
+        ops_path = tmp_path / "ops.json"
+        ops_path.write_text(json.dumps(specs), encoding="utf-8")
+        env = _run(["apply", str(path), "--ops", str(ops_path), "--ack", "summary"], capsys)
+
+        assert env["ok"] is False
+        error = env["error"]
+        assert error["code"] == "unknown_enum_value"
+        assert error["message"].startswith("batch failed: ")
+        assert error["details"]["value"] == "totally_made_up"
+        assert error["details"]["failed"] == {
+            "index": 0,
+            "op": "set_widget",
+            "code": "unknown_enum_value",
+        }
+        assert error["details"]["applied_count"] == 0
+        assert "retry the whole batch" in error["hint"]
+        assert path.read_text() == before
+
+    def test_typed_error_details_are_strict_json_safe(self):
+        finding = workflow_ops.FatalFindingError(
+            {"code": "unknown_enum_value", "message": "bad value", "value": float("inf")}
+        )
+        assert workflow_edit._json_safe_evidence(finding.finding)["value"] == "inf"
+
     def test_duplicate_alias_is_rejected(self, patched_graph, tmp_path, capsys):
         """A repeated `as` name would silently clobber the earlier node — reject it."""
         path = self._empty(tmp_path)
@@ -1530,6 +1693,25 @@ class TestApplyBatch:
         positions = [tuple(n["pos"]) for n in wf["nodes"]]
         assert len(set(positions)) == len(positions)
         assert (0, 0) not in positions
+
+    def test_apply_specs_preserves_typed_catalog_refusal(self):
+        workflow = _base_workflow()
+        before = json.loads(json.dumps(workflow))
+
+        with pytest.raises(workflow_ops.FatalFindingError) as exc:
+            workflow_ops.apply_specs(
+                workflow,
+                _graph(),
+                [{"op": "set_widget", "node": 3, "widget": "sampler_name", "value": "totally_made_up"}],
+            )
+
+        assert exc.value.finding["code"] == "unknown_enum_value"
+        assert exc.value.finding["value"] == "totally_made_up"
+        assert "No changes were applied" in exc.value.finding["message"]
+        assert exc.value.spec_index == 0
+        assert exc.value.spec_op == "set_widget"
+        assert exc.value.applied_count == 0
+        assert workflow == before
 
 
 # ---------------------------------------------------------------------------
@@ -1710,6 +1892,81 @@ class TestForeach:
         assert env["ok"] is False
         assert "positive" in env["error"]["message"]
 
+    def test_foreach_rejects_deferred_ops_before_writing(self, patched_graph, tmp_path, capsys):
+        rp = tmp_path / "deferred.json"
+        rp.write_text(
+            json.dumps(
+                {
+                    "ops": [
+                        {"op": "define_subgraph", "subgraph_definition": {"id": "12345678-1234-4123-8123-123456789abc"}}
+                    ]
+                }
+            )
+        )
+        params = tmp_path / "sets.json"
+        params.write_text("[{}]")
+        out = tmp_path / "out"
+
+        env = _run(["foreach", str(rp), "--params", str(params), "--out-dir", str(out)], capsys)
+
+        assert env["ok"] is False
+        assert "deferred operation" in env["error"]["message"]
+        assert not list(out.glob("*.json"))
+
+    def test_foreach_gives_insert_workflow_its_registered_not_batchable_code(self, patched_graph, tmp_path, capsys):
+        """`insert_workflow` is deferred AND standalone-only. The deferred guard
+        must not swallow it into the generic `workflow_edit_invalid`: §1.7 of
+        `docs/op-vocabulary-v1.md` promises the registered
+        `workflow_insert_workflow_not_batchable` code and a hint naming the
+        standalone command, which is what `apply` already returns."""
+        rp = tmp_path / "insert.json"
+        rp.write_text(
+            json.dumps({"ops": [{"op": "insert_workflow", "template": str(tmp_path / "t.json")}]}),
+            encoding="utf-8",
+        )
+        params = tmp_path / "sets.json"
+        params.write_text("[{}]", encoding="utf-8")
+        out = tmp_path / "out"
+
+        env = _run(["foreach", str(rp), "--params", str(params), "--out-dir", str(out)], capsys)
+
+        assert env["ok"] is False
+        assert env["error"]["code"] == "workflow_insert_workflow_not_batchable"
+        assert "comfy workflow insert-workflow" in env["error"]["hint"]
+        assert "deferred operation" not in env["error"]["message"]
+        assert not list(out.glob("*.json"))
+
+    def test_foreach_rejects_deferred_op_kind_that_only_appears_after_substitution(
+        self, patched_graph, tmp_path, capsys
+    ):
+        """The op kind itself may be a `${param}`. The up-front deferred check sees
+        only the template, so a param-set that resolves the kind to a deferred op
+        must still be refused as a deferred operation (not fall through to the
+        generic `unknown op` failure), and the earlier, valid set stays reported."""
+        rp = tmp_path / "kind.json"
+        rp.write_text(
+            json.dumps(
+                {
+                    "params": {"kind": {"type": "string"}},
+                    "ops": [
+                        {"op": "${kind}", "class_type": "KSampler", "as": "ks"},
+                    ],
+                }
+            )
+        )
+        params = tmp_path / "sets.jsonl"
+        params.write_text('{"kind":"add_node"}\n{"kind":"define_subgraph"}\n', encoding="utf-8")
+        out = tmp_path / "out"
+
+        env = _run(["foreach", str(rp), "--params", str(params), "--out-dir", str(out)], capsys)
+
+        assert env["ok"] is False
+        assert "deferred operation" in env["error"]["message"]
+        assert "define_subgraph" in env["error"]["message"]
+        assert "unknown op" not in env["error"]["message"]
+        written = env["error"]["details"]["written"]
+        assert len(written) == 1 and written[0].endswith("_000.json")
+
     def test_foreach_surfaces_partial_writes_on_mid_batch_failure(self, patched_graph, tmp_path, capsys):
         """foreach writes per param-set; a mid-batch failure leaves earlier files
         on disk, so the error must surface them (not leave the caller blind)."""
@@ -1796,6 +2053,25 @@ class TestCapture:
         assert env["ok"] is False
         assert "subgraph" in env["error"]["message"].lower()
 
+    def test_capture_tolerates_a_non_dict_definitions_block(self, patched_graph, tmp_path, capsys):
+        """A truthy non-dict ``definitions`` used to raise AttributeError past the
+        ``RecipeError`` handler; it now reads as "no subgraphs"."""
+        wf = _base_workflow()
+        wf["definitions"] = [1]
+        path = _write(tmp_path, wf)
+        env = _run(["capture", str(path)], capsys)
+        assert env["ok"] is True, env
+
+    @pytest.mark.parametrize("subgraphs", [{"sg": {}}, "corrupt", 1])
+    def test_capture_tolerates_a_non_list_subgraphs_block(self, patched_graph, tmp_path, capsys, subgraphs):
+        """A truthy non-list ``definitions.subgraphs`` reads as "no subgraphs"
+        (as every other reader treats it) rather than refusing the capture."""
+        wf = _base_workflow()
+        wf["definitions"] = {"subgraphs": subgraphs}
+        path = _write(tmp_path, wf)
+        env = _run(["capture", str(path)], capsys)
+        assert env["ok"] is True, env
+
 
 # ---------------------------------------------------------------------------
 # capture ↔ apply agreement on UI-only nodes (review finding 1):
@@ -1837,6 +2113,159 @@ class TestCaptureUiOnlyNodes:
         rebuilt = self._apply_on_empty(recipe, tmp_path, capsys)
         assert sorted(n["type"] for n in rebuilt["nodes"]) == ["EmptyLatentImage", "KSampler"]
         assert len(rebuilt["links"]) == 1
+
+    def test_capture_reports_dropped_canvas_groups(self, patched_graph, tmp_path, capsys):
+        """A captured branch that was framed comes back unframed, and says so.
+
+        No frozen op kind creates a canvas group, so the recipe cannot rebuild
+        one — which is exactly the "build one branch, capture it, re-apply per
+        copy" path. The loss used to be silent.
+        """
+        wf = _base_workflow()
+        wf["groups"] = [
+            {"title": "Sampling", "bounding": [0, 0, 400, 300]},
+            {"title": "Latent", "bounding": [0, 320, 400, 200]},
+        ]
+        src = _write(tmp_path, wf)
+        cap = _run(["capture", str(src)], capsys)
+        assert cap["ok"] is True, cap
+        warns = cap["data"]["warnings"]
+        dropped = [w for w in warns if w["code"] == "group_dropped"]
+        assert len(dropped) == 1, warns
+        assert dropped[0]["count"] == 2
+        assert dropped[0]["titles"] == ["Sampling", "Latent"]
+        # The recipe itself carries no group, and still round-trips.
+        recipe = cap["data"]["recipe_doc"]
+        assert "groups" not in recipe
+        assert not any("group" in str(o.get("op", "")) for o in recipe["ops"])
+        rebuilt = self._apply_on_empty(recipe, tmp_path, capsys)
+        assert sorted(n["type"] for n in rebuilt["nodes"]) == ["EmptyLatentImage", "KSampler"]
+        assert not rebuilt.get("groups")
+
+    def test_capture_without_groups_warns_nothing(self, patched_graph, tmp_path, capsys):
+        cap = _run(["capture", str(_write(tmp_path, _base_workflow()))], capsys)
+        assert cap["ok"] is True, cap
+        assert not [w for w in cap["data"].get("warnings", []) if w["code"] == "group_dropped"]
+
+    def test_group_title_with_rich_markup_does_not_crash_pretty(self, patched_graph, tmp_path, capsys):
+        """A group title is untrusted text, and the warning prints through Rich.
+
+        `[/yellow]` is an unmatched closing tag: unescaped it raises MarkupError
+        from inside the warning that exists to report the dropped group — after
+        `--out` has already been written, so the recipe is on disk and the
+        command still fails.
+        """
+        wf = _base_workflow()
+        wf["groups"] = [{"title": "[/yellow]", "bounding": [0, 0, 400, 300]}]
+        src = _write(tmp_path, wf)
+        out_path = tmp_path / "recipe.json"
+        out, err, result = _invoke_raw(["capture", str(src), "--out", str(out_path)], capsys, _force_pretty_renderer)
+        assert result.exit_code == 0, (result.exception, out, err)
+        assert out_path.exists()
+        # The title survives verbatim rather than being swallowed as a tag.
+        assert "[/yellow]" in out + err
+
+    def test_group_title_markup_escaped_on_the_stderr_path_too(self, patched_graph, tmp_path, capsys):
+        """Same title, no `--out`: warnings go to stderr so stdout stays pure JSON."""
+        wf = _base_workflow()
+        wf["groups"] = [{"title": "[link=http://evil]x[/link]", "bounding": [0, 0, 4, 3]}]
+        out, err, result = _invoke_raw(["capture", str(_write(tmp_path, wf))], capsys, _force_pretty_renderer)
+        assert result.exit_code == 0, (result.exception, out, err)
+        # CliRunner installs its own stderr, so the warning lands in
+        # result.stderr rather than in capsys.
+        assert "[link=http://evil]" in result.stderr
+        # stdout is the recipe JSON and nothing else.
+        assert json.loads(out)["recipe"]
+
+    def test_capture_reports_malformed_groups_field_without_raising(self, patched_graph, tmp_path, capsys):
+        """`groups` is unvalidated on the way in, so capture must not trip over it.
+
+        `_load_workflow_or_fail` checks `nodes`/`links` only, and `capture_cmd`
+        catches `RecipeError` alone — so iterating a non-list `groups` surfaced
+        as a traceback on a file that used to capture clean.
+        """
+        # The falsy half (`False`, `0`, `""`, `{}`) is the interesting half: a
+        # truthiness test folds those in with an absent field and reports
+        # nothing at all, which is the silent loss this warning exists to end.
+        bad_values = (1, True, "Sampling", {"title": "Sampling"}, False, 0, "", {}, None)
+        for i, bad in enumerate(bad_values):
+            wf = _base_workflow()
+            wf["groups"] = bad
+            cap = _run(["capture", str(_write(tmp_path, wf, f"wf-bad-{i}.json"))], capsys)
+            assert cap["ok"] is True, (bad, cap)
+            warns = cap["data"]["warnings"]
+            malformed = [w for w in warns if w["code"] == "group_field_malformed"]
+            assert len(malformed) == 1, (bad, warns)
+            assert malformed[0]["found_type"] == type(bad).__name__
+            # Not reported as a dropped group — we do not know that it was one.
+            assert not [w for w in warns if w["code"] == "group_dropped"]
+            assert cap["data"]["recipe_doc"]["ops"]
+
+    def test_absent_and_empty_groups_are_not_reported_as_malformed(self, patched_graph, tmp_path, capsys):
+        """The other side of the presence/type check: both honestly mean "no groups"."""
+        for i, wf in enumerate((_base_workflow(), {**_base_workflow(), "groups": []})):
+            cap = _run(["capture", str(_write(tmp_path, wf, f"wf-ok-{i}.json"))], capsys)
+            assert cap["ok"] is True, cap
+            assert not [w for w in cap["data"].get("warnings", []) if w["code"].startswith("group_")]
+
+    def test_group_warning_ellipsis_counts_untitled_groups(self, patched_graph, tmp_path, capsys):
+        """Five groups, three titled: three names must not read as the whole list."""
+        wf = _base_workflow()
+        wf["groups"] = [
+            {"title": "A", "bounding": [0, 0, 1, 1]},
+            {"title": "B", "bounding": [0, 0, 1, 1]},
+            {"title": "C", "bounding": [0, 0, 1, 1]},
+            {"bounding": [0, 0, 1, 1]},
+            {"bounding": [0, 0, 1, 1]},
+        ]
+        cap = _run(["capture", str(_write(tmp_path, wf))], capsys)
+        dropped = [w for w in cap["data"]["warnings"] if w["code"] == "group_dropped"][0]
+        assert dropped["count"] == 5
+        assert "…" in dropped["message"], dropped["message"]
+
+    def test_group_warning_has_no_ellipsis_when_the_names_are_complete(self, patched_graph, tmp_path, capsys):
+        wf = _base_workflow()
+        wf["groups"] = [{"title": "A", "bounding": [0, 0, 1, 1]}, {"title": "B", "bounding": [0, 0, 1, 1]}]
+        cap = _run(["capture", str(_write(tmp_path, wf))], capsys)
+        dropped = [w for w in cap["data"]["warnings"] if w["code"] == "group_dropped"][0]
+        assert "…" not in dropped["message"], dropped["message"]
+
+    def test_capture_reports_dropped_native_reroute_points(self, patched_graph, tmp_path, capsys):
+        """The third unexpressible structure, dropped as silently as groups were.
+
+        A native reroute is a waypoint in `extra.reroutes` bound to a link by
+        `extra.linkExtensions` — not a `Reroute` node. The link keeps its real
+        source and target, so the rebuilt graph executes identically and only
+        the routing the user laid out disappears.
+        """
+        wf = _base_workflow()
+        wf["extra"] = {
+            "reroutes": [{"id": 1, "pos": [200, 100]}, {"id": 2, "pos": [250, 140]}],
+            "linkExtensions": [{"id": 1, "parentId": 1}],
+        }
+        cap = _run(["capture", str(_write(tmp_path, wf))], capsys)
+        assert cap["ok"] is True, cap
+        dropped = [w for w in cap["data"]["warnings"] if w["code"] == "reroute_dropped"]
+        assert len(dropped) == 1, cap["data"]["warnings"]
+        assert dropped[0]["count"] == 2
+        # The executable graph is untouched by the loss.
+        rebuilt = self._apply_on_empty(cap["data"]["recipe_doc"], tmp_path, capsys)
+        assert sorted(n["type"] for n in rebuilt["nodes"]) == ["EmptyLatentImage", "KSampler"]
+        assert len(rebuilt["links"]) == 1
+
+    def test_capture_reports_reroutes_known_only_from_link_extensions(self, patched_graph, tmp_path, capsys):
+        """`extra` is unvalidated too, so an uncountable waypoint set still reports."""
+        wf = _base_workflow()
+        wf["extra"] = {"linkExtensions": [{"id": 1, "parentId": 7}]}
+        cap = _run(["capture", str(_write(tmp_path, wf))], capsys)
+        assert cap["ok"] is True, cap
+        dropped = [w for w in cap["data"]["warnings"] if w["code"] == "reroute_dropped"][0]
+        assert dropped["count"] is None
+        assert "native reroute points" in dropped["message"]
+
+    def test_capture_without_extra_reports_no_reroute_warning(self, patched_graph, tmp_path, capsys):
+        cap = _run(["capture", str(_write(tmp_path, _base_workflow()))], capsys)
+        assert not [w for w in cap["data"].get("warnings", []) if w["code"] == "reroute_dropped"]
 
     def test_capture_splices_links_through_reroute(self, patched_graph, tmp_path, capsys):
         """EmptyLatentImage → Reroute → KSampler must capture as a direct
@@ -2271,6 +2700,338 @@ class TestOpModel:
             names = {i["name"] for i in ins if str(i["name"]).startswith("images.")}
             assert names == {"images.first", "images.second"}, names
         assert ops.canonical(ab) == ops.canonical(ba)
+
+    # ---------------------------------------------------------------------
+    # replace_ops on autogrow canvases: the CLI's repeated-edit
+    # paths leave sparse numbering where the FE compacts; the bulk-writer
+    # batch must round-trip both shapes.
+    # ---------------------------------------------------------------------
+
+    @staticmethod
+    def _autogrow_replace_canvas(n_sources: int = 3) -> dict:
+        """A BatchImagesNode whose autogrow base carries ``n_sources`` wired
+        connects, built through the CLI's own ``connect`` path with no removal,
+        so its numbering is contiguous (the same shape the FE's compaction
+        produces after a removal). Ready to feed ``replace_ops`` as ``new``.
+
+        ``_autogrow_workflow()`` ships two IMAGE sources; one more is appended
+        per requested slot beyond that, so ``n_sources`` is honoured rather
+        than silently connecting from a node id that does not exist."""
+        from comfy_cli import workflow_ops
+
+        g = _graph()
+        wf = _autogrow_workflow()
+        source_ids = [node["id"] for node in wf["nodes"] if node["type"] == "VAEDecode"]
+        while len(source_ids) < n_sources:
+            node_id = max(source_ids) + 1
+            wf["nodes"].append(
+                {
+                    "id": node_id,
+                    "type": "VAEDecode",
+                    "pos": [0, 100 * len(source_ids)],
+                    "inputs": [
+                        {"name": "samples", "type": "LATENT", "link": None},
+                        {"name": "vae", "type": "VAE", "link": None},
+                    ],
+                    "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": []}],
+                    "widgets_values": [],
+                }
+            )
+            source_ids.append(node_id)
+        wf["last_node_id"] = max(node["id"] for node in wf["nodes"])
+        for src in source_ids[:n_sources]:
+            wf, _ = workflow_ops.connect(wf, g, src, "IMAGE", 10, "images", actor="a")
+        return wf
+
+    @staticmethod
+    def _batchimages_slots(workflow: dict) -> list[tuple[str, bool]]:
+        """``(name, wired)`` per input slot. "Wired" means the slot's link id
+        resolves to a real tuple in ``links`` — ``replace_ops`` writes re-minted
+        link ids into the ``add_node`` payload, so a slot can carry a link id
+        before any ``connect`` replays. Reading ``inputs[].link`` alone would
+        report a dropped connect (or a dangling link) as wired."""
+        node = next(n for n in workflow["nodes"] if n["type"] == "BatchImagesNode")
+        live = {link[0] for link in workflow.get("links") or []}
+        return [(i["name"], i.get("link") in live) for i in node["inputs"]]
+
+    @staticmethod
+    def _batchimages_topology(workflow: dict) -> list[tuple[str, tuple[str, int], int]]:
+        """``(slot name, source identity, source output index)`` per wired slot.
+
+        The source is keyed by ``(class type, ordinal among nodes of that type)``
+        rather than by ``pos``: node ids are re-minted across a replay so they
+        cannot be compared, and positions are not unique on a canvas, so two
+        sources sharing one would let a cross-wired replay compare equal. A link
+        id with no tuple resolves to ``None`` rather than raising, so a dropped
+        connect fails as a readable list mismatch instead of a ``KeyError``.
+        """
+        ordinal: dict[int, tuple[str, int]] = {}
+        seen: dict[str, int] = {}
+        for node in workflow["nodes"]:
+            seen[node["type"]] = seen.get(node["type"], 0) + 1
+            ordinal[node["id"]] = (node["type"], seen[node["type"]])
+        links = {link[0]: link for link in workflow["links"]}
+        batch = next(node for node in workflow["nodes"] if node["type"] == "BatchImagesNode")
+        topology = []
+        for slot in batch["inputs"]:
+            link = links.get(slot.get("link"))
+            if link is None:
+                continue
+            topology.append((slot["name"], ordinal.get(link[1]), link[2]))
+        return topology
+
+    @staticmethod
+    def _replay_ops(batch: list[dict], graph, base: dict | None = None) -> dict:
+        """Replay a ``replace_ops`` batch through the op path onto ``base``.
+
+        ``base`` must be the ``old`` the batch was computed against: the batch
+        opens with a ``delete_node`` for every node in ``old``, so replaying
+        onto anything else makes that half a silent no-op and never exercises
+        the delete-then-re-add ordering."""
+        from comfy_cli import workflow_ops
+
+        doc = (
+            copy.deepcopy(base)
+            if base is not None
+            else {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
+        )
+        for op in batch:
+            doc = workflow_ops.apply_op(doc, op, graph)
+        return doc
+
+    def test_replace_ops_replays_autogrow_wiring_verbatim(self):
+        """replace_ops + apply_op reproduces a contiguous autogrow canvas
+        exactly: every grown slot keeps its name and its link, no slot is
+        re-grown, and no link is dropped. Contiguous numbering is what the FE
+        holds after a removal (it compacts); the sparse CLI shape is covered by
+        the holed-canvas tests below.
+
+        "Verbatim" here is scoped to slot names, wiring, source topology and
+        link count. It deliberately excludes ``inputs[].grow_id``, which
+        ``replace_ops`` does NOT re-mint — that divergence is real and is pinned
+        separately by ``test_replace_ops_does_not_remint_grow_id`` rather than
+        left for this oracle to miss (Comfy-Org/comfy-cli#1035)."""
+        from comfy_cli import workflow_ops
+
+        g = _graph()
+        new = self._autogrow_replace_canvas()
+        old = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
+        batch = workflow_ops.replace_ops(old, new)
+        doc = self._replay_ops(batch, g, old)
+        assert self._batchimages_slots(doc) == self._batchimages_slots(new)
+        assert self._batchimages_topology(doc) == self._batchimages_topology(new)
+        assert len(doc["links"]) == len(new["links"])
+
+    @staticmethod
+    def _holed_autogrow_canvas() -> dict:
+        """A holed canvas: sparse NAMES, dense slot array.
+
+        ``images.image0`` + ``images.image2``, no ``image1``. The numbering gap
+        is the CLI side: after a removal the CLI keeps ``image2``'s name where
+        the FE would bubble it down to ``image1`` and compact. (The CLI also
+        leaves the emptied ``image1`` slot in place with ``link: None``; this
+        fixture omits that slot so the numbering gap is the only difference
+        from the contiguous canvas.)
+        """
+        return {
+            "last_node_id": 22,
+            "last_link_id": 2,
+            "nodes": [
+                {
+                    "id": 10,
+                    "type": "BatchImagesNode",
+                    "pos": [200, 0],
+                    "inputs": [
+                        {"name": "images", "type": "COMFY_AUTOGROW_V3", "link": None},
+                        {"name": "images.image0", "type": "IMAGE", "link": 1},
+                        {"name": "images.image2", "type": "IMAGE", "link": 2},
+                    ],
+                    "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": []}],
+                    "widgets_values": [],
+                },
+                {
+                    "id": 20,
+                    "type": "VAEDecode",
+                    "pos": [0, 0],
+                    "inputs": [
+                        {"name": "samples", "type": "LATENT", "link": None},
+                        {"name": "vae", "type": "VAE", "link": None},
+                    ],
+                    "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [1]}],
+                    "widgets_values": [],
+                },
+                {
+                    "id": 22,
+                    "type": "VAEDecode",
+                    "pos": [0, 200],
+                    "inputs": [
+                        {"name": "samples", "type": "LATENT", "link": None},
+                        {"name": "vae", "type": "VAE", "link": None},
+                    ],
+                    "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [2]}],
+                    "widgets_values": [],
+                },
+            ],
+            "links": [[1, 20, 0, 10, 1, "IMAGE"], [2, 22, 0, 10, 2, "IMAGE"]],
+        }
+
+    def test_replace_ops_replays_a_holed_autogrow_canvas_verbatim(self):
+        """The CLI's repeated-edit numbering is sparse where the FE compacts:
+        a canvas carrying images.image0 + images.image2 with NO image1 must
+        survive a replace_ops replay byte-for-byte in its slot names — the
+        replay must neither renumber the grown slots (silent compaction the
+        CLI never performed) nor mint a gap-filled duplicate for the hole."""
+        from comfy_cli import workflow_ops
+
+        g = _graph()
+        new = self._holed_autogrow_canvas()
+        old = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
+        batch = workflow_ops.replace_ops(old, new)
+        doc = self._replay_ops(batch, g, old)
+        assert self._batchimages_slots(doc) == [
+            ("images", False),
+            ("images.image0", True),
+            ("images.image2", True),
+        ]
+        assert self._batchimages_topology(doc) == self._batchimages_topology(new)
+        assert len(doc["links"]) == len(new["links"])
+
+    def test_replace_ops_holed_batch_is_refused_by_apply_specs(self):
+        """The dual-consumer half of the HOLED canvas, pinned at the refusal.
+
+        The same batch the op path replays verbatim above is rejected in full by
+        the spec path, and for a different reason than the dotted-name bug this
+        PR fixes: ``apply_specs`` re-mints the node from the catalog, so at the
+        second connect it holds only ``images.image0`` and
+        ``_resolve_schema_autogrow`` refuses the gap by deliberate policy — one
+        sequential slot per connection, with an explicit diagnostic.
+
+        So the §8.8 "one artifact, both consumers" contract is now true for
+        CONTIGUOUS autogrow canvases and still false for holed ones. Closing
+        that means ruling on whether the spec path compacts the hole (making the
+        two consumers disagree about slot identity) or mints a gapped key
+        (weakening the sequential-slot invariant, and needing a rule for a later
+        connect that targets the skipped index). That is the same slot-identity
+        question the CLI-vs-frontend numbering difference raises, so it is an
+        owner call and is NOT decided here — tracked as
+        Comfy-Org/comfy-cli#1036, which carries both candidate resolutions.
+
+        This is a real assertion on today's behaviour, not an xfail: the gap is
+        executable rather than only prose, the diagnostic is pinned so an
+        unrelated ``ValueError`` cannot pass as this one, and whichever way #1036
+        is ruled this test is the thing that has to change.
+        """
+        from comfy_cli import workflow_ops
+
+        new = self._holed_autogrow_canvas()
+        old = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
+        batch = workflow_ops.replace_ops(old, new)
+
+        # The refs themselves are correct — by name, holes preserved. It is the
+        # applier's sequential-slot rule that refuses them, not the mint.
+        connects = [op for op in batch if op.get("op") == "connect"]
+        assert [op["to"] for op in connects] == [
+            "$batchimagesnode.images.image0",
+            "$batchimagesnode.images.image2",
+        ]
+
+        with pytest.raises(ValueError, match=r"'images\.image2' is not a valid autogrow slot"):
+            workflow_ops.apply_specs(copy.deepcopy(old), _graph(), batch)
+
+    def test_replace_ops_does_not_remint_grow_id(self):
+        """Characterisation pin for Comfy-Org/comfy-cli#1035, so the "verbatim"
+        oracle above is not silently blind to it.
+
+        ``replace_ops`` re-mints ``inputs[].link`` but NOT ``inputs[].grow_id``,
+        so an op-path replay leaves each grown slot's convergence identity
+        pointing at the SOURCE document's link id. The spec path re-mints each
+        node from the catalog and wires it with real ``connect`` ops, so it comes
+        out consistent (``grow_id == link``, asserted in
+        ``test_replace_ops_batch_is_replayable_through_apply_specs``). The two
+        consumers of the one artifact therefore differ in kind on this field.
+
+        This asserts today's MEASURED behaviour, not desired behaviour. §8.8
+        enumerates what gets remapped and omits ``grow_id`` without comment, so
+        whether that is a bug or an intended carve-out is an owner call on frozen
+        mint semantics (§1.5 / §8.6) — #1035 carries both candidate resolutions.
+        Either ruling flips this test, which is the point: the divergence cannot
+        drift in either direction unnoticed while it is pending.
+        """
+        from comfy_cli import workflow_ops
+
+        g = _graph()
+        new = self._autogrow_replace_canvas()
+        old = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
+        batch = workflow_ops.replace_ops(old, new)
+        doc = self._replay_ops(batch, g, old)
+
+        def grown(workflow: dict) -> list[tuple[str, Any, Any]]:
+            node = next(n for n in workflow["nodes"] if n["type"] == "BatchImagesNode")
+            return [(i["name"], i.get("link"), i.get("grow_id")) for i in node["inputs"] if i["name"] != "images"]
+
+        source = grown(new)
+        replayed = grown(doc)
+        assert [name for name, _, _ in replayed] == [name for name, _, _ in source]
+        # In the source document the invariant _apply_connect establishes holds.
+        assert all(gid == link for _, link, gid in source), source
+        # After an op-path replay it does not: the link is fresh, the grow_id is
+        # the source's. Both halves are asserted so neither can change silently.
+        assert all(gid != link for _, link, gid in replayed), replayed
+        assert [gid for _, _, gid in replayed] == [gid for _, _, gid in source], (replayed, source)
+
+    def test_replace_ops_batch_is_replayable_through_apply_specs(self):
+        """The other half of §8.8: the same array must be accepted verbatim by
+        apply_specs. ``_slot_ref`` used to refuse a dotted autogrow name and
+        fall back to ``$alias.<slot index>``; apply_specs re-mints each node
+        from the live catalog, so the fresh BatchImagesNode carried only the
+        bare ``images`` input and every index ref resolved to nothing
+        (``ValueError: input '1' not found``) — the whole batch discarded.
+        Regression pin for Comfy-Org/comfy-cli#1034."""
+        from comfy_cli import workflow_ops
+
+        g = _graph()
+        new = self._autogrow_replace_canvas()
+        old = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
+        batch = workflow_ops.replace_ops(old, new)
+
+        # Precondition the oracle depends on: the slots are NOT pre-wired by
+        # the add_node spec. Replaying the batch minus its connects leaves the
+        # catalog-minted node with nothing but its bare autogrow base, so every
+        # grown slot asserted below was grown by a connect spec.
+        bare, _, _ = workflow_ops.apply_specs(
+            copy.deepcopy(old), _graph(), [op for op in batch if op.get("op") != "connect"]
+        )
+        assert self._batchimages_slots(bare) == [("images", False)]
+
+        wf2, _applied, _aliases = workflow_ops.apply_specs(copy.deepcopy(old), g, batch)
+        # Names, not just arity: the spec path must address grown slots by the
+        # same dotted names the op path mints, or the two consumers of the one
+        # artifact have diverged again.
+        assert self._batchimages_slots(wf2) == [
+            ("images", False),
+            ("images.image0", True),
+            ("images.image1", True),
+            ("images.image2", True),
+        ]
+        assert self._batchimages_slots(wf2) == self._batchimages_slots(self._replay_ops(batch, _graph(), old))
+        assert self._batchimages_topology(wf2) == self._batchimages_topology(new)
+        assert len(wf2["links"]) == len(new["links"])
+
+        # Every grown slot carries its own convergence identity (`grow_id`),
+        # equal to the link that grew it — the invariant `_apply_connect`
+        # establishes. Without this the batch could "replay" into slots the
+        # engine will not later recognise as the same ones.
+        node = next(n for n in wf2["nodes"] if n["type"] == "BatchImagesNode")
+        grown = [(s["name"], s.get("link"), s.get("grow_id")) for s in node["inputs"] if s["name"] != "images"]
+        assert all(isinstance(gid, int) for _, _, gid in grown), grown
+        assert all(gid == link for _, link, gid in grown), grown
+        assert len({gid for _, _, gid in grown}) == len(grown), grown
+        # Deliberately NOT asserted here: that the two paths agree on this
+        # value. They do not — the op path inherits the source document's
+        # grow_id while this path mints a fresh one, which is a separate open
+        # defect in the mint (Comfy-Org/comfy-cli#1035) and an owner call on
+        # frozen semantics. `test_replace_ops_does_not_remint_grow_id` pins the
+        # divergence as measured rather than freezing a preferred answer.
 
     def test_p9_autogrow_grow_id_survives_api_conversion(self):
         """The ``grow_id`` bookkeeping (persisted on grown slots as their
