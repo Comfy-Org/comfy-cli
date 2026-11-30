@@ -264,7 +264,7 @@ def test_load_image_output_is_not_treated_as_a_ui_only_node():
 
 
 # ---------------------------------------------------------------------------
-# 8. amendment v1.15: a digit string on an INT widget is minted as the number
+# 8. amendment v1.18: a digit string on an INT widget is minted as the number
 # ---------------------------------------------------------------------------
 
 

@@ -2123,8 +2123,26 @@ class TestEventSchemaDiscriminatesNodesShape:
             self._validator().validate(regressed)
 
     def test_execution_cached_still_accepts_bare_node_ids(self):
-        """`comfy jobs watch --where cloud` emits plain id strings here."""
+        """Legacy shape: comfy-cli 1.16.0's `comfy jobs watch` emitted one
+        `execution_cached` carrying a plain array of node ids. Nothing emits it
+        any more — watch now fans out one event per node, matching `comfy run` —
+        but a stream captured from 1.16.0 must keep validating."""
         self._validator().validate({"schema": "event/1", "type": "execution_cached", "nodes": ["1", "2"]})
+
+    def test_execution_cached_per_node_shape_validates(self):
+        """The shape BOTH streams emit today — one event, one `node`."""
+        self._validator().validate(
+            {
+                "schema": "event/1",
+                "type": "execution_cached",
+                "node": "1",
+                "title": "Latent",
+                "class_type": "EmptyLatentImage",
+                "prompt_id": "p",
+            }
+        )
+        # `comfy jobs watch` has no workflow map, so it omits title/class_type.
+        self._validator().validate({"schema": "event/1", "type": "execution_cached", "node": "1", "prompt_id": "p"})
 
 
 class TestMalformedRejectionPayloadStillYieldsAnEnvelope:
@@ -2780,6 +2798,21 @@ class TestCloudRateLimited:
         assert err["details"]["status"] == 402
         assert "comfy jobs ls" not in err["hint"]
 
+    def test_submit_403_scope_detected_past_the_rendered_body_cap(self, monkeypatch, workflow_file, capsys):
+        """Detection reads the full body; only ``details.body`` is capped."""
+        import json as _json
+
+        from comfy_cli.comfy_client import HTTPError
+
+        body = _json.dumps({"padding": "x" * 3000, "error": "insufficient_scope: comfy-cloud:agent:write"})
+        _install_cloud_stubs(monkeypatch, client_cls=_fake_client(submit_exc=HTTPError(403, "Forbidden", body)))
+        lines, _ = _cloud_capture(capsys, workflow_file, wait=False, timeout=5)
+
+        err = _envelope(lines)["error"]
+        assert err["code"] == "cloud_unauthorized"
+        assert err["details"]["required_scope"] == "comfy-cloud:agent:write"
+        assert len(err["details"]["body"]) == 2000
+
     @pytest.mark.parametrize("status", [400, 500, 503])
     def test_submit_other_statuses_keep_cloud_http_error(self, monkeypatch, workflow_file, capsys, status):
         from comfy_cli.comfy_client import HTTPError
@@ -2917,6 +2950,41 @@ class TestPollRateLimitedIsNotTerminal:
         assert status == "error"
         assert error["code"] == "cloud_http_error"
 
+    def test_poll_403_insufficient_scope_records_the_relogin_reason(self, monkeypatch, workflow_file, capsys):
+        """The job record keeps the same re-login verdict the envelope renders."""
+        from comfy_cli import jobs_state as jobs_state_mod
+        from comfy_cli.comfy_client import HTTPError
+
+        base = _fake_client()
+
+        class Denied(base):
+            def wait_for_completion(self, prompt_id, **k):
+                raise HTTPError(
+                    403,
+                    "Forbidden",
+                    "denied",
+                    www_authenticate=(
+                        'Basic realm="x"',
+                        'Bearer error="insufficient_scope", scope="comfy-cloud:jobs:read"',
+                    ),
+                )
+
+        _install_cloud_stubs(monkeypatch, client_cls=Denied)
+        writes: list[tuple] = []
+        monkeypatch.setattr(
+            jobs_state_mod, "write", lambda state: writes.append((state.status, state.error)) or "/tmp/state.json"
+        )
+        lines, exit_code = _cloud_capture(capsys, workflow_file, wait=True, timeout=5)
+
+        assert exit_code == 1
+        rendered = _envelope(lines)["error"]
+        status, error = writes[-1]
+        assert status == "error"
+        assert error["code"] == rendered["code"] == "cloud_unauthorized"
+        assert error["details"]["reason"] == "insufficient_scope"
+        assert error["details"]["required_scope"] == "comfy-cloud:jobs:read"
+        assert error["details"]["prompt_id"] == "cloud-pid"
+
 
 # ---------------------------------------------------------------------------
 # --output-node-ids → partial_execution_targets
@@ -3046,6 +3114,82 @@ class TestOutputNodeIdsCloud:
         # Node 2 is outside target 3's subgraph, so the server ran more than asked.
         assert ignored["code"] == "partial_execution_targets_ignored"
         assert ignored["untargeted_output_node_ids"] == ["2"]
+
+    def test_cached_preview_from_an_untargeted_intermediate_node_is_not_a_whole_graph_run(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """At the end of a run ComfyUI replays cached previews of
+        intermediate-output nodes (Crop Image, Painter, ...) even outside the
+        targets' subgraph. Those nodes are not output nodes, so their preview
+        does not mean the server ran the whole graph."""
+        wf = {
+            "1": {"class_type": "EmptyLatentImage", "inputs": {"width": 64, "height": 64, "batch_size": 1}},
+            "2": {"class_type": "ImageCrop", "inputs": {"image": ["1", 0]}},
+            "3": {"class_type": "SaveImage", "inputs": {"filename_prefix": "b", "images": ["1", 0]}},
+        }
+        path = tmp_path / "intermediate.json"
+        path.write_text(json.dumps(wf))
+        object_info = {**_TARGET_OBJECT_INFO, "ImageCrop": {"category": "image", "output_node": False}}
+        record = {
+            "status": {"status_str": "success"},
+            "outputs": {"2": {"images": [{"filename": "crop.png"}]}, "3": {"images": [{"filename": "b.png"}]}},
+        }
+        _install_cloud_stubs(monkeypatch, client_cls=_recording_client(record), object_info=object_info)
+        lines, exit_code = _cloud_capture(capsys, str(path), wait=True, timeout=5, output_node_ids=["3"])
+        assert exit_code == 0
+        assert _envelope(lines)["data"]["warnings"] == []
+
+    def test_async_run_records_targets_for_a_later_watch(self, monkeypatch, two_output_workflow_file, capsys):
+        """Without --wait nothing checks the returned outputs at submit time,
+        so the job record keeps the targets and their subgraph for
+        `comfy jobs watch` / `jobs status` to judge, and the queued envelope
+        says the check happens there."""
+        import comfy_cli.jobs_state as jobs_state_mod
+
+        _install_cloud_stubs(monkeypatch, client_cls=_recording_client(), object_info=_TARGET_OBJECT_INFO)
+        written = []
+        monkeypatch.setattr(jobs_state_mod, "write", lambda state: written.append(state) or "/tmp/state.json")
+        lines, exit_code = _cloud_capture(
+            capsys, two_output_workflow_file, wait=False, timeout=5, output_node_ids=["3"]
+        )
+        assert exit_code == 0
+        state = written[-1]
+        assert state.output_node_ids == ["3"]
+        # Target 3 and the latent it reads; node 2 is outside the run graph.
+        assert sorted(state.run_graph_node_ids) == ["1", "3"]
+        assert state.output_node_ids_checked is True
+        # Output-class nodes of the whole graph, so `jobs watch` (no node
+        # catalog) can tell an extra output from a replayed intermediate preview.
+        assert sorted(state.graph_output_node_ids) == ["2", "3"]
+        data = _envelope(lines)["data"]
+        assert data["status"] == "queued"
+        assert "comfy jobs watch cloud-pid --where cloud" in data["note"]
+
+    def test_async_run_without_a_state_file_promises_no_watch_check(
+        self, monkeypatch, two_output_workflow_file, capsys
+    ):
+        """When the state file could not be written the targets were never
+        stored, so pointing at `jobs watch` for the check would be false."""
+        import comfy_cli.jobs_state as jobs_state_mod
+
+        _install_cloud_stubs(monkeypatch, client_cls=_recording_client(), object_info=_TARGET_OBJECT_INFO)
+        monkeypatch.setattr(jobs_state_mod, "write", lambda state: None)
+        lines, exit_code = _cloud_capture(
+            capsys, two_output_workflow_file, wait=False, timeout=5, output_node_ids=["3"]
+        )
+        assert exit_code == 0
+        assert "note" not in _envelope(lines)["data"]
+
+    def test_async_untargeted_run_records_no_targets(self, monkeypatch, two_output_workflow_file, capsys):
+        import comfy_cli.jobs_state as jobs_state_mod
+
+        _install_cloud_stubs(monkeypatch, client_cls=_recording_client(), object_info=_TARGET_OBJECT_INFO)
+        written = []
+        monkeypatch.setattr(jobs_state_mod, "write", lambda state: written.append(state) or "/tmp/state.json")
+        lines, _exit_code = _cloud_capture(capsys, two_output_workflow_file, wait=False, timeout=5)
+        assert written[-1].output_node_ids is None
+        assert written[-1].run_graph_node_ids is None
+        assert "note" not in _envelope(lines)["data"]
 
     def test_empty_output_lists_count_as_missing(self, monkeypatch, two_output_workflow_file, capsys):
         record = {"status": {"status_str": "success"}, "outputs": {"3": {"images": [], "animated": [False]}}}

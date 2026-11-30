@@ -33,7 +33,13 @@ existing subgraph definition with an exact reused-host schema contract and
 explicit conflict metadata. It does not add an operation kind or weaken this
 ADR's versioning and fail-closed requirements.
 
-Amendment v1.15 extends the `set_widget` mint-time rewrites (§1.3): a string of
+Amendment v1.16, recorded in
+[ADR-OPERATIONS-0018](OPERATIONS-0018-flush-legacy-proxy-migration-before-the-lww-gate-for-promoted-writes.md),
+changes WHEN the deterministic legacy-proxy repair runs relative to the LWW
+gate for a promoted `set_widget` host write, and the `promoted.repair`
+payload's conditions. It does not add, remove, or re-scope an operation kind.
+
+Amendment v1.18 extends the `set_widget` mint-time rewrites (§1.3): a string of
 ASCII digits on an INT widget is minted and replayed as the integer, with a
 `normalized_value` warning. It only turns a refusal into a write, so every op
 that applied before still applies the same way, and every other string on an

@@ -68,7 +68,7 @@ def _note(warnings: list[dict]) -> dict | None:
 
 
 def _expected_note(widget: str, text: str, number: int) -> dict:
-    # Same shape as the COMBO/STRING rewrites (op-vocabulary §1.3, amendment v1.15).
+    # Same shape as the COMBO/STRING rewrites (op-vocabulary §1.3, amendment v1.18).
     return {
         "code": "normalized_value",
         "field": widget,
