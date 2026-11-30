@@ -597,7 +597,9 @@ class TestTrackCommandWorkspace:
         cfg.config["DEFAULT"].pop(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, None)
         cfg.write_config()
         path = cfg.get_config_file_path()
-        os.chmod(path, 0o444)
+        # Owner-readable only, so the file is read-only for this process and
+        # not world-readable. open(..., "w") then raises PermissionError.
+        os.chmod(path, 0o400)
         try:
             with (
                 patch.object(tracking_module.sys.stdin, "isatty", return_value=True),
@@ -618,7 +620,7 @@ class TestTrackCommandWorkspace:
             for call in tracking_module.provider.track.call_args_list:
                 assert "workspace_id" not in call.kwargs["properties"]
         finally:
-            os.chmod(path, 0o644)
+            os.chmod(path, 0o600)
 
     def test_legacy_consent_omits_workspace_and_does_not_read_session(self, tracking_module, monkeypatch):
         tracking_module.config_manager.config["DEFAULT"].pop(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, None)
