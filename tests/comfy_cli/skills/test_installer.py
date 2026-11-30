@@ -480,6 +480,49 @@ def test_deploy_skills_describe_approved_uploads():
     assert "details.temp_dir" in row
 
 
+def test_deploy_skills_say_when_a_refused_model_add_already_sent_the_file():
+    row = next(
+        line
+        for line in skill_content("comfy-deploy-failures").splitlines()
+        if line.startswith("| `deploy_models_unavailable` |")
+    )
+    assert "nothing was sent" not in row
+    assert "one upload link" in row
+    assert "`comfy assets library upload <file> --type <folder>`" in row
+    deploy = " ".join(skill_content("comfy-deploy").split())
+    assert "answers one upload link instead sends the whole file before the refusal" in deploy
+    assert "`comfy assets library upload <file> --type <folder>`" in deploy
+
+
+def test_deploy_skill_does_not_send_a_model_file_back_to_the_build():
+    back = skill_content("comfy-deploy").split("## Going back to the build", 1)[1].split("\n## ", 1)[0]
+    flat = " ".join(back.split())
+    assert "a pack, a model," not in flat
+    assert "`comfy deploy models add` puts one on a deployment, running or stopped, with no new release" in flat
+    assert "`deploy_models_unavailable`" in flat
+    assert "`deploy_conflict` whose `details.server_code` is `MODEL_POLICY`" in flat
+    assert "`deploy_conflict` for the release's model policy" not in flat
+    assert "a `modelPolicy` that lets it through" in flat
+    assert "Where the workspace has deployment updates on, `up` moves the deployment onto it" in flat
+
+
+def test_comfy_build_skill_stops_on_unresolved_classes_instead_of_authoring_nodes():
+    """`unresolvedClasses` names node classes nothing installable provides. The
+    skill is the only place that tells an agent what to do with them: stop
+    before changing the spec, list every disclosed class, report the `(+N more)`
+    count the advisory line truncates, and ask. Authoring node code into the
+    build to fill the gap would ship unreviewed code the user never chose; packs
+    the user already has are allowed. Every agent route into a Cloud build now reaches
+    this list only through the build's own output, so losing this text removes
+    the stop entirely."""
+    text = " ".join(skill_content("comfy-build").split())
+    assert "**`unresolvedClasses` is the list to take to the user.**" in text
+    assert "**Don't fill the gap by writing node code into the build.**" in text
+    assert "packs the user already has, published or local, are fine" in text
+    assert "Stop before you change the spec, list the classes, and ask the user how to go on" in text
+    assert "say how many more there are rather than presenting the eight as the whole list" in text
+
+
 def test_build_and_deploy_skills_hand_off_to_each_other():
     """Splitting one skill in two only works if each names the other.
 
@@ -519,13 +562,194 @@ def test_run_on_cloud_skill_follows_the_check_route():
 
 def test_run_on_cloud_skill_runs_unproven_models_on_clouds_copy_and_names_them():
     """Cloud's library models carry no content hash, so `covered_needs_check` is
-    the usual verdict for stock models: run without asking, and name each
+    the usual verdict for stock models: no model-choice question, and name each
     unproven model in the report. A model proven different blocks instead."""
     text = " ".join(skill_content("comfy-run-on-cloud").split())
-    assert "Run on Cloud's copy without asking" in text
+    assert "Use Cloud's copy; step 6 asks before a paid test run" in text
     assert "ran on Cloud's copy unproven" in text
     assert "`different_file`" in text
     assert "Ask: use Cloud's copy" not in text
+
+
+def test_run_on_cloud_skill_requires_separate_consent_for_one_paid_job():
+    text = " ".join(skill_content("comfy-run-on-cloud").split())
+    assert "The Run on Cloud prompt does not authorize a paid job" in text
+    assert "including validation or preflight jobs" in text
+    assert "Approval for uploads, swaps, builds or deployments is not approval to run a job" in text
+    assert "A yes covers one job" in text
+    assert "Ask again before submitting another paid job" in text
+    assert "running it on Comfy Cloud (each run costs credits)" not in text
+
+
+def test_run_on_cloud_skill_saves_without_running_when_consent_is_declined_or_pending():
+    text = " ".join(skill_content("comfy-run-on-cloud").split())
+    assert "If they decline or have not answered, skip every job-submitting command in this step" in text
+    assert "including `deploy run --no-upload`" in text
+    assert "continue to step 7 to save the prepared workflow and return its link" in text
+    assert "Save the prepared editor-format file whether or not a test job ran" in text
+    assert '"Your custom build is ready."' in text
+    assert '"Your workflow is ready on Comfy Cloud."' in text
+    assert '"It hasn\'t been run yet."' in text
+    assert '"prepared, not run' not in text
+
+
+def test_run_on_cloud_skill_builds_from_the_whole_install():
+    """A custom build for a local workflow takes the whole install: the pack
+    versions installed and the models it holds, each with its folder and hash.
+    Building from the workflow alone (`--from-workflow`) picks the newest
+    version of each pack and starts with no models."""
+    run = " ".join(skill_content("comfy-run-on-cloud").split())
+    assert "--from-workflow" not in run
+    assert "Build from the whole install that serves `<server>`, by comfy-build's Path A" in run
+    build = " ".join(skill_content("comfy-build").split())
+    assert "carries only what that workflow loads" not in build
+    assert "a build it needs is made from the whole install (Path A)" in build
+
+
+def test_run_on_cloud_skill_gates_a_custom_build_on_one_plan_yes():
+    """Step 4's custom build is a short pointer to comfy-build Path A with one
+    yes to the plan before anything uploads, and the upload rule says that yes
+    covers the build's uploads."""
+    text = skill_content("comfy-run-on-cloud")
+    step = text[text.index("4. **A custom build.**") : text.index("| kind | what counts |")]
+    assert len(step.splitlines()) <= 10
+    step = " ".join(step.split())
+    assert "by comfy-build's Path A" in step
+    assert "show the plan and get one yes" in step
+    assert "`--min 0 --max 1` workers" in step
+    assert "Nothing uploads before that yes" in step
+    assert "A custom build's plan yes (step 4) covers its uploads" in " ".join(text.split())
+
+
+def test_run_on_cloud_skill_passes_the_server_to_init():
+    """`init` reads the ComfyUI version from a running server when the install
+    has no version marker (split and Desktop layouts), and defaults to port
+    8188. A server on another port must be passed, or the spec has no base
+    version and the release is refused after the yes."""
+    text = skill_content("comfy-run-on-cloud")
+    step = text[text.index("4. **A custom build.**") : text.index("| kind | what counts |")]
+    assert "pass `<server>` to `init` as `--comfy-url`" in " ".join(step.split())
+
+
+def test_run_on_cloud_skill_plan_is_comfy_builds_before_you_cut():
+    """The one yes covers comfy-build's whole "Before you cut" plan (every file
+    in a local pack uploads, Git packs with uncommitted edits, its own
+    questions), plus the GPU, region, cost and workers."""
+    text = skill_content("comfy-run-on-cloud")
+    step = " ".join(text[text.index("4. **A custom build.**") : text.index("| kind | what counts |")].split())
+    assert 'comfy-build\'s "Before you cut" plan' in step
+    assert "(count and total size)" not in step
+
+
+def test_build_skill_says_uncommitted_edits_in_a_git_pack_stay_behind():
+    """`init` records a Git-sourced pack's repository and HEAD commit and `push`
+    does not upload it, so the disclosure names each pack with uncommitted
+    changes and says those edits are not in the build."""
+    build = " ".join(skill_content("comfy-build").split())
+    assert "git -C '<install>/custom_nodes/<folder>' status --porcelain" in build
+    assert "Cloud builds the recorded commit, so name each Git pack with uncommitted changes" in build
+    assert "and say those edits will not be in the build" in build
+
+
+def test_build_skill_says_a_local_pack_uploads_its_whole_folder():
+    """`push` packages every ordinary file in a local pack's folder, so the
+    disclosure says config files and keys such as `.env` upload too."""
+    build = " ".join(skill_content("comfy-build").split())
+    assert "Every file in each local pack's folder uploads, config files and keys such as `.env` included" in build
+
+
+def test_build_skills_name_the_pins_the_builder_installs():
+    """An exact, unmarked `nvidia-vfx` pin and an HTTPS wheel line are installed
+    even when no node asks for them, so no skill says a pin never adds one."""
+    for name in ("comfy-build", "comfy-build-pins", "comfy-build-authoring", "comfy-build-failures"):
+        text = " ".join(skill_content(name).split())
+        for phrase in (
+            "A version pin forces a version, it never adds a package",
+            "a pin never adds a package",
+            "the builder applies every version pin as a pip **override**",
+            "The builder applies every version pin as a pip **override**",
+            "only forces the version of a package something else installs",
+        ):
+            assert phrase not in text, f"{name} should not say {phrase!r}"
+    for name in ("comfy-build-pins", "comfy-build-failures"):
+        text = " ".join(skill_content(name).split())
+        assert "nvidia-vfx==" in text, f"{name} should name the nvidia-vfx exception"
+        assert ".whl" in text, f"{name} should name the wheel exception"
+
+
+def test_build_pins_skill_keeps_a_needed_nvidia_vfx_pin():
+    """The builder installs an exact `nvidia-vfx` pin, so the delete rule for
+    `nvidia-*` exempts one a pack needs, as the keep rule says."""
+    text = " ".join(skill_content("comfy-build-pins").split())
+    assert "every `nvidia-*`, `comfyui-frontend-package`" not in text
+    assert "every `nvidia-*` except an `nvidia-vfx` pin a pack needs" in text
+
+
+def test_build_skill_searches_every_py_file_before_calling_a_folder_node_less():
+    """`init` lists every `custom_nodes/` folder as a pack, and the builder fails
+    the release on a side-loaded library that declares no nodes. A pack may build
+    `NODE_CLASS_MAPPINGS` or a V3 `comfy_entrypoint` in a submodule and re-export
+    it with a wildcard import, so `__init__.py` alone cannot tell: Path A
+    searches every `.py` file in the folder, and asks before dropping a folder
+    where neither name appears."""
+    build = " ".join(skill_content("comfy-build").split())
+    assert "`__init__.py` defines or imports" not in build
+    assert (
+        "A folder declares nodes when `NODE_CLASS_MAPPINGS` (the V1 node API) or `comfy_entrypoint` "
+        "(the V3 node API) appears in any `.py` file in it, subfolders included" in build
+    )
+    assert (
+        "grep -rlE --include='*.py' 'NODE_CLASS_MAPPINGS|comfy_entrypoint' '<install>/custom_nodes/<folder>'" in build
+    )
+    assert 'name it in the disclosure as "declares no nodes" and ask before dropping its `customNodes` entry' in build
+    assert "declared custom nodes failed to import" in build
+    # A kept pack may import a dropped library, which the build does not carry.
+    assert "with each kept pack that imports its library (grep the kept packs for the import)" in build
+    assert "the build does not carry that library" in build
+
+
+def test_build_skill_drops_disabled_pack_folders():
+    """ComfyUI skips a `custom_nodes/` folder whose name ends in `.disabled`, but
+    `init` lists it, so Path A drops that entry and names it."""
+    build = " ".join(skill_content("comfy-build").split())
+    assert "a folder whose name ends in `.disabled`**, which ComfyUI does not load" in build
+    assert "Drop that entry too, and name it in the disclosure" in build
+
+
+def test_build_skill_stops_on_a_disabled_pack_link_before_init():
+    """`init` follows a `custom_nodes/<name>.disabled` symlink, and packaging
+    refuses a symlinked local pack, so the scan stops before any spec exists.
+    The scanner owns that case: until it skips such a link, the agent names the
+    link and stops before `init`. It never moves or deletes the link, so no link
+    is left in a folder the person does not know about."""
+    build = " ".join(skill_content("comfy-build").split())
+    find = "find '<install>/custom_nodes' -maxdepth 1 -name '*.disabled' -type l"
+    assert f"Before `init`, list such links: `{find}`" in build
+    assert "`build_spec_invalid`, `node root must not be a symlink`" in build
+    assert "name each link to the person, say `init` fails on it, and stop" in build
+    assert "Never move or delete the link yourself: the person may move or delete it and ask again" in build
+    run = " ".join(skill_content("comfy-run-on-cloud").split())
+    for text in (run, build):
+        assert "mktemp" not in text
+        assert "<park>" not in text
+        assert not re.findall(r"\bmv ", text)
+
+
+def test_build_skills_name_single_file_nodes_the_scan_skips():
+    """ComfyUI loads a single `.py` file under `custom_nodes/` as a pack, but
+    `init` scans folders only, so such a file never reaches the spec: the
+    disclosure names it as not carried."""
+    build = " ".join(skill_content("comfy-build").split())
+    assert "It skips a single `.py` file under `custom_nodes/`**, which ComfyUI loads as a pack" in build
+    assert "`init` scans folders only, so no such file reaches the spec" in build
+    assert "List the single `.py` files directly under `<install>/custom_nodes/`" in build
+
+
+def test_build_skill_stops_when_the_missing_node_comes_from_a_single_file():
+    """A single-file node cannot be carried, so a build for a workflow missing
+    that node on Cloud would fail on it: Path A stops before the plan."""
+    build = " ".join(skill_content("comfy-build").split())
+    assert "When the node the workflow is missing on Cloud comes from such a file, stop before the plan" in build
 
 
 def test_run_on_cloud_skill_keeps_the_prompts_server_for_local_commands():
@@ -1468,7 +1692,6 @@ def test_run_on_cloud_skill_confirms_the_server_and_keeps_files_in_its_folder():
     assert "Name slots in `connect`, never their numbers" in text
     assert "lists a node's inputs and outputs by name" in text
     assert "the server's answer proves nothing" in text
-    assert '`"<work>/original.json"` otherwise' in text
     assert '> "<work>/preview.json"' in text
     assert '--workflow "<work>/api.json"' in text
     assert "> preview.json" not in text
@@ -1486,3 +1709,303 @@ def test_run_on_cloud_skill_asks_about_the_exact_input_and_partner_spend():
     assert "Do not fetch it again" in text
     assert "`spend_consent_required`" in text
     assert "`--allow-spend`" in text
+
+
+def test_target_accepts_the_names_users_actually_type():
+    """`--target claude` and `--target AGENTS.md` are the same two targets as
+    `claude-code` and `agents-md`. Telemetry on released versions shows these
+    spellings arriving and being refused, which ends the install before anything
+    is written."""
+    from comfy_cli.skills.command import _kinds
+
+    assert _kinds(["claude"]) == ["claude-code"]
+    assert _kinds(["AGENTS.md"]) == ["agents-md"]
+    assert _kinds([" Cursor "]) == ["cursor"]
+    # The canonical spellings still mean exactly themselves.
+    assert _kinds(["claude-code", "cursor", "agents-md"]) == ["claude-code", "cursor", "agents-md"]
+
+
+def test_target_does_not_write_one_target_twice_for_two_spellings_of_it():
+    from comfy_cli.skills.command import _kinds
+
+    assert _kinds(["claude", "claude-code"]) == ["claude-code"]
+
+
+def test_a_tool_is_not_aliased_onto_a_file_it_does_not_read():
+    """`codex` and `aider` are the names people type most after `claude`, and
+    neither reads what `agents-md` writes at the default scope: Codex takes its
+    global instructions from ~/.codex/AGENTS.md, and Aider loads a conventions
+    file only when one is passed to it. Resolving them to `agents-md` would
+    report `wrote` and `Done` for an install the named agent never sees, so they
+    are refused with the reason and the thing to do instead."""
+    import typer
+
+    from comfy_cli.skills.command import _kinds
+
+    for name, expected in (
+        ("codex", "~/.codex/AGENTS.md"),
+        ("aider", "--read"),
+        ("agents", "ambiguous"),
+    ):
+        with pytest.raises(typer.BadParameter) as refused:
+            _kinds([name.upper()])  # the refusal is case-insensitive too
+        text = str(refused.value)
+        assert f"no {name} target" in text, text
+        assert expected in text, text
+    # And the alias table does not quietly contain them.
+    from comfy_cli.skills.command import _TARGET_ALIASES
+
+    assert not {"codex", "aider", "agents"} & set(_TARGET_ALIASES)
+
+
+def test_unknown_target_says_which_mistake_it_looks_like():
+    """A swallowed flag, a path and an unknown name are three different user
+    errors; naming the choices answers only the third."""
+    import typer
+
+    from comfy_cli.skills.command import _kinds
+
+    with pytest.raises(typer.BadParameter) as flag:
+        _kinds(["--help"])
+    assert "looks like another flag" in str(flag.value)
+
+    with pytest.raises(typer.BadParameter) as path:
+        _kinds(["/home/someone/.claude/skills/comfy-deploy/SKILL.md"])
+    assert "goes to --skill" in str(path.value)
+
+    with pytest.raises(typer.BadParameter) as unknown:
+        _kinds(["hermes"])
+    assert "unknown target" in str(unknown.value)
+    assert "agents-md" in str(unknown.value)
+
+
+def test_a_destination_path_is_pointed_at_its_own_target_name():
+    """`--target ~/.cursor/rules` names a destination this command already has a
+    target for, so saying "that is the cursor target" beats sending the user to
+    --skill for a second refusal."""
+    import typer
+
+    from comfy_cli.skills.command import _kinds
+
+    for token, kind in (("~/.cursor/rules", "cursor"), ("./.claude", "claude-code"), ("./AGENTS.md", "agents-md")):
+        with pytest.raises(typer.BadParameter) as refused:
+            _kinds([token])
+        assert f"--target {kind}" in str(refused.value), str(refused.value)
+
+
+def test_option_values_are_classified_without_touching_the_filesystem(tmp_path, monkeypatch):
+    """The shape check must not probe the filesystem. An `exists()` call makes an
+    unknown name that happens to collide with a file in the working directory
+    read as a path, and it raises OSError -- ENAMETOOLONG on a long value -- out
+    of what should be a BadParameter."""
+    import typer
+
+    from comfy_cli.skills.command import _kinds, _scope
+
+    (tmp_path / "hermes").write_text("not a target")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(typer.BadParameter) as collided:
+        _kinds(["hermes"])
+    assert "unknown target" in str(collided.value)
+
+    for value in ("x" * 4096, ""):
+        with pytest.raises(typer.BadParameter):
+            _kinds([value])
+        with pytest.raises(typer.BadParameter):
+            _scope(value)
+
+
+def test_scope_is_case_insensitive_and_names_the_mistake():
+    import typer
+
+    from comfy_cli.skills.command import _scope
+
+    assert _scope("User") == "user"
+    assert _scope(" project ") == "project"
+
+    with pytest.raises(typer.BadParameter) as flag:
+        _scope("--help")
+    assert "looks like another flag" in str(flag.value)
+
+    with pytest.raises(typer.BadParameter) as path:
+        _scope("/Users/someone/.agents")
+    assert "does not take a destination" in str(path.value)
+
+
+def test_no_refusal_message_names_a_command_that_may_be_the_wrong_one():
+    """`_kinds` is shared with `uninstall` and `_scope` with `uninstall` and
+    `status`, so a message that says `comfy skills install --help` points two
+    thirds of its readers at the wrong command."""
+    import typer
+
+    from comfy_cli.skills.command import _kinds, _scope
+
+    messages = []
+    for call, value in ((_kinds, ["--help"]), (_kinds, ["nope"]), (_scope, "--help"), (_scope, "nope")):
+        with pytest.raises(typer.BadParameter) as refused:
+            call(value)
+        messages.append(str(refused.value))
+    assert not [m for m in messages if "skills install" in m], messages
+
+
+def test_install_help_names_the_three_targets():
+    """The option's help never said what the three targets were, so a user who
+    ran `--help` still had to guess."""
+    result = CliRunner().invoke(app, ["install", "--help"])
+    assert result.exit_code == 0
+    text = _ANSI_RE.sub("", result.output)
+    assert "claude-code" in text
+    assert "cursor" in text
+    assert "agents-md" in text
+
+
+def test_agents_md_install_says_who_still_has_to_be_pointed_at_the_file(tmp_path: Path, monkeypatch):
+    """Claude Code and Cursor find their own files. An AGENTS.md is read only by
+    the agents that look for one, and several have to be told where it is -- so
+    "Done" by itself reports success for an install the named agent never sees.
+    """
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(app, ["install", "--scope", "project", "--target", "agents-md"])
+    assert result.exit_code == 0, result.output
+    text = " ".join(_ANSI_RE.sub("", result.output).split())
+    assert "need pointing at" in text, text
+    assert "--read" in text, text
+    assert ".codex/AGENTS.md" in text, text
+
+
+def test_a_claude_code_install_is_not_told_to_go_point_an_agent_at_a_file(tmp_path: Path, monkeypatch):
+    """The pointing line belongs to the agents-md target only. Claude Code finds
+    ~/.claude/skills itself, and telling that user about Aider and Codex is noise
+    on the happy path."""
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(app, ["install", "--scope", "project", "--target", "claude-code"])
+    assert result.exit_code == 0, result.output
+    text = " ".join(_ANSI_RE.sub("", result.output).split())
+    assert "Done." in text, text
+    assert "need pointing at" not in text, text
+
+
+def test_the_command_does_not_promise_a_tool_it_only_half_serves():
+    """The help promised "Claude, Cursor, Aider, and any AGENTS.md-aware tool",
+    and that sentence is where this PR's first, wrong `aider` alias came from.
+    Aider reads a conventions file only when one is passed to it, so naming it
+    beside the two targets that work on their own is the claim that has to go."""
+    from comfy_cli.skills import command as skills_command
+
+    assert "Aider" not in (skills_command.app.info.help or "")
+    assert "Aider" not in (skills_command.__doc__ or "")
+    install_help = _ANSI_RE.sub("", CliRunner().invoke(app, ["install", "--help"]).output)
+    assert "Aider" not in install_help, install_help
+
+
+def test_deploy_skills_say_a_file_being_removed_while_added_is_added_again_only_once_it_is_gone():
+    row = next(
+        line
+        for line in skill_content("comfy-deploy-failures").splitlines()
+        if line.startswith("| `deploy_model_removed` |")
+    )
+    assert "`comfy deploy models ls <deployment>` no longer lists it" in row
+    deploy = " ".join(skill_content("comfy-deploy").split())
+    assert "`deploy_model_removed` (once `ls` no longer lists it, add it again)" in deploy
+
+
+# ---------------------------------------------------------------------------
+# The AGENTS.md follow-up notice is scope-dependent
+# ---------------------------------------------------------------------------
+
+
+def _install_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str) -> str:
+    """Run `skill install --target agents-md` at *scope* and flatten the panel.
+
+    Rich wraps the notice inside a bordered panel, so it is only a contiguous
+    string once borders, colour escapes and wrap points are collapsed.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(knowledge, "refresh_if_stale", lambda: None)
+    (tmp_path / "AGENTS.md").touch()
+    result = CliRunner().invoke(app, ["install", "--scope", scope, "--target", "agents-md"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    return " ".join(_ANSI_RE.sub("", result.output).replace("│", " ").split())
+
+
+def test_install_notice_tells_a_project_scope_user_to_run_codex_here(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """At project scope the written AGENTS.md IS one Codex reads, from here."""
+    flattened = _install_notice(tmp_path, monkeypatch, "project")
+    assert "Codex when run from this directory" in flattened, flattened
+
+
+def test_install_notice_does_not_promise_codex_reads_a_user_scope_agents_md(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """At the default user scope the notice was advice that cannot work.
+
+    It said to run "Codex from inside this directory", but user scope writes
+    ``~/AGENTS.md`` and Codex reads a project AGENTS.md from the directory it
+    runs in and globally only ``~/.codex/AGENTS.md`` — so there is no directory
+    to run it from, and the install the notice called Done is one Codex never
+    sees. That is the same silent no-op ``_TARGET_NOT_AN_ALIAS`` refuses the
+    ``codex`` alias to prevent, arriving by the other door.
+    """
+    flattened = _install_notice(tmp_path, monkeypatch, "user")
+    assert "Codex not at all at --scope user" in flattened, flattened
+    assert "--scope project" in flattened, flattened
+    # The claim that cannot hold at user scope must be gone, not merely
+    # qualified further down.
+    assert "Codex when run from this directory" not in flattened, flattened
+
+
+def test_an_agents_md_this_command_does_not_write_is_not_hinted_at_agents_md():
+    """`--target ~/.codex/AGENTS.md` was answered with "pass --target agents-md".
+
+    That command writes `~/AGENTS.md` at the default scope, not the Codex file,
+    so following the hint produced a `Done` for a file Codex never reads -- the
+    same silent no-op `_TARGET_NOT_AN_ALIAS["codex"]` refuses the `codex` alias
+    to prevent, two screens away in the same module. An AGENTS.md inside a
+    tool's own dot-directory now says which files this command does write.
+    """
+    import typer
+
+    from comfy_cli.skills.command import _kinds
+
+    for token in ("~/.codex/AGENTS.md", "~/.config/AGENTS.md"):
+        with pytest.raises(typer.BadParameter) as refused:
+            _kinds([token])
+        message = str(refused.value)
+        assert "does not write" in message, message
+        assert "~/AGENTS.md at --scope user" in message, message
+        # The hint that sent them there is gone. The message may still NAME
+        # `--target agents-md` -- it has to, to say what that writes instead.
+        assert "pass `--target agents-md`" not in message, message
+        assert "that destination is the" not in message, message
+
+    # And an ordinary project or home AGENTS.md keeps the hint. `.` and `..` are
+    # paths, not dot-directories.
+    for token in ("./AGENTS.md", "../AGENTS.md", "~/AGENTS.md", "/home/someone/proj/AGENTS.md"):
+        with pytest.raises(typer.BadParameter) as refused:
+            _kinds([token])
+        assert "--target agents-md" in str(refused.value), str(refused.value)
+
+
+def test_a_skill_directory_gets_the_same_guidance_as_its_skill_md():
+    """A skill is a directory containing SKILL.md, and the loader takes either
+    form. The file form was excluded from the destination hints by its `.md`
+    suffix, but the directory form has none, so `~/.claude/skills/my-skill` came
+    back as "--target claude-code" -- a command that installs the bundled
+    defaults and not `my-skill`."""
+    import typer
+
+    from comfy_cli.skills.command import _kinds
+
+    for token in ("~/.claude/skills/my-skill", "~/.claude/skills/my-skill/SKILL.md", "./.cursor/skills/x"):
+        with pytest.raises(typer.BadParameter) as refused:
+            _kinds([token])
+        assert "goes to --skill" in str(refused.value), str(refused.value)
+
+    # The destination directories themselves still resolve to their target.
+    for token, kind in (("~/.claude", "claude-code"), ("~/.cursor/rules", "cursor")):
+        with pytest.raises(typer.BadParameter) as refused:
+            _kinds([token])
+        assert f"--target {kind}" in str(refused.value), str(refused.value)

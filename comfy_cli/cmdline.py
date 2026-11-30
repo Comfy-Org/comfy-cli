@@ -2102,7 +2102,7 @@ def run(
         try:
             decision = where_module.resolve(flag=where, config_value=config.get(where_module.CONFIG_KEY_WHERE_DEFAULT))
         except ValueError as e:
-            renderer.error(code="where_invalid", message=str(e), hint="use --where local or --where cloud")
+            renderer.error(code="where_invalid", message=str(e), hint=where_module.WHERE_INVALID_HINT)
             raise typer.Exit(code=1)
 
         # The routing target is now known, so every downstream error envelope
@@ -2375,7 +2375,7 @@ def upload(
     try:
         decision = where_module.resolve(flag=where, config_value=config.get(where_module.CONFIG_KEY_WHERE_DEFAULT))
     except ValueError as e:
-        renderer.error(code="where_invalid", message=str(e), hint="use --where local or --where cloud")
+        renderer.error(code="where_invalid", message=str(e), hint=where_module.WHERE_INVALID_HINT)
         raise typer.Exit(code=1)
 
     effective_where = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
@@ -2420,9 +2420,17 @@ def download(
         typer.Argument(help="Prompt ID to download outputs for. Omit to read from piped stdin.", show_default=False),
     ] = None,
     out_dir: Annotated[
-        str,
-        typer.Option("--out-dir", "-o", help="Directory to save outputs to."),
-    ] = "./outputs",
+        str | None,
+        typer.Option(
+            "--out-dir",
+            "-o",
+            show_default=False,
+            help=(
+                "Directory to save outputs to. Omit to use the governing project/1 root's "
+                "`outputs/`, else the `default_project_dir` config key's `outputs/`, else `./outputs`."
+            ),
+        ),
+    ] = None,
     where: Annotated[
         str | None,
         typer.Option("--where", show_default=False, help="Routing target: 'local' or 'cloud'."),
@@ -2441,7 +2449,7 @@ def download(
     try:
         decision = where_module.resolve(flag=where, config_value=config.get(where_module.CONFIG_KEY_WHERE_DEFAULT))
     except ValueError as e:
-        renderer.error(code="where_invalid", message=str(e), hint="use --where local or --where cloud")
+        renderer.error(code="where_invalid", message=str(e), hint=where_module.WHERE_INVALID_HINT)
         raise typer.Exit(code=1)
 
     effective_where = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
@@ -3165,6 +3173,10 @@ _RootGroup.lazy_subcommands = {
     "nodes": LazySubcommand(
         "comfy_cli.command.nodes", help="Introspect ComfyUI node classes (inputs, outputs, categories)."
     ),
+    "extension": LazySubcommand(
+        "comfy_cli.command.extensions",
+        help="Turn a custom node pack's frontend code off or on (no restart; reload the page).",
+    ),
     "templates": LazySubcommand("comfy_cli.command.templates", help="Browse the Comfy workflow-template gallery."),
     "knowledge": LazySubcommand(
         "comfy_cli.command.knowledge",
@@ -3211,7 +3223,7 @@ _RootGroup.lazy_subcommands = {
     ),
     "skills": LazySubcommand(
         "comfy_cli.skills.command",
-        help="Install the comfy agent skills into Claude Code, Cursor, Aider, and any AGENTS.md-aware tool.",
+        help="Install the comfy agent skills into Claude Code, Cursor, or an AGENTS.md other agents can read.",
     ),
     # Keep the singular alias for backward compat
     "skill": LazySubcommand("comfy_cli.skills.command", hidden=True),

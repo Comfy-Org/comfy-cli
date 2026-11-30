@@ -54,6 +54,7 @@ show    One deployment's raw control-plane record.
 logs    One deployment's captured ComfyUI log snapshot.
 events  One deployment's status events in server order.
 refs    compute — deployable regions and GPU classes with availability.
+models  add, ls, rm — model files added straight to a deployment, no new release.
 ```
 
 ## The path
@@ -310,20 +311,87 @@ comfy deploy history [PATH] [--deployment <name|id>]
 comfy deploy cancel [PATH] [--deployment <name|id>]
 ```
 
-- **It ends the update a deployment waits on**, an `up`, `promote` or
-  `rollback` whose release is still coming up, and stops that copy. The
+- **It ends the update a deployment waits on**, an `up`, `promote`,
+  `rollback` or GPU/region move whose copy is still coming up, by stopping
+  that copy, then reads the deployment until the update ends. The
   deployment keeps serving the release it served, at the same revision.
 - **It names what it ended:** `--json` carries `cancelledUpdate`, the release
-  that update moved to, its `baseRevision` and `kind`. That is whichever update
-  waited when the service took the cancel, which can be a newer one than you
-  saw, so read it rather than assuming.
+  that update moved to, its `baseRevision` and `kind`, as the deployment's
+  `pendingUpdate` read just before the stop named it.
 - **Nothing waiting is not an error:** it exits 0 with `changed: false` and
-  `cancelledUpdate: null`, as a second cancel does.
-- **It picks the deployment as `rollback` does.** A deploy service too old for
-  cancel refuses with `deploy_updates_unavailable`; wait for the update to land
-  or fail instead.
-- **A cancelled move back to a kept release leaves that release as it was:**
-  one you stopped stays stopped and yours, and one on its way out still goes.
+  `cancelledUpdate: null`. A stop the service refuses with 409 `CURRENT_RELEASE` answers the same way: it
+  says the update landed where the deployment's `revision` moved past the
+  update's `baseRevision`, and otherwise that the update is no longer waiting.
+  A cancel racing another cancel can still report `changed: true` and name the
+  update: comfy-deploy accepts the stop of a copy the other cancel already
+  stopped.
+- **An unfinished cancellation is stopped again:** a `pendingUpdate` whose
+  `status` reads `failed` is one an earlier cancel stopped, and running cancel
+  again stops it again and reports `changed: true`. A cancel run right after
+  a GPU/region move's cancel finished does this while the move's copy is
+  still stopping. A second cancel answers `changed: false` only once the
+  deployment shows no `pendingUpdate`, or on a 409 `CURRENT_RELEASE`.
+- **Cancel waits for the update to end, not for its copy to finish
+  stopping.** A cancelled GPU/region move keeps its `pendingUpdate`, reading
+  `failed`, until its copy has stopped; once its own stop was taken, cancel
+  reads that `failed` as the end. An update that has not ended after ten
+  minutes exits 75 with `deploy_watch_lost`.
+- **It picks the deployment as `rollback` does.**
+- **A cancelled move back to a kept release stops that release's copy:**
+  cancel ends the move by stopping the copy it waits on, as the platform
+  site's end button does.
+
+## `comfy deploy models`
+
+```shell
+comfy deploy models add <deployment> <file> --type <folder> [--no-wait]
+comfy deploy models ls <deployment>
+comfy deploy models rm <deployment> <name> [--yes]
+```
+
+- **`add` puts one model file on a deployment without a new release.** It
+  hashes the file, uploads it in pieces (a file the workspace already holds
+  under the same name and hashes is not sent again), and waits until the
+  deployment can use it, printing each status; `--no-wait` returns once the
+  bytes are in. `<deployment>` is a name, an id or `<build>/<name>`. The wait
+  gives up after 30 minutes, or after a minute of reads the deploy API does
+  not answer, with `deploy_model_wait_timeout` (exit 75; the file may still be
+  adding, `ls` shows when it is ready), and a file whose removal starts while
+  it is being added ends it with `deploy_model_removed` (once `ls` no longer
+  lists it, add it again). A send that fails after the file was added takes it
+  off the deployment again only where the upload definitely failed (a piece
+  not sent, the builder refusing the join); the hint says to wait until `ls`
+  no longer lists it, or, if that removal failed, names the `comfy deploy
+  models rm` to run first. Ctrl-C removes nothing, so it stops at once; it
+  prints the `comfy deploy models rm <deployment> <id>` to run. Where the
+  builder's join went unanswered (a timeout, a dropped connection, a 5xx) the
+  builder may have stored the file, so the entry stays and may still be
+  adding: check it with `comfy deploy models ls <deployment>`. Run the
+  `comfy deploy models rm <deployment> <id>` the hint names only if `ls` shows
+  it failed, or if the user chooses to cancel it. Still adding after 30
+  minutes is not a failure: copying to the deployment can take longer, and
+  removing it cancels that work. Another add of the same file may also share
+  that entry.
+- **Not on for every workspace yet:** where it is off, `add` exits 1 with
+  `deploy_models_unavailable` before sending the pieces (a builder that
+  answers one upload link instead sends the whole file before the refusal);
+  `comfy assets library upload <file> --type <folder>` puts the file in the
+  workspace library instead. A 409 (the
+  release's model policy, the name taken, the deployment busy, too little
+  storage) is `deploy_conflict` with comfy-deploy's own sentence. The builder
+  refusing the upload itself (an empty file, a size over the limit, a failed
+  join) is `build_builder_error` with the builder's own sentence.
+- **`ls` lists folder, name, size and status** (`adding`, `ready`, `failed`,
+  `removing`). A failed file was not added: remove it, wait until `ls` no
+  longer lists it, then add it again. Why it failed is in comfy-deploy's log,
+  never in the output.
+- **`rm` deletes the file from the deployment's disk.** Jobs that name it fail;
+  one already running may finish. It asks first; `--yes` answers, and refusing
+  without it is `deploy_model_remove_needs_confirm`. Name the file as
+  `<folder>/<name>` or by id where two folders hold the same name.
+- **A job naming a file still being added** is refused by `comfy deploy run`
+  with `deploy_model_not_ready`, one naming a failed file with
+  `deploy_model_failed`; neither is retried.
 
 ## `comfy deploy run`
 
@@ -417,7 +485,9 @@ The rest are narrower:
   there; `up --release` takes a release id. This is how you find out *why*
   something reached `failed`, which `status` only reports as a state.
 - **`ls`** — live deployments of this Build, each row with its `releaseVersion`.
-  `--all` includes soft-deleted ones, `--workspace` covers every Build (rows there
+  Run with no PATH where there is no spec, it lists every Build's, as `--workspace`
+  does; `--json` says which in `data.scope` (`build`, with `data.buildId`, or
+  `workspace`). `--all` includes soft-deleted ones, `--workspace` covers every Build (rows there
   keep only the `releaseId`), `--status` filters server-side, `--limit` defaults
   to 20 and caps at 100. Reach for `--workspace` when hunting for compute nobody
   accounted for.
@@ -445,8 +515,8 @@ compute charge; only one is undoable.
 deployment that is not `failed`, `stopped` or `stop_failed` takes a slot, and a
 create, restart or move past the limit is `deploy_quota_exceeded` with the
 holders in `details.activeDeployments`. A stopped deployment moving to another release can
-still hold a slot through its queued replacement, so that list, and the count
-`comfy build quota` prints as "at least", can come up short of the limit; the
+still hold a slot through its queued replacement, so that list, and a count
+`comfy build quota` prints as "at least" (`exact: false`), can come up short of the limit; the
 refusal itself is the answer. `stop` frees a slot. The number comes from the plan,
 so read it with `comfy build quota` rather than quoting one; that command also
 counts the workspace's releases against its release limit, which
@@ -501,10 +571,28 @@ for `delete`, `deploy_missing_input` for an omitted `--gpu`, `--region` or
 
 ## Going back to the build
 
-A change to what the environment *contains* — a pack, a model, a pin, a ComfyUI
-version — is a build change, not a deploy one. Edit `comfy-build.yaml`, push, cut
-a new release, and only then deploy it. `comfy skills show comfy-build` covers
-that whole loop, including reading a failed build's log.
+A change to what the environment *contains* — a pack, a pin, a ComfyUI version —
+is a build change, not a deploy one. Edit `comfy-build.yaml`, push, cut a new
+release, and only then deploy it. `comfy skills show comfy-build` covers that
+whole loop, including reading a failed build's log.
 
-Remember what a new release costs here: a new deployment, a new endpoint URL, and
-an old deployment that keeps billing until it is stopped.
+A model file is the exception: `comfy deploy models add` puts one on a
+deployment, running or stopped, with no new release (see `comfy deploy models`
+above). It goes in `comfy-build.yaml` instead when every deployment of the
+release should have it, or when `add` is refused in one of two ways:
+
+- **`deploy_models_unavailable`:** adding is off for the workspace. The error's
+  hint, `comfy assets library upload`, stores the file in the workspace library
+  but puts nothing on the deployment, so the build is the way onto it.
+- **`deploy_conflict` whose `details.server_code` is `MODEL_POLICY`:** the
+  release's `modelPolicy` refuses the file. The new release needs the file
+  under `models` and a `modelPolicy` that lets it through: named in an
+  `allowlist`, or left out of a `blocklist`.
+
+Any other `deploy_conflict` (the name taken, the deployment busy, too little
+storage) is not a reason to cut a release; follow the error's own sentence.
+
+Remember what a new release costs here (the cost model above). Where the
+workspace has deployment updates on, `up` moves the deployment onto it and the
+endpoint URL stays. Where they are off, it is a new deployment, a new endpoint
+URL, and an old deployment that keeps billing until it is stopped.

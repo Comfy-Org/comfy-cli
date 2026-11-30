@@ -26,8 +26,8 @@ From a snapshot or a scan:
 - **`notInRegistry`** — the pin names nothing the registry publishes. Correct it
   or drop the pack.
 - **`unresolvedNodes`** — every pack the definition cannot install, and a superset
-  of `notInRegistry` and `registryPending`. Read those two instead, or a publish
-  that is merely pending reads as a wrong pin.
+  of `notInRegistry` and `registryPending`. Its advisory line leaves out the packs
+  those two name, so a publish that is merely pending does not read as a wrong pin.
 - **`collidingNodes`** — a pack was left out because another claimed its folder.
   The build proceeds without it.
 - **`pythonSatisfied: false`** — no curated base image matches the scanned Python,
@@ -38,14 +38,15 @@ From a snapshot or a scan:
 - **`skippedPins`** — normal. The build owns those packages.
 - **`unpinnablePins`** — a package with no PyPI version to write: an editable or a
   direct URL. Not owned by the build, just undeclarable. A pack may still need it.
-- **`registryPending`** — the pin is right and not servable yet, so a retry later
-  works.
+- **`registryPending`** — the pin is right and not servable yet, so the import
+  left the pack out and importing again later works.
 - **`unverifiedPins`** — the registry never answered, so nothing was checked.
 
 From a workflow, six more:
 
 - **`unresolvedClasses`** — node classes nothing installable provides. The graph
-  will not run without them, so this is the list to take to the user.
+  will not run without them, so this is the list to take to the user. Don't write
+  node code into the build to stand in for them.
 - **`unknownClasses`** — the same classes with the closest pack the registry could
   name, rendered as `ClassName (maybe pack-id)`. A lead, not an answer.
 - **`uncheckedClasses`** — the registry never answered, so these packs are not in
@@ -165,11 +166,15 @@ the exact edit, and which build this is, and wait.
 
 **A missing import needs an installation mechanism before another cut.** Read
 the selected pack's verified source and declared requirements, or establish a
-supported builder installation path. A `pipDependencies` constraint only pins a
-package installed by another mechanism; adding `PyYAML==<version>` does not by
-itself install a missing `yaml` import. First verify what will install the
-package, then select a compatible constraint if needed. A changed local source
-bundle also needs approval for its changed contents and bytes before upload.
+supported builder installation path. A `name==version` pin in `pipDependencies`
+forces the version of a package something else installs; adding
+`PyYAML==<version>` does not by itself install a missing `yaml` import. The
+builder installs two kinds of line on their own: a wheel by its address
+(`name @ https://.../name-1.0-py3-none-any.whl`), and an exact, unmarked
+`nvidia-vfx==<version>` pin. First
+verify what will install the package, then select a compatible constraint if
+needed. A changed local source bundle also needs approval for its changed
+contents and bytes before upload.
 When no verified installation mechanism exists, report that blocker and ask for
 the missing source or supported installation choice. Do not propose or create a
 fresh paid cut merely to try an otherwise unsupported pin, even if the previous

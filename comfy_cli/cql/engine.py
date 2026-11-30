@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -236,6 +236,34 @@ _PREVIEW_3D_CLASSES = frozenset({"SaveGLB", "Preview3D"})
 # the whole type lattice.
 _MAX_PATH_SEARCH_STATES = 20_000
 
+# Digits an autogrow slot index may carry before it cannot be one the server
+# generated. `Autogrow._MaxNames` caps a group at 100 slots; the bound exists so
+# a prompt-supplied key like `image<5000 digits>` is rejected by length rather
+# than by `int()`, which raises above 4300 digits.
+_MAX_AUTOGROW_INDEX_DIGITS = 6
+
+# The server's `Autogrow._MaxNames` cap: a group never grows more than this many
+# slots. Required-name expansion (`[f"{prefix}{i}" for i in range(min)]`) must
+# honour it, or a prompt-influenced / catalog `min` of 1e9 with no `max` would
+# allocate a billion-element list inside validation.
+_MAX_AUTOGROW_NAMES = 100
+
+
+def _finite_int(value: Any) -> int | None:
+    """``int(value)`` for a real, finite JSON number, else ``None``.
+
+    ``/object_info`` is parsed with plain ``json.loads``, which accepts the bare
+    ``NaN`` / ``Infinity`` literals a Python-serialized payload emits — and
+    ``int()`` raises ``ValueError`` / ``OverflowError`` on those, a crash inside
+    ``validate_workflow`` where the validator owes a diagnostic. ``bool`` is
+    excluded because ``True`` is an ``int`` but never a numeric bound.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return int(value)
+
 
 @dataclass
 class PortOptions:
@@ -353,6 +381,51 @@ class Port:
         return ", ".join(first) + ", …"
 
     @property
+    def autogrow_template_input_spec(self) -> Any | None:
+        """The single inner ``INPUT_TYPES`` spec this autogrow group's schema
+        ``template`` declares — the spec the server copies into every grown
+        slot (``["IMAGE", {}]`` for ``model.images``).
+
+        ``None`` when there is nothing to read: a non-autogrow port, a template
+        with no ``input`` block (an older/partial catalog capture), or one whose
+        sections declare no input carrying a usable socket type.
+        """
+        t = self.options.template
+        if not self.is_autogrow or not isinstance(t, dict):
+            return None
+        inputs = t.get("input")
+        if not isinstance(inputs, dict):
+            return None
+        # Declaration order, not a hardcoded ("required", "optional"): the
+        # server's `_expand_schema_for_dynamic` iterates `input.items()` and
+        # takes the first value of the first non-empty section, so a template
+        # that lists `optional` first is read from `optional`. Scanning later
+        # inputs for a string `type_id` would skip a classic list-form COMBO
+        # (`[["a", "b"], {}]`) and could return a *later* input's spec.
+        for section_def in inputs.values():
+            if not isinstance(section_def, dict) or not section_def:
+                continue
+            spec = next(iter(section_def.values()))
+            # `_parse_input_spec` only understands str / list; a tuple wrapper
+            # would otherwise yield a Port typed UNKNOWN and a false
+            # `edge_type_mismatch`.
+            if isinstance(spec, tuple):
+                spec = list(spec)
+            type_id = spec[0] if isinstance(spec, list) and spec else spec
+            # A classic list-form COMBO is a usable spec. A nested autogrow or
+            # dynamic-combo type is not: there is no socket type to check a
+            # slot against, and inventing one would be the reject-what-you-
+            # cannot-read mistake the sibling autogrow accessors all avoid.
+            if isinstance(type_id, list):
+                return spec
+            if not isinstance(type_id, str) or not type_id:
+                return None
+            if type_id.startswith("COMFY_AUTOGROW") or _is_dynamic_combo_type(type_id):
+                return None
+            return spec
+        return None
+
+    @property
     def autogrow_element_type(self) -> str | None:
         """The socket type every grown slot of this autogrow input carries —
         the single input the schema ``template`` declares (``IMAGE`` for
@@ -361,21 +434,38 @@ class Port:
         a template with none (or a non-autogrow port) reads as ``None``, which
         callers treat as "accept the source type".
         """
-        t = self.options.template
-        if not self.is_autogrow or not isinstance(t, dict):
+        spec = self.autogrow_template_input_spec
+        if spec is None:
             return None
-        inputs = t.get("input")
-        if not isinstance(inputs, dict):
+        # Through `_parse_input_spec`, not `spec[0]`: a classic list-form COMBO
+        # (`[["a", "b"], {}]`) has its choice LIST in position 0, and handing
+        # that to `Port.type` crashes every hashing type check downstream.
+        return _parse_input_spec(spec)[0]
+
+    def autogrow_slot_port(self, slot_key: str, *, required: bool) -> Port | None:
+        """A :class:`Port` for one grown slot of this group, parsed from the
+        template's inner input — the same input the server copies into the
+        node's expanded schema under this ``slot_key``
+        (``Autogrow._expand_schema_for_dynamic``).
+
+        Slot keys never appear in ``/object_info``'s own input list, so nothing
+        in ``Morphism.inputs`` types them; validation synthesizes one of these
+        per present, template-declared key so a slot gets the *same* edge,
+        shape and catalog checks as an ordinary input. Everything the inner
+        spec declares comes along — ``enum_values``/``enum_declared`` so a COMBO
+        template is membership-checked, ``options`` so a ranged ``INT`` template
+        is range-checked.
+
+        ``None`` when :attr:`autogrow_template_input_spec` reads nothing (a
+        non-autogrow port, or a template with no inner input): with no declared
+        inner type there is nothing to check a slot against, and inventing one
+        would be the reject-what-you-cannot-read mistake the sibling autogrow
+        accessors all avoid.
+        """
+        spec = self.autogrow_template_input_spec
+        if spec is None:
             return None
-        for section in ("required", "optional"):
-            section_def = inputs.get(section)
-            if not isinstance(section_def, dict):
-                continue
-            for spec in section_def.values():
-                type_id = spec[0] if isinstance(spec, (list, tuple)) and spec else spec
-                if isinstance(type_id, str) and type_id:
-                    return type_id
-        return None
+        return _port_from_spec(slot_key, spec, required)
 
     @property
     def autogrow_limits(self) -> tuple[int, int | None]:
@@ -384,15 +474,190 @@ class Port:
         length of ``names`` when the template enumerates them, else the
         template's ``max`` (``None`` when the schema leaves it open — the
         frontend's own default there is 100, but that is a UI choice, not a
-        server limit, so it is not asserted here)."""
+        server limit, so it is not asserted here).
+
+        Bounds that are not finite JSON numbers read as undeclared rather than
+        crashing the conversion (see :func:`_finite_int`); the ``min`` default
+        of 1 is the frontend's, so callers that need the *server's* gate must
+        use :attr:`autogrow_declared_min` / :attr:`autogrow_effective_min`,
+        which never synthesize one."""
         t = self.options.template if isinstance(self.options.template, dict) else {}
-        lo = t.get("min")
-        lo = int(lo) if isinstance(lo, (int, float)) and not isinstance(lo, bool) else 1
+        lo = _finite_int(t.get("min"))
+        lo = 1 if lo is None else lo
         names = t.get("names")
         if isinstance(names, list) and names:
             return lo, len(names)
-        hi = t.get("max")
-        return lo, (int(hi) if isinstance(hi, (int, float)) and not isinstance(hi, bool) else None)
+        return lo, _finite_int(t.get("max"))
+
+    @property
+    def autogrow_template_required(self) -> bool | None:
+        """The server's ``template_required`` gate for this autogrow input:
+        whether the template's single inner input sits in the template's OWN
+        ``required`` section.
+
+        ``comfy_api/latest/_io.py``, ``Autogrow._expand_schema_for_dynamic``
+        walks the template's sections *in declaration order* (``input.items()``,
+        JSON insertion order — not a fixed required-then-optional sweep), takes
+        the first non-empty one, and sets ``template_required = _input_type ==
+        "required"`` — *"for now, get just the first value from dict_input; if
+        not required, min can be ignored"*. This walks it the same way, so a
+        template that lists a non-empty ``optional`` ahead of ``required``
+        reads ``False`` here exactly as it does on the server.
+
+        ``None`` when there is nothing to read — a non-autogrow port, or a
+        template carrying no ``input`` block (an older/partial catalog capture
+        whose ``min``/``names`` sit beside ``template`` rather than inside it).
+        Callers must distinguish that "cannot judge" from a definite ``False``.
+        """
+        if not self.is_autogrow:
+            return None
+        t = self.options.template
+        if not isinstance(t, dict):
+            return None
+        inputs = t.get("input")
+        if not isinstance(inputs, dict):
+            return None
+        for section, section_def in inputs.items():
+            if not isinstance(section_def, dict) or not section_def:
+                continue
+            return section == "required"
+        return None
+
+    @property
+    def autogrow_declared_min(self) -> int | None:
+        """The template's OWN ``min``, or ``None`` when the catalog declares
+        none (or declares one that isn't a finite number).
+
+        Distinct from ``autogrow_limits[0]``, which substitutes the frontend's
+        default of 1: ``applyAutogrow`` picking 1 is a UI choice, while the
+        server reads ``value[1]["template"]["min"]`` with no default at all.
+        A hard reject must not be built on a number nothing declared, so the
+        validation path gates on this and treats ``None`` as "cannot judge".
+        """
+        t = self.options.template
+        if not self.is_autogrow or not isinstance(t, dict):
+            return None
+        return _finite_int(t.get("min"))
+
+    @property
+    def autogrow_effective_min(self) -> int:
+        """Slots the server actually places in its ``required`` section — the
+        count a prompt must wire before the server will accept the node.
+
+        Slot ``i`` lands in ``required`` only ``if i < min and
+        template_required`` (see :attr:`autogrow_template_required`), so a
+        Seedream-style group declaring ``min: 0`` inside ``required`` keeps
+        validating clean with zero slots, and so does a ``min: 1`` group whose
+        inner input sits in the template's ``optional`` section.
+
+        The section the autogrow input ITSELF sits in is deliberately not
+        consulted, because the server does not consult it either
+        (``_expand_schema_for_dynamic`` ignores its ``input_type`` argument):
+        an ``optional``-section group with ``min: 2`` still owes two slots.
+
+        ``0`` whenever the gate is not positively ``True`` — including the two
+        "cannot judge" cases (an unreadable ``template_required``, or a
+        template declaring no ``min`` of its own), the same "don't reject what
+        you can't read" leniency :attr:`autogrow_element_type` applies. A
+        caller that wants to keep checking an unreadable template must consult
+        :attr:`autogrow_template_required` and :attr:`autogrow_declared_min`
+        for the ``None`` itself.
+
+        Clamped to the group's declared capacity, as the server's own
+        ``for i, name in enumerate(names)`` loop is: a template naming one slot
+        while declaring ``min: 3`` owes one slot, not an unsatisfiable three.
+        """
+        if not self.autogrow_template_required:
+            return 0
+        lo = self.autogrow_declared_min
+        if lo is None:
+            return 0
+        lo = max(lo, 0)
+        hi = self.autogrow_limits[1]
+        return min(lo, hi) if hi is not None else lo
+
+    def autogrow_required_slot_names(self, count: int) -> list[str] | None:
+        """The first ``count`` slot names the server places in its ``required``
+        section — the *specific* keys a prompt owes, not merely how many.
+
+        ``_expand_schema_for_dynamic`` expands a fixed name list
+        (``names`` verbatim, or ``[f"{prefix}{i}" for i in range(max)]``) and
+        promotes ``names[:min]`` to ``required``, so a count alone is not the
+        server's test: ``images.image1`` + ``images.image2`` satisfies ``min:
+        2`` by count while the required ``images.image0`` is still missing, and
+        the server rejects it. Gaps like that are not hypothetical — see
+        ``workflow_ops._first_free_autogrow_index`` on legacy workflows.
+
+        ``None`` when the catalog declares no naming template at all
+        (:attr:`autogrow_template`), so callers fall back to counting rather
+        than hard-erroring on the pluralization *guess*
+        :attr:`autogrow_element_template` would supply. Clamped to the
+        declared maximum, as the server's own ``enumerate(names)`` is.
+        """
+        t = self.autogrow_template
+        if t is None:
+            return None
+        count = max(count, 0)
+        names = t.get("names")
+        if names:
+            return [str(n) for n in names[:count]]
+        hi = self.autogrow_limits[1]
+        if hi is not None:
+            count = min(count, hi)
+        # `Autogrow._MaxNames` is 100: a prefix template with no `max` and a
+        # huge `min` (or a caller-supplied count) must not allocate a
+        # billion-element list inside validation.
+        count = min(count, _MAX_AUTOGROW_NAMES)
+        # `autogrow_template` yields `names` or `prefix` and nothing else.
+        return [f"{t['prefix']}{i}" for i in range(count)]
+
+    def autogrow_declared_slot_keys(self, keys: Iterable[str]) -> set[str] | None:
+        """Those of ``keys`` that are slot keys this group actually grows —
+        ``{self.name}.{name}`` for a name the schema's template declares.
+
+        ``_expand_schema_for_dynamic`` expands a fixed name list and puts only
+        those ids in the node's schema, so ``images.bogus`` (a typo, or a stale
+        key from another node) is not an input of the node at all: the server
+        ignores it. Callers use this to keep such a key out of the "known keys"
+        set, so it surfaces as ``unknown_input`` rather than being waved
+        through by a bare ``startswith`` on the prefix.
+
+        ``None`` when the catalog declares no naming template
+        (:attr:`autogrow_template`), so callers fall back to the historical
+        prefix match rather than filtering against the pluralization *guess*
+        :attr:`autogrow_element_template` would supply.
+        """
+        t = self.autogrow_template
+        if t is None:
+            return None
+        prefix = f"{self.name}."
+        suffixes = {k: k[len(prefix) :] for k in keys if k.startswith(prefix)}
+        names = t.get("names")
+        if names:
+            declared = {str(n) for n in names}
+            return {k for k, suffix in suffixes.items() if suffix in declared}
+        stem = t["prefix"]
+        hi = self.autogrow_limits[1]
+        out: set[str] = set()
+        for key, suffix in suffixes.items():
+            index = suffix[len(stem) :]
+            # `isascii()` as well as `isdigit()`: the latter is True for
+            # superscripts and other numeric characters that `int()` rejects
+            # outright. The length bound is the other half of that — `int()`
+            # raises above 4300 digits — and both matter because this runs over
+            # prompt-supplied key names. `Autogrow._MaxNames` is 100, so no id
+            # the server generates comes anywhere near the bound.
+            if not suffix.startswith(stem) or not (index.isascii() and index.isdigit()):
+                continue
+            if len(index) > _MAX_AUTOGROW_INDEX_DIGITS:
+                continue
+            # Round-trip the index so only the server's own spelling matches:
+            # `image01` is not an id `f"{prefix}{i}"` ever emits.
+            if f"{stem}{int(index)}" != suffix:
+                continue
+            if hi is None or int(index) < hi:
+                out.add(key)
+        return out
 
     @property
     def autogrow_template(self) -> dict | None:
@@ -2235,11 +2500,10 @@ class Graph:
 
             port_by_name = {p.name: p for p in m.inputs}
             # V3 autogrow inputs are declared once (e.g. `images`) but wired as
-            # slot keys (`images.image0`, `images.image1`, …). Track which
-            # autogrow ports actually received a slot so the required-but-empty
-            # case surfaces here instead of as a cryptic server reject.
+            # slot keys (`images.image0`, `images.image1`, …), so their
+            # slot-count check (`_check_autogrow_required`) counts those keys
+            # rather than looking for the base name.
             autogrow_ports = {p.name: p for p in m.inputs if p.is_autogrow}
-            autogrow_seen: set[str] = set()
             node_inputs = node_data.get("inputs")
             # A truthy non-dict `inputs` (e.g. a string/list from malformed JSON)
             # sails through `or {}` and crashes `.items()`; treat it as empty so
@@ -2253,7 +2517,7 @@ class Graph:
             # _check_dynamic_combos already covers it. Sub-keys under an
             # unresolved selection keep the old generic checks.
             dyn_port_names = {p.name for p in m.inputs if p.is_dynamic_combo}
-            dyn_errors, dyn_warnings, dyn_valid_keys, dyn_unresolved = _check_dynamic_combos(
+            dyn_errors, dyn_warnings, dyn_valid_keys, dyn_unresolved, dyn_slot_ports = _check_dynamic_combos(
                 node_id, class_type, m, node_inputs, range_is_error=node_id in reachable
             )
             group_errors: list[dict] = []
@@ -2264,6 +2528,34 @@ class Graph:
                 )
                 group_errors.extend(e)
                 group_warnings.extend(w)
+            # Autogrow slot keys (`images.image0`, `model.images.image_1`, …)
+            # are absent from `port_by_name` — object_info declares the GROUP,
+            # never its grown slots — so the per-input loop below had no type to
+            # check them against: a link-valued slot skipped the
+            # `edge_type_mismatch` comparison and a plain value fell out at
+            # `if port is None: continue`, before any shape or catalog check.
+            # An INT wired into an IMAGE slot validated clean here and was then
+            # hard-rejected by the server as `return_type_mismatch`. Synthesize
+            # one Port per present, template-declared slot key from the group's
+            # own template input so those keys route through exactly the same
+            # branches as any other input.
+            slot_ports: dict[str, Port] = {}
+            for base, agp in autogrow_ports.items():
+                matched = {k for k in node_inputs if k.startswith(f"{base}.")}
+                # Only the keys the group actually grows: `images.bogus` is not
+                # an input of the node, so it gets no synthesized diagnostic.
+                # Where the catalog names no slots there is nothing to filter
+                # against and the historical prefix match stands.
+                declared = agp.autogrow_declared_slot_keys(matched)
+                # Only synthesize ports for keys the catalog actually names.
+                # When there is no naming template (`declared is None`), a
+                # prefix match would invent a type for typos (`images.bogus`)
+                # and invert "don't reject what you cannot read".
+                if declared is not None:
+                    slot_ports.update(_autogrow_slot_ports(base, agp, declared))
+            # Nested groups are typed by the dynamic-combo walk, which is the
+            # only pass that knows which option expanded them.
+            slot_ports.update(dyn_slot_ports)
             for input_name, value in node_inputs.items():
                 if input_name in port_by_name and port_by_name[input_name].is_dynamic_group:
                     continue
@@ -2274,10 +2566,6 @@ class Graph:
                     and not any(input_name.startswith(prefix) for prefix in dyn_unresolved)
                 ):
                     continue
-                if autogrow_ports and "." in input_name:
-                    base = input_name.split(".", 1)[0]
-                    if base in autogrow_ports:
-                        autogrow_seen.add(base)
                 if input_name in autogrow_ports and isinstance(value, list) and len(value) == 2:
                     port = autogrow_ports[input_name]
                     errors.append(
@@ -2455,7 +2743,14 @@ class Graph:
                     # known-type/empty-intersection mismatch is ever promoted —
                     # a wildcard, a union overlap, or a blank/unknown type on
                     # either end still yields no finding at all.
-                    port = port_by_name.get(input_name) or _dotted_slot_port(port_by_name, input_name, node_inputs)
+                    port = port_by_name.get(input_name) or slot_ports.get(input_name)
+                    if port is None:
+                        # Autogrow suffixes — top-level or nested under a
+                        # dynamic combo — are typed only via slot_ports, so a
+                        # key the template never declared (`images.bogus`,
+                        # `model.images.bogus`) gets no synthesized type. Other
+                        # dotted keys (combo sub-inputs) still resolve here.
+                        port = _dotted_slot_port(port_by_name, input_name, node_inputs, autogrow_slots=False)
                     if port is not None:
                         src_type = src_m.outputs[out_idx].type
                         dst_type = port.type
@@ -2500,11 +2795,17 @@ class Graph:
                                 warnings.append(finding)
                     continue
 
-                port = port_by_name.get(input_name)
+                port = port_by_name.get(input_name) or slot_ports.get(input_name)
                 # A dotted key (`videos.video1`, `model.mask`) has no port of its
                 # own; it is checked for a literal against the slot or sub-input
                 # it resolves to, and every other check below is its group's.
-                link_port = port if port is not None else _dotted_slot_port(port_by_name, input_name, node_inputs)
+                # Do not promote _dotted_slot_port into `port`: combo sub-inputs
+                # are already shape/catalog-checked in the combo walk, and
+                # undeclared autogrow suffixes must not gain a synthesized type.
+                if port is not None:
+                    link_port = port
+                else:
+                    link_port = _dotted_slot_port(port_by_name, input_name, node_inputs, autogrow_slots=False)
                 # A literal on a socket that only carries a node's output. The
                 # server does not type-check custom types (only INT/FLOAT/
                 # STRING/BOOLEAN/COMBO), so it hands the string to the node,
@@ -2584,7 +2885,7 @@ class Graph:
             # of required-presence-type hard errors (missing/unknown
             # dynamic-combo selection), so it's gated alongside them.
             if node_id in reachable:
-                errors.extend(_check_autogrow_required(node_id, autogrow_ports, autogrow_seen, node_data))
+                errors.extend(_check_autogrow_required(node_id, autogrow_ports, node_data))
                 errors.extend(_check_required_present(node_id, m, node_data))
                 errors.extend(dyn_errors)
                 errors.extend(group_errors)
@@ -2948,8 +3249,8 @@ def _output_reachable_node_ids(workflow: dict[str, Any], graph: Graph) -> set[st
     output nodes (``OUTPUT_NODE``) and everything reachable by walking their
     input links backward — any node not reachable from an output is pruned and
     never validated. We reproduce that reachable set so the promoted hard checks
-    (required_input_missing, autogrow_no_slots, below_min/above_max,
-    edge_type_mismatch) don't reject a disconnected node the server would
+    (required_input_missing, autogrow_no_slots, autogrow_below_min,
+    below_min/above_max, edge_type_mismatch) don't reject a disconnected node the server would
     silently drop.
 
     An input value shaped ``[source_node_id, output_index]`` is a link edge (the
@@ -3284,7 +3585,7 @@ def _dynamic_combo_options(spec: Any) -> list[dict]:
 
 def _check_dynamic_combos(
     node_id: str, class_type: str, m: Morphism, node_inputs: dict, *, range_is_error: bool = True
-) -> tuple[list[dict], list[dict], set[str], set[str]]:
+) -> tuple[list[dict], list[dict], set[str], set[str], dict[str, Port]]:
     """Validate every dynamic-combo input against the option its selector names.
 
     Mirrors the server: ``DynamicCombo._expand_schema_for_dynamic``
@@ -3303,21 +3604,26 @@ def _check_dynamic_combos(
 
     Also flags present dotted keys that match no sub-input of the resolved
     selection — a warning, not an error, because the server ignores extra
-    keys; that pass lives in ``_unknown_dotted_key_warnings``. Returns ``(errors, warnings, valid_keys, unresolved)`` — the caller
+    keys; that pass lives in ``_unknown_dotted_key_warnings``. Returns
+    ``(errors, warnings, valid_keys, unresolved, slot_ports)`` — the caller
     uses ``valid_keys``/``unresolved`` to exempt stale (server-ignored)
     dynamic sub-keys from the generic edge checks, which would otherwise
-    hard-error on e.g. a dangling link left over from a previous selection.
+    hard-error on e.g. a dangling link left over from a previous selection,
+    and ``slot_ports`` to type the autogrow slot keys a resolved option
+    expanded — this walk is the only pass that knows which option expanded
+    them, so the driver loop cannot derive them for itself.
     """
     errors: list[dict] = []
     warnings: list[dict] = []
     present = node_inputs
     dynamic_ports = [p for p in m.inputs if p.is_dynamic_combo]
     if not dynamic_ports:
-        return errors, warnings, set(), set()
+        return errors, warnings, set(), set(), {}
 
     valid_keys: set[str] = set()
     unresolved: set[str] = set()
     resolved: dict[str, Any] = {}
+    slot_ports: dict[str, Port] = {}
     for port in dynamic_ports:
         e, w, v, u = _check_dynamic_combo_input(
             node_id,
@@ -3328,6 +3634,7 @@ def _check_dynamic_combos(
             present,
             resolved,
             range_is_error=range_is_error,
+            slot_ports=slot_ports,
         )
         errors.extend(e)
         warnings.extend(w)
@@ -3335,7 +3642,7 @@ def _check_dynamic_combos(
         unresolved |= u
 
     warnings.extend(_unknown_dotted_key_warnings(node_id, present, dynamic_ports, valid_keys, unresolved, resolved))
-    return errors, warnings, valid_keys, unresolved
+    return errors, warnings, valid_keys, unresolved, slot_ports
 
 
 def _unknown_dotted_key_warnings(
@@ -3426,6 +3733,7 @@ def _check_dynamic_combo_input(
     depth: int = 0,
     *,
     range_is_error: bool = True,
+    slot_ports: dict[str, Port] | None = None,
 ) -> tuple[list[dict], list[dict], set[str], set[str]]:
     """One dynamic-combo input: resolve its selected option, check its sub-inputs.
 
@@ -3436,6 +3744,13 @@ def _check_dynamic_combo_input(
     (mutated) records ``name -> selected key`` for every combo level that DID
     resolve, so the caller can attribute a stray key to the deepest resolved
     prefix.
+
+    ``slot_ports`` is the second mutated accumulator, filled the same way and
+    for the same reason: an autogrow group nested in a resolved option grows
+    slot keys the top-level driver has no way to type on its own, so this walk
+    records a synthesized :class:`Port` per present slot key
+    (:func:`_autogrow_slot_ports`) for the driver's edge/shape/catalog checks.
+    Optional so the direct callers in the tests need not supply one.
     """
     errors: list[dict] = []
     warnings: list[dict] = []
@@ -3576,6 +3891,7 @@ def _check_dynamic_combo_input(
                 resolved,
                 depth,
                 range_is_error=range_is_error,
+                slot_ports=slot_ports,
             )
             errors.extend(e)
             warnings.extend(w)
@@ -3595,12 +3911,17 @@ def _check_dynamic_combo_sub(
     depth: int,
     *,
     range_is_error: bool = True,
+    slot_ports: dict[str, Port] | None = None,
 ) -> tuple[list[dict], list[dict], set[str], set[str]]:
     """Presence + shape + catalog checks for one expanded sub-input.
 
     The sub-input spec is a plain ``INPUT_TYPES`` entry, so it goes through the
     same ``_parse_input_spec`` / :class:`Port` machinery as a top-level input and
     inherits identical shape and enum/range semantics.
+
+    ``slot_ports`` is the mutated accumulator described on
+    :func:`_check_dynamic_combo_input`: an autogrow sub-input records one
+    synthesized :class:`Port` per slot key it grows into it.
     """
     port = _port_from_spec(dotted, sub_spec, sub_required)
 
@@ -3616,6 +3937,7 @@ def _check_dynamic_combo_sub(
             resolved,
             depth + 1,
             range_is_error=range_is_error,
+            slot_ports=slot_ports,
         )
 
     if port.is_dynamic_group:
@@ -3623,14 +3945,21 @@ def _check_dynamic_combo_sub(
         return errors, warnings, keys, set()
 
     if port.is_autogrow:
-        # An autogrow sub-input wires as `<dotted>.<slot>` keys and routinely
-        # declares `min: 0` even inside the `required` section (Seedream's
-        # `model.images`), so absence is NOT a server reject — the converter
-        # emits no key at all for a zero-slot autogrow. Nothing to presence- or
+        # An autogrow sub-input wires as `<dotted>.<slot>` keys, so absence of
+        # the dotted base itself is never a server reject — the converter emits
+        # no key at all for a zero-slot autogrow. Nothing to presence- or
         # shape-check here. Any slot keys actually present are accepted
-        # wholesale (not counted, not edge-checked here) so they don't
-        # surface as unknown_input noise; the generic driver loop still
-        # edge-checks whichever slot keys ARE present.
+        # wholesale (not edge-checked here) so they don't surface as
+        # unknown_input noise; the generic driver loop still edge-checks
+        # whichever slot keys ARE present.
+        #
+        # What IS enforced is the server's own autogrow minimum, through the
+        # same `_autogrow_slot_errors` the top-level driver uses, so the same
+        # mistake reports the same code at either depth. A group declaring
+        # `min: 0` inside `required` (Seedream's `model.images`) reads as an
+        # effective min of 0 and stays lenient; one declaring `min >= 1`
+        # (GrokVideoReferenceNode's `model.reference_images`) is a hard reject
+        # the server would issue.
         #
         # A bare `dotted: [src, idx]` link, though, is the exact same mistake
         # the top-level autogrow_bare_input check catches — the server expects
@@ -3658,23 +3987,39 @@ def _check_dynamic_combo_sub(
                 set(),
             )
         slot_prefix = f"{dotted}."
-        # `min: 0` (Seedream) yields no required slots; `min: 1` (Grok image
-        # edit's `model.images`) makes `model.images.image_1` a server-side
-        # required input. A graph with no image wired there gets
-        # required_input_missing here, instead of passing validation and
-        # failing on submit.
-        missing = [s for s in port.autogrow_required_slots if s not in present] if sub_required else []
-        errors = [
-            {
-                "node_id": node_id,
-                "field": slot,
-                "code": "required_input_missing",
-                "message": f"required autogrow slot {slot!r} is not connected — the server will reject this node",
-                "hint": f"wire {slot!r} first; slots fill in order ({port.autogrow_slot_example()})",
-            }
-            for slot in missing
-        ]
-        return errors, [], {k for k in present if k.startswith(slot_prefix)}, set()
+        matched = {k for k in present if k.startswith(slot_prefix)}
+        # `required=False` deliberately, unlike the top-level caller: the
+        # historical "at least one slot" fallback for an unreadable template is
+        # a TOP-LEVEL behaviour that predates this check, while a nested group
+        # has always been lenient there — a dynamic-combo option routinely
+        # declares an autogrow group in `required` with an effective `min: 0`
+        # (Seedream's `model.images`), and the converter legitimately emits no
+        # slot keys for it. Extending the fallback down here to make the two
+        # depths symmetric would reject those real workflows, so the asymmetry
+        # stays: nested enforces only a minimum the catalog actually declares.
+        errors = _autogrow_slot_errors(node_id, dotted, port, matched, required=False)
+        # Only the keys the group actually grows count as known. A key under
+        # the prefix that the template never declares (`model.images.bogus`) is
+        # not an input of the node at all, so waving it through here would
+        # suppress its `unknown_input` warning as well as its slot check.
+        # Where the catalog declares no names there is nothing to filter
+        # against, so the historical prefix match stands.
+        declared = port.autogrow_declared_slot_keys(matched)
+        valid = matched if declared is None else declared
+        # Type each of those keys off the group's template input, so the driver
+        # loop edge/shape/catalog-checks a nested slot exactly as it does a
+        # top-level one. Only the valid keys: an undeclared `model.images.bogus`
+        # stays an `unknown_input` warning and gets no synthesized diagnostic.
+        # And only when the catalog names slots — a `declared is None`
+        # prefix match would invent a type for typo keys the same way the
+        # top-level path used to.
+        if slot_ports is not None and declared is not None:
+            slot_ports.update(_autogrow_slot_ports(dotted, port, valid))
+        # The valid keys stay valid even when the count is short, so the slots
+        # that ARE wired don't regress into `unknown_input` noise on top of the
+        # count error. These errors flow into `dyn_errors`, which the driver
+        # loop already gates on output-reachability.
+        return errors, [], valid, set()
 
     if dotted not in present:
         if not sub_required:
@@ -3711,35 +4056,150 @@ def _check_dynamic_combo_sub(
     return errs, warns, set(), set()
 
 
-def _autogrow_first_slot(port: Port) -> str:
-    """The slot name this group's FIRST connection must use.
+def _autogrow_below_min_error(node_id: str, field: str, port: Port, slots: set[str], lo: int) -> dict | None:
+    """One ``autogrow_below_min`` error when ``slots`` — the ``{field}.`` keys
+    the prompt wires — don't cover the ones the server places in its
+    ``required`` section, else ``None``.
 
-    A modern group names its slots outright (``names: [image_1, …]``, the
-    convention ClaudeNode and most partner nodes ship) and there is no
-    ``image0`` in that scheme at all; guessing one rejected 51 of the 517
-    shipped templates, every one of them correctly wired. Only a group with no
-    names list is numbered from ``{prefix}0``.
+    Where the catalog names the slots, this checks the NAMES the server
+    expands (``Port.autogrow_required_slot_names``) rather than the count:
+    ``images.image1`` + ``images.image2`` is two slots against ``min: 2`` and
+    the server still rejects it for a missing ``images.image0``. Where it names
+    none, there is nothing to be precise about and the count is the best test
+    available.
     """
-    template = port.autogrow_element_template or {}
-    names = template.get("names")
-    if isinstance(names, list) and names and isinstance(names[0], str) and names[0]:
-        return names[0]
-    prefix = template.get("prefix")
-    if not (isinstance(prefix, str) and prefix):
-        last = port.name.rsplit(".", 1)[-1]
-        prefix = last[:-1] if last.endswith("s") else last
-    return f"{prefix}0"
+    if lo < 1:
+        return None
+    names = port.autogrow_required_slot_names(lo)
+    if names is None:
+        n = len(slots)
+        if n >= lo:
+            return None
+        message = (
+            f"autogrow input {field!r} has {n} connected slot(s) but declares a minimum of {lo} — "
+            f"the server will reject this node"
+        )
+        hint = f"wire at least {lo} keys, one per connection: {port.autogrow_slot_example()}"
+    else:
+        missing = [key for name in names if (key := f"{field}.{name}") not in slots]
+        if not missing:
+            return None
+        # Same truncation as the sibling hints — a group's slot list is
+        # schema-driven and can run long, so don't dump it all into one line.
+        shown = ", ".join(repr(m) for m in missing[:8]) + (
+            f" (and {len(missing) - 8} more)" if len(missing) > 8 else ""
+        )
+        message = (
+            f"autogrow input {field!r} is missing {len(missing)} of the {len(names)} slot(s) the server "
+            f"places in `required`: {shown} — the server will reject this node"
+        )
+        hint = f"wire the missing slot key(s), one connection each: {shown}"
+    return {
+        "node_id": node_id,
+        "field": field,
+        "code": "autogrow_below_min",
+        "message": message,
+        "hint": hint,
+    }
 
 
-def _check_autogrow_required(
-    node_id: str, autogrow_ports: dict[str, Port], autogrow_seen: set[str], node_data: dict
-) -> list[dict]:
-    """Required autogrow inputs that received no connected slots.
+def _autogrow_slot_errors(node_id: str, field: str, port: Port, slots: set[str], required: bool) -> list[dict]:
+    """Every slot-count error one autogrow group owes — shared by the top-level
+    driver (:func:`_check_autogrow_required`) and the dynamic-combo-nested path
+    (:func:`_check_dynamic_combo_sub`) so the same authoring mistake reports the
+    same code at every nesting depth.
 
-    The server would reject such a node, so surface it here instead of as a
-    cryptic downstream reject.
+    The gate is :attr:`Port.autogrow_effective_min`, not ``required``: the
+    server places autogrow slots ``i < min`` in ``required`` whenever the
+    template's inner input is itself required, regardless of which section the
+    autogrow input sits in — and conversely ignores ``min`` entirely when it is
+    not (``comfy_api/latest/_io.py``, ``Autogrow._expand_schema_for_dynamic``).
+
+    One carve-out keeps this strictly additive: a template we cannot read gives
+    no ``template_required`` signal, and one whose gate WOULD bind but which
+    carries no ``min`` of its own declares no minimum for it to bind to
+    (``autogrow_limits`` substitutes the *frontend's* default of 1 there, which
+    is no basis for a hard reject). For exactly those two cases this falls back
+    to the historical ``required`` gate — and to its historical semantics too,
+    "at least one slot", since the ``1`` it stands in for is synthesized here
+    rather than declared by the catalog. A gate that reads a definite ``False``
+    is not one of them: that is the server telling us it ignores ``min``.
     """
-    inputs = node_data.get("inputs") or {}
+    lo = port.autogrow_effective_min
+    # "Cannot judge" is narrower than "no minimum binds": a template whose gate
+    # reads a definite `False` tells us the server ignores `min` outright, which
+    # is an answer, not a gap. Only an unreadable gate — or a readable one that
+    # WOULD bind but declares no `min` for it to bind to — leaves us guessing.
+    gate = port.autogrow_template_required
+    cannot_judge = gate is None or (gate is True and port.autogrow_declared_min is None)
+    if lo < 1:
+        if not cannot_judge or not required:
+            return []
+    if not slots:
+        owed = f" but the server places {lo} of them in `required`" if lo >= 1 else ""
+        return [
+            {
+                "node_id": node_id,
+                "field": field,
+                "code": "autogrow_no_slots",
+                "message": (
+                    f"autogrow input {field!r} has no connected slots{owed} — the server will reject this node"
+                ),
+                "hint": (f"wire {lo if lo >= 1 else 1} key(s), one per connection: {port.autogrow_slot_example()}"),
+            }
+        ]
+    if cannot_judge:
+        return []
+    shortfall = _autogrow_below_min_error(node_id, field, port, slots, lo)
+    return [shortfall] if shortfall else []
+
+
+def _autogrow_slot_ports(field: str, port: Port, slots: Iterable[str]) -> dict[str, Port]:
+    """One synthesized :class:`Port` per present slot key of one autogrow group
+    — shared by the top-level driver loop and the dynamic-combo-nested path so a
+    slot is typed the same way at every nesting depth.
+
+    ``slots`` must already be the keys the group actually grows
+    (:meth:`Port.autogrow_declared_slot_keys`, or the historical prefix match
+    where the catalog names none): a key the template never declares is not an
+    input of the node at all, so synthesizing a Port for it would invent a
+    diagnostic about something the server ignores.
+
+    ``required`` per slot is the server's own answer — the specific names it
+    places in the expanded schema's ``required`` section
+    (:meth:`Port.autogrow_required_slot_names` over
+    :attr:`Port.autogrow_effective_min`), not merely the first ``min`` keys the
+    prompt happens to wire. It stays ``False`` where the catalog names no slots
+    for the same reason the count check falls back there: nothing declared them.
+
+    Empty for a group whose template declares no inner input — there is no type
+    to check a slot against, so it keeps the pre-existing "no port, no
+    diagnostic" behaviour rather than guessing one. Empty immediately when
+    there are no slots to type, so a huge ``min`` is never expanded just to
+    build a required-names set that nothing would use.
+
+    Slot Ports share one parsed template Port (``enum_values`` / ``options``
+    by reference) and differ only in ``name`` / ``required`` — one parse, not
+    one copy of the enum per slot.
+    """
+    slots = list(slots)
+    if not slots:
+        return {}
+    names = port.autogrow_required_slot_names(port.autogrow_effective_min)
+    required_keys = set() if names is None else {f"{field}.{name}" for name in names}
+    prototype = port.autogrow_slot_port(slots[0], required=False)
+    if prototype is None:
+        return {}
+    return {key: replace(prototype, name=key, required=key in required_keys) for key in slots}
+
+
+def _check_autogrow_required(node_id: str, autogrow_ports: dict[str, Port], node_data: dict) -> list[dict]:
+    """Autogrow inputs wired with fewer slots than the server requires.
+
+    Every gate and carve-out lives in :func:`_autogrow_slot_errors`, which the
+    nested dynamic-combo path shares so both depths report the same code.
+    """
+    inputs = node_data.get("inputs")
     # A truthy non-dict `inputs` (a scalar from a hand-edited or generated file)
     # survives `or {}` and then raises on the membership tests below —
     # TypeError: argument of type 'int' is not iterable — which escaped as a
@@ -3749,57 +4209,19 @@ def _check_autogrow_required(
         inputs = {}
     errors: list[dict] = []
     for base, port in autogrow_ports.items():
-        if port.required and base in autogrow_seen:
-            # The group grows from index 0: the server asks for `image0` by name
-            # and answers `required_input_missing` when a group is wired from
-            # image1 up, even though later slots are present. A gap ABOVE the
-            # anchor is fine (image0 + image2 submits), so only index 0 is
-            # checked here.
-            slots = {k.split(".", 1)[1] for k in inputs if isinstance(k, str) and k.startswith(f"{base}.")}
-            first = _autogrow_first_slot(port)
-            if slots and first not in slots:
-                errors.append(
-                    {
-                        "node_id": node_id,
-                        "field": base,
-                        "code": "autogrow_missing_first_slot",
-                        "message": (
-                            f"autogrow input {base!r} is wired from {sorted(slots)[0]!r} but has no "
-                            f"{first} slot — the server requires the first slot"
-                        ),
-                        "hint": f"wire the first slot: {port.autogrow_slot_example()}",
-                    }
-                )
-        # `required` names where the group LIVES in the schema, not how many
-        # connections it needs: GLSLShader.floats and friends sit under
-        # required with min 0, and a shader using no float uniforms runs.
-        minimum, _ = port.autogrow_limits
-        if port.required and minimum >= 1 and base not in autogrow_seen and base not in inputs:
-            errors.append(
-                {
-                    "node_id": node_id,
-                    "field": base,
-                    "code": "autogrow_no_slots",
-                    "message": (
-                        f"required autogrow input {base!r} has no connected slots — the server will reject this node"
-                    ),
-                    "hint": f"wire one key per connection: {port.autogrow_slot_example()}",
-                }
-            )
+        # The base name wired directly as a single connection is a different
+        # mistake, already reported as `autogrow_bare_input` by the driver loop
+        # — don't double-error it. Only that exact shape, though: the driver
+        # loop tests `isinstance(value, list) and len(value) == 2` too, so
+        # `{base: None}` / `{base: ""}` / `{base: [[..], [..], [..]]}` raise no
+        # error anywhere (`validate_shape` no-ops for COMFY_AUTOGROW_V3 and
+        # `_check_required_present` exempts autogrow ports) and skipping on
+        # mere presence of the key would silence the slot check for free.
+        value = inputs.get(base)
+        if isinstance(value, list) and len(value) == 2:
             continue
-        if not port.required:
-            continue
-        for slot in port.autogrow_required_slots:
-            if slot not in inputs:
-                errors.append(
-                    {
-                        "node_id": node_id,
-                        "field": slot,
-                        "code": "required_input_missing",
-                        "message": f"required autogrow slot {slot!r} is not connected — the server will reject this node",
-                        "hint": f"wire {slot!r} first; slots fill in order ({port.autogrow_slot_example()})",
-                    }
-                )
+        slots = {k for k in inputs if k.startswith(f"{base}.")}
+        errors.extend(_autogrow_slot_errors(node_id, base, port, slots, port.required))
     return errors
 
 
@@ -3818,9 +4240,90 @@ _opener = build_http_only_opener(NoRedirectHandler())
 class LoadError(Exception):
     """Failed to load object_info from a source."""
 
-    def __init__(self, message: str, *, details: dict[str, Any] | None = None):
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None, hint: str | None = None):
         super().__init__(message)
         self.details = details or {}
+        # `hint` rides beside `details` rather than inside it. Raise sites that
+        # already publish `details["hint"]` keep publishing it -- a consumer
+        # reading `error.details.hint` is a contract this cannot break -- while
+        # a long envelope-only hint stays out of `details` and so is never
+        # rendered twice.
+        self.hint = hint
+
+
+def load_error_envelope_fields(e: LoadError, default_hint: str) -> tuple[str, dict[str, Any]]:
+    """The ``hint`` and ``details`` a ``cql_no_graph`` envelope should carry for ``e``.
+
+    A ``LoadError`` that knows its own cause states the next step -- in
+    ``e.hint`` when that text belongs only in the envelope's ``hint`` field, or
+    in ``details["hint"]`` for the raise sites that have always published it
+    there. Everything else falls back to ``default_hint``.
+
+    ``details`` is returned UNCHANGED. The HTTPError and URLError raise sites
+    below set ``details["hint"]`` ("run ``comfy cloud login``"), and a `nodes`
+    or `validate` consumer reading ``error.details.hint`` has been able to read
+    it for as long as those sites existed; dropping it to avoid rendering a
+    hint twice would silently change that JSON contract for errors this change
+    is not about. The long cause-specific hints avoid the duplicate by never
+    entering ``details`` in the first place.
+    """
+    return (e.hint or e.details.get("hint") or default_hint, e.details)
+
+
+def _hint_url(url: str) -> str:
+    """``url`` as safe copy-paste shell text: no credential, no metacharacter.
+
+    Two things make a hint different from ``details["url"]``. It is meant to be
+    pasted into a shell, so an unquoted ``;``, ``&``, ``$(...)`` or backtick in
+    a configured base URL would run as a command, and even a bare IPv6
+    loopback trips shell globbing. And it reaches surfaces ``details`` does
+    not: ``workflow._get_graph`` renders ``hint`` and drops ``details``
+    entirely, so a proxy token riding in a configured URL's userinfo would
+    reach a terminal that was never meant to show it. Userinfo, query and
+    fragment are therefore removed and the remainder is quoted.
+    """
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host:  # urlsplit unwraps IPv6 brackets; a bare v6 host is not a URL
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port is not None else host
+    return shlex.quote(urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", "")))
+
+
+def _oversize_catalog_hint(url: str, *, is_cloud: bool) -> str:
+    """The next step for a catalog that is over the fetch cap.
+
+    Cloud and local get different text because the same command does not work
+    on both. The fetch that hit the cap on a cloud target only worked because
+    ``target_auth_headers`` attached a Bearer or ``X-API-Key`` header, so an
+    anonymous ``curl`` would save a 401 body as ``object_info.json`` and
+    ``--input`` would then load a bogus catalog without complaint; and
+    ``comfy launch`` is not even a thing a Comfy Cloud user can be told to
+    rule out.
+
+    Both forms fail loudly (``-f``) and carry ``--max-filesize``, which curl
+    applies only when the response advertises its size up front: on a chunked
+    reply it has no effect, so this is a guard on the ordinary case and not a
+    hard ceiling. It is still worth sending -- the cap this hint routes around
+    exists to stop a hostile or broken endpoint exhausting memory and disk --
+    but nothing here or in the CHANGELOG may describe the download as bounded
+    without that condition, and the condition is not restated per curl
+    version because no inspected source establishes which versions enforce it.
+    """
+    cap_mib = _MAX_OBJECT_INFO_BYTES // (1024 * 1024)
+    lead = f"this server's object_info is over the {cap_mib} MiB fetch cap, so the server being up is not the problem"
+    if is_cloud:
+        return (
+            f"{lead}; save the catalog and read the file instead — the fetch is authenticated, so "
+            f"the command needs your key too: `curl -fsS --max-filesize 512M "
+            f'-H "X-API-Key: $COMFY_API_KEY" {_hint_url(url)} > object_info.json`, then pass '
+            f"`--input object_info.json` (the file loader has no size cap)"
+        )
+    return (
+        f"{lead} and `comfy launch` is not the fix; save the catalog and read the file instead — "
+        f"`curl -fsS --max-filesize 512M {_hint_url(url)} > object_info.json`, then pass "
+        f"`--input object_info.json` (the file loader has no size cap)"
+    )
 
 
 def _load_from_file(path: str) -> dict[str, Any]:
@@ -3860,7 +4363,22 @@ def _load_from_target(*, mode: str = "local", host: str | None = None, port: int
         if not is_loopback_host(parsed_host):
             raise LoadError(
                 f"Refusing to fetch object_info from non-loopback host {parsed_host!r} "
-                f"in local mode (potential SSRF). Use --where cloud for remote targets."
+                f"in local mode (potential SSRF). Use --where cloud for remote targets.",
+                # No `url` here, unlike the branches below: this one is reached
+                # only for a host the caller configured, and a configured URL is
+                # where a proxy token rides. The message already names the host.
+                #
+                # The example is a QUOTED PLACEHOLDER rather than the resolved
+                # URL for the same reason, and that also keeps it from naming a
+                # port: hard-coding 8188 would hand a remote on :9000 a command
+                # that fetches from the wrong endpoint, and an unquoted
+                # `<remote>` is parsed by the shell as input redirection.
+                hint=(
+                    "the catalog fetch is loopback-only in local mode; for Comfy Cloud pass "
+                    "`--where cloud`, and for a self-hosted remote save its catalog and read the "
+                    "file: `curl -fsS --max-filesize 512M 'http://HOST:PORT/object_info' > "
+                    "object_info.json`, then pass `--input object_info.json`"
+                ),
             )
 
     req = urllib.request.Request(url)
@@ -3879,6 +4397,7 @@ def _load_from_target(*, mode: str = "local", host: str | None = None, port: int
                 raise LoadError(
                     f"response exceeds {_MAX_OBJECT_INFO_BYTES} bytes",
                     details={"url": url},
+                    hint=_oversize_catalog_hint(url, is_cloud=target.is_cloud),
                 )
             return json.loads(raw)
     except urllib.error.HTTPError as e:
@@ -4486,7 +5005,9 @@ def _declared_link_targets(node_data: dict, graph: Graph) -> list[str]:
     return targets
 
 
-def _resolve_dotted_slot(port_by_name: dict[str, Port], dotted: str, node_inputs: dict) -> tuple[Port | None, bool]:
+def _resolve_dotted_slot(
+    port_by_name: dict[str, Port], dotted: str, node_inputs: dict, *, autogrow_slots: bool = True
+) -> tuple[Port | None, bool]:
     """``(port, unresolved)`` for a dotted wire key.
 
     ``unresolved`` is True only when a dynamic combo on the path gave no basis
@@ -4497,6 +5018,10 @@ def _resolve_dotted_slot(port_by_name: dict[str, Port], dotted: str, node_inputs
     selector that is absent. It is False for a key the current schema and
     selections genuinely do NOT declare, which is the case a caller may treat
     as stale.
+
+    ``autogrow_slots=False`` returns ``(None, False)`` for a key that lands in
+    an autogrow group at any depth, for a caller that types those slots from
+    the template instead (:func:`_autogrow_slot_ports`).
     """
     base, _, leaf = dotted.partition(".")
     if not leaf:
@@ -4504,10 +5029,12 @@ def _resolve_dotted_slot(port_by_name: dict[str, Port], dotted: str, node_inputs
     port = port_by_name.get(base)
     if port is None:
         return None, False
-    return _resolve_dotted_under(port, dotted, node_inputs, 0)
+    return _resolve_dotted_under(port, dotted, node_inputs, 0, autogrow_slots=autogrow_slots)
 
 
-def _dotted_slot_port(port_by_name: dict[str, Port], dotted: str, node_inputs: dict) -> Port | None:
+def _dotted_slot_port(
+    port_by_name: dict[str, Port], dotted: str, node_inputs: dict, *, autogrow_slots: bool = True
+) -> Port | None:
     """The port a dotted wire key targets: an autogrow slot or a combo sub-input.
 
     The server type-checks every entry in a node's ``inputs`` by name, dotted
@@ -4525,12 +5052,16 @@ def _dotted_slot_port(port_by_name: dict[str, Port], dotted: str, node_inputs: d
 
     An autogrow slot whose group declares no element type is NOT one of those
     cases: it comes back as a ``"*"``-typed port, so the slot keeps its
-    structural link checks and accepts any source type.
+    structural link checks and accepts any source type — unless
+    ``autogrow_slots=False``, which yields ``None`` for every autogrow slot
+    (see :func:`_resolve_dotted_slot`).
     """
-    return _resolve_dotted_slot(port_by_name, dotted, node_inputs)[0]
+    return _resolve_dotted_slot(port_by_name, dotted, node_inputs, autogrow_slots=autogrow_slots)[0]
 
 
-def _resolve_dotted_under(port: Port, dotted: str, node_inputs: dict, depth: int) -> tuple[Port | None, bool]:
+def _resolve_dotted_under(
+    port: Port, dotted: str, node_inputs: dict, depth: int, *, autogrow_slots: bool = True
+) -> tuple[Port | None, bool]:
     """Walk ``dotted`` down from ``port``, whose name is a prefix of it.
 
     Returns ``(port, unresolved)`` as :func:`_resolve_dotted_slot` defines them.
@@ -4552,6 +5083,8 @@ def _resolve_dotted_under(port: Port, dotted: str, node_inputs: dict, depth: int
             return next((p for p in fields if p.name == dotted), None), False
         return None, False
     if port.is_autogrow:
+        if not autogrow_slots:
+            return None, False
         element = port.autogrow_element_type
         if not element:
             # Older/partial catalogs can omit the element schema while still
@@ -4595,7 +5128,7 @@ def _resolve_dotted_under(port: Port, dotted: str, node_inputs: dict, depth: int
             if sub.name == dotted:
                 return sub, False
             if dotted.startswith(f"{sub.name}."):
-                return _resolve_dotted_under(sub, dotted, node_inputs, depth + 1)
+                return _resolve_dotted_under(sub, dotted, node_inputs, depth + 1, autogrow_slots=autogrow_slots)
         # The selection resolved and does not declare this key: genuinely stale.
         return None, False
     return None, False
@@ -5266,6 +5799,12 @@ def _declared_subgraph_slots(
         }
         if linked_from is not None:
             slot["linked_from"] = linked_from
+        if pi is not None and pi.is_widget:
+            source_address = _promoted_source_address(
+                instance_id, sg, pi, defs, graph, instance, scope if scope is not None else workflow
+            )
+            if source_address is not None:
+                slot["source_address"] = source_address
         declared.append(slot)
     if workflow is not None:
         # Legacy ``proxyWidgets`` promotions the definition does not back
@@ -5283,17 +5822,128 @@ def _declared_subgraph_slots(
             if current is _promoted.UNSET:
                 all_resolved = False
                 continue
-            declared.append(
-                {
-                    "address": f"{instance_id}.{entry.name}",
-                    "name": entry.name,
-                    "type": str(entry.type),
-                    "current_value": current,
-                    "instance_id": instance_id,
-                    "node_type": instance.get("type", ""),
-                }
-            )
+            slot = {
+                "address": f"{instance_id}.{entry.name}",
+                "name": entry.name,
+                "type": str(entry.type),
+                "current_value": current,
+                "instance_id": instance_id,
+                "node_type": instance.get("type", ""),
+            }
+            # A primitive bypass's value lives on an interior PrimitiveNode
+            # that may feed several widgets; source_address names one concrete
+            # widget, so these rows omit it (documented in SKILL.md).
+            if entry.plan == _promoted.PLAN_CREATE:
+                source_address = _promoted_source_address(
+                    instance_id,
+                    sg,
+                    entry.as_promoted_input(sg),
+                    defs,
+                    graph,
+                    instance,
+                    scope if scope is not None else workflow,
+                )
+                if source_address is not None:
+                    slot["source_address"] = source_address
+            declared.append(slot)
     return declared, (any_declared and all_resolved)
+
+
+def _promoted_source_address(
+    instance_id: str,
+    sg: dict,
+    pi: Any,
+    defs: dict[str, dict],
+    graph: Graph,
+    instance: dict | None = None,
+    scope: dict | None = None,
+) -> str | None:
+    """``<instance>/<interior>[/<deeper>…].<widget>`` — the concrete interior
+    widget a promoted row stands for, through any nested promotion chain.
+    Informational only: the row is still edited at ``<instance>.<name>``.
+    ``None`` when the chain does not resolve to a live interior widget: a
+    missing interior node, or a widget the catalog says that class lacks (a
+    class the catalog does not know is trusted as saved). A dynamic-combo
+    sub-widget is checked against the option execution selects — a promoted
+    selector's host value (``instance`` in ``scope``) over the interior one."""
+    from comfy_cli.cql import promoted as _promoted
+
+    target = _promoted.deepest_source(sg, pi, defs)
+    if target is None:
+        return None
+    path, widget = target
+    class_type, port = promoted_source_port(sg, pi, defs, graph)
+    if port is None:
+        if not class_type:
+            return None
+        m = graph.node(class_type)
+        if m is not None:
+            # A dynamic-combo sub-widget (``model.size_preset``) is not a
+            # top-level port; its selector is.
+            head = widget.split(".", 1)[0]
+            if head == widget or not any(p.name == head and p.is_dynamic_combo for p in m.inputs):
+                return None
+            # …and only the SELECTED option's sub-widgets exist on the node.
+            node = _promoted_source_node(sg, path, defs)
+            values = _widgets_as_positional(node.get("widgets_values") if node else None, graph, class_type)
+            selected = _promoted_selector_value(instance, scope, sg, path, head, defs)
+            order = graph.widget_order_for_node(class_type, values)
+            if selected is not _promoted.UNSET and head in order and order.index(head) < len(values):
+                values = list(values)
+                values[order.index(head)] = selected
+                order = graph.widget_order_for_node(class_type, values)
+            if widget not in order:
+                return None
+    return f"{_SUBGRAPH_PATH_SEP.join([instance_id, *path])}.{widget}"
+
+
+def _promoted_selector_value(
+    instance: dict | None, scope: dict | None, sg: dict, path: list[str], selector: str, defs: dict[str, dict]
+) -> Any:
+    """The host value execution writes over the interior dynamic-combo
+    ``selector`` at the end of ``path`` when that selector is itself promoted
+    — outermost host first, as the converter's overlay lets an outer host win.
+    :data:`promoted.UNSET` when no host materializes it, or when a live link
+    feeds it (its value is only known at run time), so the caller keeps the
+    interior's saved selection."""
+    from comfy_cli.cql import promoted as _promoted
+
+    current_instance, current_scope, current_sg = instance, scope, sg
+    for depth in range(len(path)):
+        if current_instance is None or current_scope is None:
+            break
+        remaining = path[depth:]
+        for spi in _promoted.promoted_inputs(current_sg, defs):
+            if not spi.is_widget or _promoted.deepest_source(current_sg, spi, defs) != (remaining, selector):
+                continue
+            if _promoted.live_external_link(current_scope, current_instance, spi.name, current_sg) is not None:
+                return _promoted.UNSET
+            value = _promoted.host_value(current_instance, spi)
+            if value is not _promoted.UNSET:
+                return value
+        inner = _promoted._inner_node(current_sg, remaining[0])
+        inner_def = defs.get(str(inner.get("type", ""))) if inner is not None else None
+        if inner_def is None:
+            break
+        current_instance, current_scope, current_sg = inner, current_sg, inner_def
+    return _promoted.UNSET
+
+
+def _promoted_source_node(sg: dict, path: list[str], defs: dict[str, dict]) -> dict | None:
+    """The terminal interior node at the end of a promoted source ``path``,
+    descending into nested subgraph definitions; ``None`` if any hop is missing."""
+    from comfy_cli.cql import promoted as _promoted
+
+    current_sg = sg
+    node: dict | None = None
+    for seg in path:
+        node = _promoted._inner_node(current_sg, seg)
+        if node is None:
+            return None
+        nxt = defs.get(str(node.get("type", "")))
+        if nxt is not None:
+            current_sg = nxt
+    return node
 
 
 def promoted_source_port(sg: dict, pi: Any, defs: dict[str, dict], graph: Graph) -> tuple[str, Port | None]:
@@ -5305,16 +5955,10 @@ def promoted_source_port(sg: dict, pi: Any, defs: dict[str, dict], graph: Graph)
     if target is None:
         return "", None
     path, widget = target
-    current_sg = sg
-    node: dict | None = None
-    for seg in path:
-        node = next((n for n in current_sg.get("nodes") or [] if str(n.get("id")) == seg), None)
-        if node is None:
-            return "", None
-        nxt = defs.get(str(node.get("type", "")))
-        if nxt is not None:
-            current_sg = nxt
-    class_type = str(node.get("type", "")) if node else ""
+    node = _promoted_source_node(sg, path, defs)
+    if node is None:
+        return "", None
+    class_type = str(node.get("type", ""))
     m = graph.node(class_type)
     if m is None:
         return class_type, None
@@ -5362,6 +6006,50 @@ def _resolve_proxy_value(instance: dict, subgraph: dict, input_name: str, graph:
             return widgets[idx] if idx < len(widgets) else _UNRESOLVED
         break
     return _UNRESOLVED
+
+
+def _update_named_widget_value(node: dict, order: list[str], input_name: str, value: Any) -> None:
+    """Keep the frontend's name-keyed ``widgets_values_named`` register coherent.
+
+    Implements **Amendment A23** (``comfy-multi-player``
+    ``docs/multiplayer-schema.md``, 2026-10-02), which this package was not
+    maintaining outside DynamicGroup nodes: a ``set-widget`` published the new
+    value positionally while leaving the PRE-OP value in the name register, so a
+    consumer restoring by name reverted the write on reload. The frontend writes
+    that register on every save and prefers it when restoring, so the register
+    going stale is a real divergence, not a cosmetic one.
+
+    A23's three gates, in its own order, and the reasoning is its own:
+
+    1. The register must already be stored as a **name-keyed object**. A foreign
+       producer's array is left alone rather than reshaped.
+    2. It must already **carry this name**. "A register that does not hold the
+       name is not stale for it, and inventing an entry would publish a value the
+       producer deliberately omitted."
+    3. The addressed pair must be the name's **final occurrence**, evaluated
+       against the layout AFTER the write. A serializer writing in widget order
+       leaves the final same-named widget's value in the register, so one slot
+       cannot hold two values. An earlier occurrence must leave it untouched:
+       writing there "replaces the final occurrence's value with an earlier
+       one's — a corrupt read rather than a stale one."
+
+    This package addresses a widget by name and writes its FIRST occurrence
+    (``order.index``), so gate 3 reduces to "the name occurs exactly once". A
+    duplicated name means the write did not land on the final occurrence, and the
+    register is correctly left as it is rather than updated or dropped.
+
+    Finality is false whenever the layout cannot be resolved — an empty or absent
+    order — matching A23: "a node whose layout this package cannot resolve has no
+    projected position to be final at."
+    """
+    stored = node.get("widgets_values_named")
+    if not isinstance(stored, dict):
+        return
+    if input_name not in stored:
+        return
+    if not order or order.count(input_name) != 1:
+        return
+    stored[input_name] = value
 
 
 def _write_widget(node: dict, input_name: str, value: Any, graph: Graph, *, extend: bool) -> list[dict]:
@@ -5576,8 +6264,10 @@ def _write_widget(node: dict, input_name: str, value: Any, graph: Graph, *, exte
         node["widgets_values"] = {**raw_values, input_name: value}
     else:
         node["widgets_values"] = widgets
-    if has_group and "widgets_values_named" in node:
-        node["widgets_values_named"][input_name] = value
+    # Not gated on ``has_group``: the frontend writes this register for every
+    # node, so a plain node's edit left it holding the value the edit replaced.
+    # ``order`` is the post-write layout, which is what A23's finality gate wants.
+    _update_named_widget_value(node, order, input_name, value)
     return warnings
 
 
@@ -5736,6 +6426,11 @@ def _write_dynamic_combo_selector(
             widgets.extend([None] * (widget_idx + 1 - len(widgets)))
         widgets[widget_idx] = value
         node["widgets_values"] = {**raw_values, input_name: value} if preserve_named else widgets
+        # Not gated on DynamicGroup: the frontend writes this register for every
+        # node, so a plain node's selector edit left the PRE-OP option sitting in
+        # the name register. The roster is unchanged here, so the entries' own
+        # names are already the post-write layout.
+        _update_named_widget_value(node, [entry.name for entry in entries], input_name, value)
         return []
 
     # Sub-entries owned (directly or via nesting) by this combo sit contiguously
@@ -5762,19 +6457,38 @@ def _write_dynamic_combo_selector(
     else:
         node["widgets_values"] = head + [value] + new_subs + tail
     _clear_dynamic_combo_widget_markers(node, input_name)
-    if any(entry.port and entry.port.is_dynamic_group for entry in entries):
-        if "widgets_values_form" in node:
-            node["widgets_values_form"]["order"] = (
-                [entry.name for entry in entries[: widget_idx + 1]]
-                + new_names
-                + [entry.name for entry in entries[widget_idx + 1 + old_span :]]
-            )
-        if "widgets_values_named" in node:
-            named = node["widgets_values_named"]
-            for entry in entries[widget_idx + 1 : widget_idx + 1 + old_span]:
-                named.pop(entry.name, None)
+    new_order = (
+        [entry.name for entry in entries[: widget_idx + 1]]
+        + new_names
+        + [entry.name for entry in entries[widget_idx + 1 + old_span :]]
+    )
+    has_dynamic_group = any(entry.port and entry.port.is_dynamic_group for entry in entries)
+    if has_dynamic_group and "widgets_values_form" in node:
+        node["widgets_values_form"]["order"] = new_order
+    if isinstance(node.get("widgets_values_named"), dict):
+        named = node["widgets_values_named"]
+        # The removed sub-entries' names no longer exist in `new_order` either
+        # way, so drop them regardless of which branch below repopulates it.
+        for entry in entries[widget_idx + 1 : widget_idx + 1 + old_span]:
+            named.pop(entry.name, None)
+        if has_dynamic_group:
+            # A DynamicGroup node's composite form owns the whole roster, so
+            # its register entries are (re)written unconditionally — this is
+            # the pre-existing, form-specific (A24) behavior, not A23's gates.
             named[input_name] = value
             named.update(zip(new_names, new_subs))
+        else:
+            # Not gated on DynamicGroup: the frontend writes this register for
+            # every node, so a plain node's roster rebuild left the OLD
+            # selector value sitting in the name register.
+            # `_update_named_widget_value` applies A23's gates (dict-shaped,
+            # already carries the name, exactly one occurrence) to the
+            # selector and to each freshly defaulted sub-widget, same as every
+            # other writer — a name the register never held is left
+            # uninvented rather than published.
+            _update_named_widget_value(node, new_order, input_name, value)
+            for name, sub_value in zip(new_names, new_subs):
+                _update_named_widget_value(node, new_order, name, sub_value)
     return [
         {
             "code": "dynamic_combo_roster_rebuilt",
@@ -5887,7 +6601,9 @@ def _count_instances(workflow: dict, def_id: str) -> int:
     return count
 
 
-def _isolate_shared_subgraph(workflow: dict, instance: dict, defs_by_id: dict[str, dict]) -> None:
+def _isolate_shared_subgraph(
+    workflow: dict, instance: dict, defs_by_id: dict[str, dict], *, prefer_retainer: bool = False
+) -> None:
     """If ``instance``'s subgraph definition is shared with another instance,
     deep-copy it under a fresh id and repoint ``instance`` so an interior write
     can't alias sibling instances. No-op when the instance already owns its def.
@@ -5896,16 +6612,151 @@ def _isolate_shared_subgraph(workflow: dict, instance: dict, defs_by_id: dict[st
     — never a random UUID — so two replicas replaying the same op produce
     byte-identical graphs (a convergence requirement of the op model in
     :mod:`comfy_cli.workflow_ops`).
+
+    ``prefer_retainer=False`` (the default, used by every interior-WRITE
+    caller via ``_resolve_node_path``) keeps the original rule: fork whenever
+    ``def_id`` is CURRENTLY shared by more than one instance, else mutate it
+    in place. That rule is correct there because an interior write always
+    targets exactly one instance per call — the sibling, if any, is never
+    itself the subject of a concurrent decision in the same apply, so "am I
+    currently alone" is a stable question.
+
+    ``prefer_retainer=True`` (the two legacy-proxy-migration call sites in
+    this module and in ``workflow_ops.py``) is for the case CodeRabbit flagged
+    on comfy-cli#1168 (discussion r4693109354): TWO instances sharing one
+    definition can EACH independently need their own repair, so each one's
+    fork-or-retain decision is itself part of the same cross-replica
+    convergence question. There, the LIVE share count is the wrong signal:
+    whichever instance is applied FIRST sees the definition still shared and
+    forks; the other is then applied against what looks like a now-unshared
+    definition and keeps the original id, mutating it in place. Reversing
+    the apply order flips which of the two instances ends up on which id —
+    same final widget values, different documents.
+
+    ``prefer_retainer=True`` instead asks ``_shared_definition_cohort`` for
+    the full, ORIGINAL set of instances that ever shared ``def_id`` (an
+    instance that already forked is still recognized as a cohort member:
+    its current type is ``_deterministic_fork_id(def_id, its own scoped
+    key)`` — see ``_cohort_member_key`` for why the key is scope-qualified
+    rather than a bare local id), and always forks every member except the
+    one whose scoped key sorts first (string order) — a decision that
+    depends only on instance identity, never on which of the cohort's
+    members has been applied yet.
+
+    Forking every non-retainer happens EAGERLY, the first time ANY cohort
+    member is processed while the definition is still pristine (nobody has
+    forked yet) — not lazily, one at a time as each member's own write
+    happens to come up. Forking lazily would let the retainer's own flush
+    mutate the STILL-SHARED original in place before an unprocessed
+    non-retainer sibling gets a turn; that sibling's later fork would then
+    deep-copy the retainer's already-mutated original, baking the
+    retainer's unrelated repair into a definition the sibling never asked
+    for — a structural difference an opposite apply order would not
+    produce (the non-retainer would have forked a still-pristine original
+    instead). Forking every non-retainer up front, before either of them
+    has run its own flush, means both the retainer's in-place mutation and
+    every non-retainer's own fork always start from the same pristine
+    content regardless of apply order.
     """
     def_id = str(instance.get("type", ""))
     sg = defs_by_id.get(def_id)
-    if sg is None or _count_instances(workflow, def_id) <= 1:
+    if sg is None:
         return
-    new_sg = copy.deepcopy(sg)
-    new_id = _deterministic_fork_id(def_id, instance.get("id"))
-    new_sg["id"] = new_id
-    workflow.setdefault("definitions", {}).setdefault("subgraphs", []).append(new_sg)
-    instance["type"] = new_id
+    if not prefer_retainer:
+        if _count_instances(workflow, def_id) <= 1:
+            return
+        new_sg = copy.deepcopy(sg)
+        new_id = _deterministic_fork_id(def_id, instance.get("id"))
+        new_sg["id"] = new_id
+        workflow.setdefault("definitions", {}).setdefault("subgraphs", []).append(new_sg)
+        instance["type"] = new_id
+        return
+    cohort = _shared_definition_cohort_nodes(workflow, def_id)
+    if len(cohort) <= 1:
+        return
+    retainer_key = min((key for key, _n in cohort), key=str)
+    pristine = copy.deepcopy(sg)
+    for key, n in cohort:
+        if key == retainer_key or str(n.get("type", "")) != def_id:
+            continue  # the retainer, or a member some earlier call already forked
+        new_sg = copy.deepcopy(pristine)
+        new_id = _deterministic_fork_id(def_id, key)
+        new_sg["id"] = new_id
+        workflow.setdefault("definitions", {}).setdefault("subgraphs", []).append(new_sg)
+        n["type"] = new_id
+
+
+def _cohort_member_key(scope: str, local_id: Any) -> str:
+    """Scope-qualify a cohort member's bare local id by the id of its
+    immediately enclosing subgraph definition (``scope == ""`` for a
+    top-level workflow node).
+
+    ``definitions.subgraphs`` is a FLAT, global table — a definition nested
+    ten levels deep sits in the same list, at the same single level, as a
+    top-level one. A bare local node id is only unique WITHIN its own
+    immediate container, not across that whole flat table: two unrelated
+    definitions can each independently contain a node with local id ``"2"``.
+    Without this qualifier, retainer selection and fork-id generation in
+    ``_isolate_shared_subgraph`` compared (and hashed) those bare ids
+    directly, so two such nodes sharing one target definition were
+    indistinguishable from each other — both satisfied "am I the retainer",
+    so neither forked, aliasing two logically independent instances the
+    moment either one's flush mutated the still-shared definition in place.
+    https://github.com/Comfy-Org/comfy-cli/pull/1168#discussion_r4699160878
+
+    Top-level workflow nodes (``scope == ""``) have no such ambiguity —
+    ``workflow["nodes"]`` is a single flat list, so their ids are already
+    unique document-wide — so they keep the bare (unqualified) id rather
+    than gaining a vestigial prefix. That preserves the exact fork ids
+    already pinned for the top-level-only case (e.g.
+    ``test_shared_definition_is_forked_not_mutated``), and only changes the
+    id actually used for a nested host.
+    """
+    if not scope:
+        return str(local_id)
+    return f"{scope}\x1f{local_id}"
+
+
+def _shared_definition_cohort_nodes(workflow: dict, def_id: str) -> list[tuple[str, dict]]:
+    """``(scoped_key, node)`` pairs for every instance that ORIGINALLY shared
+    ``def_id`` (top-level + interior-of-definitions), independent of how many
+    of them this replica's apply order has already forked away from it.
+
+    ``scoped_key`` is ``_cohort_member_key(scope, node id)`` — see that
+    function for why a bare local id is not enough to identify a cohort
+    member uniquely.
+
+    An instance still pointing at ``def_id`` directly is a cohort member, and
+    so is one whose current ``type`` equals ``_deterministic_fork_id(def_id,
+    its own scoped key)`` — the exact marker ``_isolate_shared_subgraph``
+    leaves behind when it forks that instance off this ``def_id``. Checking
+    for that marker (rather than only counting live sharers of ``def_id``, as
+    ``_count_instances`` does) is what makes the cohort — and so the fork/
+    retain decision above — the same regardless of which sharing instance is
+    processed first. Returning the actual node dicts (not just ids) lets the
+    caller repoint a cohort member OTHER than the one it was invoked for.
+    """
+    cohort: list[tuple[str, dict]] = []
+
+    def _collect(scope: str, nodes: Any) -> None:
+        if not isinstance(nodes, list):
+            return
+        for n in nodes:
+            if not isinstance(n, dict):
+                continue
+            key = _cohort_member_key(scope, n.get("id"))
+            t = str(n.get("type", ""))
+            if t == def_id or t == _deterministic_fork_id(def_id, key):
+                cohort.append((key, n))
+
+    _collect("", workflow.get("nodes"))
+    definitions = workflow.get("definitions")
+    subgraphs = definitions.get("subgraphs") if isinstance(definitions, dict) else None
+    if isinstance(subgraphs, list):
+        for sg in subgraphs:
+            if isinstance(sg, dict):
+                _collect(str(sg.get("id", "")), sg.get("nodes"))
+    return cohort
 
 
 def _deterministic_fork_id(def_id: str, instance_id: Any) -> str:
@@ -6016,11 +6867,28 @@ def _apply_one_slot_impl(workflow: dict, addr: str, value: Any, graph: Graph) ->
             if err:
                 raise ValueError(err)
             warnings = [dict(w, field=addr) for w in port.validate_catalog(value)]
-        if target.repair is not None:
+        plan = _promoted.plan_proxy_migration(workflow, instance, graph)
+        if target.repair is not None or plan:
             # A legacy ``proxyWidgets`` promotion: run the frontend's forward
-            # migration on this instance first (forking a shared definition,
-            # since the repair mutates it), exactly as the op path does.
-            _isolate_shared_subgraph(workflow, instance, _subgraph_defs_by_id(workflow))
+            # migration on this instance first, exactly as the op path does.
+            # Unconditional over the WHOLE plan — not just a ``repairable``
+            # (``createSubgraphInput``/``primitiveBypass``) entry — because
+            # ``set_host_value`` below writes by DECLARED-order
+            # ``value_index`` into ``widgets_values``, which stays in legacy
+            # PROXY order until a flush runs at least once. A plan of only
+            # ``alreadyLinked``/``quarantine`` entries never flushed here
+            # would leave that array misaligned forever, so a later write
+            # would land in the wrong widget's slot.
+            # https://github.com/Comfy-Org/comfy-cli/pull/1168#discussion_r4670514870
+            if target.repair is not None or any(e.repairable for e in plan):
+                # The definition is MUTATED only for a repairable entry, so
+                # the (possibly shared) definition is forked only then — a
+                # plan of only ``alreadyLinked``/``quarantine`` entries
+                # leaves the definition exactly as the flush found it, so
+                # forking a shared definition for it would fork it for
+                # nothing.
+                # https://github.com/Comfy-Org/comfy-cli/pull/1168#discussion_r4623941911
+                _isolate_shared_subgraph(workflow, instance, _subgraph_defs_by_id(workflow), prefer_retainer=True)
             _promoted.flush_proxy_migration(workflow, instance, graph, instance_path=list(target.segments))
         _promoted.set_host_value(workflow, instance, target.widget, value, graph)
         return warnings
@@ -6035,6 +6903,13 @@ def _apply_one_slot_impl(workflow: dict, addr: str, value: Any, graph: Graph) ->
             values.append(None)
         values[0] = value
         node["widgets_values"] = values
+        # A23: a legacy PrimitiveNode has no catalog entry, so its layout is
+        # the frontend's own fixed order (``value``, then an optional
+        # ``control_after_generate``) rather than something `_write_widget`
+        # can resolve — mirror a present register under that fixed name
+        # directly, through the same gates (foreign/non-dict register, name
+        # never carried, duplicated name) every other writer uses.
+        _update_named_widget_value(node, list(_promoted._PRIMITIVE_WIDGET_ORDER), "value", value)
         return []
     # --- Direct mode: a regular top-level node (or the primitive feeding a promoted input). ---
     return _write_widget(target.node, target.widget, value, graph, extend=True)
