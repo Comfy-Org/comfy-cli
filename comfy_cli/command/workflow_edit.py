@@ -14,6 +14,7 @@ not array index. See ``workflow_ops``.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import stat
@@ -106,6 +107,9 @@ def _emit_edit_error(
             finding_hint = f"did you mean: {', '.join(str(v) for v in f['did_you_mean'])}? {hint}"
         else:
             finding_hint = hint
+        if f.get("library"):
+            # What the workspace's Comfy Cloud model library said about a refused model value.
+            finding_hint = f"{f['library']}; {finding_hint}"
         details = {k: _json_safe_evidence(v) for k, v in f.items() if k != "message"}
         if extra_details:
             details.update(_json_safe_evidence(extra_details))
@@ -207,6 +211,46 @@ def _emit_op(renderer, p: Path, op: dict, base_version: int, command: str) -> No
 
 def _graph_or_exit(input_path, host, port, renderer, where=None):
     return _get_graph(input_path, host, port, where=where)
+
+
+def _cloud_own_models(input_path: str | None, where: str | None):
+    """The workspace's Comfy Cloud model library when the edit validates against
+    Cloud's live catalog, else ``None``. Cloud's ``object_info`` never lists a
+    workspace's uploads, yet Cloud runs them (see :mod:`comfy_cli.cloud_own_models`).
+    An offline ``--input`` dump has no workspace to ask."""
+    if input_path is not None:
+        return None
+    from comfy_cli import where as where_module
+
+    if where_module.resolve_default_or_exit(where).target is not where_module.WhereTarget.CLOUD:
+        return None
+    from comfy_cli import cloud_own_models
+
+    return cloud_own_models.for_cloud()
+
+
+def _admitting_own_models(graph, own, edit):
+    """Run ``edit()``; when the catalog refuses a model value the workspace's
+    Comfy Cloud library holds, admit the value into that input's options and run
+    it again. Any other refusal propagates, with what the library said about the
+    value added to the finding as ``library``."""
+    from comfy_cli.cloud_own_models import ADMITTABLE_CODES
+
+    admitted: set[tuple[str, str, str]] = set()
+    while True:
+        try:
+            return edit()
+        except workflow_ops.FatalFindingError as e:
+            value = e.finding.get("value")
+            key = (str(e.class_type), str(e.input_name), repr(value))
+            if own is None or e.finding.get("code") not in ADMITTABLE_CODES or e.class_type is None or key in admitted:
+                raise
+            if not (own.holds(value) and graph.admit_combo_value(e.class_type, e.input_name, value)):
+                note = own.refusal_note(value)
+                if note:
+                    e.finding["library"] = note
+                raise
+            admitted.add(key)
 
 
 # ---------------------------------------------------------------------------
@@ -430,9 +474,14 @@ def set_widget_cmd(
     # ``57/27.text``) — are resolved inside ``workflow_ops.set_widget`` against
     # the same CQL resolver `slots` uses, and emit a replayable op that writes
     # back into the subgraph definition.
+    own_models = _cloud_own_models(input_path, where)
     try:
-        workflow, op = workflow_ops.set_widget(
-            workflow, graph, node_id, widget, _parse_value(value), actor=actor, base_version=base_version
+        workflow, op = _admitting_own_models(
+            graph,
+            own_models,
+            lambda: workflow_ops.set_widget(
+                workflow, graph, node_id, widget, _parse_value(value), actor=actor, base_version=base_version
+            ),
         )
     except workflow_ops.NoteTextNotWritable as e:
         _emit_edit_error(renderer, e, hint=e.hint)
@@ -1260,6 +1309,16 @@ def apply_cmd(
         renderer.error(code="workflow_edit_invalid", message=str(e))
         raise typer.Exit(code=1) from e
 
+    own_models = _cloud_own_models(input_path, where)
+    source = workflow
+
+    def attempt():
+        # ``apply_specs`` edits the document in place and leaves a failed batch
+        # half-applied for the caller to discard, so a retry after admitting an
+        # uploaded model starts again from a fresh copy.
+        doc = copy.deepcopy(source) if own_models is not None else source
+        return workflow_ops.apply_specs(doc, graph, specs, actor=actor, base_version=base_version)
+
     try:
         # Batchable-but-deferred kinds (define_subgraph) cannot be persisted by
         # a local apply. Standalone-only deferred kinds (insert_workflow) fall
@@ -1273,9 +1332,7 @@ def apply_cmd(
         ]
         if deferred:
             raise ValueError(f"local apply cannot persist deferred operation(s): {', '.join(deferred)}")
-        workflow, ops, aliases = workflow_ops.apply_specs(
-            workflow, graph, specs, actor=actor, base_version=base_version
-        )
+        workflow, ops, aliases = _admitting_own_models(graph, own_models, attempt)
     except workflow_ops.NotBatchableError as e:
         # A standalone-only op (clear) inside the batch: its own registered code,
         # with the hint naming the standalone command to run instead.
@@ -1486,6 +1543,7 @@ def foreach_cmd(
     out = Path(out_dir).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
+    own_models = _cloud_own_models(input_path, where)
     try:
         _reject_deferred_specs(specs_template)
         for i, pset in enumerate(param_sets):
@@ -1496,8 +1554,19 @@ def foreach_cmd(
             # The op kind itself may be a `${param}`, so the template check above
             # cannot see a kind that only becomes deferred for this param-set.
             _reject_deferred_specs(specs)
-            wf: dict = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
-            wf, _ops, _aliases = workflow_ops.apply_specs(wf, graph, specs, actor=actor, base_version=base_version)
+            # Every attempt starts from an empty document: a retry after admitting
+            # an uploaded model must not see the failed attempt's half-applied ops.
+            wf, _ops, _aliases = _admitting_own_models(
+                graph,
+                own_models,
+                lambda specs=specs: workflow_ops.apply_specs(
+                    {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0},
+                    graph,
+                    specs,
+                    actor=actor,
+                    base_version=base_version,
+                ),
+            )
             workflow_ops.strip_internal(wf)
             target = out / f"{name}_{i:03d}.json"
             _atomic_write_text(target, json.dumps(wf, indent=2))
@@ -1532,15 +1601,20 @@ def foreach_cmd(
         # foreach writes one file per param-set as it goes, so a mid-batch failure
         # leaves the earlier files on disk. Surface them (in the hint AND machine-
         # readable details) so the caller isn't blind to the partial output.
-        renderer.error(
-            code="workflow_edit_invalid",
-            message=f"foreach failed: {e}",
-            hint=(
+        hints = []
+        library = e.finding.get("library") if isinstance(e, workflow_ops.FatalFindingError) else None
+        if library:
+            # What the workspace's Comfy Cloud model library said about a refused model value.
+            hints.append(library)
+        if written:
+            hints.append(
                 f"{len(written)} workflow(s) were written to {out} before the failure — "
                 "delete them or fix the failing param-set and re-run"
             )
-            if written
-            else None,
+        renderer.error(
+            code="workflow_edit_invalid",
+            message=f"foreach failed: {e}",
+            hint="; ".join(hints) or None,
             details={"written": written} if written else None,
         )
         raise typer.Exit(code=1) from e

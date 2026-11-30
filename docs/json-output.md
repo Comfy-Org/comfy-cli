@@ -778,6 +778,7 @@ it and emits a single envelope (no event stream). On a valid workflow `ok` is
 | `spends_credits`       | bool          | `true` iff `partner_nodes` is non-empty — a convenience flag for "will this workflow spend Comfy credits?" |
 | `converted_from_ui`    | bool          | Present and `true` only when the input was a UI export that was lowered to API format before validating |
 | `converted_node_count` | number        | Present only alongside `converted_from_ui`: node count of the converted graph                    |
+| `library_models`       | array of dict | Present only on `--where cloud` (no `--input`) when the workspace's Comfy Cloud model library holds a model value Cloud's dropdown lacks: one `{node_id, class_type, field, value}` per input, accepted rather than reported as `unknown_enum_value`. Cloud's dropdowns never list a workspace's uploads, yet Cloud runs them |
 
 `partner_nodes` / `spends_credits` are **informational only** — they never
 change validate's exit code (validate stays advisory; the credit-spend gate
@@ -984,6 +985,7 @@ removed. Read a code inside `data.warnings[]` as a warning either way.
 | Where | Field | Meaning |
 | ----- | ----- | ------- |
 | `unknown_enum_value` finding (the `set-widget` error's `details`, `validate` findings) | `best_match` (str, optional) | The ONE option sharing the rejected value's leading token (`'16:9 (Landscape)'` → `'16:9 (Widescreen)'`). It is also first in `did_you_mean`. It is never auto-applied, and is absent for filenames and ambiguous tokens |
+| `unknown_enum_value` / `no_options_available` (the `set-widget` / `apply` error's `details` on `--where cloud`) | `library` (str, optional) | What the workspace's Comfy Cloud model library said about a refused model file value: no upload by that name, the upload's name when it sits under another folder, several uploads that fit, or that the library could not be read. Also leads the hint (`foreach` puts it in its `workflow_edit_invalid` hint). A value the library holds is not refused at all, since Cloud's dropdowns never list a workspace's uploads |
 | `unknown_dynamic_sub_input` warning (`set-slot`) | `revealed_by` (array of str, optional) | The options of the dynamic combo that reveal the requested sub-widget (`model.prompt_expansion_mode` → `["MiniMax H3 Max", "MiniMax H3 Max Turbo"]`). Set the selector to one of them first |
 | `workflow ls-nodes` rows | `ui_only` (true, optional) | A frontend-only node (Reroute, Note, MarkdownNote, PrimitiveNode, GetNode, SetNode). It is readable on the canvas but cannot be added with `add-node` or shown with `nodes show` |
 | `workflow ls-nodes` rows | `subgraph` (true, optional) | A subgraph instance: its `type` is the definition uuid, not a node class |

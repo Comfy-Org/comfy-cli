@@ -28,6 +28,20 @@ history.
 
 ### Fixed
 
+- `comfy run --where cloud` and `comfy workflow validate`, `set-widget`,
+  `apply` and `foreach` on `--where cloud` no longer refuse a model the
+  workspace uploaded to its Comfy Cloud model library (`comfy model upload`).
+  Cloud's node list only offers Cloud's own models, so the check before
+  submitting or writing failed every upload with `unknown_enum_value` (`run`:
+  `workflow_unknown_nodes`; `foreach`: `workflow_edit_invalid`), although Cloud
+  runs it. Before refusing a model file value, these commands now look it up in
+  the library, by the same lookup and matching rule as `comfy workflow check`,
+  and accept a value found there; `validate` lists those in
+  `data.library_models`. A model nobody holds is still refused, and the hint
+  now says what the library said: no such model, the upload's name when it sits
+  under another folder, or that the library could not be read. A workflow that
+  names only Cloud's own models makes no extra request, and an offline
+  `--input` catalog asks nothing.
 - `comfy deploy cancel` cancels again. It sent `DELETE
   /v1/deployments/{id}/pending-update`, a route comfy-deploy never served, so
   every cancel answered `deploy_updates_unavailable`. It now stops the copy the
