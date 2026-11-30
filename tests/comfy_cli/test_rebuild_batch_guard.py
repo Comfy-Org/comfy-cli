@@ -343,6 +343,98 @@ def test_group_marker_uses_its_saved_row_field_name_for_shrink_admission():
     assert wf == before
 
 
+def test_native_shrink_still_refuses_a_written_row_it_drops():
+    g, wf, nid = fresh()
+    wf, _ = ops.set_widget(wf, g, nid, "rows", 2)
+    before = copy.deepcopy(wf)
+
+    with pytest.raises(ValueError, match=r"erase earlier batch write to 'rows\.1\.weight'"):
+        ops.apply_specs(wf, g, [write(nid, "rows.1.weight", 2.5), write(nid, "rows", 1)])
+
+    assert wf == before
+
+
+def promoted_count_fresh(*, host_count):
+    """A host promoting ``rows`` as ``count_alias`` over an interior that saves two rows."""
+    g = graph()
+    interior, added = ops.add_node({"nodes": [], "links": []}, g, "Gen")
+    nid = added["node_id"]
+    interior, _ = ops.set_widget(interior, g, nid, "rows", 2)
+    inner = interior["nodes"][0]
+    inner["inputs"] = [{"name": "rows", "type": "COMFY_DYNAMICGROUP_V3", "widget": {"name": "rows"}, "link": 1}]
+    definition = {
+        "id": "definition",
+        "name": "Group",
+        "inputs": [{"id": "count", "name": "count_alias", "type": "COMFY_DYNAMICGROUP_V3", "linkIds": [1]}],
+        "outputs": [],
+        "nodes": [inner],
+        "links": [
+            {
+                "id": 1,
+                "origin_id": -10,
+                "origin_slot": 0,
+                "target_id": nid,
+                "target_slot": 0,
+                "type": "COMFY_DYNAMICGROUP_V3",
+            }
+        ],
+    }
+    host = {
+        "id": 9,
+        "type": "definition",
+        "inputs": [
+            {"name": "count_alias", "type": "COMFY_DYNAMICGROUP_V3", "widget": {"name": "count_alias"}, "link": None}
+        ],
+        "outputs": [],
+        "properties": {},
+        "widgets_values": [host_count],
+    }
+    return g, {"nodes": [host], "links": [], "definitions": {"subgraphs": [definition]}}, host["id"], nid
+
+
+def test_promoted_count_restated_at_its_value_drops_no_row():
+    # The host already counts one row; the interior still saves two. Restating
+    # the host count writes only the host value, so the interior row survives.
+    g, wf, host, inner = promoted_count_fresh(host_count=1)
+
+    _, stream, _ = ops.apply_specs(
+        wf, g, [write(f"{host}/{inner}", "rows.1.weight", 2.5), write(host, "count_alias", 1)]
+    )
+
+    assert [(op["widget"], op.get("old"), op["value"]) for op in stream] == [
+        ("rows.1.weight", 1.0, 2.5),
+        ("count_alias", 1, 1),
+    ]
+    assert wf["nodes"][0]["widgets_values"] == [1]
+    assert wf["definitions"]["subgraphs"][0]["nodes"][0]["widgets_values"][-1] == 2.5
+
+
+def test_promoted_count_shrink_still_refuses_a_written_row_it_drops():
+    g, wf, host, inner = promoted_count_fresh(host_count=2)
+    before = copy.deepcopy(wf)
+
+    with pytest.raises(ValueError, match=r"erase earlier batch write to 'rows\.1\.weight'"):
+        ops.apply_specs(wf, g, [write(f"{host}/{inner}", "rows.1.weight", 2.5), write(host, "count_alias", 1)])
+
+    assert wf == before
+
+
+def test_count_after_row_replacement_keeps_the_replacement_hint():
+    # "Put the count first" would be refused as well (the replacement refuses a
+    # count already written at its stamp), so the replacement's own message,
+    # which names the fix, must be the one the caller sees.
+    g, wf, nid = fresh()
+    before = copy.deepcopy(wf)
+    rows = {"op": "set_dynamic_group_rows", "node": nid, "group": "rows", "rows": [{"weight": 0.5}, {"weight": 0.75}]}
+
+    with pytest.raises(ValueError, match="replaced earlier in this batch by set_dynamic_group_rows") as caught:
+        ops.apply_specs(wf, g, [rows, write(nid, "rows", 1)])
+
+    assert "change the number of rows in that spec instead" in str(caught.value)
+    assert "destructive structural rebuild" not in str(caught.value)
+    assert wf == before
+
+
 def test_count_then_group_child_passes():
     g, wf, nid = fresh()
 

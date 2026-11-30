@@ -3925,13 +3925,20 @@ def _admit_rebuild_write(workflow: dict, graph, op: dict, written: dict[tuple, N
             entries = _engine._expand_widget_entries(m, selector_values)
         slot_owner = next((entry.owner for entry in entries if entry.name == widget), None)
     group = next((p for p in m.inputs if p.name == widget and p.is_dynamic_group), None) if m else None
+    # A count write removes only the rows it drops: those at or above the new
+    # count and below the old one. A count written to the value it already had
+    # (a promoted host restating its count over a longer saved interior array)
+    # removes none. An op with no integer ``old`` keeps the wider refusal.
+    old_count = op.get("old")
+    if not isinstance(old_count, int) or isinstance(old_count, bool):
+        old_count = None
     for earlier in written:
         if earlier[0] != structural_owner:
             continue
         removed_row = False
         if group is not None and earlier[1].startswith(widget + "."):
             row, dot, field = earlier[1][len(widget) + 1 :].partition(".")
-            if dot and row.isdecimal() and int(row) >= op["value"]:
+            if dot and row.isdecimal() and int(row) >= op["value"] and (old_count is None or int(row) < old_count):
                 removed_row = any(p.name == earlier[1] for p in _dynamic_group_widgets(group, f"{widget}.{row}"))
         child_destroyed = earlier[2] in seen
         if child_destroyed or removed_row:
@@ -4136,10 +4143,10 @@ def _apply_specs_impl(
                     raise ValueError(f"spec #{i}: unknown op {kind!r}")
             except KeyError as e:
                 raise ValueError(f"spec #{i} ({kind}) is missing required field {e}") from e
-            if op.get("op") == "set_widget":
-                _admit_rebuild_write(workflow, graph, op, widget_writes)
             # A later write at the batch's stamp would tie with the replacement
-            # on the op_id tiebreak. Amendment v1.14 keeps this refusal.
+            # on the op_id tiebreak. Amendment v1.14 keeps this refusal. It runs
+            # before admission: a count the replacement already set must get
+            # this message, since "put the count first" would be refused too.
             target = _write_target(op) if op.get("op") == "set_widget" else None
             if target in replaced:
                 raise ValueError(
@@ -4150,6 +4157,8 @@ def _apply_specs_impl(
                         else "put the value in its rows instead"
                     )
                 )
+            if op.get("op") == "set_widget":
+                _admit_rebuild_write(workflow, graph, op, widget_writes)
             if kind in {"connect", "disconnect"}:
                 grow = op.get("grow")
                 if grow is not None and not grow.get("promoted"):
