@@ -62,15 +62,6 @@ wheels = [
 ]
 
 [[package]]
-name = "backoff"
-version = "2.2.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/47/d7/5bbeb12c44d7c4f2fb5b56abce497eb5ed9f34d85701de869acedd602619/backoff-2.2.1.tar.gz", hash = "sha256:03f829f5bb1923180821643f8753b0502c3b682293992485b0eef2807afa5cba", size = 17001, upload-time = "2022-10-05T19:19:32.061Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/df/73/b6e24bd22e6720ca8ee9a85a0c4a2971af8497d8f3193fa05390cbd46e09/backoff-2.2.1-py3-none-any.whl", hash = "sha256:63579f9a0628e06278f7e47b7d7d5b6ce20dc65c5e96a6f3ca99a6adca0396e8", size = 15148, upload-time = "2022-10-05T19:19:30.546Z" },
-]
-
-[[package]]
 name = "binaryornot"
 version = "0.4.4"
 source = { registry = "https://pypi.org/simple" }
@@ -860,17 +851,16 @@ wheels = [
 
 [[package]]
 name = "posthog"
-version = "7.18.1"
+version = "8.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "backoff" },
     { name = "distro" },
     { name = "requests" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b2/56/49d06b64baf270f8ec7fdb9352eaf2469167fcf0a1cbd2facc9335ab52fb/posthog-7.18.1.tar.gz", hash = "sha256:a4a3496448aa2bc4e13880daab205d11c13f8a537570662dcf9e5ecef3696ca1", size = 231652, upload-time = "2026-06-10T14:22:28.434Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/96/db/fead2ee6a3b6038a81bce4d1390ce0e06705ce56859ddab272969eea5cf0/posthog-8.4.0.tar.gz", hash = "sha256:9e92f721796e28aa0f5048e35acb4934b3f27ae1f343960675668fcd84992938", size = 1060156, upload-time = "2026-11-27T07:35:30.393Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b9/c5/0db39bdf91ae2e473ba139568ed24d631e87caac6c175f466d06eedc8747/posthog-7.18.1-py3-none-any.whl", hash = "sha256:54797ae8767911dfd83541f69a9e4fda65e100cb77dc0cf093fd98a3b84916a6", size = 270818, upload-time = "2026-06-10T14:22:26.849Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/6c/21d9039c273e962996d7a29abc9cb29006bcd19047165ef60628f1265fad/posthog-8.4.0-py3-none-any.whl", hash = "sha256:49ef27ecdb05fead3a5ab99ee05a3d69954704574c59df10417db19d5a51d904", size = 1213945, upload-time = "2026-11-27T07:35:28.479Z" },
 ]
 
 [[package]]
