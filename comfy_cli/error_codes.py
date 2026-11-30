@@ -1382,9 +1382,13 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ),
     ErrorCode(
         "install_target_not_comfyui",
-        "`comfy install` found the target workspace directory already present as a git repository that "
-        "is not a recognized ComfyUI checkout, so nothing was installed. `details.path` is the directory "
-        "and `details.remotes` its git remote URLs.",
+        "A nightly `comfy install` (no `--version`) found that the target workspace directory is a git "
+        "repository but not a recognized ComfyUI checkout, so it stopped before installing anything into "
+        "it. `details.path` is the directory and `details.remotes` its git remote URLs. "
+        "`details.cloned_by_this_run` tells the two cases apart: false means the directory was already "
+        "there and is untouched; true means this run cloned it from an unrecognized `--url` and left the "
+        "clone in place. A versioned install does not raise this code: it accepts any git repository as "
+        "the target and checks the requested tag out in it.",
         "choose another --workspace, or remove/rename the existing folder and re-run `comfy install`",
     ),
     ErrorCode(

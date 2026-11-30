@@ -211,12 +211,17 @@ def _is_comfy_repo_root(repo_dir: str) -> bool:
 _INVALID_TARGET_HINT = "choose another --workspace, or remove/rename the existing folder and re-run `comfy install`"
 
 
-def _reject_invalid_install_target(repo_dir: str) -> NoReturn:
-    """Fail ``comfy install`` for an existing directory that isn't a ComfyUI checkout.
+def _reject_invalid_install_target(repo_dir: str, *, cloned_from: str | None = None) -> NoReturn:
+    """Fail ``comfy install`` for a target directory that isn't a ComfyUI checkout.
 
     Emits an ``ok: false`` envelope (JSON) / error panel (pretty) and exits 1 —
     nothing has been installed, so neither the shell status nor the envelope may
     claim success.
+
+    ``cloned_from`` is the source URL when THIS run cloned ``repo_dir`` (a
+    nightly install from an unrecognized source): the folder is then a leftover
+    of this run, not something the user already had, and the error says so
+    (``details.cloned_by_this_run``).
     """
     import git
 
@@ -239,7 +244,13 @@ def _reject_invalid_install_target(repo_dir: str) -> NoReturn:
         except Exception:  # noqa: BLE001
             remote_urls = []
 
-    message = f"'{repo_dir}' exists but is not a recognized ComfyUI repository; nothing was installed."
+    if cloned_from is not None:
+        message = (
+            f"'{repo_dir}' was just cloned from '{_redact_remote_url(cloned_from)}', which is not a recognized "
+            "ComfyUI repository; the clone was left in place and nothing else was installed."
+        )
+    else:
+        message = f"'{repo_dir}' exists but is not a recognized ComfyUI repository; nothing was installed."
     if remote_urls:
         message += f" Found remotes: {', '.join(remote_urls)}."
     message += " Recognized sources: Comfy-Org, comfyanonymous, drip-art, ltdrdata."
@@ -247,7 +258,7 @@ def _reject_invalid_install_target(repo_dir: str) -> NoReturn:
         code="install_target_not_comfyui",
         message=message,
         hint=_INVALID_TARGET_HINT,
-        details={"path": repo_dir, "remotes": remote_urls},
+        details={"path": repo_dir, "remotes": remote_urls, "cloned_by_this_run": cloned_from is not None},
     )
     raise typer.Exit(code=1)
 
@@ -301,7 +312,7 @@ def execute(
     # is rooted at ``repo_dir``: a subfolder of some other checkout is not one.
     if version == "nightly":
         if not _is_comfy_repo_root(repo_dir):
-            _reject_invalid_install_target(repo_dir)
+            _reject_invalid_install_target(repo_dir, cloned_from=None if preexisting else url)
     elif preexisting and not _is_comfy_repo_root(repo_dir) and not _is_git_repo(repo_dir):
         _reject_invalid_install_target(repo_dir)
 

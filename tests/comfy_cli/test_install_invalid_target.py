@@ -95,8 +95,53 @@ def test_foreign_git_repo_fails_with_not_comfyui(install_env):
     assert env["ok"] is False
     assert env["error"]["code"] == "install_target_not_comfyui"
     assert env["error"]["details"]["remotes"] == ["https://github.com/someone/not-comfy.git"]
+    assert env["error"]["details"]["cloned_by_this_run"] is False
+    assert "exists but is not a recognized ComfyUI repository" in env["error"]["message"]
     assert "--workspace" in env["error"]["hint"]
     _assert_nothing_installed(install_env)
+
+
+def test_nightly_clone_from_unrecognized_source_says_this_run_cloned_it(install_env):
+    # The target did not exist: this run cloned it, then refused it. The error
+    # must not describe the folder as something that was already there.
+    target = install_env["target"]
+    source = "https://someuser:s3cr3t-tok@github.com/someone/not-comfy.git"
+
+    def clone(url, repo_dir):
+        git.Repo.init(repo_dir).create_remote("origin", url)
+
+    install_env["clone"].side_effect = clone
+
+    result = runner.invoke(app, ["--json", "--skip-prompt", "install", "--nvidia", "--url", source])
+
+    assert result.exit_code == 1
+    env = _envelope(result.stdout)
+    assert env["error"]["code"] == "install_target_not_comfyui"
+    assert env["error"]["details"]["cloned_by_this_run"] is True
+    assert env["error"]["details"]["path"] == str(target)
+    assert "was just cloned from 'https://***@github.com/someone/not-comfy.git'" in env["error"]["message"]
+    assert "the clone was left in place" in env["error"]["message"]
+    assert "exists but" not in env["error"]["message"]
+    assert "s3cr3t-tok" not in json.dumps(env["error"]), "the error never echoes the URL's credential"
+    assert target.is_dir(), "the refused clone is left for the user to inspect or remove"
+    install_env["clone"].assert_called_once()
+    install_env["checkout"].assert_not_called()
+    install_env["ensure_python"].assert_not_called()
+
+
+def test_versioned_install_accepts_a_foreign_git_repo(install_env):
+    # A --version install needs only a git repository to check the tag out in
+    # (a personal fork is a valid target), so install_target_not_comfyui is a
+    # nightly-only refusal. The registry entry says so; this pins it.
+    target = install_env["target"]
+    git.Repo.init(target).create_remote("origin", "https://github.com/someone/not-comfy.git")
+    install_env["ensure_python"].side_effect = RuntimeError("past the target check")
+
+    result = runner.invoke(app, ["--json", "--skip-prompt", "install", "--nvidia", "--version", "latest"])
+
+    install_env["checkout"].assert_called_once()
+    install_env["clone"].assert_not_called()
+    assert "install_target_not" not in result.output
 
 
 def test_remote_credentials_are_redacted_from_error(install_env):
