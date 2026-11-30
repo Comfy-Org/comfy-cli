@@ -890,10 +890,20 @@ def track_command(sub_command: str | None = None):
         def wrapper(*args, **kwargs):
             command_name = f"{sub_command}:{func.__name__}" if sub_command is not None else func.__name__
             filtered_kwargs = filter_command_kwargs(kwargs)
+            finished = {"command": command_name}
+            if sub_command in {"build", "deploy"} and _consent_enabled():
+                from comfy_cli.credentials import cached_workspace_id
+
+                workspace_id = cached_workspace_id()
+                # Only the signed-in workspace bypasses kwarg redaction; a
+                # user-typed workspace_id must never become a funnel identifier.
+                filtered_kwargs.pop("workspace_id", None)
+                if workspace_id is not None:
+                    filtered_kwargs["workspace_id"] = finished["workspace_id"] = workspace_id
             logging.debug(f"Tracking command: {command_name} with arguments: {filtered_kwargs}")
             track_event(command_name, properties=filtered_kwargs)
 
-            run: _OpenCommand = ({"command": command_name}, time.monotonic())
+            run: _OpenCommand = (finished, time.monotonic())
             _open_commands.append(run)
             try:
                 result = func(*args, **kwargs)

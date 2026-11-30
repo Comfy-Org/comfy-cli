@@ -1,9 +1,14 @@
+import base64
+import json
 import os
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from comfy_cli import constants
+from comfy_cli import constants, credentials, locking
+from comfy_cli.auth import store as auth_store
+from comfy_cli.cloud import oauth
 from comfy_cli.config_manager import ConfigManager
 
 # Unwrap the singleton to get fresh ConfigManager instances per test.
@@ -447,6 +452,135 @@ def test_feedback_persists_user_id_with_consent(monkeypatch):
     assert tracking.submit_feedback("hello") is True
     assert sent.get("id")
     assert persisted.get(constants.CONFIG_KEY_USER_ID)  # consent on -> identity persisted
+
+
+class TestTrackCommandWorkspace:
+    @pytest.fixture(autouse=True)
+    def _consented(self, tracking_module, monkeypatch):
+        tracking_module.config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        monkeypatch.setattr(oauth, "ensure_fresh_session", lambda **_: pytest.fail("telemetry refreshed a session"))
+
+    @staticmethod
+    def _cache_session(*, claims=None, token=None, base_url="https://cloud.comfy.org", expired=False):
+        if token is None:
+            payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            token = f"header.{payload}.signature"
+        auth_store.save_cloud_session(
+            base_url=base_url,
+            resource=f"{base_url}/api",
+            client_id="private-client",
+            scope="private-scope",
+            access_token=token,
+            refresh_token="private-refresh-token",
+            token_type="Bearer",
+            expires_at=int(time.time()) + (-3600 if expired else 3600),
+        )
+        return token
+
+    @pytest.mark.parametrize("group", ["build", "deploy"])
+    def test_both_events_carry_the_workspace_at_start(self, tracking_module, group):
+        token = self._cache_session(
+            claims={
+                "workspace_id": "ws-signed-in",
+                "sub": "private-user",
+                "fam": "private-fam",
+                "exp": int(time.time()) + 3600,
+            }
+        )
+
+        @tracking_module.track_command(group)
+        def command(workspace_id):
+            # A different sign-in (or logout) mid-command cannot change attribution.
+            self._cache_session(claims={"workspace_id": "ws-replaced"})
+
+        command(workspace_id="ws-typed")
+
+        _command_tracked_once(tracking_module.provider)
+        start_name, _, start = _first_track_call(tracking_module.provider)
+        _, _, finish = _newest_track_call(tracking_module.provider)
+        assert start_name == finish["command"] == f"{group}:command"
+        for properties in (start, finish):
+            assert properties["workspace_id"] == "ws-signed-in"
+            assert "$groups" not in properties
+            for secret in (token, "private", "ws-typed", "ws-replaced"):
+                assert secret not in str(properties)
+
+    @pytest.mark.parametrize(
+        "session_options",
+        [
+            None,
+            {"token": "not-a-jwt"},
+            {"token": "header.!!!.signature"},
+            {"claims": {"sub": "private-user"}},
+            {"claims": {"workspace_id": 123}},
+            {"claims": {"workspace_id": ""}},
+            {"claims": {"workspace_id": "ws-signed-in"}, "expired": True},
+            {"claims": {"workspace_id": "ws-signed-in", "exp": 1}},
+            {"claims": {"workspace_id": "ws-signed-in", "exp": None}},
+            {"claims": {"workspace_id": "ws-signed-in"}, "base_url": "https://example.com"},
+        ],
+    )
+    def test_unusable_session_is_omitted(self, tracking_module, session_options):
+        if session_options is not None:
+            self._cache_session(**session_options)
+
+        @tracking_module.track_command("build")
+        def push(workspace_id):
+            return "pushed"
+
+        assert push(workspace_id="ws-typed") == "pushed"
+        _command_tracked_once(tracking_module.provider)
+        for call in tracking_module.provider.track.call_args_list:
+            assert "workspace_id" not in call.kwargs["properties"]
+
+    @pytest.mark.parametrize("kwargs", [{}, {"workspace_id": "ws-typed"}])
+    def test_unrelated_command_keeps_typed_workspace_redacted(self, tracking_module, monkeypatch, kwargs):
+        self._cache_session(claims={"workspace_id": "ws-signed-in"})
+        monkeypatch.setattr(credentials, "get_session", lambda **_: pytest.fail("unrelated command read session"))
+
+        @tracking_module.track_command("model")
+        def upload(workspace_id=None):
+            pass
+
+        upload(**kwargs)
+        _, _, start = _first_track_call(tracking_module.provider)
+        _, _, finish = _newest_track_call(tracking_module.provider)
+        if kwargs:
+            assert start["workspace_id"] == "<redacted>"
+        else:
+            assert "workspace_id" not in start
+        assert "workspace_id" not in finish
+
+    @pytest.mark.parametrize("opt_out", ["consent", "DO_NOT_TRACK", "COMFY_NO_TELEMETRY"])
+    def test_opt_out_does_not_read_session(self, tracking_module, monkeypatch, opt_out):
+        if opt_out == "consent":
+            tracking_module.config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, "False")
+        else:
+            monkeypatch.setenv(opt_out, "1")
+        monkeypatch.setattr(credentials, "get_session", lambda **_: pytest.fail("opted-out command read session"))
+
+        @tracking_module.track_command("deploy")
+        def create():
+            pass
+
+        create()
+        tracking_module.provider.track.assert_not_called()
+
+    def test_busy_secrets_lock_does_not_delay_command(self, tracking_module, monkeypatch):
+        self._cache_session(claims={"workspace_id": "ws-signed-in"})
+
+        busy = MagicMock(side_effect=TimeoutError)
+        monkeypatch.setattr(locking, "file_lock", busy)
+
+        @tracking_module.track_command("deploy")
+        def create():
+            return "created"
+
+        assert create() == "created"
+        busy.assert_called_once_with(auth_store.lock_path(), timeout=0)
+        _command_tracked_once(tracking_module.provider)
+        for call in tracking_module.provider.track.call_args_list:
+            assert "workspace_id" not in call.kwargs["properties"]
 
 
 class TestTrackCommandRedaction:

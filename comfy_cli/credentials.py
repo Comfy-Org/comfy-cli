@@ -140,6 +140,34 @@ def get_session(
     return auth_store.get_cloud_session()
 
 
+def cached_workspace_id() -> str | None:
+    """Read the signed-in Cloud workspace for telemetry, without refreshing or waiting for a lock."""
+    import time
+
+    from comfy_cli import locking
+    from comfy_cli.auth import store as auth_store
+
+    try:
+        with locking.file_lock(auth_store.lock_path(), timeout=0):
+            session = get_session(refresh=False)
+        if session is None or session.base_url not in {
+            "https://cloud.comfy.org",
+            "https://stagingcloud.comfy.org",
+            "https://testcloud.comfy.org",
+        }:
+            return None
+        if session.is_expired(leeway_s=0):
+            return None
+        claims = _token_claims(session.access_token) or {}
+        exp = claims.get("exp")
+        if "exp" in claims and not (isinstance(exp, (int, float)) and time.time() < exp < float("inf")):
+            return None
+        workspace = claims.get("workspace_id")
+        return workspace if isinstance(workspace, str) and workspace.strip() else None
+    except Exception:  # noqa: BLE001 — telemetry must never interfere with a command
+        return None
+
+
 def refreshed_access_token(
     rejected: str | None,
     *,
@@ -345,14 +373,8 @@ class DataPlaneToken:
         return True
 
 
-def _token_account(token: str | None) -> tuple[str | None, str | None] | None:
-    """The user and workspace a Comfy Cloud access token acts as, or ``None`` when it does not say.
-
-    Read from the JWT's ``sub`` and ``workspace_id`` claims WITHOUT verifying the
-    signature: it only tells two locally stored tokens apart, and the server
-    still decides what either may do. A refresh keeps both claims, so two tokens
-    of one sign-in compare equal; a sign-in to another account or workspace does not.
-    """
+def _token_claims(token: str | None) -> dict | None:
+    """Decode local JWT metadata without verifying the signature (not for authorization)."""
     import base64
     import json
 
@@ -363,8 +385,18 @@ def _token_account(token: str | None) -> tuple[str | None, str | None] | None:
         claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
     except (ValueError, RecursionError):  # binascii.Error and UnicodeDecodeError are ValueErrors
         return None
-    if not isinstance(claims, dict):
-        return None
+    return claims if isinstance(claims, dict) else None
+
+
+def _token_account(token: str | None) -> tuple[str | None, str | None] | None:
+    """The user and workspace a Comfy Cloud access token acts as, or ``None`` when it does not say.
+
+    Read from the JWT's ``sub`` and ``workspace_id`` claims WITHOUT verifying the
+    signature: it only tells two locally stored tokens apart, and the server
+    still decides what either may do. A refresh keeps both claims, so two tokens
+    of one sign-in compare equal; a sign-in to another account or workspace does not.
+    """
+    claims = _token_claims(token) or {}
     user, workspace = claims.get("sub"), claims.get("workspace_id")
     account = (user if isinstance(user, str) else None, workspace if isinstance(workspace, str) else None)
     return account if any(account) else None
