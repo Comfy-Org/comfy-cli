@@ -3792,6 +3792,8 @@ def _admission_schema_target(workflow: dict, graph, op: dict) -> tuple[dict | No
     widget = target[2]
     if op.get("path"):
         owner = tuple(str(segment) for segment in op["path"])
+        # Known over-refusal (ADR-OPERATIONS-0021): no roster for an explicit interior
+        # write, so a later host-only selector change that would reveal it is refused.
         return _navigate_subgraph_path(workflow, op["path"]), widget, owner, None
     if graph is not None and op.get("promoted"):
         from comfy_cli.cql import promoted as _promoted
@@ -3940,6 +3942,9 @@ def _admit_rebuild_write(workflow: dict, graph, op: dict, written: dict[tuple, N
             row, dot, field = earlier[1][len(widget) + 1 :].partition(".")
             if dot and row.isdecimal() and int(row) >= op["value"] and (old_count is None or int(row) < old_count):
                 removed_row = any(p.name == earlier[1] for p in _dynamic_group_widgets(group, f"{widget}.{row}"))
+        # Known over-refusal (ADR-OPERATIONS-0021): ``seen`` holds owner names, not the
+        # span of saved slots this rebuild replaces, so an independent top-level selector
+        # whose dotted name equals a nested selector of an inactive option is refused too.
         child_destroyed = earlier[2] in seen
         if child_destroyed or removed_row:
             raise ValueError(

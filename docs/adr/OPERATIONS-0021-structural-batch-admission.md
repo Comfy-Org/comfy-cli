@@ -1,10 +1,10 @@
-# ADR-OPERATIONS-0003: Contain destructive structural batches at producer admission
+# ADR-OPERATIONS-0021: Contain destructive structural batches at producer admission
 
 Date: 2026-11-11
 
 ## Status
 
-Accepted
+Proposed
 
 ## Context
 
@@ -55,6 +55,27 @@ and traversal cost scale with the workflow's containers and references. Identity
 and op nonces are minted once per attempted producer operation; failed attempts
 still consume nonces, which are not rolled back or reused. No lifetime-cost
 improvement is claimed.
+
+## Known over-refusals
+
+Admission errs toward refusing. Two safe orders are refused today, and both
+apply when the selector write is put first, as the refusal message says:
+
+- A promoted selector whose child is not promoted. With the interior saved on
+  one option and the host on another, an interior child write followed by a
+  host selector change is refused, although the host write leaves the interior
+  array untouched. Admission keeps one roster per owner and does not track the
+  saved interior slot apart from the effective host roster.
+- A top-level selector whose dotted name equals a nested selector declared by
+  an inactive option of another selector. A write under the top-level selector
+  followed by a change of the other selector is refused, although the rebuild
+  replaces no slot the earlier write owns. Admission compares owner names, not
+  the span of saved slots the rebuild replaces.
+
+`test_rebuild_batch_guard.py` pins each as a strict expected failure, so a
+change that admits either order must delete the marker. Narrowing either one
+needs saved-slot spans compared instead of names, and must keep refusing the
+destructive orders next to it.
 
 ## Validation
 

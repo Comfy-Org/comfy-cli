@@ -790,6 +790,72 @@ def test_promoted_host_roster_owns_child_when_interior_saved_roster_differs(chil
     assert inner["widgets_values"] is inner_widgets
 
 
+@pytest.mark.xfail(
+    strict=True,
+    raises=ValueError,
+    reason="known over-refusal (ADR-OPERATIONS-0021): the saved interior slot is not tracked apart from the host roster",
+)
+def test_host_selector_reveal_of_an_unpromoted_interior_write_is_admitted():
+    """Only the selector is promoted. The host write leaves the interior array untouched."""
+    g, wf, nid = promoted_fresh(interior_selector="max", host_selector="base")
+    host = wf["nodes"][0]
+    definition = wf["definitions"]["subgraphs"][0]
+    inner = definition["nodes"][0]
+    host["inputs"] = host["inputs"][:1]
+    host["widgets_values"] = ["base"]
+    definition["inputs"] = definition["inputs"][:1]
+    definition["links"] = definition["links"][:1]
+    inner["inputs"] = inner["inputs"][:1]
+
+    ops.apply_specs(wf, g, [write(f"{nid}/{inner['id']}", "model.mode", "quality"), write(nid, "model", "max")])
+
+    assert host["widgets_values"] == ["max"]
+    assert "quality" in inner["widgets_values"]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=ValueError,
+    reason="known over-refusal (ADR-OPERATIONS-0021): admission compares owner names, not replaced slot spans",
+)
+def test_independent_selector_named_like_an_inactive_nested_one_survives_the_rebuild():
+    """`model.variant` is its own top-level selector; only inactive `model=c` nests a `variant`."""
+
+    def combo(options):
+        return ["COMFY_DYNAMICCOMBO_V3", {"options": options}]
+
+    detail = {"required": {"detail": ["STRING", {"default": ""}]}}
+    g = Graph.from_object_info(
+        {
+            "Gen": {
+                "input": {
+                    "required": {
+                        "model.variant": combo([{"key": "on", "inputs": detail}]),
+                        "model": combo(
+                            [
+                                {"key": "a", "inputs": {"required": {}}},
+                                {"key": "b", "inputs": {"required": {}}},
+                                {
+                                    "key": "c",
+                                    "inputs": {"required": {"variant": combo([{"key": "x", "inputs": detail}])}},
+                                },
+                            ]
+                        ),
+                    }
+                },
+                "output": [],
+            }
+        }
+    )
+    wf, added = ops.add_node({"nodes": [], "links": []}, g, "Gen")
+    nid = added["node_id"]
+
+    ops.apply_specs(wf, g, [write(nid, "model.variant.detail", "saved"), write(nid, "model", "b")])
+
+    assert "saved" in wf["nodes"][0]["widgets_values"]
+    assert "b" in wf["nodes"][0]["widgets_values"]
+
+
 def test_promoted_host_hides_child_when_interior_saved_roster_is_wider():
     g, wf, nid = promoted_fresh(renamed=True, interior_selector="max", host_selector="base")
 
