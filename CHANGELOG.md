@@ -94,6 +94,17 @@ history.
 
 ### Changed
 
+- `comfy knowledge resolve` resolves an exact canonical model id before any
+  case-folded alias. Two ids that differ only by letter case each resolve to
+  themselves by exact spelling, and any other casing of them resolves to
+  neither, where one of the two used to win. This replaces the 1.27.0 rule
+  that never suggested such an id: it now resolves to itself, so
+  `candidate_ids` may list it. The ambiguous folded spelling has no single
+  owner, so it is absent from alias-based `close_matches` and from the alias
+  count in `comfy knowledge status`. Suggestions also skip a name or alias
+  holding a non-ASCII letter, number, combining mark or control character,
+  and an id with surrounding whitespace is never suggested. Unicode
+  punctuation, symbols and separators still separate words.
 - The `comfy-build` skill now tells an agent not to write node code into a
   build for node classes nothing installable provides (`unresolvedClasses`). It
   stops before changing the spec, lists the classes, and asks the user how to go
@@ -857,13 +868,9 @@ history.
   which model is intended before retrying `comfy knowledge resolve <exact-id>`.
   A single candidate is still only a suggestion: nothing is auto-resolved,
   downloaded or run. Substituted family words, different versions and names
-  with non-ASCII letters, numbers, combining marks or controls get no
-  candidates; Unicode punctuation, symbols and separators remain valid
-  boundaries. Exact canonical ids resolve before case-folded aliases;
-  case-distinct canonical ids require exact spelling instead of arbitrarily
-  choosing one. Their ambiguous folded spelling is omitted from alias-based
-  `close_matches` and alias counts because it has no single owner. Other alias
-  resolution and the no-candidate hint are unchanged.
+  with non-ASCII letters or digits get no candidates. Exact id and alias
+  resolution, `close_matches` and the hint for a name with no candidates are
+  unchanged.
 
 ### Changed
 
