@@ -139,6 +139,31 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "pass a different `--name`",
     ),
     ErrorCode(
+        "workflow_replace_missing",
+        "`comfy workflow save --replace <filename>` on Comfy Cloud read the Workflows-sidebar file it names "
+        "and Cloud has no such file, so nothing was written (`--replace` only overwrites a file that exists; "
+        "it never makes one). `details.filename` is the file asked for.",
+        "save without `--replace` to make a new sidebar folder; nothing was written",
+    ),
+    ErrorCode(
+        "workflow_replace_changed",
+        "`comfy workflow save --replace <filename> --expected-sha256 <hex>` on Comfy Cloud found the "
+        "Workflows-sidebar file's current bytes hash differently from `--expected-sha256`: it was edited on "
+        "Cloud since the caller saved it. Nothing was written. `details` carries `filename`, "
+        "`current_sha256` and `expected_sha256`.",
+        "ask the person, then retry without `--expected-sha256` to replace the file anyway, or save a new copy "
+        "without `--replace`",
+    ),
+    ErrorCode(
+        "workflow_replace_unsupported",
+        "`comfy workflow save --replace` writes a Comfy Cloud Workflows-sidebar file, and this save could not "
+        "go there: the workspace saves workflow records instead (`cli_cloud_save_enabled` is not on, or "
+        "`/api/features` could not be read; `details.reason` is `sidebar_save_off`), or the workflow is API "
+        "format, which the sidebar cannot open (`details.reason` is `api_format`). Nothing was written. "
+        "`details.filename` is the file asked for.",
+        "save without `--replace`; for an API-format workflow, save the editor format (ComfyUI `File > Save`) first",
+    ),
+    ErrorCode(
         "invalid_output_node_ids",
         "`comfy run --output-node-ids` named no ids, a node id that is not in the submitted "
         "API-format workflow (`details.unknown_node_ids`), or a node that is not an output node "
@@ -1180,6 +1205,13 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "interrupt it with Ctrl-C in the terminal running it",
     ),
     ErrorCode(
+        "hf_not_a_file",
+        "The `--url` is a Hugging Face page (a bare repo, a `tree` browser, a dataset or space) "
+        "rather than one model file. Hugging Face serves those as `200 text/html`, so without this "
+        "refusal the download would succeed and write the page's HTML to the model destination.",
+        "use the file's own download link, `https://huggingface.co/<org>/<repo>/resolve/<branch>/<file>`",
+    ),
+    ErrorCode(
         "hf_unauthorized",
         "Hugging Face returned 401 for the model URL and no Hugging Face API token is configured "
         "(gated or private repo).",
@@ -1546,7 +1578,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ErrorCode(
         "build_builder_error",
         "A `comfy build` builder call got an error from the builder API (HTTP error, network failure, or "
-        "an unexpected response shape). `details`/message carry the underlying error.",
+        "an unexpected response shape), or the builder refused the upload of `comfy deploy models add` with a 4xx "
+        "(an empty file, a size over the limit, a failed join). `details`/message carry the underlying error.",
         "check the builder URL and your access; retry, and inspect the message for the specific failure",
     ),
     ErrorCode(
@@ -1898,7 +1931,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "The deploy control plane left the reads of a watch (`comfy deploy up`, `promote`, `rollback`, "
         "`comfy deploy status --watch`) unanswered, with an HTTP 5xx or no response, for the whole retry window "
         "of about a minute, or `up`, `promote` or `rollback` followed a move onto another release for an hour "
-        "without it landing. Only the watch "
+        "without it landing, or `comfy deploy cancel` followed the update it stopped for ten minutes without it "
+        "ending. Only the watch "
         "ended: the deployment's outcome is unknown and it may still be coming up. The exit code is 75, not 1, so a "
         "script can tell this from a deployment that failed. `details.deployment_id` names the deployment.",
         "re-attach with `comfy deploy status --deployment <id> --watch` once the deploy service answers again; "
@@ -1943,12 +1977,11 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "The command needs deployment updates, which are not on for this workspace yet: the deployment "
         "carries no `revision`. `comfy deploy promote` and `rollback` need it to move a deployment in place, "
         "`history` needs it to list the releases a deployment ran, and `comfy deploy events --release` needs it, "
-        "since only there does each event say which release made it. `comfy deploy cancel` answers it too where "
-        "the deploy service is too old to cancel an update. "
+        "since only there does each event say which release made it. "
         "`details.deployment_id` names the deployment that was read.",
         "for `events --release`, run it without `--release`; for `history`, read `comfy deploy events`; for "
         "`promote` or `rollback`, run the hint's `comfy deploy up --create --release <id>` to start a separate "
-        "deployment on that release; for `cancel`, wait until the update lands or fails",
+        "deployment on that release",
     ),
     ErrorCode(
         "deploy_delete_needs_confirm",
@@ -2079,8 +2112,65 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "mints no asset and reports `hash_mismatch` in `details.server_code`. With `--allow-upload`, it also "
         "covers a private temporary copy of the file that could not be made (a full disk, say): "
         "`details.local_path` names the file and `details.temp_dir` the folder. That file was not uploaded; "
-        "approved files before it may already be, and a retry reuses them.",
+        "approved files before it may already be, and a retry reuses them. `comfy deploy models add` uses it for "
+        "a model file removed or made unreadable after it was checked, while hashing or sending it: "
+        "`details.local_path` names the file and `details.reason` is `file_not_found` or `file_unreadable`.",
         "verify the local file is stable and readable, then retry the upload",
+    ),
+    ErrorCode(
+        "deploy_model_not_ready",
+        "`comfy deploy run`: the workflow names a model file still being added to the deployment "
+        "(`comfy deploy models add`), so the gateway refused the job before creating it; `message` is its sentence. "
+        "Not retried.",
+        "wait until `comfy deploy models ls <deployment>` shows the file ready, then run the job again",
+    ),
+    ErrorCode(
+        "deploy_model_failed",
+        "A model file added straight to a deployment was not added: `comfy deploy run` was refused because the "
+        "workflow names it (`message` is the gateway's sentence), or `comfy deploy models add` saw it fail while "
+        "waiting. Why it failed is in comfy-deploy's log, never in the output.",
+        "remove it with `comfy deploy models rm <deployment> <file>`, wait until `comfy deploy models ls "
+        "<deployment>` no longer lists it, then add it again",
+    ),
+    ErrorCode(
+        "deploy_model_removed",
+        "`comfy deploy models add` was waiting on a model file whose removal from the deployment was started while "
+        "it was being added. Either it left the listing and is no longer on the deployment, or it still reads "
+        "`removing` and comfy-deploy refuses to add the same name until the removal finishes. `details.model` is "
+        "the entry as last read; `details.model.status` is `removing` for the second.",
+        "wait until `comfy deploy models ls <deployment>` no longer lists it, then add it again with "
+        "`comfy deploy models add <deployment> <file> --type <folder>`; there is nothing to remove",
+    ),
+    ErrorCode(
+        "deploy_model_wait_timeout",
+        "`comfy deploy models add` waited 30 minutes and the model file still read `adding`, or the deploy control "
+        "plane left its reads unanswered, with an HTTP 5xx or no response, for the whole retry window of about a "
+        "minute, as with `deploy_watch_lost`. Only the wait ended: "
+        "the file may still be adding. The exit code is 75, not 1, as with `deploy_watch_lost`, so a script can "
+        "tell this from a file that failed. `details.waitedSeconds` is how long it waited and `details.model` the "
+        "entry as last read.",
+        "run `comfy deploy models ls <deployment>` to see when it is ready",
+    ),
+    ErrorCode(
+        "deploy_models_unavailable",
+        "`comfy deploy models add` reached a comfy-deploy where adding models to a deployment is not on for "
+        "the workspace: it answered 404 with no error code. Nothing was added. Sent in pieces, no byte was sent; "
+        "a builder that answers one upload link instead has the whole file sent before the refusal is known. "
+        "`details.deploymentId` names the deployment.",
+        "upload the file to the workspace library instead with `comfy assets library upload <file> --type <folder>`",
+    ),
+    ErrorCode(
+        "deploy_model_not_found",
+        "`comfy deploy models rm` matched no model file added to the deployment, or more than one (the same "
+        "name in two folders). `details.name` is what was asked for and `details.matches` the entries it matched.",
+        "run `comfy deploy models ls <deployment>`, then name the file as <folder>/<file> or by its id",
+    ),
+    ErrorCode(
+        "deploy_model_remove_needs_confirm",
+        "`comfy deploy models rm` was run without `--yes` in a non-interactive context. Removing deletes the file "
+        "from the deployment's disk, so it is refused without consent; `details.deploymentId` and "
+        "`details.modelId` name what it would remove and `details.question` carries the question.",
+        "pass `--yes` to remove the file",
     ),
     # --- knowledge -----------------------------------------------------------
     ErrorCode(

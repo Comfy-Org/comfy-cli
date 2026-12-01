@@ -2875,6 +2875,25 @@ class TestExecuteCloudSpendGate:
             mock_target.assert_not_called()
             MockClient.assert_not_called()
 
+    def test_cloud_spend_gate_fires_before_the_library_lookup(self, tmp_path, monkeypatch):
+        # Preflight may look a refused model up in the workspace's library, which
+        # resolves a cloud credential; the spend gate must refuse before that.
+        from comfy_cli.command.run import execute_cloud
+
+        monkeypatch.setattr("comfy_cli.command.run.sys.stdin.isatty", lambda: False, raising=False)
+        with (
+            patch("comfy_cli.cql.engine._load_from_target", return_value=self.CLOUD_OI),
+            patch("comfy_cli.command.run._preflight_validate") as preflight,
+            patch("comfy_cli.cloud_own_models.for_cloud") as for_cloud,
+            patch("comfy_cli.target.resolve_target") as mock_target,
+        ):
+            with pytest.raises(typer.Exit) as exc:
+                execute_cloud(self._wf(tmp_path), wait=False)
+            assert exc.value.exit_code == 1
+            preflight.assert_not_called()
+            for_cloud.assert_not_called()
+            mock_target.assert_not_called()
+
     def test_cloud_partner_node_allow_spend_proceeds(self, tmp_path):
         from comfy_cli.comfy_client import SubmitResult
         from comfy_cli.command.run import execute_cloud
@@ -3054,6 +3073,130 @@ class TestExecuteCloudWait:
         assert envelope["error"]["code"] == "cloud_http_error"
         # The poll budget was actually spent before giving up.
         assert client.get_history.call_count == comfy_client._MAX_POLL_FAILURES
+
+    def _run_wait_on_job_statuses(self, workflow_file, fake_target, statuses, histories=(None,)):
+        """Run --wait with a real wait loop over faked /jobs/<id> and history sequences.
+
+        By default history never reports done, which is what cloud does for a
+        job that fails before it executes. The last status and the last history
+        record repeat for any later poll. Returns (exit code, client); a run
+        that returns normally exits 0.
+        """
+        import itertools
+
+        import typer
+
+        from comfy_cli import comfy_client
+        from comfy_cli.comfy_client import SubmitResult
+        from comfy_cli.command.run import execute_cloud
+        from comfy_cli.output import Renderer, set_renderer
+        from comfy_cli.output.renderer import OutputMode
+
+        client = comfy_client.Client(fake_target)
+        client.submit_prompt = MagicMock(return_value=SubmitResult(prompt_id="prompt-ended", number=1, node_errors={}))
+        client.get_history = MagicMock(side_effect=itertools.chain(histories, itertools.repeat(histories[-1])))
+        client.get_job_status = MagicMock(side_effect=itertools.chain(statuses, itertools.repeat(statuses[-1])))
+
+        # Each poll's sleep advances a fake clock, so a wait that misses the
+        # terminal status reaches its silence deadline (cloud_timeout) quickly.
+        clock = [1_000_000.0]
+
+        def _sleep(seconds):
+            clock[0] += seconds
+
+        set_renderer(Renderer(mode=OutputMode.NDJSON, command="run"))
+        with (
+            patch("comfy_cli.target.resolve_target", return_value=fake_target),
+            patch("comfy_cli.cql.engine._load_from_target", return_value={}),
+            patch("comfy_cli.comfy_client.Client", return_value=client),
+            patch("comfy_cli.comfy_client.time.sleep", side_effect=_sleep),
+            patch("comfy_cli.comfy_client.time.time", side_effect=lambda: clock[0]),
+        ):
+            try:
+                execute_cloud(workflow_file, wait=True, timeout=600)
+            except typer.Exit as e:
+                return e.exit_code, client
+        return 0, client
+
+    def test_wait_ends_on_failed_job_status_with_its_error(self, api_workflow_file, fake_target, capsys):
+        """A job the jobs endpoint reports failed ends the wait at once with
+        the job's error, instead of waiting out --timeout to cloud_timeout."""
+        from comfy_cli import jobs_state
+
+        failed = {
+            "id": "prompt-ended",
+            "status": "failed",
+            "execution_error": {
+                "node_id": "10",
+                "node_type": "LoadImage",
+                "exception_type": "ImageDownloadError",
+                "exception_message": "Failed to download image missing.png",
+                "traceback": ["frame 1", "frame 2", "frame 3"],
+                "current_inputs": {"image": "missing.png"},
+            },
+        }
+        exit_code, client = self._run_wait_on_job_statuses(
+            api_workflow_file, fake_target, [{"id": "prompt-ended", "status": "pending"}, failed]
+        )
+
+        assert exit_code == 1
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+        envelope = json.loads(lines[-1])
+        assert envelope["ok"] is False
+        assert envelope["error"]["code"] == "execution_error"
+        assert envelope["error"]["message"] == "LoadImage (node 10): Failed to download image missing.png"
+        details = envelope["error"]["details"]
+        assert details["prompt_id"] == "prompt-ended"
+        assert details["exception_type"] == "ImageDownloadError"
+        assert details["node_id"] == "10"
+        assert "current_inputs" not in details
+        # Ended on the second poll, not after 600s of silence.
+        assert client.get_job_status.call_count == 2
+        state = jobs_state.read("prompt-ended")
+        assert state.status == "error"
+        assert state.error["code"] == "execution_error"
+
+    def test_wait_on_completed_job_status_waits_for_the_done_history(self, api_workflow_file, fake_target, capsys):
+        """`/jobs/<id>` can say completed while the history fetched in the same
+        poll is still a running record. The wait must not end on that record:
+        it would report success without the outputs."""
+        from comfy_cli import jobs_state
+
+        running = {"status": {"status_str": "running", "completed": False}, "outputs": {}}
+        exit_code, client = self._run_wait_on_job_statuses(
+            api_workflow_file,
+            fake_target,
+            [{"id": "prompt-ended", "status": "completed"}],
+            histories=[running, running, self.RECORD],
+        )
+
+        assert exit_code == 0
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+        envelope = json.loads(lines[-1])
+        assert envelope["ok"] is True
+        assert envelope["data"]["outputs_by_node"] == {
+            "9": ["https://cloud.example.com/api/view?filename=a.png&subfolder=&type=output"],
+            "12": ["https://cloud.example.com/api/view?filename=v.mp4&subfolder=&type=output"],
+        }
+        assert client.get_history.call_count == 3
+        assert jobs_state.read("prompt-ended").record == self.RECORD
+
+    def test_wait_ends_on_cancelled_job_status(self, api_workflow_file, fake_target, capsys):
+        from comfy_cli import jobs_state
+
+        exit_code, client = self._run_wait_on_job_statuses(
+            api_workflow_file,
+            fake_target,
+            [{"id": "prompt-ended", "status": "in_progress"}, {"id": "prompt-ended", "status": "cancelled"}],
+        )
+
+        assert exit_code == 130
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+        envelope = json.loads(lines[-1])
+        assert envelope["ok"] is False
+        assert envelope["error"]["code"] == "cancelled"
+        assert client.get_job_status.call_count == 2
+        assert jobs_state.read("prompt-ended").status == "cancelled"
 
     def test_wait_envelope_data_validates_against_run_schema(self, api_workflow_file, fake_target, capsys):
         from pathlib import Path
