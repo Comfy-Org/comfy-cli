@@ -97,7 +97,8 @@ def test_each_method_emits_the_openapi_request(recorder, wire: Wire):
     assert client.target.path_prefix == "/v1" and client.target.auth_token == "jwt-token"
 
 
-def test_create_attaches_the_idempotency_key_through_the_real_authed_http_path(monkeypatch):
+@pytest.mark.parametrize("source", [None, "run_on_cloud"])
+def test_create_attaches_the_idempotency_key_through_the_real_authed_http_path(monkeypatch, source):
     # Given
     seen = []
 
@@ -118,12 +119,17 @@ def test_create_attaches_the_idempotency_key_through_the_real_authed_http_path(m
         return Response()
 
     monkeypatch.setattr(http_mod._AUTHED_OPENER, "open", open_request)
+    if source:
+        monkeypatch.setenv("COMFY_WORKFLOW_SOURCE", source)
+    else:
+        monkeypatch.delenv("COMFY_WORKFLOW_SOURCE", raising=False)
 
     # When
     DeployClient(_BASE_URL, "jwt-token").create_deployment("v1", _COMPUTE, idempotency_key="idem-1")
 
     # Then
     assert seen[0].get_header("Idempotency-key") == "idem-1"
+    assert seen[0].get_header("Comfy-workflow-source") == source
     assert seen[0].get_header("Authorization") == "Bearer jwt-token"
 
 
