@@ -21,7 +21,6 @@ Slot addresses follow CQL's format: ``<instance_id>.<input_name>``. Run
 from __future__ import annotations
 
 import json
-import os
 import re
 import shlex
 import unicodedata
@@ -40,6 +39,7 @@ from comfy_cli.file_utils import atomic_write_text
 from comfy_cli.http import ResponseTooLarge as _ResponseTooLarge
 from comfy_cli.output import get_renderer, rprint
 from comfy_cli.output.sanitize import sanitize_markup
+from comfy_cli.workflow_source import RUN_ON_CLOUD_SOURCE, is_run_on_cloud, workflow_source_headers
 
 app = typer.Typer(no_args_is_help=True, help="Slot-based editing of frontend-format ComfyUI workflows.")
 
@@ -1690,6 +1690,9 @@ def _cloud_save_link(
         query[_WORKFLOWS_DIR] = folder
     if workspace_id:
         query["deployment"] = deployment
+    if is_run_on_cloud():
+        query["utm_source"] = "comfy_local"
+        query["utm_medium"] = RUN_ON_CLOUD_SOURCE
     encoded = urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
     return urllib.parse.urlunsplit((origin.scheme, origin.netloc, "/", encoded, ""))
 
@@ -2440,9 +2443,7 @@ def save_cmd(
         )
         raise typer.Exit(code=1)
 
-    headers = (
-        {"Comfy-Workflow-Source": "run_on_cloud"} if os.environ.get("COMFY_WORKFLOW_SOURCE") == "run_on_cloud" else None
-    )
+    headers = workflow_source_headers() or None
     # The sidebar opens a file as an editor graph, which builds nodes only from
     # ``nodes[]``; an API-format file there would open empty. So only a
     # frontend-format workflow goes into a folder, and an API-format one keeps
