@@ -17,6 +17,13 @@ history.
 
 ### Added
 
+- `comfy node validate` warns when an agent pack (or any pack with
+  `--agent-pack`) redefines a node class that is already installed and moves
+  its inputs. It loads the pack's classes with the workspace's Python and asks
+  the running local agent (`POST /agent/catalog-changes`) for each class's
+  verdict (`compatible`, `migrates` or `breaking`), so the rule is the one the
+  agent's own edits use. With no agent running it prints a note. It never fails
+  validation.
 - `comfy workflow save --where cloud --replace <data.filename>` overwrites the
   Workflows-sidebar file an earlier save made instead of making a new folder
   (only an existing file; `workflow_replace_missing` otherwise), and
