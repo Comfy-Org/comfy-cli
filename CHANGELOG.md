@@ -17,6 +17,22 @@ history.
 
 ### Added
 
+- `comfy node validate` warns when an agent pack (or any pack with
+  `--agent-pack`) redefines a node class that is already installed and moves
+  its inputs. It loads the pack's classes with the workspace's Python and asks
+  the running local agent (`POST /agent/catalog-changes`) for each class's
+  verdict (`compatible`, `migrates` or `breaking`), so the rule is the one the
+  agent's own edits use. With no agent running it prints a note. It never fails
+  validation.
+- `comfy workflow save --where cloud --replace <data.filename>` overwrites the
+  Workflows-sidebar file an earlier save made instead of making a new folder
+  (only an existing file; `workflow_replace_missing` otherwise), and
+  `--expected-sha256 <data.sha256>` refuses with `workflow_replace_changed`
+  when it was edited on Cloud since. Sidebar saves now return `replaced` and
+  `sha256`. A replace links the workflow only when Cloud's link resolver
+  (`GET /api/workflows/{id}/sidebar-file`) answers with the replaced file;
+  otherwise the link opens the folder (`record_stale`, with a
+  `workflow_record_stale` warning).
 - `comfy workflow define-subgraph <file> <definition-file> [--id <uuid>]`
   emits one `define_subgraph` op for the cloud merge consumer without touching
   the local workflow file. The id comes from `--id`, the definition's own `id`,
@@ -28,6 +44,19 @@ history.
 
 ### Fixed
 
+- On Comfy Cloud, a model in the Cloud asset library is no longer reported as
+  missing because the node catalog does not list it. `/api/object_info` lists
+  only Cloud's curated model library, while a job loads any `models` asset,
+  owned by the caller or public, whose name matches exactly. After a catalog
+  miss on a model loader's file value, `validate`, `set-widget` and run
+  preflight ask `/api/assets` for that exact name, and a match is not a
+  finding. `templates fetch` keeps an asset-backed model instead of swapping in
+  another precision. Local targets are unchanged. A failed lookup keeps the
+  finding. `COMFY_CLI_NO_MODEL_ASSET_LOOKUP=1` turns the lookup off.
+
+- `comfy outdated` no longer flags a no-tag core checkout as outdated when its
+  abbreviated SHA happens to parse as a version (`0a12345` read as a
+  pre-release older than any tag).
 - `comfy deploy cancel` cancels again. It sent `DELETE
   /v1/deployments/{id}/pending-update`, a route comfy-deploy never served, so
   every cancel answered `deploy_updates_unavailable`. It now stops the copy the
@@ -81,6 +110,15 @@ history.
   now gets the ranked shortlist the resolver computed instead of a catalog it
   has to search by hand.
 
+- The `comfy-run-on-cloud` skill prepares everything it can without asking,
+  then asks every question in one stop (as question cards where the client has
+  them) and runs to the link without stopping again. It offers changing the
+  workflow or keeping it and making a custom build as one choice, the build
+  from the whole install or from the workflow alone, with the GPU and a cost
+  table; remembers a test-job yes for retries of the same workflow; shows the
+  steps left as a checklist; looks for a missing model's public source and
+  offers same-name variants only as a choice; ends a blocked report with ways
+  to unblock it; and replaces its earlier save with `workflow save --replace`.
 - `comfy build push` refuses a local custom node over 2 GiB before it uploads
   anything, and names the node, its size and the limit. It packages the custom
   nodes before it hashes any model, so the refusal comes before a long model
@@ -123,6 +161,20 @@ history.
 
 ### Fixed
 
+- `comfy run --where cloud` and `comfy workflow set-widget --where cloud` no
+  longer refuse a model the workspace uploaded to its Comfy Cloud model library
+  (`comfy model upload`). Cloud's node list only offers Cloud's own models, so
+  the pre-submit check failed every upload with `unknown_enum_value` (`run`:
+  `workflow_unknown_nodes`), although Cloud runs it. Before refusing a model
+  file value of an input that picks a model file, both commands now look it up
+  in the library, by the same lookup and matching rule as `comfy workflow
+  check`, and accept a value found there.
+  A model nobody holds is still refused, and the hint now says what the library
+  said: no such model, the upload's name when it sits under another folder, or
+  that the library could not be read. A workflow that names only Cloud's own
+  models makes no extra request. The library lookup, `comfy workflow check`'s
+  included, refuses a redirect instead of following it with the Cloud
+  credentials attached.
 - A `comfy workflow set-widget` edit keeps the frontend's name-keyed
   `widgets_values_named` register coherent, not just on DynamicGroup nodes.
   Editing any ordinary node published the new value positionally and left the

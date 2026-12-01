@@ -874,6 +874,24 @@ class Port:
         hits = [str(o) for o in self.enum_values if _leading_token(o) == token]
         return hits[0] if len(hits) == 1 else None
 
+    def is_model_port(self) -> bool:
+        """Whether this COMBO lists model files (a model loader's file widget)."""
+        from comfy_cli.cql.model_assets import MODEL_FILE
+
+        return self.type == "COMBO" and any(isinstance(o, str) and MODEL_FILE.search(o) for o in self.enum_values or [])
+
+    def is_cloud_model_asset(self, value: Any) -> bool:
+        """Whether ``value`` is a model Cloud loads from its asset library
+        although this catalog does not list it (see :mod:`comfy_cli.cql.model_assets`).
+
+        Asked only for a model port, so a filename never satisfies a dropdown of
+        some other kind."""
+        if not self.is_model_port():
+            return False
+        from comfy_cli.cql.model_assets import model_asset_exists
+
+        return model_asset_exists(value)
+
     def _note_precision_sibling(self, warning: dict, value: Any) -> None:
         """Name the option that is ``value`` in another precision, when there
         is exactly one: an unavailable ``*_int8_convrot`` file whose ``*_fp16``
@@ -1020,7 +1038,11 @@ class Port:
             if isinstance(value, float) and value.is_integer():
                 candidates.add(str(int(value)))
             enum_str = {str(e) for e in self.enum_values}
-            if not (candidates & enum_str) and not self._numeric_combo_member(value):
+            if (
+                not (candidates & enum_str)
+                and not self._numeric_combo_member(value)
+                and not self.is_cloud_model_asset(value)
+            ):
                 suggestions = self.suggest_combo(value, limit=ENUM_SUGGEST_MAX)
                 best = self.best_combo_match(value)
                 if best is not None:
@@ -1903,6 +1925,23 @@ class Graph:
         if not isinstance(name, str):
             return None
         return self._nodes.get(name)
+
+    def admit_combo_value(self, class_type: str, input_name: str, value: Any) -> bool:
+        """Accept ``value`` as one more option of a COMBO input, in this Graph only.
+
+        For a value the target runs although its catalog does not list it:
+        Comfy Cloud's ``object_info`` lists Cloud's own models, never the ones a
+        workspace uploaded (see :mod:`comfy_cli.cloud_own_models`). Returns
+        whether the input exists and is a COMBO.
+        """
+        m = self.node(class_type)
+        port = next((p for p in m.inputs if p.name == input_name), None) if m is not None else None
+        if port is None or port.type != "COMBO":
+            return False
+        if value not in port.enum_values:
+            # A new list: the old one can be the catalog payload's own.
+            port.enum_values = [*port.enum_values, value]
+        return True
 
     def all_nodes(self) -> list[Morphism]:
         return sorted(self._nodes.values(), key=lambda m: m.id)
