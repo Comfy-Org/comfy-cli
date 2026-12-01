@@ -44,6 +44,14 @@ history.
 
 ### Fixed
 
+- An INT widget set to a digit string is written as the number instead of
+  being refused. `comfy workflow set-widget`, `apply` and slot overrides
+  refused `"424242"` for a seed with `expected INT, got str`. A string of
+  ASCII digits, with an optional leading `-` and surrounding whitespace, is now
+  stored as a JSON number, exact above 2**53, and the edit reports a
+  `normalized_value` warning. Any other string (`"1.5"`, `"+5"`, `"0x10"`,
+  `""`) is refused as before, and so is a boolean. Recorded as op-vocabulary
+  amendment v1.18.
 - On Comfy Cloud, a model in the Cloud asset library is no longer reported as
   missing because the node catalog does not list it. `/api/object_info` lists
   only Cloud's curated model library, while a job loads any `models` asset,
