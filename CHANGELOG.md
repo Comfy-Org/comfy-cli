@@ -37,6 +37,9 @@ history.
 
 ### Fixed
 
+- `comfy outdated` no longer flags a no-tag core checkout as outdated when its
+  abbreviated SHA happens to parse as a version (`0a12345` read as a
+  pre-release older than any tag).
 - `comfy deploy cancel` cancels again. It sent `DELETE
   /v1/deployments/{id}/pending-update`, a route comfy-deploy never served, so
   every cancel answered `deploy_updates_unavailable`. It now stops the copy the
