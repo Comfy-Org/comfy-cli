@@ -134,6 +134,13 @@ def find_local_agent(root: Path | None = None) -> tuple[int, str] | None:
     return port, token
 
 
+def agent_is_live(port: int) -> bool:
+    """True when the agent's own /health answers on ``port`` (same probe as ``comfy agent permissions``)."""
+    from comfy_cli.agent.command import _AGENT_LIVE, _probe_agent
+
+    return _probe_agent(port)[0] == _AGENT_LIVE
+
+
 def load_pack_classes(
     pack: Path, workspace: str, python: str, notes: list[str], timeout: float = PROBE_TIMEOUT_SECONDS
 ) -> dict[str, Any]:
@@ -232,6 +239,11 @@ def check_pack(
     if not workspace:
         notes.append("no ComfyUI workspace found to load the pack with")
         return []
+    # agent.json outlives a stopped agent. Confirm one answers before importing
+    # the pack, so a stale file never runs pack code for no verdict.
+    if not agent_is_live(agent[0]):
+        notes.append(f"no local agent answered on port {agent[0]} (its agent.json may be stale)")
+        return []
     pack_info = load_pack_classes(pack, workspace, python, notes)
     if not pack_info:
         return []
@@ -248,6 +260,11 @@ def check_pack(
         return []
     before = _catalog({k: installed[k] for k in overlap})
     current = _catalog({k: pack_info[k] for k in overlap})
+    # A class whose schema the catalog builder refuses is left out of `types`,
+    # so the agent never judges it: say so rather than imply it is unchanged.
+    for side, cat in (("installed", before), ("pack", current)):
+        for w in cat.get("warnings") or []:
+            notes.append(f"{side} version not compared: {w.get('message', w)}")
     changes = ask_agent(agent, before, current, notes)
     if changes is None:
         return []

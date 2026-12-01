@@ -64,6 +64,14 @@ class _Agent:
                 self.end_headers()
                 self.wfile.write(out)
 
+            def do_GET(self):  # noqa: N802 - http.server API
+                out = json.dumps({"status": "ok", "doc_host": {"ok": True}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
             def log_message(self, *args):
                 pass
 
@@ -294,9 +302,41 @@ def test_check_pack_comfyui_down_is_a_note(tmp_path):
     from comfy_cli.cql.engine import LoadError
 
     notes: list[str] = []
-    with patch("comfy_cli.cql.engine._load_from_target", side_effect=LoadError("connection refused")):
+    with (
+        patch.object(catalog_advisory, "agent_is_live", return_value=True),
+        patch("comfy_cli.cql.engine._load_from_target", side_effect=LoadError("connection refused")),
+    ):
         assert check_pack(_pack(tmp_path, V1_PACK), (1, TOKEN), str(tmp_path), sys.executable, "h", 1, notes) == []
     assert "running ComfyUI" in notes[0]
+
+
+def test_check_pack_stale_agent_json_never_imports_the_pack(tmp_path, agent_server):
+    s = agent_server()
+    port = s.port
+    s.close()
+    marker = tmp_path / "imported"
+    pack = _pack(tmp_path, f"open({str(marker)!r}, 'w').close()\n" + V1_PACK)
+    notes: list[str] = []
+    assert check_pack(pack, (port, TOKEN), str(tmp_path), sys.executable, "h", 1, notes) == []
+    assert not marker.exists()
+    assert "may be stale" in notes[0]
+
+
+def test_check_pack_reports_classes_left_out_of_the_catalog(tmp_path, agent_server):
+    s = agent_server()
+    installed = {"Cushion": _entry("Cushion", ["radius", "color"])}
+    left_out = {
+        "types": {},
+        "warnings": [{"code": "dynamic_group_unsupported", "message": "Cushion left out: unsupported"}],
+    }
+    notes: list[str] = []
+    with (
+        patch("comfy_cli.cql.engine._load_from_target", return_value=installed),
+        patch.object(catalog_advisory, "_catalog", return_value=left_out),
+    ):
+        assert check_pack(_pack(tmp_path, V1_PACK), (s.port, TOKEN), str(tmp_path), sys.executable, "h", 1, notes) == []
+    assert "installed version not compared: Cushion left out: unsupported" in notes
+    assert "pack version not compared: Cushion left out: unsupported" in notes
 
 
 def test_check_pack_without_workspace_is_a_note(tmp_path):
