@@ -14,6 +14,7 @@ import http.client
 import io
 import json
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -886,16 +887,25 @@ def _posts(calls):
     return [c for c in calls if c["method"] == "POST"]
 
 
-@pytest.mark.parametrize("features, endpoint", [(_FLAG_ON, "/api/userdata/"), (_FLAG_OFF, "/api/workflows")])
+@pytest.mark.parametrize(
+    "features, endpoint, link_query",
+    [
+        (_FLAG_ON, "/api/userdata/", "workflows=flux"),
+        (_LINKS_ON, "/api/userdata/", f"workflowId={_WORKFLOW_UUID}"),
+        (_FLAG_OFF, "/api/workflows", None),
+    ],
+)
 @pytest.mark.parametrize("source, expected", [(None, None), ("run_on_cloud", "run_on_cloud"), ("unknown", None)])
-def test_cloud_save_source(cloud_target, tmp_path, monkeypatch, capsys, features, endpoint, source, expected):
+def test_cloud_save_source(
+    cloud_target, tmp_path, monkeypatch, capsys, features, endpoint, link_query, source, expected
+):
     if source is None:
         monkeypatch.delenv("COMFY_WORKFLOW_SOURCE", raising=False)
     else:
         monkeypatch.setenv("COMFY_WORKFLOW_SOURCE", source)
     wf_path = tmp_path / "wf.json"
     wf_path.write_text(json.dumps(_UI_DATA))
-    calls = _patch_cloud(monkeypatch, _sidebar(features=features))
+    calls = _patch_cloud(monkeypatch, _sidebar(features=features, ids={"flux/flux": _WORKFLOW_UUID}))
 
     result = _run(["save", str(wf_path), "--name", "flux", "--where", "cloud"], capsys)
 
@@ -905,6 +915,14 @@ def test_cloud_save_source(cloud_target, tmp_path, monkeypatch, capsys, features
     assert post["headers"].get("Comfy-workflow-source") == expected
     assert post["headers"]["X-api-key"] == "test-key"
     assert all("Comfy-workflow-source" not in call["headers"] for call in calls if call["method"] != "POST")
+    url = result["data"].get("url")
+    if link_query is None:
+        assert url is None
+    else:
+        expected_query = f"workspace=ws_123&{link_query}&deployment=standard"
+        if expected:
+            expected_query += "&utm_source=comfy_local&utm_medium=run_on_cloud"
+        assert urllib.parse.urlsplit(url).query == expected_query
 
 
 class TestSaveToSidebarFolder:

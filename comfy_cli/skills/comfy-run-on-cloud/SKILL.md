@@ -331,7 +331,9 @@ pack is neither).
 `release create`, when nothing needs pushing), send this line on its own, even
 though the cost table said it: "The build usually takes 5–15 minutes." Then
 follow comfy-build to watch it and comfy-deploy to deploy with the approved GPU,
-region and workers.
+region and workers. Prefix the actual build push, release create, deploy up and
+deploy start commands with `COMFY_WORKFLOW_SOURCE=run_on_cloud` for those
+commands alone.
 
 **Making a swap.** Copy the workflow to `"<work>/cloud.json"` (or edit the
 remapped `cloud.json`) and run every edit on that copy with `--where cloud`:
@@ -497,7 +499,7 @@ After a yes, follow the route below. Never call it working before a real job
 succeeds.
 
 - **Comfy Cloud:**
-  `comfy --json run --workflow '<file>' --where cloud --wait`, then
+  `COMFY_WORKFLOW_SOURCE=run_on_cloud comfy --json run --workflow '<file>' --where cloud --wait`, then
   `comfy --json download <prompt_id> --where cloud --out-dir "<work>/outputs"`.
   `spend_consent_required` means nothing was submitted: the workflow has
   partner-API nodes (`details.partner_nodes`) that spend credits beyond the run.
@@ -521,7 +523,7 @@ succeeds.
   first with `--no-upload`, which sends nothing:
 
   ```shell
-  comfy --json deploy run --deployment <id> --workflow "<work>/api.json" --no-upload \
+  COMFY_WORKFLOW_SOURCE=run_on_cloud comfy --json deploy run --deployment <id> --workflow "<work>/api.json" --no-upload \
     --wait --output-dir "<work>/outputs"
   ```
 
@@ -536,7 +538,7 @@ succeeds.
   replaced by one `--allow-upload <hash>` per file:
 
   ```shell
-  comfy --json deploy run --deployment <id> --workflow "<work>/api.json" \
+  COMFY_WORKFLOW_SOURCE=run_on_cloud comfy --json deploy run --deployment <id> --workflow "<work>/api.json" \
     --allow-upload <hash> --allow-upload <hash> \
     --wait --output-dir "<work>/outputs"
   ```
