@@ -60,6 +60,14 @@ history.
   or a proxy that refuses the tunnel. It said `deploy_job_submit_unknown` and
   warned that a job might exist. No job was created, so submitting again is
   safe. A timeout or a reset stays `deploy_job_submit_unknown`.
+- An INT widget set to a digit string is written as the number instead of
+  being refused. `comfy workflow set-widget`, `apply` and slot overrides
+  refused `"424242"` for a seed with `expected INT, got str`. A string of
+  ASCII digits, with an optional leading `-` and surrounding whitespace, is now
+  stored as a JSON number, exact above 2**53, and the edit reports a
+  `normalized_value` warning. Any other string (`"1.5"`, `"+5"`, `"0x10"`,
+  `""`) is refused as before, and so is a boolean. Recorded as op-vocabulary
+  amendment v1.18.
 - On Comfy Cloud, a model in the Cloud asset library is no longer reported as
   missing because the node catalog does not list it. `/api/object_info` lists
   only Cloud's curated model library, while a job loads any `models` asset,
@@ -110,6 +118,17 @@ history.
 
 ### Changed
 
+- `comfy knowledge resolve` resolves an exact canonical model id before any
+  case-folded alias. Two ids that differ only by letter case each resolve to
+  themselves by exact spelling, and any other casing of them resolves to
+  neither, where one of the two used to win. This replaces the 1.27.0 rule
+  that never suggested such an id: it now resolves to itself, so
+  `candidate_ids` may list it. The ambiguous folded spelling has no single
+  owner, so it is absent from alias-based `close_matches` and from the alias
+  count in `comfy knowledge status`. Suggestions also skip a name or alias
+  holding a non-ASCII letter, number, combining mark or control character,
+  and an id with surrounding whitespace is never suggested. Unicode
+  punctuation, symbols and separators still separate words.
 - The `comfy-build` skill now tells an agent not to write node code into a
   build for node classes nothing installable provides (`unresolvedClasses`). It
   stops before changing the spec, lists the classes, and asks the user how to go

@@ -122,6 +122,14 @@ class TestSubmitPrompt:
         # Usage-source attribution header on every request (#468).
         assert req.headers["Comfy-usage-source"] == "comfy-cli"
 
+    @pytest.mark.parametrize("target,expected", [(CLOUD, "run_on_cloud"), (LOCAL, None)])
+    def test_only_cloud_prompt_carries_run_on_cloud_source(self, monkeypatch, target, expected):
+        monkeypatch.setenv("COMFY_WORKFLOW_SOURCE", "run_on_cloud")
+        with patch.object(comfy_client._OPENER, "open", return_value=_mock_response({"prompt_id": "pid"})) as urlopen:
+            comfy_client.Client(target).submit_prompt({}, "cid")
+
+        assert _header(urlopen.call_args.args[0], "Comfy-Workflow-Source") == expected
+
     def test_local_target_has_no_auth_header(self):
         with patch.object(
             comfy_client._OPENER,
