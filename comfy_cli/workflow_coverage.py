@@ -277,10 +277,26 @@ def find_uses(workflow: Mapping[str, Any], object_info: Mapping[str, Any]) -> di
     # a remap writes there and nowhere else.
     places = list(_saved_places(workflow))
     probe = copy.deepcopy({**workflow, "links": links if isinstance(links, list) else []})
+    by_node: dict[tuple, dict[str, list[str]]] = {}
     for n, (path, value, _owner, _host) in enumerate(places):
         marker = f"\x00saved-at-{n}\x00"
         markers[marker] = (path, value)
         _at(probe, path[:-1])[path[-1]] = marker
+        if len(path) >= 2 and path[-2] == "widgets_values" and isinstance(value, str):
+            by_node.setdefault(path[:-2], {}).setdefault(value, []).append(marker)
+    # The converter prefers ``widgets_values_named`` when it agrees with the
+    # array, so the same file name there carries the same marker; otherwise the
+    # probe reads a marker against the real name, reports it as a stale saved
+    # value, and loses the place. A name saved twice in one node is ambiguous
+    # and left alone.
+    for node_path, by_value in by_node.items():
+        named = _at(probe, node_path).get("widgets_values_named")
+        if not isinstance(named, dict):
+            continue
+        for name, value in named.items():
+            found = by_value.get(value) if isinstance(value, str) else None
+            if found is not None and len(found) == 1:
+                named[name] = found[0]
     try:
         probed = convert_ui_to_api(probe, catalog)
     except WorkflowConversionError:

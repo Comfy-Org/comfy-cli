@@ -532,3 +532,17 @@ def test_apply_remaps_api_sets_the_input():
     assert changed == 1
     assert out["1"]["inputs"] == {"lora_name": "styles/ink.safetensors", "strength_model": 1}
     assert wf["1"]["inputs"]["lora_name"] == "ink.safetensors"
+
+
+def test_find_uses_probe_logs_no_false_named_widget_disagreement(caplog):
+    # The probe conversion swaps each saved file name for a marker in
+    # ``widgets_values`` only. A node that also carries a matching
+    # ``widgets_values_named`` must not make the probe report the marker as a
+    # stale saved value: the real conversion already logged everything true.
+    wf = _ui(
+        _node(1, "CheckpointLoaderSimple", ["sd15.safetensors"], widgets_values_named={"ckpt_name": "sd15.safetensors"})
+    )
+    with caplog.at_level("ERROR", logger="comfy_cli.workflow_to_api"):
+        uses = _uses(wf)
+    assert [(m["value"], m["loc"]) for m in uses["models"]] == [("sd15.safetensors", ("nodes", 0, "widgets_values", 0))]
+    assert not [r for r in caplog.records if "widgets_values_named holds" in r.getMessage()]
