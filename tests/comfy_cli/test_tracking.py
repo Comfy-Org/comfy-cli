@@ -1332,6 +1332,34 @@ class TestEnableKeepsAWorkspaceRefusal:
         )
         assert tracking_module._workspace_tracking_consented() is True
 
+    @pytest.mark.parametrize("group", ["build", "deploy"])
+    @pytest.mark.parametrize("installation", ["fresh", "legacy"])
+    def test_no_then_enable_does_not_send_workspace_on_the_next_command(
+        self, tracking_module, monkeypatch, group, installation
+    ):
+        if installation == "legacy":
+            tracking_module.config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        monkeypatch.setattr(oauth, "ensure_fresh_session", lambda **_: pytest.fail("telemetry refreshed a session"))
+        TestTrackCommandWorkspace._cache_session(
+            claims={"workspace_id": "ws-signed-in", "exp": int(time.time()) + 3600}
+        )
+        with (
+            patch.object(tracking_module.sys.stdin, "isatty", return_value=True),
+            patch.object(tracking_module.sys.stdout, "isatty", return_value=True),
+            patch("comfy_cli.ui.prompt_confirm_action", return_value=False),
+        ):
+            tracking_module.prompt_tracking_consent()
+        tracking_module.enable()
+
+        @tracking_module.track_command(group)
+        def command():
+            return "ok"
+
+        assert command() == "ok"
+        assert tracking_module.provider.track.called
+        for call in tracking_module.provider.track.call_args_list:
+            assert "workspace_id" not in call.kwargs["properties"]
+
     def test_init_tracking_true_does_not_record_workspace_consent(self, tracking_module):
         tracking_module.init_tracking(True)
         assert tracking_module.config_manager.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING) is True

@@ -64,7 +64,9 @@ class ConfigManager:
             mutate(fresh)
             payload = io.StringIO()
             fresh.write(payload)
-            atomic_write_text(path, payload.getvalue())
+            # Cross-process state: temp file, fsync, then os.replace. A crash
+            # before the replace leaves the previous config.ini intact.
+            atomic_write_text(path, payload.getvalue(), fsync=True)
             self.config = fresh
             self._remember_background()
 
