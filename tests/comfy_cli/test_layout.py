@@ -708,3 +708,39 @@ def test_cascade_pos_never_lands_inside_a_very_tall_neighbour():
     x, y = layout.cascade_pos({"nodes": seed}, [210, 100])
     rect = layout.occupied((x, y), [210, 100])
     assert not any(layout._overlaps(rect, layout._rect(n)) for n in seed)
+
+
+# PR #1220 review findings: free_spot must read the anchor's row, not one array entry
+# and not the whole graph's box.
+
+
+def test_free_spot_reverse_order_batch_goes_right_of_the_row_not_on_the_loader():
+    # `add encoder; add loader`: the loader (column 0) is last in the array.
+    seed = [_node(1, (300, 0)), _node(2, (0, 0))]
+    x, y = layout.free_spot(seed, 210)
+    assert (x, y) == (300 + 210 + layout.COL_GAP, 0)
+
+
+def test_free_spot_skips_a_last_node_with_unreadable_geometry():
+    seed = [_node(1, (5000, 5000)), {"id": 2, "type": "A", "pos": None, "size": None}]
+    x, y = layout.free_spot(seed, 210)
+    assert (x, y) == (5000 + 210 + layout.COL_GAP, 5000)
+
+
+def test_free_spot_far_left_outlier_at_another_height_does_not_force_a_wrap():
+    seed = [_node(1, (-8000, 3000)), _node(2, (0, 0))]
+    x, y = layout.free_spot(seed, 210)
+    assert (x, y) == (210 + layout.COL_GAP, 0)
+
+
+def test_free_spot_wrap_is_not_pushed_under_a_far_below_outlier_in_another_column():
+    # The tall outlier lifts the height-scaled budget only to the _WRAP_MAX_W ceiling,
+    # and the new row sits under the nodes in its own column, not under the outlier.
+    seed = [_node(1, (-9000, 20000)), _node(2, (0, 0)), _node(3, (7000, 0))]
+    x, y = layout.free_spot(seed, 210)
+    assert (x, y) == (0, 100 + layout.ROW_GAP + layout.TITLE_H)
+
+
+def test_cascade_pos_accepts_mapping_form_size():
+    seed = [_node(1, (0, 0))]
+    assert layout.cascade_pos({"nodes": seed}, {"0": 210, "1": 100}) == layout.cascade_pos({"nodes": seed}, [210, 100])

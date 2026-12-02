@@ -36,6 +36,9 @@ _GUARD = 1000  # bounded collision-shift loop
 # reach of the work it was asked about.
 _WRAP_MIN_W = 2400.0
 _WRAP_ASPECT = 2.0
+# Ceiling on the height-scaled budget, so one very tall or far-below node cannot
+# stretch a row back into the ribbon this wrap exists to prevent.
+_WRAP_MAX_W = 3 * _WRAP_MIN_W
 _ORDER_SWEEPS = 4  # barycentre passes for crossing reduction; converges well before this
 
 # LiteGraph's NODE_TITLE_HEIGHT (LiteGraphGlobal.ts). A node's `pos` is the top-left
@@ -371,13 +374,17 @@ def _bbox(nodes: list) -> tuple[float, float, float, float] | None:
 def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
     """Where a block that is not wired to any existing node starts (a POS).
 
-    Rows, in reading order: beside the most recently added node, top-aligned with
-    it, while the row stays within `max(_WRAP_MIN_W, _WRAP_ASPECT * graph height)`;
-    otherwise a new row under the whole graph at its left edge. This replaced
-    "right of the whole graph's box, top row", which turned every unrelated agent
-    addition into one more step along a single ribbon (6 turns on a 1,800px graph
-    made it 5,500 x 290) so new pieces landed farther and farther from the user's
-    work and off screen.
+    Rows, in reading order. The block goes right of the contiguous run of nodes
+    around the most recently added one (the anchor), top-aligned with it, while the row stays within
+    `min(max(_WRAP_MIN_W, _WRAP_ASPECT * graph height), _WRAP_MAX_W)` measured from
+    the left of every node at the anchor's height; otherwise a new row there, under every
+    node in the block's column span. This replaced "right of the whole graph's box,
+    top row", which turned every unrelated agent addition into one more step along a
+    single ribbon (6 turns on a 1,800px graph made it 6,020 x 290) so new pieces
+    landed farther and farther from the user's work and off screen.
+
+    Row-local measures keep one outlier (a note parked at x=-8000 or y=20000) from
+    forcing an early wrap, inflating the wrap budget, or sending the block far away.
 
     Each block stays a self-contained unit, so a later frame or subgraph per task
     can wrap it without re-layout. Collision handling stays with the caller.
@@ -386,16 +393,47 @@ def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
     box = _bbox(nodes)
     if box is None:
         return None
+    dicts = [n for n in nodes if isinstance(n, dict)]
     # Structured edits append to the workflow's node array, which CLI saves preserve.
-    # For imported workflows, the array order is the best available anchor.
-    last = next(n for n in reversed(nodes) if isinstance(n, dict))
-    lx, ly, lw, _ = _rect(last)
-    # _rect is occupied space (title band included); + TITLE_H converts back to a pos.
-    x, y = lx + lw + COL_GAP, ly + TITLE_H
-    allowed = max(_WRAP_MIN_W, _WRAP_ASPECT * (box[3] - box[1]))
-    if x + block_width - box[0] <= allowed:
+    # For imported workflows, the array order is the best available anchor. Skip
+    # nodes whose geometry is unreadable: their default rect sits at the origin and
+    # would anchor the block far from the real graph.
+    last = next(
+        (n for n in reversed(dicts) if _pair(n.get("pos")) is not None and _pair(n.get("size")) is not None),
+        None,
+    )
+    if last is None:
+        return box[2] + COL_GAP, box[1] + TITLE_H
+    rects = [_rect(n) for n in dicts]
+    lx, ly, lw, lh = _rect(last)
+    # The anchor's row: the last node need not be the row's right edge (a batch
+    # written in reverse adds the column-0 loader last). Grow from the anchor through
+    # vertically overlapping neighbours within one column gap, so the row is the
+    # contiguous run around it and a far-off node at the same height is not part of it.
+    band = [r for r in rects if r[1] < ly + lh and ly < r[1] + r[3]]
+    reach = COL_GAP + _MARGIN
+    row_left, row_right = lx, lx + lw
+    grown = True
+    while grown:
+        grown = False
+        for r in band:
+            if r[0] <= row_right + reach and r[0] + r[2] >= row_left - reach:
+                if r[0] < row_left or r[0] + r[2] > row_right:
+                    row_left, row_right = min(row_left, r[0]), max(row_right, r[0] + r[2])
+                    grown = True
+    x, y = row_right + COL_GAP, ly + TITLE_H
+    # The wrap is measured from the left of everything at this height, so a row of
+    # separate pieces still wraps; a node at another height cannot force an early wrap.
+    row_left = min(r[0] for r in band)
+    allowed = min(max(_WRAP_MIN_W, _WRAP_ASPECT * (box[3] - box[1])), _WRAP_MAX_W)
+    if x + block_width - row_left <= allowed:
         return x, y
-    return box[0], box[3] + ROW_GAP + TITLE_H
+    # New row: under every node that shares the block's column span, so the target
+    # is clear of them without being pushed under an unrelated far-away outlier.
+    lo, hi = row_left - _MARGIN, row_left + block_width + _MARGIN
+    col = [r for r in rects if r[0] < hi and lo < r[0] + r[2]]
+    bottom = max(r[1] + r[3] for r in col) if col else ly + lh
+    return row_left, bottom + ROW_GAP + TITLE_H
 
 
 def cascade_pos(workflow: dict, size: list[float]) -> list[float]:
@@ -406,7 +444,8 @@ def cascade_pos(workflow: dict, size: list[float]) -> list[float]:
     above the pos of its topmost node, so the vertical alignment converts back.
     """
     nodes = [n for n in workflow.get("nodes") or [] if isinstance(n, dict)]
-    spot = free_spot(nodes, size[0])
+    wh = _pair(size) or DEFAULT_SIZE
+    spot = free_spot(nodes, wh[0])
     if spot is None:
         return list(ORIGIN)
     x, y = spot
