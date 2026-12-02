@@ -701,3 +701,15 @@ def test_cascade_pos_follows_the_last_piece_and_wraps():
 def test_free_spot_ignores_non_numeric_ids():
     seed = [{"id": "sub:1", "pos": [0, 0], "size": [210, 100]}, _node(4, (0, 300))]
     assert layout.free_spot(seed, 210) == (210 + layout.COL_GAP, 300)
+
+
+def test_free_spot_skips_ids_that_only_look_numeric():
+    seed = [{"id": "--1", "pos": [0, 0], "size": [210, 100]}, _node(2, (0, 300))]
+    assert layout.free_spot(seed, 210) == (210 + layout.COL_GAP, 300)
+
+
+def test_cascade_pos_never_lands_inside_a_very_tall_neighbour():
+    seed = [_node(1, (290, 0), (210, 50000)), _node(2, (0, 0))]
+    x, y = layout.cascade_pos({"nodes": seed}, [210, 100])
+    rect = layout.occupied((x, y), [210, 100])
+    assert not any(layout._overlaps(rect, layout._rect(n)) for n in seed)

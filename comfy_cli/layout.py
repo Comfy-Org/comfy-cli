@@ -382,8 +382,11 @@ def _last_placed(nodes: list) -> dict | None:
             continue
         if isinstance(raw, (int, float)):
             nid = float(raw)
-        elif isinstance(raw, str) and raw.lstrip("-").isdigit():
-            nid = float(raw)
+        elif isinstance(raw, str):
+            try:
+                nid = float(int(raw))
+            except ValueError:
+                continue
         else:
             continue
         if best_id is None or nid > best_id:
@@ -433,9 +436,12 @@ def cascade_pos(workflow: dict, size: list[float]) -> list[float]:
     x, y = spot
     for _ in range(_GUARD):
         if not any(_overlaps(occupied((x, y), size), _rect(n)) for n in nodes):
-            break
+            return [x, y]
         y += ROW_GAP
-    return [x, y]
+    # A neighbour taller than the whole search range: a new row under everything
+    # clears every node (the gap exceeds _MARGIN), so never return a spot inside one.
+    box = _bbox(nodes)
+    return [box[0], box[3] + ROW_GAP + TITLE_H]
 
 
 def rebase_template(existing_nodes: list, template: dict) -> None:
