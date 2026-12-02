@@ -56,7 +56,6 @@ from comfy_cli.command.build_diff import (
     render_definition_diff,
     summarize_definition_diff,
 )
-from comfy_cli.command.build_digest_cache import ModelDigestCache
 from comfy_cli.command.build_package import NodePackageError, package_node
 from comfy_cli.command.build_paths import (
     SPEC_SUFFIXES,
@@ -2229,7 +2228,7 @@ def push_cmd(
             preparation = prepare_push(
                 spec,
                 paths,
-                ModelDigestCache(_sha256_file),
+                _sha256_file,
                 package_dir=Path(package_dir),
                 node_size_limit=_BUILDER_NODE_SIZE_LIMIT_BYTES,
             )
@@ -2531,7 +2530,7 @@ def pull_cmd(
     try:
         # No `package_dir`: pull wants only the reconciled spec and the skip
         # report, never `prepared.uploads`, so it materializes no archive.
-        prepared = prepare_push(spec, paths, ModelDigestCache(_sha256_file), package_dir=None)
+        prepared = prepare_push(spec, paths, _sha256_file, package_dir=None)
         pulled = merge_pulled_spec(prepared.spec, remote, target_id)
     except NodePackageError as error:
         _raise_node_package_error(renderer, error)
