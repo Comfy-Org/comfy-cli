@@ -637,6 +637,9 @@ def test_a_complete_source_tree_passes(tmp_path):
         ("NODE_WIDGET_GAP = 4", "LiteGraph.NODE_WIDGET_GAP", 0),
         ("NODE_WIDGET_GAP = 6", "LiteGraph.NODE_WIDGET_GAP", 1),
         ("NODE_WIDGET_GAP = 4 * scale", "LiteGraph.NODE_WIDGET_GAP", 2),
+        ("NODE_WIDGET_GAP = 4\nstatic OTHER = 8\n", "LiteGraph.NODE_WIDGET_GAP", 0),
+        ("NODE_WIDGET_GAP = 4\n  * 2", "LiteGraph.NODE_WIDGET_GAP", 2),
+        ("NODE_WIDGET_GAP = 4 // comment\n  * 2", "LiteGraph.NODE_WIDGET_GAP", 2),
         ("NODE_WIDGET_GAP = 4", "LiteGraph.NODE_WIDGET_GAP * scale", 2),
     ],
 )

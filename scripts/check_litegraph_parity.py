@@ -79,7 +79,8 @@ LAYOUT_SOURCE = Path(layout.__file__)
 # its newline, while ` * scale` does not. A reshape therefore returns None and the caller
 # reports "could not check", which is the whole contract this guard rests on.
 _EXPRESSION_END = r"(?=[^\S\n]*(?:[;,)\]}\n]|$))"
-_NUMBER = r"(-?\d+(?:\.\d+)?)" + _EXPRESSION_END
+_NUMERIC_LITERAL = r"(-?\d+(?:\.\d+)?)"
+_NUMBER = _NUMERIC_LITERAL + _EXPRESSION_END
 
 # `\b` is not enough to keep an identifier off a longer one here: in `total_widgets_height`
 # the position before `widgets` sits between two word characters, so `\b` does not match --
@@ -112,7 +113,9 @@ CHECKS = [
 
 _WIDGET_GAP_REFERENCE = "LiteGraph.NODE_WIDGET_GAP"
 # ASI permits a bare line break only when the next token cannot extend the term.
-_ROW_GAP_END = r"(?=[^\S\n]*(?:[;}]|$|\n(?!\s*(?:[*/%&|^<>=?.:,(!\[`-]|\+|\b(?:as|satisfies|in|instanceof)\b))))"
+_STATEMENT_NEWLINE = r"\n(?!\s*(?:[*/%&|^<>=?.:,(!\[`+-]|\b(?:as|satisfies|in|instanceof)\b))"
+_ROW_GAP_END = rf"(?=[^\S\n]*(?:[;}}]|$|{_STATEMENT_NEWLINE}))"
+_ASSIGNMENT_END = rf"(?=[^\S\n]*(?:[;,)\]}}]|$|{_STATEMENT_NEWLINE}))"
 
 
 def find_widget_row_gap(text: str) -> float | str | None:
@@ -526,8 +529,8 @@ def find_assignment(text: str, symbol: str) -> float | None:
     margin does not match arrowMargin.
     """
     m = re.search(
-        rf"(?:^|\s)(?:static\s+)?{re.escape(symbol)}\s*=\s*{_NUMBER}",
-        active_typescript(text),
+        rf"(?:^|\s)(?:static\s+)?{re.escape(symbol)}\s*=\s*{_NUMERIC_LITERAL}{_ASSIGNMENT_END}",
+        active_typescript(text, mark_literals=True),
     )
     return float(m.group(1)) if m else None
 
