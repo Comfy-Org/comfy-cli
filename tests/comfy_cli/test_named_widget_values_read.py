@@ -206,6 +206,37 @@ def test_an_extra_name_in_the_map_is_ignored(object_info):
     assert "unrelated_name" not in inputs
 
 
+def test_keyed_widget_values_take_precedence_over_the_named_map(object_info):
+    node = _node(
+        {"width": 1024, "height": 768, "batch_size": 4},
+        {"width": 2048, "height": 1536, "batch_size": 8},
+    )
+    assert _convert(node, object_info) == {"width": 1024, "height": 768, "batch_size": 4}
+
+
+def test_fallback_widget_names_read_positional_values_without_a_schema(object_info):
+    node = _node([1024, 768, 4], {"width": 2048, "height": 1536, "batch_size": 8})
+    node["inputs"] = [{"name": name, "widget": {"name": name}} for name in ("width", "height", "batch_size")]
+
+    # The schema walk validates the named map against the saved widget layout.
+    # Without a schema the fallback pairs saved widget sockets with array slots.
+    assert _convert(copy.deepcopy(node), object_info) == {"width": 2048, "height": 1536, "batch_size": 8}
+    assert _convert(node, {}) == {"width": 1024, "height": 768, "batch_size": 4}
+
+
+def test_linked_input_takes_precedence_over_the_named_map(object_info):
+    node = _node([1024, 768, 4], {"width": 2048, "height": 1536, "batch_size": 4})
+    node["inputs"] = [{"name": "width", "type": "INT", "link": 10, "widget": {"name": "width"}}]
+    source = {"id": 2, "type": "WidthSource", "outputs": [{"links": [10]}]}
+    workflow = {"nodes": [source, node], "links": [[10, 2, 0, 1, 0, "INT"]]}
+
+    assert convert_ui_to_api(workflow, object_info)["1"]["inputs"] == {
+        "width": ["2", 0],
+        "height": 1536,
+        "batch_size": 4,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # A-2, structural widgets: a dynamic group's row COUNT and a dynamic combo's
 # SELECTOR decide how many further slots the walk consumes, so they are read
