@@ -206,13 +206,6 @@ def test_an_extra_name_in_the_map_is_ignored(object_info):
     assert "unrelated_name" not in inputs
 
 
-# --------------------------------------------------------------------------- #
-# A-2, structural widgets: a dynamic group's row COUNT and a dynamic combo's
-# SELECTOR decide how many further slots the walk consumes, so they are read
-# from ``widgets_values`` even when the map covers them.
-# --------------------------------------------------------------------------- #
-
-
 def test_keyed_widget_values_take_precedence_over_the_named_map(object_info):
     node = _node({"width": 1024, "height": 768, "batch_size": 4}, {"width": 2048})
     assert _convert(node, object_info) == {"width": 1024, "height": 768, "batch_size": 4}
@@ -235,6 +228,13 @@ def test_linked_input_takes_precedence_over_the_named_map(object_info):
         "height": 1536,
         "batch_size": 4,
     }
+
+
+# --------------------------------------------------------------------------- #
+# A-2, structural widgets: a dynamic group's row COUNT and a dynamic combo's
+# SELECTOR decide how many further slots the walk consumes, so they are read
+# from ``widgets_values`` even when the map covers them.
+# --------------------------------------------------------------------------- #
 
 
 @pytest.fixture
