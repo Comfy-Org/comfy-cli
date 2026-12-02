@@ -769,3 +769,37 @@ def test_loose_nodes_in_a_wired_batch_sit_beside_the_flow_not_under_it():
     assert at["c"][0] >= flow_right + layout.COL_GAP
     assert at["d"][0] > at["c"][0]
     assert at["c"][1] == at["d"][1] == at["a"][1]  # top aligned with the flow, not stacked below it
+
+
+def test_loose_columns_budget_an_empty_middle_depth():
+    # a -> pinned p -> b puts b at depth 2 and leaves depth 1 with no movable node. The
+    # column-stride pass still reserves NODE_W for that depth, so the loose grid's width
+    # budget must count it too, or the block runs past _WRAP_W.
+    specs = [
+        {"op": "add_node", "class_type": "A", "as": "a"},
+        {"op": "add_node", "class_type": "A", "as": "p", "at": [0, 5000]},
+        {"op": "add_node", "class_type": "A", "as": "b"},
+    ]
+    specs += [{"op": "add_node", "class_type": "A", "as": f"l{i}"} for i in range(12)]
+    specs += [{"op": "connect", "from": "a.o0", "to": "p.i0"}, {"op": "connect", "from": "p.o0", "to": "b.i0"}]
+    out = layout.assign_positions({"nodes": []}, _FakeGraph(), specs)
+    size = layout.estimate_size(2, 1, 2, input_labels=("i0", "i1"), output_labels=("o0",), widget_labels=("a", "b"))
+    xs = [s["at"][0] for s in out if s.get("op") == "add_node" and s["as"] != "p"]
+    assert max(xs) + size[0] - min(xs) <= layout._WRAP_W
+
+
+def test_batch_wired_only_through_pinned_nodes_grids_its_movable_nodes():
+    # A batch whose only connect joins two pinned nodes has no movable flow block. Its
+    # movable nodes must still wrap into rows, not stack in depth 0 (the #1225 drift).
+    specs = [
+        {"op": "add_node", "class_type": "A", "as": "p", "at": [0, 0]},
+        {"op": "add_node", "class_type": "A", "as": "q", "at": [400, 0]},
+        {"op": "add_node", "class_type": "A", "as": "x"},
+        {"op": "add_node", "class_type": "A", "as": "y"},
+        {"op": "add_node", "class_type": "A", "as": "z"},
+        {"op": "connect", "from": "p.o0", "to": "q.i0"},
+    ]
+    out = layout.assign_positions({"nodes": []}, _FakeGraph(), specs)
+    at = {s["as"]: s["at"] for s in out if s.get("op") == "add_node"}
+    assert at["x"][1] == at["y"][1] == at["z"][1]
+    assert at["x"][0] < at["y"][0] < at["z"][0]

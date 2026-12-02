@@ -56,7 +56,8 @@ history.
   edits stepped down and to the right; they now wrap into rows (#1225). In a
   batch that wires some of its nodes, the unconnected ones now sit in their own
   columns right of the wired block instead of under its first column, unless
-  the block feeds a node already on the canvas.
+  the block feeds a node already on the canvas. A batch wired only through
+  pinned nodes wraps its other nodes into rows the same way.
 
 - An INT widget set to a digit string is written as the number instead of
   being refused. `comfy workflow set-widget`, `apply` and slot overrides

@@ -511,15 +511,19 @@ def _grid_cols(widths: list[float], limit: float) -> int:
 def _place_loose_beside_flow(adds: dict, movable: list[str], wired: set[str]) -> None:
     """Move a wired batch's unconnected nodes into columns right of its dataflow block."""
     loose = [k for k in movable if k not in wired]
-    if not loose or len(loose) == len(movable):
+    if not loose:
         return
     flow_w: dict[int, float] = {}
     for k in movable:
         if k in wired:
             d = adds[k]["depth"]
             flow_w[d] = max(flow_w.get(d, 0.0), adds[k]["size"][0])
-    first = max(flow_w) + 1
-    used = sum(flow_w.values()) + COL_GAP * len(flow_w)
+    # No movable node is wired (the batch's only wiring touches pinned nodes): there is
+    # no flow block to sit beside, so grid from the first column over the full width.
+    first = max(flow_w) + 1 if flow_w else 0
+    # Budget every depth left of the loose columns the way the column-stride pass will
+    # lay them out, empty depths included at NODE_W, or the grid overruns _WRAP_W.
+    used = sum(flow_w.get(d, NODE_W) for d in range(first)) + COL_GAP * first
     cols = _grid_cols([adds[k]["size"][0] for k in loose], _WRAP_W - used)
     for n, k in enumerate(loose):
         adds[k]["depth"] = first + n % cols
