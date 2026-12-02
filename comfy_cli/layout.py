@@ -591,10 +591,29 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     # A batch with no wiring among its own nodes and nothing on the canvas to attach to
     # has no dataflow order. Stacking it in one column made the next turn anchor on the
     # column's bottom node, so repeated turns stepped down and right (#1225). Lay such a
-    # batch out as a row so the next turn continues beside it and wraps at _WRAP_W.
-    if not edges and not src_anchors and not dst_anchors:
+    # batch out in rows so the next turn continues beside it. A single row has no
+    # width bound (ten default-size nodes already pass _WRAP_W), so wrap the batch
+    # into a grid: node n goes to column n % cols, with cols the widest count whose
+    # columns, each as wide as its widest node, still fit inside _WRAP_W.
+    if not edges and not src_anchors and not dst_anchors and movable:
+        widths = [adds[k]["size"][0] for k in movable]
+
+        def _grid_width(cols: int) -> float:
+            col_w = [0.0] * cols
+            for n, w in enumerate(widths):
+                col_w[n % cols] = max(col_w[n % cols], w)
+            return sum(col_w) + COL_GAP * (cols - 1)
+
+        cols, run = 0, -COL_GAP
+        for w in widths:  # greedy upper bound: first nodes that fit side by side
+            if cols and run + COL_GAP + w > _WRAP_W:
+                break
+            run += COL_GAP + w
+            cols += 1
+        while cols > 1 and _grid_width(cols) > _WRAP_W:
+            cols -= 1
         for n, k in enumerate(movable):
-            adds[k]["depth"] = n
+            adds[k]["depth"] = n % cols
 
     # Column stride must follow the widest node in each depth, not a constant.
     # Widths are content-derived now (see estimate_width), so a fixed NODE_W + COL_GAP

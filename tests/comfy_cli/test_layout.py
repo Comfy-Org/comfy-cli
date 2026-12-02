@@ -730,3 +730,21 @@ def test_free_spot_far_left_outlier_at_another_height_does_not_force_a_wrap():
 def test_cascade_pos_accepts_mapping_form_size():
     seed = [_node(1, (0, 0))]
     assert layout.cascade_pos({"nodes": seed}, {"0": 210, "1": 100}) == layout.cascade_pos({"nodes": seed}, [210, 100])
+
+
+def test_large_unwired_batch_wraps_inside_wrap_width():
+    # One row had no width bound: 20 default-size nodes became one ~5,800px ribbon.
+    # The batch now wraps into a grid whose width stays inside _WRAP_W, without overlap.
+    seed = [_node(1, (0, 0))]
+    specs = [{"op": "add_node", "class_type": "A", "as": f"n{i}"} for i in range(20)]
+    out = layout.assign_positions({"nodes": seed}, _FakeGraph(), specs)
+    size = layout.estimate_size(2, 1, 2, input_labels=("i0", "i1"), output_labels=("o0",), widget_labels=("a", "b"))
+    rects = [layout.occupied(s["at"], size) for s in out if s.get("op") == "add_node"]
+    assert len(rects) == 20
+    left = min(r[0] for r in rects)
+    right = max(r[0] + r[2] for r in rects)
+    assert right - left <= layout._WRAP_W
+    assert len({r[1] for r in rects}) > 1  # more than one row
+    for i, a in enumerate(rects):
+        for b in rects[i + 1 :]:
+            assert a[0] + a[2] <= b[0] or b[0] + b[2] <= a[0] or a[1] + a[3] <= b[1] or b[1] + b[3] <= a[1]
