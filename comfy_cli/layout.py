@@ -30,6 +30,12 @@ DEFAULT_SIZE = (210.0, 100.0)
 AUTHORABLE_VIRTUAL_NODE_TYPES = frozenset({"Note", "MarkdownNote"})
 _MARGIN = 10.0
 _GUARD = 1000  # bounded collision-shift loop
+# Row wrap for blocks not wired to the graph (free_spot): a row may grow to this many
+# graph units, or to _WRAP_ASPECT x the graph's height when that is larger. 2,400 is
+# about one 1080p screen of canvas at the default zoom, so a fresh addition stays in
+# reach of the work it was asked about.
+_WRAP_MIN_W = 2400.0
+_WRAP_ASPECT = 2.0
 _ORDER_SWEEPS = 4  # barycentre passes for crossing reduction; converges well before this
 
 # LiteGraph's NODE_TITLE_HEIGHT (LiteGraphGlobal.ts). A node's `pos` is the top-left
@@ -362,20 +368,69 @@ def _bbox(nodes: list) -> tuple[float, float, float, float] | None:
     )
 
 
+def _last_placed(nodes: list) -> dict | None:
+    """The most recently added node: the highest numeric id.
+
+    LiteGraph hands out ids from a monotone counter, so the highest id is the node
+    added last, which for an agent session is the previous agent piece. Nodes with
+    non-numeric ids are ignored; None when no node has a numeric id.
+    """
+    best, best_id = None, None
+    for n in nodes:
+        raw = n.get("id")
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, (int, float)):
+            nid = float(raw)
+        elif isinstance(raw, str) and raw.lstrip("-").isdigit():
+            nid = float(raw)
+        else:
+            continue
+        if best_id is None or nid > best_id:
+            best, best_id = n, nid
+    return best
+
+
+def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
+    """Where a block that is not wired to any existing node starts (a POS).
+
+    Rows, in reading order: beside the most recently added node, top-aligned with
+    it, while the row stays within `max(_WRAP_MIN_W, _WRAP_ASPECT * graph height)`;
+    otherwise a new row under the whole graph at its left edge. This replaced
+    "right of the whole graph's box, top row", which turned every unrelated agent
+    addition into one more step along a single ribbon (6 turns on a 1,800px graph
+    made it 5,500 x 290) so new pieces landed farther and farther from the user's
+    work and off screen.
+
+    Each block stays a self-contained unit, so a later frame or subgraph per task
+    can wrap it without re-layout. Collision handling stays with the caller.
+    None when `nodes` is empty.
+    """
+    box = _bbox(nodes)
+    if box is None:
+        return None
+    last = _last_placed(nodes) or max(nodes, key=lambda n: _rect(n)[0] + _rect(n)[2])
+    lx, ly, lw, _ = _rect(last)
+    # _rect is occupied space (title band included); + TITLE_H converts back to a pos.
+    x, y = lx + lw + COL_GAP, ly + TITLE_H
+    allowed = max(_WRAP_MIN_W, _WRAP_ASPECT * (box[3] - box[1]))
+    if x + block_width - box[0] <= allowed:
+        return x, y
+    return box[0], box[3] + ROW_GAP + TITLE_H
+
+
 def cascade_pos(workflow: dict, size: list[float]) -> list[float]:
-    """Default position for a single minted node: right of the graph's bounding
-    box, top-aligned, sliding down past any collision.
+    """Default position for a single minted node: beside the last placed node (see
+    `free_spot`), sliding down past any collision.
 
     Returns a POS (body top-left). `_bbox` is in occupied space, which sits TITLE_H
     above the pos of its topmost node, so the vertical alignment converts back.
     """
     nodes = [n for n in workflow.get("nodes") or [] if isinstance(n, dict)]
-    box = _bbox(nodes)
-    if box is None:
+    spot = free_spot(nodes, size[0])
+    if spot is None:
         return list(ORIGIN)
-    # box[1] is the top of the highest TITLE BAR; + TITLE_H puts this node's body top
-    # level with the others' rather than one title-height too high.
-    x, y = box[2] + COL_GAP, box[1] + TITLE_H
+    x, y = spot
     for _ in range(_GUARD):
         if not any(_overlaps(occupied((x, y), size), _rect(n)) for n in nodes):
             break
@@ -562,8 +617,10 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
         base_x = min(r[0] for r in drects) - block_width - COL_GAP
         base_y = min(r[1] for r in drects) + TITLE_H  # occupied-space top -> pos
     else:
-        box = _bbox(list(existing.values()))
-        base_x, base_y = (box[2] + COL_GAP, box[1] + TITLE_H) if box else ORIGIN
+        # Not wired to anything already on the canvas: next to the last piece, in
+        # rows (see free_spot), not past the right edge of the whole graph.
+        spot = free_spot([n for n in existing.values() if isinstance(n, dict)], block_width)
+        base_x, base_y = spot if spot is not None else ORIGIN
 
     # --- Sugiyama step 2: crossing reduction -----------------------------------
     # Layer assignment alone (step 1, above) decides WHICH column a node is in but not

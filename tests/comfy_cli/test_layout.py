@@ -634,3 +634,70 @@ def test_under_estimating_width_is_what_causes_overlap():
     """
     w = layout.estimate_width("CLIP Text Encode (Prompt)", ("clip",), ("CONDITIONING",), ("text",), 1)
     assert w >= 400.0
+
+
+# --- blocks not wired to the graph (PM-965: "new nodes go farther and farther away") ---
+# They used to go right of the WHOLE graph's box, top row, so a run of unrelated agent
+# additions became one ever-longer ribbon and each new piece landed farther from the
+# user's work. They now go beside the last piece and wrap into rows.
+
+
+def _unwired_pair_turns(seed, turns):
+    wf = {"nodes": [dict(n) for n in seed], "links": []}
+    next_id = max(n["id"] for n in seed)
+    scores = []
+    for _ in range(turns):
+        specs = [
+            {"op": "add_node", "class_type": "A", "as": "a"},
+            {"op": "add_node", "class_type": "B", "as": "b"},
+            {"op": "connect", "from": "a.0", "to": "b.i0"},
+        ]
+        out = layout.assign_positions(wf, _FakeGraph(), specs)
+        size = layout.estimate_size(2, 1, 2, input_labels=("i0", "i1"), output_labels=("o0",), widget_labels=("a", "b"))
+        new = []
+        for s in out:
+            if s.get("op") == "add_node":
+                next_id += 1
+                new.append(_node(next_id, s["at"], size))
+        wf["nodes"] += new
+        scores.append(
+            quality.score_placement(
+                {str(n["id"]): n for n in wf["nodes"]},
+                [(str(new[0]["id"]), str(new[1]["id"]))],
+                {str(n["id"]) for n in new},
+            )
+        )
+    return wf, scores
+
+
+_ROW_SEED = [_node(i + 1, (i * 380, 0), (300, 260)) for i in range(5)]
+
+
+def test_unwired_additions_wrap_into_rows_instead_of_one_ribbon():
+    wf, scores = _unwired_pair_turns(_ROW_SEED, 6)
+    box = layout._bbox(wf["nodes"])
+    # The old rule made this 6,020 x 290 (aspect ~21). Rows keep it near the seed's width.
+    assert box[2] - box[0] <= layout._WRAP_MIN_W
+    assert scores[-1].aspect < 4
+    assert all(s.overlap_area == 0 for s in scores)
+    assert all(s.gap <= layout.COL_GAP + layout._MARGIN for s in scores)
+
+
+def test_unwired_addition_goes_beside_the_last_piece_not_past_the_graph():
+    # A far-off user note used to drag every unrelated addition 8,000px to the right.
+    seed = [_node(1, (0, 0)), _node(2, (8000, 0)), _node(3, (300, 0))]
+    out = layout.assign_positions({"nodes": seed}, _FakeGraph(), [{"op": "add_node", "class_type": "A"}])
+    x, _ = out[0]["at"]
+    assert x < 1000
+    assert x >= 300 + 210  # right of the last piece (id 3), clear of it
+
+
+def test_cascade_pos_follows_the_last_piece_and_wraps():
+    seed = [_node(1, (0, 0)), _node(2, (2300, 0))]
+    x, y = layout.cascade_pos({"nodes": seed}, [210, 100])
+    assert (x, y) == (0, layout._bbox(seed)[3] + layout.ROW_GAP + layout.TITLE_H)
+
+
+def test_free_spot_ignores_non_numeric_ids():
+    seed = [{"id": "sub:1", "pos": [0, 0], "size": [210, 100]}, _node(4, (0, 300))]
+    assert layout.free_spot(seed, 210) == (210 + layout.COL_GAP, 300)

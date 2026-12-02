@@ -11,7 +11,7 @@ import math
 
 import pytest
 
-from comfy_cli.layout_quality import TITLE_H, score, score_workflow
+from comfy_cli.layout_quality import TITLE_H, score, score_placement, score_workflow
 
 
 def _n(x, y, w=200.0, h=100.0):
@@ -358,3 +358,28 @@ class TestPlacerBaseline:
         """
         specs = _chain(["a", "b", "c", "d"])
         assert score(*_place(specs)) == score(*_place(specs))
+
+
+class TestPlacementScore:
+    def test_gap_is_measured_to_the_linked_neighbour(self):
+        nodes = {"src": _n(0, 0), "near": _n(300, 0), "new": _n(3000, 0)}
+        s = score_placement(nodes, [("src", "new")], {"new"})
+        assert s.gap == pytest.approx(3000 - 200)
+
+    def test_unlinked_batch_measures_to_the_nearest_node(self):
+        nodes = {"src": _n(0, 0), "near": _n(300, 0), "new": _n(600, 0)}
+        assert score_placement(nodes, [], {"new"}).gap == pytest.approx(100)
+
+    def test_overlap_with_existing_nodes_is_reported(self):
+        nodes = {"a": _n(0, 0, 100, 100), "new": _n(50, 0, 100, 100)}
+        s = score_placement(nodes, [], {"new"})
+        assert s.overlap_area == pytest.approx(50 * 130)
+        assert s.gap == 0.0
+
+    def test_a_ribbon_scores_a_high_aspect(self):
+        nodes = {str(i): _n(i * 300, 0) for i in range(10)}
+        assert score_placement(nodes, [], {"9"}).aspect > 20
+
+    def test_nothing_to_compare_returns_none(self):
+        assert score_placement({"new": _n(0, 0)}, [], {"new"}) is None
+        assert score_placement({"a": _n(0, 0)}, [], {"missing"}) is None

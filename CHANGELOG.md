@@ -44,6 +44,16 @@ history.
 
 ### Fixed
 
+- New nodes that are not wired to anything already on the canvas now land
+  beside the last added piece and wrap into a new row under the graph once
+  the row gets wide, instead of going right of the whole graph on the top
+  row. A run of unrelated agent additions used to string the graph into one
+  ever-longer ribbon (six turns on an 1,800px graph: 6,020 x 290), so each
+  new piece landed farther from the user's work and off screen. The same
+  six turns now stay at 2,020 x 666. `layout_quality.score_placement`
+  measures one addition: gap to the node it is linked to (or the nearest
+  node), overlap with existing nodes, and the graph's aspect ratio.
+
 - An INT widget set to a digit string is written as the number instead of
   being refused. `comfy workflow set-widget`, `apply` and slot overrides
   refused `"424242"` for a seed with `expected INT, got str`. A string of
