@@ -2229,7 +2229,7 @@ class TestDynamicComboAfterControlMarker:
     HappyHorse*, Tencent*, Quiver*.
     """
 
-    def test_dynamic_combo_selector_reads_from_filtered_slot(self):
+    def test_dynamic_combo_selector_reads_from_filtered_slot(self, caplog):
         object_info = {
             "VulnerableNode": {
                 "input": {
@@ -2260,6 +2260,7 @@ class TestDynamicComboAfterControlMarker:
                     "outputs": [],
                     # seed, control_marker, shape selector, then sub-input
                     "widgets_values": [42, "randomize", "square", 10.0],
+                    "widgets_values_named": {"seed": 42, "shape": "circle", "shape.side": 10.0},
                     "mode": 0,
                 }
             ],
@@ -2271,6 +2272,10 @@ class TestDynamicComboAfterControlMarker:
         assert inputs["shape"] == "square"
         # Without the fix the sub-input was silently dropped.
         assert inputs["shape.side"] == 10.0
+        [message] = [r.getMessage() for r in caplog.records if "widgets_values_named" in r.getMessage()]
+        assert "widget 'shape'" in message
+        assert "uses the positional value" in message
+        assert "circle" not in message and "square" not in message
 
     def test_dynamic_combo_sub_seed_strips_implicit_control_marker(self):
         # An INT ``seed``/``noise_seed`` *sub-input* of a
@@ -2870,7 +2875,7 @@ class TestFixtureParity:
 
 
 class TestSubgraphExpansion:
-    def test_simple_subgraph_expansion(self, object_info):
+    def test_simple_subgraph_expansion(self, object_info, caplog):
         sg_uuid = "11111111-2222-3333-4444-555555555555"
         # Outer workflow: an EmptyLatentImage feeds a subgraph instance whose
         # internal pipeline ends with a PreviewImage. After expansion the
@@ -2896,6 +2901,10 @@ class TestSubgraphExpansion:
                         "inputs": [{"name": "incoming", "linkIds": [301]}],
                         "outputs": [],
                         "nodes": [
+                            {
+                                **_node(51, "EmptyLatentImage", widgets=[512, 512, 1]),
+                                "widgets_values_named": {"width": 768, "height": 512, "batch_size": 1},
+                            },
                             {
                                 "id": 50,
                                 "type": "PreviewImage",
@@ -2924,6 +2933,9 @@ class TestSubgraphExpansion:
         assert "100:50" in result
         # Link from the external EmptyLatentImage was retargeted at the internal node.
         assert result["100:50"]["inputs"]["images"] == ["7", 0]
+        assert result["100:51"]["inputs"]["width"] == 768
+        [message] = [r.getMessage() for r in caplog.records if "widgets_values_named" in r.getMessage()]
+        assert "Node 100/51 (EmptyLatentImage) widget 'width'" in message
 
 
 class TestAbsentOptionalWidgetsAreNotSynthesized:
@@ -3311,6 +3323,13 @@ class TestLoad3DInjectedButtonSlots:
         ui = self._workflow("Load3DAdvanced", ["motor.fbx", "upload3dmodel", "uploadExtraResources"])
         inputs = convert_ui_to_api(ui, object_info_3d)["13"]["inputs"]
         assert inputs == {"model_file": "motor.fbx", "viewport_state": "", "width": 1024, "height": 1024}
+
+    def test_truncated_legacy_advanced_named_viewport_has_no_positional_disagreement(self, object_info_3d, caplog):
+        ui = self._workflow("Load3DAdvanced", ["motor.fbx", "upload3dmodel", "uploadExtraResources"])
+        ui["nodes"][0]["widgets_values_named"] = {"model_file": "motor.fbx", "viewport_state": "saved"}
+        inputs = convert_ui_to_api(ui, object_info_3d)["13"]["inputs"]
+        assert inputs["viewport_state"] == "saved"
+        assert not [r for r in caplog.records if "widgets_values_named" in r.getMessage()]
 
     def test_link_fed_viewer_has_no_buttons_to_skip(self, object_info_3d):
         # No model_file widget -> no injected buttons. Skipping three slots

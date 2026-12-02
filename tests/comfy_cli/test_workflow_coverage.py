@@ -545,4 +545,4 @@ def test_find_uses_probe_logs_no_false_named_widget_disagreement(caplog):
     with caplog.at_level("ERROR", logger="comfy_cli.workflow_to_api"):
         uses = _uses(wf)
     assert [(m["value"], m["loc"]) for m in uses["models"]] == [("sd15.safetensors", ("nodes", 0, "widgets_values", 0))]
-    assert not [r for r in caplog.records if "widgets_values_named holds" in r.getMessage()]
+    assert not [r for r in caplog.records if "widgets_values_named" in r.getMessage()]

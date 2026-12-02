@@ -224,7 +224,7 @@ def test_fallback_widget_names_read_positional_values_without_a_schema(object_in
     assert _convert(node, {}) == {"width": 1024, "height": 768, "batch_size": 4}
 
 
-def test_linked_input_takes_precedence_over_the_named_map(object_info):
+def test_linked_input_takes_precedence_over_the_named_map(object_info, caplog):
     node = _node([1024, 768, 4], {"width": 2048, "height": 1536, "batch_size": 4})
     node["inputs"] = [{"name": "width", "type": "INT", "link": 10, "widget": {"name": "width"}}]
     source = {"id": 2, "type": "WidthSource", "outputs": [{"links": [10]}]}
@@ -235,6 +235,8 @@ def test_linked_input_takes_precedence_over_the_named_map(object_info):
         "height": 1536,
         "batch_size": 4,
     }
+    [record] = _disagreement_records(caplog)
+    assert "widget 'height'" in record.getMessage()
 
 
 # --------------------------------------------------------------------------- #
@@ -260,7 +262,7 @@ def _group_case(dynamic_group_fixture: dict) -> tuple[dict, dict]:
     )
 
 
-def test_a_disagreeing_group_count_does_not_shift_the_widgets_after_it(dynamic_group_fixture):
+def test_a_disagreeing_group_count_does_not_shift_the_widgets_after_it(dynamic_group_fixture, caplog):
     """The corruption a map-sourced row count causes, and the reason the count
     is excluded from the named read.
 
@@ -288,6 +290,9 @@ def test_a_disagreeing_group_count_does_not_shift_the_widgets_after_it(dynamic_g
     # Both rows the ARRAY holds are still there.
     assert inputs["loras.1.lora_name"] == "C.safetensors"
     assert inputs["loras.1.strength"] == 0.5
+    [record] = _disagreement_records(caplog)
+    assert "widget 'loras'" in record.getMessage()
+    assert "uses the positional value" in record.getMessage()
 
 
 def test_a_group_count_only_the_map_could_satisfy_does_not_fail_the_conversion(dynamic_group_fixture):
@@ -474,7 +479,7 @@ def test_the_mirror_respects_a23s_gates():
 
 
 def _disagreement_records(caplog):
-    return [r for r in caplog.records if "widgets_values_named holds" in r.getMessage()]
+    return [r for r in caplog.records if "widgets_values_named" in r.getMessage()]
 
 
 def test_a_disagreeing_map_value_is_reported_and_still_used(object_info, caplog):
@@ -485,8 +490,10 @@ def test_a_disagreeing_map_value_is_reported_and_still_used(object_info, caplog)
     records = _disagreement_records(caplog)
     assert len(records) == 1
     message = records[0].getMessage()
-    assert "'width'" in message and "2048" in message and "1024" in message
-    assert "set-widget" in message
+    assert "Node 1 (EmptyLatentImage) widget 'width'" in message
+    assert "uses the named value" in message
+    assert "Check both entries" in message
+    assert "2048" not in message and "1024" not in message
 
 
 def test_an_agreeing_map_reports_nothing(object_info, caplog):
@@ -510,3 +517,6 @@ def test_bool_against_int_counts_as_a_disagreement():
     assert _values_disagree(1, True)
     assert not _values_disagree(1, 1)
     assert _values_disagree(True, "cuda")
+
+    assert _values_disagree({"enabled": [True]}, {"enabled": [1]})
+    assert not _values_disagree([{"value": float("nan")}], [{"value": float("nan")}])

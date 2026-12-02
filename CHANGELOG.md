@@ -43,9 +43,9 @@ history.
   of `docs/op-vocabulary-v1.md`.
 
 - UI-to-API conversion now reports when a node's `widgets_values_named` value
-  disagrees with its positional `widgets_values` slot. The named value is still
-  used; the message names both values and points at `comfy workflow set-widget`
-  as the repair for a stale one ([#1212](https://github.com/Comfy-Org/comfy-cli/issues/1212)).
+  disagrees with its positional `widgets_values` slot. The diagnostic identifies
+  the node, widget, and representation used without printing either value.
+  Dynamic selectors and row counts still use their positional values ([#1212](https://github.com/Comfy-Org/comfy-cli/issues/1212)).
 
 ### Fixed
 

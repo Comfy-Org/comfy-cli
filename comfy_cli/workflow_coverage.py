@@ -298,7 +298,7 @@ def find_uses(workflow: Mapping[str, Any], object_info: Mapping[str, Any]) -> di
             if found is not None and len(found) == 1:
                 named[name] = found[0]
     try:
-        probed = convert_ui_to_api(probe, catalog)
+        probed = convert_ui_to_api(probe, catalog, report_widget_disagreements=False)
     except WorkflowConversionError:
         probed = {}
     walked = list(_ui_nodes(workflow))
