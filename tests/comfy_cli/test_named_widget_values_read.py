@@ -207,14 +207,21 @@ def test_an_extra_name_in_the_map_is_ignored(object_info):
 
 
 def test_keyed_widget_values_take_precedence_over_the_named_map(object_info):
-    node = _node({"width": 1024, "height": 768, "batch_size": 4}, {"width": 2048})
+    node = _node(
+        {"width": 1024, "height": 768, "batch_size": 4},
+        {"width": 2048, "height": 1536, "batch_size": 8},
+    )
     assert _convert(node, object_info) == {"width": 1024, "height": 768, "batch_size": 4}
 
 
-def test_fallback_widget_names_read_the_positional_value():
-    node = _node([1024], {"width": 2048, "height": 768})
-    node["inputs"] = [{"name": "width", "widget": {"name": "width"}}]
-    assert _convert(node, {}) == {"width": 1024}
+def test_fallback_widget_names_read_positional_values_without_a_schema(object_info):
+    node = _node([1024, 768, 4], {"width": 2048, "height": 1536, "batch_size": 8})
+    node["inputs"] = [{"name": name, "widget": {"name": name}} for name in ("width", "height", "batch_size")]
+
+    # The schema walk validates the named map against the saved widget layout.
+    # Without a schema the fallback pairs saved widget sockets with array slots.
+    assert _convert(copy.deepcopy(node), object_info) == {"width": 2048, "height": 1536, "batch_size": 8}
+    assert _convert(node, {}) == {"width": 1024, "height": 768, "batch_size": 4}
 
 
 def test_linked_input_takes_precedence_over_the_named_map(object_info):
