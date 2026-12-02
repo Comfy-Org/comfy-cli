@@ -698,13 +698,8 @@ def test_cascade_pos_follows_the_last_piece_and_wraps():
     assert (x, y) == (0, layout._bbox(seed)[3] + layout.ROW_GAP + layout.TITLE_H)
 
 
-def test_free_spot_ignores_non_numeric_ids():
-    seed = [{"id": "sub:1", "pos": [0, 0], "size": [210, 100]}, _node(4, (0, 300))]
-    assert layout.free_spot(seed, 210) == (210 + layout.COL_GAP, 300)
-
-
-def test_free_spot_skips_ids_that_only_look_numeric():
-    seed = [{"id": "--1", "pos": [0, 0], "size": [210, 100]}, _node(2, (0, 300))]
+def test_free_spot_follows_array_order_with_string_ids():
+    seed = [_node(4, (0, 0)), _node("sub:1", (0, 300))]
     assert layout.free_spot(seed, 210) == (210 + layout.COL_GAP, 300)
 
 

@@ -368,32 +368,6 @@ def _bbox(nodes: list) -> tuple[float, float, float, float] | None:
     )
 
 
-def _last_placed(nodes: list) -> dict | None:
-    """The most recently added node: the highest numeric id.
-
-    LiteGraph hands out ids from a monotone counter, so the highest id is the node
-    added last, which for an agent session is the previous agent piece. Nodes with
-    non-numeric ids are ignored; None when no node has a numeric id.
-    """
-    best, best_id = None, None
-    for n in nodes:
-        raw = n.get("id")
-        if isinstance(raw, bool):
-            continue
-        if isinstance(raw, (int, float)):
-            nid = float(raw)
-        elif isinstance(raw, str):
-            try:
-                nid = float(int(raw))
-            except ValueError:
-                continue
-        else:
-            continue
-        if best_id is None or nid > best_id:
-            best, best_id = n, nid
-    return best
-
-
 def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
     """Where a block that is not wired to any existing node starts (a POS).
 
@@ -412,7 +386,9 @@ def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
     box = _bbox(nodes)
     if box is None:
         return None
-    last = _last_placed(nodes) or max(nodes, key=lambda n: _rect(n)[0] + _rect(n)[2])
+    # Structured edits append to the workflow's node array, which CLI saves preserve.
+    # For imported workflows, the array order is the best available anchor.
+    last = next(n for n in reversed(nodes) if isinstance(n, dict))
     lx, ly, lw, _ = _rect(last)
     # _rect is occupied space (title band included); + TITLE_H converts back to a pos.
     x, y = lx + lw + COL_GAP, ly + TITLE_H
@@ -625,7 +601,7 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     else:
         # Not wired to anything already on the canvas: next to the last piece, in
         # rows (see free_spot), not past the right edge of the whole graph.
-        spot = free_spot([n for n in existing.values() if isinstance(n, dict)], block_width)
+        spot = free_spot(workflow.get("nodes") or [], block_width)
         base_x, base_y = spot if spot is not None else ORIGIN
 
     # --- Sugiyama step 2: crossing reduction -----------------------------------
