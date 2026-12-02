@@ -34,10 +34,13 @@ change what the consent covered without asking.
   Absent means the older anonymous opt-in: do not send a workspace id, and ask
   once on the next interactive run. `0` means the disclosure was shown and
   declined: keep anonymous tracking, do not ask again, and do not send a
-  workspace id. `2` is the disclosure that build and deploy events may include
-  the workspace id of the credential the command uses. `comfy tracking enable`,
-  the first-run prompt, and `comfy setup` record `2` only after that disclosure.
-  `DO_NOT_TRACK` and `COMFY_NO_TELEMETRY` still send nothing.
+  workspace id.   `2` is the disclosure that build and deploy events may include
+  the workspace id of the credential the command uses. The first-run prompt
+  and `comfy setup` record `2` only when that question is answered yes.
+  `comfy tracking enable` records `2` only when this invocation has not
+  already refused the disclosure; a No to the root prompt in the same
+  invocation stays a refusal. Turning tracking on does not itself accept
+  the disclosure. `DO_NOT_TRACK` and `COMFY_NO_TELEMETRY` still send nothing.
 - The value comes from the credential that command sends, in that command's
   order. Build checks `COMFY_BUILDER_TOKEN`, then `COMFY_CLOUD_AUTH_TOKEN`,
   then `COMFY_CLOUD_API_KEY`, then the stored sign-in. Deploy skips the builder
@@ -47,8 +50,10 @@ change what the consent covered without asking.
 - A user-typed `workspace_id` stays redacted. Only the credential-derived value
   bypasses that redaction.
 - The read does not refresh, prompt, or call the network. The secrets lock is
-  taken with timeout 0; contention skips the property. An `OSError` while
-  saving the disclosure does not stop the command, and the unsaved answer does
+  taken with timeout 0; contention skips the property. Saving a disclosure
+  reloads `config.ini` under a lock, changes only the keys that answer set,
+  and replaces the file atomically. An `OSError` leaves the previous file
+  and the in-memory answer unchanged, does not stop the command, and does
   not count as version 2.
 
 ## Alternatives considered
@@ -68,6 +73,9 @@ change what the consent covered without asking.
 - Guessing a workspace from a credential the command did not use.
 - Sending a token, a refresh, or any claim other than the workspace id.
 - Letting a failed disclosure write abort the command the user ran.
+- Treating `init_tracking(True)` or `comfy tracking enable` as workspace
+  acceptance when this invocation already refused the disclosure.
+- Replacing `config.ini` from a stale in-memory snapshot.
 
 ## Consequences
 

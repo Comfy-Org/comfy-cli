@@ -594,12 +594,20 @@ class TestTrackCommandWorkspace:
 
     def test_readonly_config_does_not_block_or_send_workspace(self, tracking_module):
         cfg = tracking_module.config_manager
-        cfg.config["DEFAULT"].pop(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, None)
-        cfg.write_config()
-        path = cfg.get_config_file_path()
-        # Owner-readable only, so the file is read-only for this process and
-        # not world-readable. open(..., "w") then raises PermissionError.
-        os.chmod(path, 0o400)
+        # Own directory: the process config dir also holds the secrets lock,
+        # and this save has to fail before it opens config.ini.
+        config_dir = os.path.join(os.path.dirname(cfg.get_config_file_path()), "tracking-config")
+        os.mkdir(config_dir, 0o700)
+        with patch.object(type(cfg), "get_config_path", return_value=config_dir):
+            cfg.config["DEFAULT"].pop(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, None)
+            cfg.write_config()
+            # The save replaces the file, so a read-only inode is not enough:
+            # the directory itself has to refuse the lock and the temp file.
+            # 0o500 is owner read/execute, not world-readable.
+            os.chmod(config_dir, 0o500)
+            self._readonly_prompt_omits_workspace(tracking_module, config_dir)
+
+    def _readonly_prompt_omits_workspace(self, tracking_module, config_dir):
         try:
             with (
                 patch.object(tracking_module.sys.stdin, "isatty", return_value=True),
@@ -620,7 +628,7 @@ class TestTrackCommandWorkspace:
             for call in tracking_module.provider.track.call_args_list:
                 assert "workspace_id" not in call.kwargs["properties"]
         finally:
-            os.chmod(path, 0o600)
+            os.chmod(config_dir, 0o700)
 
     def test_legacy_consent_omits_workspace_and_does_not_read_session(self, tracking_module, monkeypatch):
         tracking_module.config_manager.config["DEFAULT"].pop(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, None)
@@ -640,7 +648,7 @@ class TestTrackCommandWorkspace:
         section = tracking_module.config_manager.config["DEFAULT"]
         section.pop(constants.CONFIG_KEY_ENABLE_TRACKING, None)
         section.pop(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, None)
-        tracking_module.init_tracking(True)
+        tracking_module.init_tracking(True, workspace=True)
         assert tracking_module.config_manager.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == str(
             tracking_module.WORKSPACE_TRACKING_CONSENT_VERSION
         )
@@ -1278,6 +1286,119 @@ class TestTrackCommandRealTyperWiring:
         assert "civ-secret" not in str(properties)
         assert properties["url"] == "https://example.com/model.safetensors"
         assert "url-secret" not in str(properties)
+
+
+class TestEnableKeepsAWorkspaceRefusal:
+    """``comfy tracking enable`` runs after the root prompt in the same process.
+
+    A No there is a workspace refusal. Enabling tracking afterwards must not
+    record version 2, or the next build/deploy would send a workspace id.
+    """
+
+    def test_legacy_no_then_enable_omits_workspace(self, tracking_module):
+        tracking_module.config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        with (
+            patch.object(tracking_module.sys.stdin, "isatty", return_value=True),
+            patch.object(tracking_module.sys.stdout, "isatty", return_value=True),
+            patch("comfy_cli.ui.prompt_confirm_action", return_value=False),
+        ):
+            tracking_module.prompt_tracking_consent()
+        tracking_module.enable()
+        assert tracking_module.config_manager.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING) is True
+        assert tracking_module.config_manager.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == "0"
+        assert tracking_module._workspace_tracking_consented() is False
+
+    def test_fresh_no_then_enable_omits_workspace(self, tracking_module):
+        with (
+            patch.object(tracking_module.sys.stdin, "isatty", return_value=True),
+            patch.object(tracking_module.sys.stdout, "isatty", return_value=True),
+            patch("comfy_cli.ui.prompt_confirm_action", return_value=False),
+        ):
+            tracking_module.prompt_tracking_consent()
+        tracking_module.enable()
+        assert tracking_module.config_manager.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING) is True
+        assert tracking_module.config_manager.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == "0"
+        assert tracking_module._workspace_tracking_consented() is False
+
+    def test_enable_without_a_refusal_records_workspace_consent(self, tracking_module):
+        with (
+            patch.object(tracking_module.sys.stdin, "isatty", return_value=False),
+            patch.object(tracking_module.sys.stdout, "isatty", return_value=False),
+        ):
+            tracking_module.prompt_tracking_consent()
+        tracking_module.enable()
+        assert tracking_module.config_manager.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == str(
+            tracking_module.WORKSPACE_TRACKING_CONSENT_VERSION
+        )
+        assert tracking_module._workspace_tracking_consented() is True
+
+    def test_init_tracking_true_does_not_record_workspace_consent(self, tracking_module):
+        tracking_module.init_tracking(True)
+        assert tracking_module.config_manager.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING) is True
+        assert tracking_module.config_manager.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) is None
+        assert tracking_module._workspace_tracking_consented() is False
+
+
+class TestDisclosureSaveKeepsNewerSettings:
+    def test_disclosure_does_not_restore_a_newer_opt_out(self, tracking_module):
+        cfg = tracking_module.config_manager
+        cfg.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        cfg.set(constants.CONFIG_KEY_DEFAULT_WORKSPACE, "/old")
+        # Another process disables tracking and moves the workspace while this
+        # one is still holding the pre-prompt snapshot.
+        path = cfg.get_config_file_path()
+        disk = cfg.config.__class__()
+        disk.read(path)
+        disk["DEFAULT"][constants.CONFIG_KEY_ENABLE_TRACKING] = "False"
+        disk["DEFAULT"][constants.CONFIG_KEY_DEFAULT_WORKSPACE] = "/new"
+        with open(path, "w", encoding="utf-8") as handle:
+            disk.write(handle)
+
+        tracking_module.record_workspace_disclosure(True)
+        saved = cfg.config.__class__()
+        saved.read(path)
+        assert saved["DEFAULT"][constants.CONFIG_KEY_ENABLE_TRACKING] == "False"
+        assert saved["DEFAULT"][constants.CONFIG_KEY_DEFAULT_WORKSPACE] == "/new"
+        assert saved["DEFAULT"][constants.CONFIG_KEY_TRACKING_CONSENT_VERSION] == str(
+            tracking_module.WORKSPACE_TRACKING_CONSENT_VERSION
+        )
+        assert cfg.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING) is False
+        assert cfg.get(constants.CONFIG_KEY_DEFAULT_WORKSPACE) == "/new"
+
+    def test_failed_replace_leaves_the_file_and_memory(self, tracking_module, monkeypatch):
+        cfg = tracking_module.config_manager
+        cfg.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        cfg.set(constants.CONFIG_KEY_DEFAULT_WORKSPACE, "/keep")
+        path = cfg.get_config_file_path()
+        before = open(path, encoding="utf-8").read()
+
+        def refuse_replace(src, dst):
+            raise OSError("disk full")
+
+        monkeypatch.setattr("comfy_cli.file_utils.os.replace", refuse_replace)
+        tracking_module.record_workspace_disclosure(False)
+        assert open(path, encoding="utf-8").read() == before
+        assert cfg.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) is None
+        assert cfg.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING) is True
+        assert cfg.get(constants.CONFIG_KEY_DEFAULT_WORKSPACE) == "/keep"
+
+    def test_later_setting_keeps_the_disclosure(self, tracking_module):
+        cfg = tracking_module.config_manager
+        cfg.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        tracking_module.record_workspace_disclosure(False)
+        cfg.config["DEFAULT"].pop(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION, None)
+        cfg.set(constants.CONFIG_KEY_DEFAULT_WORKSPACE, "/moved")
+        assert cfg.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == "0"
+        assert cfg.get(constants.CONFIG_KEY_DEFAULT_WORKSPACE) == "/moved"
+
+    @pytest.mark.parametrize("answers", [(False, True), (True, False)])
+    def test_last_disclosure_answer_wins(self, tracking_module, answers):
+        cfg = tracking_module.config_manager
+        cfg.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        for accepted in answers:
+            tracking_module.record_workspace_disclosure(accepted)
+        expected = str(tracking_module.WORKSPACE_TRACKING_CONSENT_VERSION) if answers[-1] else "0"
+        assert cfg.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == expected
 
 
 class TestInitTrackingRoundTrip:

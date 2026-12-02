@@ -82,7 +82,11 @@ def _isolate_config_path(tmp_path, monkeypatch):
     # entrypoint writes `setup_nudged` into it, which then breaks the
     # onboarding tests' "fresh config" premise hundreds of tests later.
     reset_singleton_for_testing(ConfigManager)
+    from comfy_cli import tracking
+
+    tracking._invocation_consent = None
     yield fake_root
+    tracking._invocation_consent = None
     reset_singleton_for_testing(ConfigManager)
 
 

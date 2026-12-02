@@ -1,6 +1,9 @@
 import configparser
+import io
 import os
+from collections.abc import Callable
 from importlib.metadata import version
+from pathlib import Path
 
 from comfy_cli import constants, logging
 from comfy_cli.utils import get_os, is_running, singleton
@@ -21,20 +24,62 @@ class ConfigManager:
         return os.path.join(self.get_config_path(), "config.ini")
 
     def write_config(self):
-        config_file_path = os.path.join(self.get_config_path(), "config.ini")
-        dir_path = os.path.dirname(config_file_path)
-        if not os.path.exists(dir_path):
-            os.mkdir(dir_path)
+        """Write this object's config. Callers that already changed memory use this.
 
-        with open(config_file_path, "w") as configfile:
-            self.config.write(configfile)
+        The bytes land in a sibling temp file and replace ``config.ini`` only
+        when the write finishes, so a full disk cannot leave an empty file.
+        """
+        self._replace_config_file(self.config)
+
+    def update(self, changes: dict[str, str | None]) -> None:
+        """Change only ``changes`` in the config file that is on disk now.
+
+        ``None`` removes a key. The file is locked and read again before the
+        change is applied, then replaced atomically. This object's memory is
+        updated only after that replace succeeds, so a failed save leaves both
+        the file and the in-memory config as they were.
+        """
+
+        def apply(parser: configparser.ConfigParser) -> None:
+            section = parser["DEFAULT"]
+            for key, value in changes.items():
+                if value is None:
+                    section.pop(key, None)
+                else:
+                    section[key] = value
+
+        self.rewrite(apply)
+
+    def rewrite(self, mutate: Callable[[configparser.ConfigParser], None]) -> None:
+        """Lock, reload, apply ``mutate``, and publish memory only after the replace."""
+        from comfy_cli import locking
+        from comfy_cli.file_utils import atomic_write_text
+
+        path = Path(self.get_config_file_path())
+        with locking.file_lock(path.with_name("config.ini.lock")):
+            fresh = configparser.ConfigParser()
+            if path.exists():
+                with path.open(encoding="utf-8") as handle:
+                    fresh.read_file(handle)
+            mutate(fresh)
+            payload = io.StringIO()
+            fresh.write(payload)
+            atomic_write_text(path, payload.getvalue())
+            self.config = fresh
+            self._remember_background()
+
+    def _replace_config_file(self, parser: configparser.ConfigParser) -> None:
+        from comfy_cli.file_utils import atomic_write_text
+
+        payload = io.StringIO()
+        parser.write(payload)
+        atomic_write_text(Path(self.get_config_file_path()), payload.getvalue())
 
     def set(self, key, value):
         """
         Set a key-value pair in the config file.
         """
-        self.config["DEFAULT"][key] = value
-        self.write_config()  # Write changes to file immediately
+        self.update({key: value})
 
     def get(self, key):
         """
@@ -88,16 +133,21 @@ class ConfigManager:
         # dies with FileExistsError before running its command.
         os.makedirs(tmp_path, exist_ok=True)
 
-        if constants.CONFIG_KEY_BACKGROUND in self.config["DEFAULT"]:
-            bg_info = self.config["DEFAULT"][constants.CONFIG_KEY_BACKGROUND].strip("()").split(",")
-            bg_info = [item.strip().strip("'") for item in bg_info]
-            self.background = bg_info[0], int(bg_info[1]), int(bg_info[2])
+        self._remember_background()
+        if self.background is not None and not is_running(self.background[2]):
+            # The recorded pid is gone — but the logfile it points at is the
+            # ONLY pointer to a crash log, so clear the process record and
+            # keep CONFIG_KEY_BACKGROUND_LOG.
+            self.clear_background_process()
 
-            if not is_running(self.background[2]):
-                # The recorded pid is gone — but the logfile it points at is the
-                # ONLY pointer to a crash log, so clear the process record and
-                # keep CONFIG_KEY_BACKGROUND_LOG.
-                self.clear_background_process()
+    def _remember_background(self) -> None:
+        """Mirror ``CONFIG_KEY_BACKGROUND`` into ``self.background`` without writing."""
+        if constants.CONFIG_KEY_BACKGROUND not in self.config["DEFAULT"]:
+            self.background = None
+            return
+        bg_info = self.config["DEFAULT"][constants.CONFIG_KEY_BACKGROUND].strip("()").split(",")
+        bg_info = [item.strip().strip("'") for item in bg_info]
+        self.background = bg_info[0], int(bg_info[1]), int(bg_info[2])
 
     def get_env_data(self):
         """
@@ -193,9 +243,7 @@ class ConfigManager:
         as `comfy logs` metadata (``source`` / ``mtime`` / ``port_mismatch``)
         instead of enforced by deleting the pointer.
         """
-        self.config["DEFAULT"].pop(constants.CONFIG_KEY_BACKGROUND, None)
-        self.write_config()
-        self.background = None
+        self.update({constants.CONFIG_KEY_BACKGROUND: None})
 
     def remove_background(self):
         """Clear the background server record (`comfy stop`, dead-pid cleanup).

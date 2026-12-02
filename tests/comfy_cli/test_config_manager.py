@@ -94,6 +94,37 @@ class TestWriteConfig:
         parser.read(config_mgr.get_config_file_path())
         assert parser["DEFAULT"]["my_key"] == "my_value"
 
+    def test_set_keeps_a_newer_value_from_another_writer(self, config_mgr):
+        config_mgr.set("keep", "disk")
+        path = config_mgr.get_config_file_path()
+        parser = configparser.ConfigParser()
+        parser.read(path)
+        parser["DEFAULT"]["keep"] = "newer"
+        with open(path, "w", encoding="utf-8") as handle:
+            parser.write(handle)
+        config_mgr.config["DEFAULT"]["keep"] = "stale"
+        config_mgr.set("added", "value")
+        saved = configparser.ConfigParser()
+        saved.read(path)
+        assert saved["DEFAULT"]["keep"] == "newer"
+        assert saved["DEFAULT"]["added"] == "value"
+        assert config_mgr.get("keep") == "newer"
+
+    def test_failed_replace_leaves_the_previous_file(self, config_mgr, monkeypatch):
+        config_mgr.set("keep", "yes")
+        path = config_mgr.get_config_file_path()
+        before = open(path, encoding="utf-8").read()
+
+        def refuse_replace(src, dst):
+            raise OSError("disk full")
+
+        monkeypatch.setattr("comfy_cli.file_utils.os.replace", refuse_replace)
+        with pytest.raises(OSError, match="disk full"):
+            config_mgr.set("added", "no")
+        assert open(path, encoding="utf-8").read() == before
+        assert config_mgr.get("keep") == "yes"
+        assert config_mgr.get("added") is None
+
 
 class TestGetBool:
     def test_missing_key_returns_none(self, config_mgr):
@@ -178,11 +209,11 @@ class TestRemoveBackground:
         # The recorded logfile path must SURVIVE — after a stop or a crash it is
         # the only pointer to the log that server wrote, and `comfy logs` reports
         # staleness as metadata rather than by dropping the pointer.
-        config_mgr.config["DEFAULT"][constants.CONFIG_KEY_BACKGROUND] = "('h', 1, 2)"
-        config_mgr.config["DEFAULT"][constants.CONFIG_KEY_BACKGROUND_LOG] = "/ws/user/comfyui_8188.log"
-        config_mgr.background = ("h", 1, 2)
+        config_mgr.set(constants.CONFIG_KEY_BACKGROUND, "('h', 1, 2)")
+        config_mgr.set(constants.CONFIG_KEY_BACKGROUND_LOG, "/ws/user/comfyui_8188.log")
         config_mgr.remove_background()
-        assert config_mgr.config["DEFAULT"][constants.CONFIG_KEY_BACKGROUND_LOG] == "/ws/user/comfyui_8188.log"
+        assert config_mgr.get(constants.CONFIG_KEY_BACKGROUND_LOG) == "/ws/user/comfyui_8188.log"
+        assert constants.CONFIG_KEY_BACKGROUND not in config_mgr.config["DEFAULT"]
 
     def test_is_idempotent_when_no_background_recorded(self, config_mgr):
         # `comfy stop` races and the dead-pid cleanup can both reach this with

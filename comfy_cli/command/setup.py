@@ -514,7 +514,10 @@ def _do_consent(console, *, non_interactive: bool = False) -> None:
             default=True,
         ).ask()
     )
-    tracking.init_tracking(agree)
+    # The question includes the workspace clause, so the answer is both choices.
+    # A later handler in this invocation must see the refusal rather than infer
+    # it from tracking being turned on.
+    tracking.apply_consent(tracking.ConsentResult(tracking=agree, workspace=agree), config)
     if agree:
         pprint("  [bold green]✓[/bold green] Thanks! Enabled — disable anytime: comfy tracking disable")
     else:

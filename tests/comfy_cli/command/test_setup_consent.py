@@ -99,8 +99,12 @@ def test_interactive_yes_enables(monkeypatch, consent_spies):
     consent_spies.set_recorded(None)
     consent_spies.set_answer(True)
     setup_inner._do_consent(None, non_interactive=False)
-    consent_spies.init.assert_called_once_with(True)
+    consent_spies.init.assert_not_called()
     assert tracking.WORKSPACE_ANALYTICS_CLAUSE in consent_spies.confirm.call_args.args[0]
+    assert ConfigManager().get(constants.CONFIG_KEY_ENABLE_TRACKING) == "True"
+    assert ConfigManager().get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == str(
+        tracking.WORKSPACE_TRACKING_CONSENT_VERSION
+    )
 
 
 def test_interactive_no_disables(monkeypatch, consent_spies):
@@ -108,4 +112,6 @@ def test_interactive_no_disables(monkeypatch, consent_spies):
     consent_spies.set_recorded(None)
     consent_spies.set_answer(False)
     setup_inner._do_consent(None, non_interactive=False)
-    consent_spies.init.assert_called_once_with(False)
+    consent_spies.init.assert_not_called()
+    assert ConfigManager().get(constants.CONFIG_KEY_ENABLE_TRACKING) == "False"
+    assert ConfigManager().get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == "0"
