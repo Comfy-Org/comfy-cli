@@ -1786,6 +1786,30 @@ class TestApplyBatch:
         assert len(set(positions)) == len(positions)
         assert (0, 0) not in positions
 
+    def test_apply_specs_unwired_placement_does_not_depend_on_id_order(self, monkeypatch):
+        """PR #1220 review (KishoreBot): ``mint_id`` is random, so the highest id is not
+        the newest node. Six unwired two-node turns must land in the same places whether
+        the minted ids ascend or descend; with descending ids turn 1 holds the maximum
+        forever, and an id-keyed anchor stacked every later turn under it."""
+
+        def turns(ids):
+            it = iter(ids)
+            monkeypatch.setattr(workflow_ops, "mint_id", lambda: next(it))
+            wf: dict = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
+            for _ in range(6):
+                specs = [
+                    {"op": "add_node", "class_type": "KSampler", "as": "a"},
+                    {"op": "add_node", "class_type": "KSampler", "as": "b"},
+                ]
+                wf, _, _ = workflow_ops.apply_specs(wf, _graph(), specs)
+            return wf["nodes"]
+
+        up = turns(range(2**52, 2**53, 7919))
+        down = turns(range(2**53, 2**52, -7919))
+        assert [n["id"] for n in down] == sorted((n["id"] for n in down), reverse=True)
+        assert [n["pos"] for n in down] == [n["pos"] for n in up]
+        assert len({tuple(n["pos"]) for n in down}) == len(down)
+
     def test_apply_specs_preserves_typed_catalog_refusal(self):
         workflow = _base_workflow()
         before = json.loads(json.dumps(workflow))
