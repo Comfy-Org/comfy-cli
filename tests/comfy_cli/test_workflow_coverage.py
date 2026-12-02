@@ -544,5 +544,37 @@ def test_find_uses_probe_logs_no_false_named_widget_disagreement(caplog):
     )
     with caplog.at_level("ERROR", logger="comfy_cli.workflow_to_api"):
         uses = _uses(wf)
-    assert [(m["value"], m["loc"]) for m in uses["models"]] == [("sd15.safetensors", ("nodes", 0, "widgets_values", 0))]
+    assert [(m["value"], m["loc"]) for m in uses["models"]] == [("sd15.safetensors", None)]
     assert not [r for r in caplog.records if "widgets_values_named" in r.getMessage()]
+
+    [model] = uses["models"]
+    remap = {**model, "status": "remap", "cloud_value": "library/sd15.safetensors"}
+    not_applied = []
+    assert cov.apply_remaps(wf, [remap], not_applied) == (wf, 0)
+    assert not_applied == [remap]
+
+
+def test_find_uses_does_not_assign_another_widgets_location_to_a_named_value():
+    object_info = {
+        "TwoModels": {
+            "input": {
+                "required": {
+                    "left": [["a.safetensors", "b.safetensors"], {}],
+                    "right": [["a.safetensors", "b.safetensors"], {}],
+                },
+            },
+        },
+    }
+    wf = _ui(
+        _node(
+            1,
+            "TwoModels",
+            ["b.safetensors", "a.safetensors"],
+            widgets_values_named={"left": "a.safetensors", "right": "b.safetensors"},
+        )
+    )
+    uses = cov.find_uses(wf, object_info)
+    assert [(m["widget"], m["value"], m["loc"]) for m in uses["models"]] == [
+        ("left", "a.safetensors", None),
+        ("right", "b.safetensors", None),
+    ]
