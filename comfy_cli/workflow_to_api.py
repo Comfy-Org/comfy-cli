@@ -1939,6 +1939,18 @@ def _dynamic_combo_option_keys(input_spec: Any) -> list[Any]:
     return [option.get("key") for option in options if isinstance(option, dict)]
 
 
+def _values_disagree(positional: Any, named: Any) -> bool:
+    """True when a positional slot and its named entry hold different values.
+
+    ``True == 1`` in Python, but a Boolean widget holding ``1`` (or an INT
+    holding ``true``) is exactly the kind of drift worth reporting, so a
+    bool-versus-non-bool pair always disagrees.
+    """
+    if isinstance(positional, bool) != isinstance(named, bool):
+        return True
+    return positional != named
+
+
 def _usable_named_values(node: dict | None) -> dict[str, Any] | None:
     """A node's ``widgets_values_named`` map when it is usable, else ``None``.
 
@@ -2297,7 +2309,24 @@ def _schema_widget_pairs(
                     if pair[0] in marker_coverage or pair[0] in socketless_names
                 ]
             if preserves_positional_structure and (not exact or named_exact):
-                pairs, warnings = named_pairs, named_warnings
+                # The map wins silently by design, so say when it changed a
+                # value: the frontend writes both representations on every
+                # save, and a disagreement means one of them is stale. A
+                # ``None`` slot is excluded -- the map legitimately fills it.
+                disagreements = [
+                    (
+                        "Node %s (%s) widget %r: widgets_values_named holds %r but widgets_values holds %r; "
+                        "the named value is used. If it is stale, re-set it with `comfy workflow set-widget`",
+                        node.get("id") if isinstance(node, dict) else None,
+                        node_type,
+                        name,
+                        named_value,
+                        positional_value,
+                    )
+                    for (name, positional_value), (_, named_value) in zip(pairs, named_pairs)
+                    if positional_value is not None and _values_disagree(positional_value, named_value)
+                ]
+                pairs, warnings = named_pairs, named_warnings + disagreements
 
     for warning in warnings:
         # ERROR, not WARNING, for the same reason `tracking.py` gives for its

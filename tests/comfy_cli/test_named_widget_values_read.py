@@ -466,3 +466,47 @@ def test_the_mirror_respects_a23s_gates():
 
         assert node.get("widgets_values_named") == register, register
         assert convert_ui_to_api(workflow, object_info)["9"]["inputs"] == {"inputcount": 3}, register
+
+
+# --------------------------------------------------------------------------- #
+# Disagreement warning (comfy-cli#1212): the map still wins, but not silently.
+# --------------------------------------------------------------------------- #
+
+
+def _disagreement_records(caplog):
+    return [r for r in caplog.records if "widgets_values_named holds" in r.getMessage()]
+
+
+def test_a_disagreeing_map_value_is_reported_and_still_used(object_info, caplog):
+    node = _node([1024, 512, 1], {"width": 2048, "height": 512, "batch_size": 1})
+    with caplog.at_level("ERROR", logger="comfy_cli.workflow_to_api"):
+        inputs = _convert(node, object_info)
+    assert inputs["width"] == 2048
+    records = _disagreement_records(caplog)
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert "'width'" in message and "2048" in message and "1024" in message
+    assert "set-widget" in message
+
+
+def test_an_agreeing_map_reports_nothing(object_info, caplog):
+    node = _node([1024, 768, 4], {"width": 1024, "height": 768, "batch_size": 4})
+    with caplog.at_level("ERROR", logger="comfy_cli.workflow_to_api"):
+        _convert(node, object_info)
+    assert _disagreement_records(caplog) == []
+
+
+def test_a_map_filling_a_none_slot_reports_nothing(object_info, caplog):
+    node = _node([1024, None, 4], {"width": 1024, "height": 640, "batch_size": 4})
+    with caplog.at_level("ERROR", logger="comfy_cli.workflow_to_api"):
+        _convert(node, object_info)
+    assert _disagreement_records(caplog) == []
+
+
+def test_bool_against_int_counts_as_a_disagreement():
+    from comfy_cli.workflow_to_api import _values_disagree
+
+    assert _values_disagree(True, 1)
+    assert _values_disagree(1, True)
+    assert not _values_disagree(1, 1)
+    assert _values_disagree(True, "cuda")
