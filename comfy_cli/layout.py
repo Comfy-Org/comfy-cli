@@ -488,6 +488,43 @@ def rebase_template(existing_nodes: list, template: dict) -> None:
         group["bounding"] = [gx + dx, gy + dy, *bounding[2:]]
 
 
+def _grid_cols(widths: list[float], limit: float) -> int:
+    """Widest column count whose columns, each as wide as its widest node, fit in `limit`."""
+
+    def _grid_width(cols: int) -> float:
+        col_w = [0.0] * cols
+        for n, w in enumerate(widths):
+            col_w[n % cols] = max(col_w[n % cols], w)
+        return sum(col_w) + COL_GAP * (cols - 1)
+
+    cols, run = 0, -COL_GAP
+    for w in widths:  # greedy upper bound: first nodes that fit side by side
+        if cols and run + COL_GAP + w > limit:
+            break
+        run += COL_GAP + w
+        cols += 1
+    while cols > 1 and _grid_width(cols) > limit:
+        cols -= 1
+    return max(cols, 1)
+
+
+def _place_loose_beside_flow(adds: dict, movable: list[str], wired: set[str]) -> None:
+    """Move a wired batch's unconnected nodes into columns right of its dataflow block."""
+    loose = [k for k in movable if k not in wired]
+    if not loose or len(loose) == len(movable):
+        return
+    flow_w: dict[int, float] = {}
+    for k in movable:
+        if k in wired:
+            d = adds[k]["depth"]
+            flow_w[d] = max(flow_w.get(d, 0.0), adds[k]["size"][0])
+    first = max(flow_w) + 1
+    used = sum(flow_w.values()) + COL_GAP * len(flow_w)
+    cols = _grid_cols([adds[k]["size"][0] for k in loose], _WRAP_W - used)
+    for n, k in enumerate(loose):
+        adds[k]["depth"] = first + n % cols
+
+
 def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolver=None) -> list:
     """Fill `at` on every add_node spec that lacks one, using the batch's own
     connects for dataflow layering. Returns spec copies; non-add specs and
@@ -544,6 +581,7 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     edges: list[tuple[str, str]] = []
     src_anchors: list[dict] = []  # existing nodes that feed a new node (old -> new)
     dst_anchors: list[dict] = []  # existing nodes fed by a new node (new -> old)
+    wired: set[str] = set()  # new nodes with any connect in this batch
 
     def endpoint(ref):
         node_part = str(ref).partition(".")[0].strip()
@@ -563,6 +601,7 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
             continue
         skind, s = endpoint(spec.get("from", ""))
         tkind, t = endpoint(spec.get("to", ""))
+        wired.update(k for kind, k in ((skind, s), (tkind, t)) if kind == "new")
         if skind == "old" and tkind == "new":
             src_anchors.append(existing[s])
             adds[t]["depth"] = max(adds[t]["depth"], 1)
@@ -596,24 +635,18 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     # into a grid: node n goes to column n % cols, with cols the widest count whose
     # columns, each as wide as its widest node, still fit inside _WRAP_W.
     if not edges and not src_anchors and not dst_anchors and movable:
-        widths = [adds[k]["size"][0] for k in movable]
-
-        def _grid_width(cols: int) -> float:
-            col_w = [0.0] * cols
-            for n, w in enumerate(widths):
-                col_w[n % cols] = max(col_w[n % cols], w)
-            return sum(col_w) + COL_GAP * (cols - 1)
-
-        cols, run = 0, -COL_GAP
-        for w in widths:  # greedy upper bound: first nodes that fit side by side
-            if cols and run + COL_GAP + w > _WRAP_W:
-                break
-            run += COL_GAP + w
-            cols += 1
-        while cols > 1 and _grid_width(cols) > _WRAP_W:
-            cols -= 1
+        cols = _grid_cols([adds[k]["size"][0] for k in movable], _WRAP_W)
         for n, k in enumerate(movable):
             adds[k]["depth"] = n % cols
+    elif not dst_anchors:
+        # A wired batch can still carry nodes with no connect at all. They used to fall
+        # into depth 0 under the dataflow block, so when they came last in the batch the
+        # next turn anchored on that column's bottom and the down-and-right drift of
+        # #1225 returned. Give them their own columns right of the dataflow block, top
+        # aligned, wrapped inside what is left of _WRAP_W. Not done when the block feeds
+        # an existing node: it sits left of that node, and extra columns on its right
+        # would lie across those wires.
+        _place_loose_beside_flow(adds, movable, wired)
 
     # Column stride must follow the widest node in each depth, not a constant.
     # Widths are content-derived now (see estimate_width), so a fixed NODE_W + COL_GAP

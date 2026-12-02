@@ -53,9 +53,10 @@ history.
 
 - Several unconnected nodes added in one edit sit side by side instead of in a
   column. The next edit anchored on the column's lowest node, so repeated
-  edits stepped down and to the right; they now wrap into rows (#1225). This
-  covers batches with no wiring at all; a batch that wires any of its nodes
-  still lays out by dataflow, and its loose nodes share the first column.
+  edits stepped down and to the right; they now wrap into rows (#1225). In a
+  batch that wires some of its nodes, the unconnected ones now sit in their own
+  columns right of the wired block instead of under its first column, unless
+  the block feeds a node already on the canvas.
 
 - An INT widget set to a digit string is written as the number instead of
   being refused. `comfy workflow set-widget`, `apply` and slot overrides

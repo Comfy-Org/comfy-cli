@@ -748,3 +748,24 @@ def test_large_unwired_batch_wraps_inside_wrap_width():
     for i, a in enumerate(rects):
         for b in rects[i + 1 :]:
             assert a[0] + a[2] <= b[0] or b[0] + b[2] <= a[0] or a[1] + a[3] <= b[1] or b[1] + b[3] <= a[1]
+
+
+def test_loose_nodes_in_a_wired_batch_sit_beside_the_flow_not_under_it():
+    # #1225's row layout only covered fully unwired batches. In a wired batch, nodes with
+    # no connect fell into depth 0 under the dataflow block; coming last, they became the
+    # next turn's anchor at the column bottom and the down-and-right drift came back.
+    seed = [_node(1, (0, 0))]
+    specs = [
+        {"op": "add_node", "class_type": "A", "as": "a"},
+        {"op": "add_node", "class_type": "A", "as": "b"},
+        {"op": "add_node", "class_type": "A", "as": "c"},
+        {"op": "add_node", "class_type": "A", "as": "d"},
+        {"op": "connect", "from": "a.o0", "to": "b.i0"},
+    ]
+    out = layout.assign_positions({"nodes": seed}, _FakeGraph(), specs)
+    at = {s["as"]: s["at"] for s in out if s.get("op") == "add_node"}
+    size = layout.estimate_size(2, 1, 2, input_labels=("i0", "i1"), output_labels=("o0",), widget_labels=("a", "b"))
+    flow_right = max(at[k][0] + size[0] for k in "ab")
+    assert at["c"][0] >= flow_right + layout.COL_GAP
+    assert at["d"][0] > at["c"][0]
+    assert at["c"][1] == at["d"][1] == at["a"][1]  # top aligned with the flow, not stacked below it
