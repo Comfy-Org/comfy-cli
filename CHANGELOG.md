@@ -44,15 +44,12 @@ history.
 
 ### Fixed
 
-- New nodes that are not wired to anything already on the canvas now land
-  beside the last added piece and wrap into a new row under the graph once
-  the row gets wide, instead of going right of the whole graph on the top
-  row. A run of unrelated agent additions used to string the graph into one
-  ever-longer ribbon (six turns on an 1,800px graph: 6,020 x 290), so each
-  new piece landed farther from the user's work and off screen. The same
-  six turns now stay at 2,020 x 666. `layout_quality.score_placement`
-  measures one addition: gap to the node it is linked to (or the nearest
-  node), overlap with existing nodes, and the graph's aspect ratio.
+- Nodes added with `comfy workflow add-node` or `apply` that are unwired to
+  existing nodes land beside the last added piece and wrap below the active
+  row. Parked nodes outside that row do not set the wrap origin or width.
+  Template and subgraph insertion continue to place whole blocks beside the
+  existing graph. `layout_quality.score_placement` measures one addition's
+  gap, overlap with existing nodes, and resulting aspect ratio.
 
 - An INT widget set to a digit string is written as the number instead of
   being refused. `comfy workflow set-widget`, `apply` and slot overrides

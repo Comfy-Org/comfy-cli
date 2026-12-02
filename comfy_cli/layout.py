@@ -29,16 +29,8 @@ DEFAULT_SIZE = (210.0, 100.0)
 # workflow_ops.UI_ONLY_NODE_TYPES — this is the authorable subset of it.
 AUTHORABLE_VIRTUAL_NODE_TYPES = frozenset({"Note", "MarkdownNote"})
 _MARGIN = 10.0
-_GUARD = 1000  # bounded collision-shift loop
-# Row wrap for blocks not wired to the graph (free_spot): a row may grow to this many
-# graph units, or to _WRAP_ASPECT x the graph's height when that is larger. 2,400 is
-# about one 1080p screen of canvas at the default zoom, so a fresh addition stays in
-# reach of the work it was asked about.
-_WRAP_MIN_W = 2400.0
-_WRAP_ASPECT = 2.0
-# Ceiling on the height-scaled budget, so one very tall or far-below node cannot
-# stretch a row back into the ribbon this wrap exists to prevent.
-_WRAP_MAX_W = 3 * _WRAP_MIN_W
+# About one 1080p screen of canvas at the default zoom.
+_WRAP_W = 2400.0
 _ORDER_SWEEPS = 4  # barycentre passes for crossing reduction; converges well before this
 
 # LiteGraph's NODE_TITLE_HEIGHT (LiteGraphGlobal.ts). A node's `pos` is the top-left
@@ -371,69 +363,67 @@ def _bbox(nodes: list) -> tuple[float, float, float, float] | None:
     )
 
 
+def _clear_down(rects: list[tuple], obstacles: list[tuple]) -> float:
+    """Return the first downward offset that clears the whole block."""
+    blocked = []
+    for x, y, w, h in rects:
+        for ox, oy, ow, oh in obstacles:
+            if x + w + _MARGIN <= ox or ox + ow + _MARGIN <= x:
+                continue
+            start = oy - _MARGIN - (y + h)
+            end = oy + oh + _MARGIN - y
+            if end > 0:
+                blocked.append((start, end))
+
+    # Each interval is open: touching the required margin is already clear.
+    offset = 0.0
+    for start, end in sorted(blocked):
+        if start >= offset:
+            break
+        offset = max(offset, end)
+    return offset
+
+
 def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
-    """Where a block that is not wired to any existing node starts (a POS).
+    """Start beside the most recent row, or wrap under that row if it is full.
 
-    Rows, in reading order. The block goes right of the contiguous run of nodes
-    around the most recently added one (the anchor), top-aligned with it, while the row stays within
-    `min(max(_WRAP_MIN_W, _WRAP_ASPECT * graph height), _WRAP_MAX_W)` measured from
-    the left of every node at the anchor's height; otherwise a new row there, under every
-    node in the block's column span. This replaced "right of the whole graph's box,
-    top row", which turned every unrelated agent addition into one more step along a
-    single ribbon (6 turns on a 1,800px graph made it 6,020 x 290) so new pieces
-    landed farther and farther from the user's work and off screen.
-
-    Row-local measures keep one outlier (a note parked at x=-8000 or y=20000) from
-    forcing an early wrap, inflating the wrap budget, or sending the block far away.
-
-    Each block stays a self-contained unit, so a later frame or subgraph per task
-    can wrap it without re-layout. Collision handling stays with the caller.
-    None when `nodes` is empty.
+    The caller clears collisions with nodes outside the active row. Return None
+    for an empty workflow.
     """
-    box = _bbox(nodes)
-    if box is None:
-        return None
     dicts = [n for n in nodes if isinstance(n, dict)]
     # Structured edits append to the workflow's node array, which CLI saves preserve.
     # For imported workflows, the array order is the best available anchor. Skip
     # nodes whose geometry is unreadable: their default rect sits at the origin and
     # would anchor the block far from the real graph.
-    last = next(
-        (n for n in reversed(dicts) if _pair(n.get("pos")) is not None and _pair(n.get("size")) is not None),
-        None,
-    )
-    if last is None:
-        return box[2] + COL_GAP, box[1] + TITLE_H
-    rects = [_rect(n) for n in dicts]
-    lx, ly, lw, lh = _rect(last)
-    # The anchor's row: the last node need not be the row's right edge (a batch
-    # written in reverse adds the column-0 loader last). Grow from the anchor through
-    # vertically overlapping neighbours within one column gap, so the row is the
-    # contiguous run around it and a far-off node at the same height is not part of it.
-    band = [r for r in rects if r[1] < ly + lh and ly < r[1] + r[3]]
-    reach = COL_GAP + _MARGIN
-    row_left, row_right = lx, lx + lw
-    grown = True
-    while grown:
-        grown = False
-        for r in band:
-            if r[0] <= row_right + reach and r[0] + r[2] >= row_left - reach:
-                if r[0] < row_left or r[0] + r[2] > row_right:
-                    row_left, row_right = min(row_left, r[0]), max(row_right, r[0] + r[2])
-                    grown = True
-    x, y = row_right + COL_GAP, ly + TITLE_H
-    # The wrap is measured from the left of everything at this height, so a row of
-    # separate pieces still wraps; a node at another height cannot force an early wrap.
-    row_left = min(r[0] for r in band)
-    allowed = min(max(_WRAP_MIN_W, _WRAP_ASPECT * (box[3] - box[1])), _WRAP_MAX_W)
-    if x + block_width - row_left <= allowed:
-        return x, y
-    # New row: under every node that shares the block's column span, so the target
-    # is clear of them without being pushed under an unrelated far-away outlier.
-    lo, hi = row_left - _MARGIN, row_left + block_width + _MARGIN
-    col = [r for r in rects if r[0] < hi and lo < r[0] + r[2]]
-    bottom = max(r[1] + r[3] for r in col) if col else ly + lh
-    return row_left, bottom + ROW_GAP + TITLE_H
+    rects = []
+    for node in dicts:
+        pos, size = _pair(node.get("pos")), _pair(node.get("size"))
+        if pos and size and all(map(math.isfinite, (*pos, *size))) and min(size) > 0:
+            rects.append(occupied(pos, size))
+    if not rects:
+        box = _bbox(dicts)
+        return (box[2] + COL_GAP, box[1] + TITLE_H) if box else None
+
+    lx, ly, _, lh = rects[-1]
+    # Merge horizontal runs at the anchor's height. Allow up to two column
+    # gaps between pieces so a loosely spaced row still wraps as a unit.
+    band = sorted(r for r in rects if r[1] < ly + lh and ly < r[1] + r[3])
+    reach = 2 * COL_GAP
+    row_left, row_top, width, height = band[0]
+    row_right, row_bottom = row_left + width, row_top + height
+    for x, y, w, h in band[1:]:
+        if x > row_right + reach:
+            if x > lx:
+                break
+            row_left, row_right, row_bottom = x, x + w, y + h
+        else:
+            row_right = max(row_right, x + w)
+            row_bottom = max(row_bottom, y + h)
+
+    x = row_right + COL_GAP
+    if x + block_width - row_left <= _WRAP_W:
+        return x, ly + TITLE_H
+    return row_left, row_bottom + ROW_GAP + TITLE_H
 
 
 def cascade_pos(workflow: dict, size: list[float]) -> list[float]:
@@ -449,14 +439,8 @@ def cascade_pos(workflow: dict, size: list[float]) -> list[float]:
     if spot is None:
         return list(ORIGIN)
     x, y = spot
-    for _ in range(_GUARD):
-        if not any(_overlaps(occupied((x, y), size), _rect(n)) for n in nodes):
-            return [x, y]
-        y += ROW_GAP
-    # A neighbour taller than the whole search range: a new row under everything
-    # clears every node (the gap exceeds _MARGIN), so never return a spot inside one.
-    box = _bbox(nodes)
-    return [box[0], box[3] + ROW_GAP + TITLE_H]
+    offset = _clear_down([occupied(spot, wh)], [_rect(n) for n in nodes])
+    return [x, y + offset]
 
 
 def rebase_template(existing_nodes: list, template: dict) -> None:
@@ -466,9 +450,7 @@ def rebase_template(existing_nodes: list, template: dict) -> None:
 
     Mutates `template` in place. Every node (and group) that carries a `pos`
     (or `bounding`) is shifted by the SAME delta, so the template's own
-    internal relative layout is preserved exactly -- this is a uniform
-    translation of the whole block, not a per-node reshuffle, the same
-    convention `cascade_pos` uses for a single new node.
+    internal relative layout is preserved exactly.
 
     A no-op when there is nothing to be beside (`existing_nodes` is empty) or
     nothing positioned to move (no template node carries a `pos`); an
@@ -484,7 +466,7 @@ def rebase_template(existing_nodes: list, template: dict) -> None:
         return
 
     template_box = _bbox(positioned)
-    # Mirrors cascade_pos: place the block to the right of the existing
+    # Place the template block to the right of the existing
     # bounding box, top-aligned with it. Both boxes are in the same
     # occupied-space (title bar included), and that band cancels out of a
     # delta, so it applies directly to `pos` values below.
@@ -709,28 +691,9 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     obstacles = [_rect(n) for n in existing.values()]
     obstacles += [occupied(adds[k]["pinned"], adds[k]["size"]) for k in order if adds[k]["pinned"] is not None]
 
-    def _overlap_depth() -> float:
-        """How far down the block must move to clear every obstacle, 0 if clear."""
-        worst = 0.0
-        for k in movable:
-            r = occupied(adds[k]["pos"], adds[k]["size"])
-            for o in obstacles:
-                if _overlaps(r, o):
-                    worst = max(worst, (o[1] + o[3] + _MARGIN) - r[1])
-        return worst
-
-    # Jump straight past the blocking obstacle instead of stepping ROW_GAP at a time.
-    # The old loop could march 1000 * ROW_GAP = 40,000px in 40px increments, which is
-    # both slow and lands the block far below where it needed to be.
-    for _ in range(_GUARD):
-        if not movable:
-            break
-        delta = _overlap_depth()
-        if delta <= 0:
-            break
-        for k in movable:
-            adds[k]["pos"][1] += delta
-
+    rects = [occupied(adds[k]["pos"], adds[k]["size"]) for k in movable]
+    offset = _clear_down(rects, obstacles)
     for k in movable:
-        out[adds[k]["i"]]["at"] = adds[k]["pos"]
+        x, y = adds[k]["pos"]
+        out[adds[k]["i"]]["at"] = [x, y + offset]
     return out

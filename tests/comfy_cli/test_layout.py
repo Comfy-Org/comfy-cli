@@ -468,14 +468,6 @@ def test_pinned_siblings_are_obstacles_for_movable_nodes():
     )
 
 
-# NOTE: the direct-jump collision change (replacing a ROW_GAP-at-a-time march that could
-# run _GUARD * ROW_GAP = 40,000px) ships WITHOUT a red-green regression test. Every fixture
-# tried either did not reach the collision branch or was cleared by the old march too, so
-# the intended proof -- old code exhausts its budget and leaves an overlap -- was not
-# demonstrated. It is a robustness and efficiency change, not a verified bug fix; treat it
-# as unproven until someone builds a case that actually exhausts the guard.
-
-
 # --- multiline widget height, solved from rendered geometry ---------------------------
 #
 # These numbers are not read off the frontend source, they are fitted to what a real
@@ -677,7 +669,7 @@ def test_unwired_additions_wrap_into_rows_instead_of_one_ribbon():
     wf, scores = _unwired_pair_turns(_ROW_SEED, 6)
     box = layout._bbox(wf["nodes"])
     # The old rule made this 6,020 x 290 (aspect ~21). Rows keep it near the seed's width.
-    assert box[2] - box[0] <= layout._WRAP_MIN_W
+    assert box[2] - box[0] <= layout._WRAP_W
     assert scores[-1].aspect < 4
     assert all(s.overlap_area == 0 for s in scores)
     assert all(s.gap <= layout.COL_GAP + layout._MARGIN for s in scores)
@@ -693,7 +685,7 @@ def test_unwired_addition_goes_beside_the_last_piece_not_past_the_graph():
 
 
 def test_cascade_pos_follows_the_last_piece_and_wraps():
-    seed = [_node(1, (0, 0)), _node(2, (2300, 0))]
+    seed = [_node(i + 1, (i * 290, 0)) for i in range(8)]
     x, y = layout.cascade_pos({"nodes": seed}, [210, 100])
     assert (x, y) == (0, layout._bbox(seed)[3] + layout.ROW_GAP + layout.TITLE_H)
 
@@ -731,14 +723,6 @@ def test_free_spot_far_left_outlier_at_another_height_does_not_force_a_wrap():
     seed = [_node(1, (-8000, 3000)), _node(2, (0, 0))]
     x, y = layout.free_spot(seed, 210)
     assert (x, y) == (210 + layout.COL_GAP, 0)
-
-
-def test_free_spot_wrap_is_not_pushed_under_a_far_below_outlier_in_another_column():
-    # The tall outlier lifts the height-scaled budget only to the _WRAP_MAX_W ceiling,
-    # and the new row sits under the nodes in its own column, not under the outlier.
-    seed = [_node(1, (-9000, 20000)), _node(2, (0, 0)), _node(3, (7000, 0))]
-    x, y = layout.free_spot(seed, 210)
-    assert (x, y) == (0, 100 + layout.ROW_GAP + layout.TITLE_H)
 
 
 def test_cascade_pos_accepts_mapping_form_size():

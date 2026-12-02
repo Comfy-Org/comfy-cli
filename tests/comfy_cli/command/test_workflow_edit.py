@@ -1568,13 +1568,17 @@ class TestLsNodes:
 
 
 @pytest.mark.parametrize("command", ["add-node", "apply"])
-def test_unwired_turns_follow_addition_order(command, patched_graph, tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize("parked", [None, [-8000, 0], [0, 20000]], ids=["control", "far-left", "far-below"])
+def test_unwired_turns_follow_addition_order(command, parked, patched_graph, tmp_path, capsys, monkeypatch):
     workflow = {
         "nodes": [{"id": i + 1, "type": "Note", "pos": [i * 450, 0], "size": [300, 260]} for i in range(5)],
         "links": [],
         "last_node_id": 5,
         "last_link_id": 0,
     }
+    if parked is not None:
+        workflow["nodes"].insert(0, {"id": 6, "type": "Note", "pos": parked, "size": [210, 100]})
+        workflow["last_node_id"] = 6
     path = _write(tmp_path, workflow)
     draws = iter(range(9_000, 8_982, -1))
     monkeypatch.setattr(workflow_ops.random, "getrandbits", lambda bits: next(draws))
@@ -1609,6 +1613,40 @@ def test_unwired_turns_follow_addition_order(command, patched_graph, tmp_path, c
         assert turns == [[0, 330], [830, 330], [0, 636], [830, 636], [0, 942], [830, 942]]
     else:
         assert turns == [[x, 330] for x in range(0, 2100, 350)]
+
+
+def test_unwired_batch_clears_a_dense_column(patched_graph, tmp_path, capsys):
+    workflow = {
+        "nodes": [{"id": i + 1, "type": "Note", "pos": [290, 50 + 300 * i], "size": [700, 270]} for i in range(1001)]
+        + [{"id": 1002, "type": "Note", "pos": [0, 0], "size": [210, 10]}],
+        "links": [],
+        "last_node_id": 1002,
+        "last_link_id": 0,
+    }
+    path = _write(tmp_path, workflow)
+    ops_path = tmp_path / "ops.json"
+    ops_path.write_text(
+        json.dumps(
+            [
+                {"op": "add_node", "class_type": "CheckpointLoaderSimple", "as": "loader"},
+                {"op": "add_node", "class_type": "CLIPTextEncode", "as": "encoder"},
+                {"op": "connect", "from": "loader.CLIP", "to": "encoder.clip"},
+                {"op": "add_node", "class_type": "Note", "at": [290, 300360]},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    result = _run(["apply", str(path), "--ops", str(ops_path)], capsys)
+    assert result["ok"], result
+    saved = json.loads(path.read_text())["nodes"]
+    assert saved[:1002] == workflow["nodes"]
+    loader, encoder, pinned = saved[1002:]
+    assert pinned["pos"] == [290, 300360]
+    assert loader["pos"][0] == 290
+    assert encoder["pos"][0] - loader["pos"][0] == 350
+    assert encoder["pos"][1] == loader["pos"][1]
+    assert loader["pos"][1] - 30 >= pinned["pos"][1] + pinned["size"][1] + 10
 
 
 class TestApplyBatch:
