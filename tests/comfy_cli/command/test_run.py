@@ -1819,6 +1819,7 @@ class TestExecutePartnerNodePreflight:
 
         MockCred.assert_called_once_with(partner_node_token=partner_node_token)
         assert MockExec.call_args.kwargs["extra_data"] == {"auth_token_comfy_org": "partner-node-token"}
+        assert callable(MockExec.call_args.kwargs["refresh_credential"])
 
     def test_non_partner_workflow_skips_preflight(self, workflow_file, monkeypatch):
         """The preflight must not gate ordinary workflows. ``_fetch_object_info``
