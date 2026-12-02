@@ -51,6 +51,10 @@ history.
   existing graph. `layout_quality.score_placement` measures one addition's
   gap, overlap with existing nodes, and resulting aspect ratio.
 
+- Several unconnected nodes added in one edit sit side by side instead of in a
+  column. The next edit anchored on the column's lowest node, so repeated
+  edits stepped down and to the right; they now wrap into rows (#1225).
+
 - An INT widget set to a digit string is written as the number instead of
   being refused. `comfy workflow set-widget`, `apply` and slot overrides
   refused `"424242"` for a seed with `expected INT, got str`. A string of
