@@ -31,6 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import uuid
+from collections.abc import Callable
 from urllib import request
 
 import typer
@@ -55,6 +56,10 @@ workspace_manager = WorkspaceManager()
 # silence budget can never leave us blocked inside one ``recv`` across a system
 # sleep — see the wall-clock backstop in ``watch_execution``.
 _RECV_POLL_SECONDS = 30
+
+
+# The ``extra_data`` fields partner-API nodes authenticate with.
+_PARTNER_CREDENTIAL_FIELDS = ("auth_token_comfy_org", "api_key_comfy_org")
 
 
 def _safe_close(execution: WorkflowExecution) -> None:
@@ -163,6 +168,7 @@ class WorkflowExecution:
         output_node_ids: list[str] | None = None,
         client_id: str | None = None,
         run_graph: dict | None = None,
+        refresh_credential: Callable[[], dict | None] | None = None,
     ):
         self.workflow = workflow
         self.host = host
@@ -212,6 +218,13 @@ class WorkflowExecution:
         # mirrors what ``comfy_client.submit_prompt`` does for cloud.
         self.extra_data = dict(extra_data) if extra_data else None
         self.api_key = api_key
+        # Called once when a partner node fails with the server's 401 text
+        # ("Please login first to use this node"): returns the fresh
+        # ``extra_data`` credential to queue the run again with, or ``None``
+        # when there is no different one. ``requeued_from`` names the prompt
+        # that failed, and keeps a second 401 from queueing again.
+        self.refresh_credential = refresh_credential
+        self.requeued_from: str | None = None
         # `--output-node-ids`: run only these output nodes (and what they
         # depend on). Sent as `partial_execution_targets`; absent → whole graph.
         self.output_node_ids = list(output_node_ids) if output_node_ids else None
@@ -683,10 +696,12 @@ class WorkflowExecution:
                 self.renderer.event("output", url=url, prompt_id=self.prompt_id)
 
     def on_error(self, data):
-        self._stop_progress()
         # `current_inputs` (the failing node's widget values) can carry an API
         # key; drop it before the payload reaches the terminal or the stream.
         data = execution_errors.redact_record(data) if isinstance(data, dict) else {}
+        if self._requeue_after_rejected_token(data):
+            return
+        self._stop_progress()
         node_id = str(data.get("node_id", ""))
         if self.renderer.is_pretty():
             pprint(f"[bold red]Error running workflow\n{sanitize_markup(json.dumps(data, indent=2))}[/bold red]")
@@ -710,6 +725,41 @@ class WorkflowExecution:
             },
         )
         raise typer.Exit(code=1)
+
+    def _requeue_after_rejected_token(self, data: dict) -> bool:
+        """Queue the run once more with a fresh credential after a partner node's 401.
+
+        The credential in ``extra_data`` is fixed when the run is queued, so a
+        token that expires before a partner node calls out is refused, and
+        ComfyUI reports it as "Please login first to use this node". The run is
+        queued again only once, and only with a credential that differs from
+        the one refused.
+        """
+        if self.refresh_credential is None or self.requeued_from is not None:
+            return False
+        if not execution_errors.is_transient_auth(data.get("exception_message")):
+            return False
+        failed = self.prompt_id
+        self.requeued_from = failed or ""
+        try:
+            fresh = self.refresh_credential()
+        except Exception:  # noqa: BLE001 — no fresh credential: report the 401 as before
+            return False
+        if not fresh or all((self.extra_data or {}).get(field) == value for field, value in fresh.items()):
+            return False
+        kept = {k: v for k, v in (self.extra_data or {}).items() if k not in _PARTNER_CREDENTIAL_FIELDS}
+        self.extra_data = {**kept, **fresh}
+        if self.renderer.is_pretty():
+            pprint("[yellow]A partner node's token was refused; running the workflow again with a fresh one[/yellow]")
+        self.queue()
+        self.renderer.event(
+            "requeued",
+            prompt_id=self.prompt_id,
+            replaces=failed,
+            reason="transient_auth",
+            details=data,
+        )
+        return True
 
     def on_interrupted(self, data):
         self._stop_progress()

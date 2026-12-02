@@ -518,6 +518,22 @@ envelope alone.
 {"schema": "event/1", "type": "execution_error", "prompt_id": "9b1c…", "details": {"node_id": "1", "exception_message": "API key invalid", "...": "..."}}
 ```
 
+### `requeued`
+
+A partner node failed with ComfyUI's 401 text ("Please login first to use
+this node") because the token queued with the run had expired. `comfy run
+--wait` resolved a different, fresh token and queued the same workflow again,
+once. `prompt_id` is the new prompt, `replaces` the one that failed, and
+`details` the failed prompt's server payload. Node events and the envelope
+that follow are for the new prompt. The failed prompt's job record ends as
+`transient_auth` with `details.requeued_as`. A second refusal, or no
+different token, ends the run with the usual `execution_error` event and a
+`transient_auth` envelope.
+
+```json
+{"schema": "event/1", "type": "requeued", "prompt_id": "a41f…", "replaces": "9b1c…", "reason": "transient_auth", "details": {"node_id": "1", "exception_message": "Unauthorized: Please login first to use this node.", "...": "..."}}
+```
+
 ### `login_url`
 
 Emitted by `comfy cloud login` under `--json`/`--json-stream` — this event is

@@ -44,6 +44,14 @@ history.
 
 ### Fixed
 
+- A local agent run with partner nodes no longer fails with "Unauthorized:
+  Please login first to use this node" when the agent's handed-in token
+  expires mid-run. On a loopback ComfyUI, the stored sign-in's renewable
+  partner-node token now outranks a `COMFY_CLOUD_AUTH_TOKEN` that names the
+  same user and workspace. A token for another account is still sent as is.
+  `comfy run --wait` also queues the run once more with a fresh token after
+  that 401, and emits a `requeued` event.
+
 - An INT widget set to a digit string is written as the number instead of
   being refused. `comfy workflow set-widget`, `apply` and slot overrides
   refused `"424242"` for a seed with `expected INT, got str`. A string of

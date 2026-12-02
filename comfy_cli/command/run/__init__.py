@@ -372,6 +372,7 @@ def execute(
         details={"partner_nodes": consent_nodes, "host": host, "port": port},
     )
     extra_data: dict | None = None
+    cred: tuple[str, str] | None = None
     if api_key:
         extra_data = {"api_key_comfy_org": api_key}
     if partner_nodes:
@@ -475,6 +476,7 @@ def execute(
         output_node_ids=output_node_ids,
         client_id=client_id,
         run_graph=run_graph,
+        refresh_credential=_credential_refresher(cred, host),
     )
     # Wire SIGINT → close the WebSocket so the loop exits promptly.
     token = cancellation.get_token()
@@ -562,8 +564,10 @@ def execute(
             try:
                 execution.watch_execution()
             except typer.Exit as exit_exc:
+                wait_state = _follow_requeue(wait_state, execution)
                 _mark_watch_exit(wait_state, exit_exc.exit_code, execution)
                 raise
+            wait_state = _follow_requeue(wait_state, execution)
             end = time.time()
             if progress is not None:
                 progress.stop()
@@ -801,6 +805,58 @@ def _emit_queued_event(renderer, execution) -> None:
         validation_warnings=execution.validation_warnings,
         nodes=execution.workflow_manifest(),
     )
+
+
+def _credential_refresher(cred: tuple[str, str] | None, host: str):
+    """What a run calls to get a fresh partner token after a partner node's 401, or ``None``.
+
+    Only a resolved token gets one: an ``--api-key`` or a stored key does not
+    expire. Resolving again sends the renewed partner-node token or a refreshed
+    sign-in token; a handed-in token resolves to itself, so that run is not
+    queued again.
+    """
+    if cred is None or cred[0] != "auth_token_comfy_org":
+        return None
+    from comfy_cli.cql._net import is_loopback_host
+
+    def refresh() -> dict | None:
+        fresh = _resolve_partner_credential(partner_node_token=is_loopback_host(host.strip("[]")))
+        return {fresh[0]: fresh[1]} if fresh is not None else None
+
+    return refresh
+
+
+def _follow_requeue(state, execution):
+    """The ``--wait`` record for the prompt now watched, after a requeue on a refused token.
+
+    The failed prompt's record is closed as ``transient_auth`` and names the
+    prompt that replaced it; the replacement gets its own ``running`` record.
+    Without a requeue ``state`` is returned as it is.
+    """
+    replaced = getattr(execution, "requeued_from", None)
+    if state is None or not isinstance(replaced, str) or state.prompt_id == execution.prompt_id:
+        return state
+    state.status = "error"
+    state.error = {
+        "code": "transient_auth",
+        "message": "A partner node's token was refused; the run was queued again",
+        "details": {"requeued_as": execution.prompt_id},
+    }
+    _write_state(state)
+    follow = jobs_state.new(
+        prompt_id=execution.prompt_id,
+        client_id=execution.client_id,
+        workflow=state.workflow,
+        where="local",
+        host=state.host,
+        port=state.port,
+        client_id_borrowed=execution.borrowed_client_id,
+    )
+    follow.item_map = state.item_map
+    follow.status = "running"
+    jobs_state.stamp_watcher_identity(follow)
+    _write_state(follow)
+    return follow
 
 
 def _write_state(state):

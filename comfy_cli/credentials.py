@@ -566,13 +566,24 @@ def resolve_partner_credential(*, partner_node_token: bool = False) -> tuple[str
     access token is refreshed unless it is under a minute old, so the run starts
     with its full fifteen minutes.
 
+    With ``partner_node_token=True`` that token also outranks 1 when the handed-in
+    token names the same user and workspace as the stored sign-in. A local agent
+    hands in a fifteen minute token that a long run outlives, while the
+    partner-node token lasts about ninety minutes and ComfyUI renews it. The
+    handed-in token is still sent when it names another account, when its
+    account cannot be read, or when no partner-node token can be had; the
+    sign-in's own access token never replaces it.
+
     Best-effort: the session is refreshed when possible, but ``allow_clear=False``
     keeps a fatal refresh error from logging the user out from under a foreground
     command, and any unexpected error falls through to a network-free read of the
     env and stored keys rather than aborting the run.
     """
     handed_in = _partner_env_credential()
-    if handed_in is not None:
+    handed_in_account = None
+    if handed_in is not None and handed_in.kind == "oauth" and partner_node_token:
+        handed_in_account = _token_account(handed_in.value)
+    if handed_in is not None and handed_in_account is None:
         field = "auth_token_comfy_org" if handed_in.kind == "oauth" else "api_key_comfy_org"
         return (field, handed_in.value)
     sign_in = _SignIn()
@@ -580,11 +591,15 @@ def resolve_partner_credential(*, partner_node_token: bool = False) -> tuple[str
         from comfy_cli.cloud.oauth import SessionNotSaved
 
         try:
-            token = _partner_node_token(sign_in) or _fresh_sign_in_token(sign_in)
+            token = _partner_node_token(sign_in, account=handed_in_account)
+            if token is None and handed_in is None:
+                token = _fresh_sign_in_token(sign_in)
         except SessionNotSaved:
             token = None
         if token is not None:
             return ("auth_token_comfy_org", token)
+    if handed_in is not None:
+        return ("auth_token_comfy_org", handed_in.value)
     try:
         cloud = resolve_cloud_credential(purpose="cloud", refresh=not sign_in.refreshed, allow_clear=False)
     except Exception:  # noqa: BLE001 — best-effort: never abort a run on a refresh hiccup
@@ -615,7 +630,13 @@ class _SignIn:
         return get_session(refresh=True, allow_clear=False, leeway_s=leeway_s)
 
 
-def _partner_node_token(sign_in: _SignIn) -> str | None:
+def _partner_node_token(sign_in: _SignIn, *, account: tuple[str | None, str | None] | None = None) -> str | None:
+    """The stored sign-in's partner-node token, or ``None``.
+
+    ``account`` (a handed-in token's user and workspace) limits it to a sign-in
+    for that same account: another account's token would spend its credits, and
+    its refresh token is not this run's to use.
+    """
     from comfy_cli import locking
     from comfy_cli.auth import store as auth_store
     from comfy_cli.cloud import partner_token
@@ -624,7 +645,8 @@ def _partner_node_token(sign_in: _SignIn) -> str | None:
     try:
         with locking.file_lock(auth_store.lock_path(), timeout=_PARTNER_NODE_LOCK_TIMEOUT_S):
             session = get_session(refresh=False)
-            if partner_token.login_key(session) is None:
+            key = partner_token.login_key(session)
+            if key is None or (account is not None and (key["user"], key["workspace"]) != account):
                 return None
             return partner_token.current(session, sign_in.session)
     except SessionNotSaved:
