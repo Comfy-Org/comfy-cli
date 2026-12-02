@@ -42,6 +42,11 @@ history.
   to persist the op locally. New frozen op kind, documented as amendment v1.17
   of `docs/op-vocabulary-v1.md`.
 
+- UI-to-API conversion now reports when a node's `widgets_values_named` value
+  disagrees with its positional `widgets_values` slot. The diagnostic identifies
+  the node, widget, and representation used without printing either value.
+  Dynamic selectors and row counts still use their positional values ([#1212](https://github.com/Comfy-Org/comfy-cli/issues/1212)).
+
 ### Fixed
 
 - An INT widget set to a digit string is written as the number instead of
