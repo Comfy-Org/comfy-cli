@@ -77,6 +77,7 @@ NODE_FIXTURE_LEGACY = """
 # accumulate into the same variable, which is why each finder has to exclude the other's
 # line rather than just search for a number near `widgets_height`.
 COMPUTE_SIZE_FIXTURE = """
+  computeSize(out?: Size): Size {
     let widgets_height = 0
     if (widgets?.length) {
       for (const widget of widgets) {
@@ -92,6 +93,7 @@ COMPUTE_SIZE_FIXTURE = """
       }
       widgets_height += 8
     }
+  }
 """
 
 # Verbatim from upstream `createImageHost` in src/scripts/ui/imagePreview.ts.
@@ -365,7 +367,7 @@ PARTIAL_LITERALS = [
 
 @pytest.mark.parametrize("tail", PARTIAL_LITERALS)
 def test_row_gap_rejects_a_partial_literal(tail):
-    source = f"widgets_height += widget_height + {tail}\n"
+    source = COMPUTE_SIZE_FIXTURE.replace("widget_height + 4", f"widget_height + {tail}")
     assert parity.find_widget_row_gap(source) is None
 
 
@@ -427,7 +429,7 @@ def test_block_pad_does_not_match_a_longer_accumulator_name():
 
 
 def test_row_gap_does_not_match_a_longer_accumulator_name():
-    assert parity.find_widget_row_gap("total_widgets_height += widget_height + 4\n") is None
+    assert parity.find_widget_row_gap(COMPUTE_SIZE_FIXTURE.replace("widgets_height", "total_widgets_height")) is None
 
 
 def test_image_host_floor_ignores_other_height_assignments():
@@ -629,6 +631,28 @@ def test_a_complete_source_tree_passes(tmp_path):
     assert parity.main(source_dir=str(_frontend_tree(tmp_path))) == 0
 
 
+@pytest.mark.parametrize(
+    ("declaration", "row_term", "expected"),
+    [
+        ("NODE_WIDGET_GAP = 4", "LiteGraph.NODE_WIDGET_GAP", 0),
+        ("NODE_WIDGET_GAP = 6", "LiteGraph.NODE_WIDGET_GAP", 1),
+        ("NODE_WIDGET_GAP = 4 * scale", "LiteGraph.NODE_WIDGET_GAP", 2),
+        ("NODE_WIDGET_GAP = 4\nstatic OTHER = 8\n", "LiteGraph.NODE_WIDGET_GAP", 0),
+        ("NODE_WIDGET_GAP = 4\n  * 2", "LiteGraph.NODE_WIDGET_GAP", 2),
+        ("NODE_WIDGET_GAP = 4 // comment\n  * 2", "LiteGraph.NODE_WIDGET_GAP", 2),
+        ("NODE_WIDGET_GAP = 4", "LiteGraph.NODE_WIDGET_GAP * scale", 2),
+    ],
+)
+def test_compute_size_resolves_the_widget_gap_it_uses(tmp_path, declaration, row_term, expected):
+    tree = _frontend_tree(tmp_path)
+    (tree / parity.GLOBALS_PATH).write_text(GLOBALS_FIXTURE + declaration, encoding="utf-8")
+    (tree / parity.NODE_PATH).write_text(
+        NODE_FIXTURE + COMPUTE_SIZE_FIXTURE.replace("widget_height + 4", f"widget_height + {row_term}"),
+        encoding="utf-8",
+    )
+    assert parity.main(source_dir=str(tree)) == expected
+
+
 def test_drift_is_still_reported_when_a_derived_source_is_missing(tmp_path, capsys):
     """Exit 1 beats exit 2: a mismatch found is a mismatch reported."""
     tree = _frontend_tree(tmp_path, omit=(parity.IMAGE_PREVIEW_PATH, parity.STRING_WIDGET_PATH))
@@ -663,3 +687,38 @@ def test_browser_fitted_is_reported_on_a_failing_run(tmp_path, capsys):
 
     assert parity.main(source_dir=str(tree)) == 2
     assert "NOT CHECKED HERE" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("term", "other_term", "expected"),
+    [
+        ("6", "LiteGraph.NODE_WIDGET_GAP", 1),
+        ("LiteGraph.NODE_WIDGET_GAP * scale", "4", 2),
+        ("LiteGraph.NODE_WIDGET_GAP // comment\n          * 2", "4", 2),
+        ("4\n          * 2", "4", 2),
+    ],
+)
+def test_row_gap_reads_only_a_complete_term_in_compute_size(tmp_path, term, other_term, expected):
+    tree = _frontend_tree(tmp_path)
+    (tree / parity.GLOBALS_PATH).write_text(GLOBALS_FIXTURE + "NODE_WIDGET_GAP = 4", encoding="utf-8")
+    (tree / parity.NODE_PATH).write_text(
+        NODE_FIXTURE
+        + f"otherMethod() {{ widgets_height += widget_height + {other_term} }}\n"
+        + COMPUTE_SIZE_FIXTURE.replace("widget_height + 4", f"widget_height + {term}"),
+        encoding="utf-8",
+    )
+    assert parity.main(source_dir=str(tree)) == expected
+
+
+@pytest.mark.parametrize(("term", "expected"), [("LiteGraph.NODE_WIDGET_GAP", 2), ("6", 1)])
+def test_missing_globals_only_blocks_the_referenced_gap(tmp_path, capsys, term, expected):
+    tree = _frontend_tree(tmp_path, omit=(parity.GLOBALS_PATH,))
+    (tree / parity.NODE_PATH).write_text(
+        NODE_FIXTURE + COMPUTE_SIZE_FIXTURE.replace("widget_height + 4", f"widget_height + {term}"),
+        encoding="utf-8",
+    )
+    assert parity.main(source_dir=str(tree)) == expected
+    output = capsys.readouterr()
+    assert parity.GLOBALS_PATH in output.err
+    assert "reshaped upstream" not in output.err
+    assert "ok  _WIDGET_BLOCK_PAD" in output.out
