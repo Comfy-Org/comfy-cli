@@ -259,6 +259,10 @@ PLACER_POLICY = frozenset(
         "_MARGIN",
         "_GUARD",
         "_ORDER_SWEEPS",
+        # Row wrap for blocks not wired to the graph (free_spot): placement policy, not
+        # a renderer measurement.
+        "_WRAP_MIN_W",
+        "_WRAP_ASPECT",
     }
 )
 

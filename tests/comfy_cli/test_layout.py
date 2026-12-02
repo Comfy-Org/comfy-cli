@@ -636,7 +636,7 @@ def test_under_estimating_width_is_what_causes_overlap():
     assert w >= 400.0
 
 
-# --- blocks not wired to the graph (PM-965: "new nodes go farther and farther away") ---
+# --- blocks not wired to the graph ("new nodes go farther and farther away") ---
 # They used to go right of the WHOLE graph's box, top row, so a run of unrelated agent
 # additions became one ever-longer ribbon and each new piece landed farther from the
 # user's work. They now go beside the last piece and wrap into rows.
