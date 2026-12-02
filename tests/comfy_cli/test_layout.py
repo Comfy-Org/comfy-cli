@@ -133,21 +133,23 @@ def test_assign_positions_sizes_a_note_by_name_not_catalog():
         def widget_order(self, _ct):
             return []
 
+    # One existing feeder wired to both puts them in the same layer, so they stack in a
+    # column. (An unwired batch is laid out as a row since #1225.)
+    feeder = {"nodes": [{"id": 1, "pos": [0, 0], "size": [200, 100]}], "links": []}
+    wires = [{"op": "connect", "from": "1.0", "to": "n.0"}, {"op": "connect", "from": "1.0", "to": "s.0"}]
     specs = [
         {"op": "add_node", "class_type": "Note", "as": "n"},
         {"op": "add_node", "class_type": "Sampler", "as": "s"},
     ]
-    out = layout.assign_positions({"nodes": [], "links": []}, _NoCatalog(), specs)
+    out = layout.assign_positions(feeder, _NoCatalog(), specs + wires)
     note_h = layout.note_size("Note")[1]
     assert note_h > layout.DEFAULT_SIZE[1], "precondition: a note is taller than the anonymous fallback"
-    # Same layer (no edges) -> stacked in a column below the note. The gap must
+    # Same layer -> stacked in a column below the note. The gap must
     # clear the NOTE's body; sized as DEFAULT_SIZE the sampler would land inside it.
     gap = out[1]["at"][1] - out[0]["at"][1]
     assert gap >= note_h + layout.TITLE_H
     # And the unknown-type fallback really is smaller, so this test can fail.
-    fallback = layout.assign_positions(
-        {"nodes": [], "links": []}, _NoCatalog(), [{**specs[0], "class_type": "Zote"}, specs[1]]
-    )
+    fallback = layout.assign_positions(feeder, _NoCatalog(), [{**specs[0], "class_type": "Zote"}, specs[1]] + wires)
     assert fallback[1]["at"][1] - fallback[0]["at"][1] < gap
 
 

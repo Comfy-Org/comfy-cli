@@ -588,6 +588,14 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
 
     movable = [k for k in order if adds[k]["pinned"] is None]
 
+    # A batch with no wiring among its own nodes and nothing on the canvas to attach to
+    # has no dataflow order. Stacking it in one column made the next turn anchor on the
+    # column's bottom node, so repeated turns stepped down and right (#1225). Lay such a
+    # batch out as a row so the next turn continues beside it and wraps at _WRAP_W.
+    if not edges and not src_anchors and not dst_anchors:
+        for n, k in enumerate(movable):
+            adds[k]["depth"] = n
+
     # Column stride must follow the widest node in each depth, not a constant.
     # Widths are content-derived now (see estimate_width), so a fixed NODE_W + COL_GAP
     # stride of 320 lets a 360px depth-0 node reach 40px into depth 1 — an overlap
