@@ -110,14 +110,35 @@ CHECKS = [
 ]
 
 
-def find_widget_row_gap(text: str, globals_text: str = "") -> float | None:
-    """Read the row-gap literal or resolve the constant used in its place."""
-    active = active_typescript(text)
-    row_gap = _NOT_IDENT + r"widgets_height\s*\+=\s*widget_height\s*\+\s*"
-    if re.search(row_gap + r"LiteGraph\.NODE_WIDGET_GAP" + _EXPRESSION_END, active):
-        return find_assignment(globals_text, "NODE_WIDGET_GAP")
-    match = re.search(row_gap + _NUMBER, active)
-    return float(match.group(1)) if match else None
+_WIDGET_GAP_REFERENCE = "LiteGraph.NODE_WIDGET_GAP"
+# ASI permits a bare line break only when the next token cannot extend the term.
+_ROW_GAP_END = r"(?=[^\S\n]*(?:[;}]|$|\n(?!\s*(?:[*/%&|^<>=?.:,(!\[`-]|\+|\b(?:as|satisfies|in|instanceof)\b))))"
+
+
+def find_widget_row_gap(text: str) -> float | str | None:
+    """Read the single supported row-gap term inside the computeSize method."""
+    active = active_typescript(text, mark_literals=True)
+    headers = list(re.finditer(r"^\s*computeSize\s*\([^()]*\)\s*(?::\s*\w+\s*)?{", active, re.M))
+    if len(headers) != 1:
+        return None
+
+    start = headers[0].end()
+    depth = 1
+    for brace in re.finditer(r"[{}]", active[start:]):
+        depth += 1 if brace[0] == "{" else -1
+        if depth == 0:
+            body = active[start : start + brace.start()]
+            break
+    else:
+        return None
+
+    prefix = _NOT_IDENT + r"widgets_height\s*\+=\s*widget_height\s*\+\s*"
+    if len(re.findall(prefix, body)) != 1:
+        return None
+    term = re.search(prefix + rf"({re.escape(_WIDGET_GAP_REFERENCE)}|-?\d+(?:\.\d+)?)" + _ROW_GAP_END, body)
+    if term is None:
+        return None
+    return _WIDGET_GAP_REFERENCE if term[1] == _WIDGET_GAP_REFERENCE else float(term[1])
 
 
 def find_widget_block_pad(text: str) -> float | None:
@@ -441,7 +462,7 @@ def fetch(path: str, ref: str, source_dir: str | None) -> str:
         return r.read().decode("utf-8")
 
 
-def active_typescript(text: str) -> str:
+def active_typescript(text: str, *, mark_literals: bool = False) -> str:
     """Mask comments and literals while preserving source positions and newlines."""
     chars = list(text)
     i = 0
@@ -464,7 +485,8 @@ def active_typescript(text: str) -> str:
                 continue
             if char in {"'", '"', "`"}:
                 quote = char
-                chars[i] = " "
+                if not mark_literals:
+                    chars[i] = " "
                 state = "literal"
                 i += 1
                 continue
@@ -596,15 +618,23 @@ def main(ref: str = "main", source_dir: str | None = None) -> int:
             console.print(f"ok  {ours_name:20} {theirs}   ({description})")
 
     if NODE_PATH not in unread:
-        row_gap = find_widget_row_gap(sources[NODE_PATH], sources.get(GLOBALS_PATH, ""))
-        if row_gap is None:
-            missing.append("computeSize widget row gap could not be resolved -- reshaped upstream")
-        elif row_gap != layout._WIDGET_ROW_GAP:
-            mismatches.append(
-                f"computeSize widget row gap: upstream {row_gap}, layout.py _WIDGET_ROW_GAP = {layout._WIDGET_ROW_GAP}"
-            )
-        else:
-            console.print(f"ok  {'_WIDGET_ROW_GAP':20} {row_gap}   (computeSize widget row gap)")
+        term = find_widget_row_gap(sources[NODE_PATH])
+        description = "computeSize widget row gap"
+        if term != _WIDGET_GAP_REFERENCE or GLOBALS_PATH not in unread:
+            if term == _WIDGET_GAP_REFERENCE:
+                description += f" (NODE_WIDGET_GAP in {GLOBALS_PATH})"
+                row_gap = find_assignment(sources[GLOBALS_PATH], "NODE_WIDGET_GAP")
+            else:
+                row_gap = term
+
+            if row_gap is None:
+                missing.append(f"{description} could not be resolved -- reshaped upstream")
+            elif row_gap != layout._WIDGET_ROW_GAP:
+                mismatches.append(
+                    f"{description}: upstream {row_gap}, layout.py _WIDGET_ROW_GAP = {layout._WIDGET_ROW_GAP}"
+                )
+            else:
+                console.print(f"ok  {'_WIDGET_ROW_GAP':20} {row_gap}   ({description})")
 
         char_w = find_char_fallback(sources[NODE_PATH])
         if char_w is None:
