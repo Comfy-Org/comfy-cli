@@ -629,6 +629,25 @@ def test_a_complete_source_tree_passes(tmp_path):
     assert parity.main(source_dir=str(_frontend_tree(tmp_path))) == 0
 
 
+@pytest.mark.parametrize(
+    ("declaration", "row_term", "expected"),
+    [
+        ("NODE_WIDGET_GAP = 4", "LiteGraph.NODE_WIDGET_GAP", 0),
+        ("NODE_WIDGET_GAP = 6", "LiteGraph.NODE_WIDGET_GAP", 1),
+        ("NODE_WIDGET_GAP = 4 * scale", "LiteGraph.NODE_WIDGET_GAP", 2),
+        ("NODE_WIDGET_GAP = 4", "LiteGraph.NODE_WIDGET_GAP * scale", 2),
+    ],
+)
+def test_compute_size_resolves_the_widget_gap_it_uses(tmp_path, declaration, row_term, expected):
+    tree = _frontend_tree(tmp_path)
+    (tree / parity.GLOBALS_PATH).write_text(GLOBALS_FIXTURE + declaration, encoding="utf-8")
+    (tree / parity.NODE_PATH).write_text(
+        NODE_FIXTURE + COMPUTE_SIZE_FIXTURE.replace("widget_height + 4", f"widget_height + {row_term}"),
+        encoding="utf-8",
+    )
+    assert parity.main(source_dir=str(tree)) == expected
+
+
 def test_drift_is_still_reported_when_a_derived_source_is_missing(tmp_path, capsys):
     """Exit 1 beats exit 2: a mismatch found is a mismatch reported."""
     tree = _frontend_tree(tmp_path, omit=(parity.IMAGE_PREVIEW_PATH, parity.STRING_WIDGET_PATH))

@@ -12,12 +12,10 @@ does not compare line numbers -- the citations in layout.py's comments have alre
 drifted (they say LiteGraphGlobal.ts:61/64/65/71; the declarations are at 48/51/52/58),
 which is the smaller version of exactly the problem this guard exists to catch.
 
-Four more constants are not plain `NAME = value` declarations upstream -- they are
-numbers buried inside an expression (`widgets_height += widget_height + 4`) or inside
-a widget's option literal. They were unguarded for that reason alone, not because
-upstream is silent about them, so each has a purpose-built finder below. Together
-they are most of the height model: get the 4 or the 8 wrong on a widget-heavy node and
-the placer leaves a gap it believes is clear, which is the overlap users report.
+Four more constants require tracing an expression or a widget option. The widget row
+gap is now `LiteGraph.NODE_WIDGET_GAP` in `computeSize`; older refs use a literal
+in that expression. These checks cover much of the height model, where a small error
+per row can make the placer overlap widget-heavy nodes.
 
 What it does NOT catch: a change to the *algorithm* computeSize uses, or to how the
 canvas measures text. Only a rendered-geometry comparison catches
@@ -80,7 +78,8 @@ LAYOUT_SOURCE = Path(layout.__file__)
 # only, so a trailing comment (already blanked by `active_typescript`) still terminates at
 # its newline, while ` * scale` does not. A reshape therefore returns None and the caller
 # reports "could not check", which is the whole contract this guard rests on.
-_NUMBER = r"(-?\d+(?:\.\d+)?)(?=[^\S\n]*(?:[;,)\]}\n]|$))"
+_EXPRESSION_END = r"(?=[^\S\n]*(?:[;,)\]}\n]|$))"
+_NUMBER = r"(-?\d+(?:\.\d+)?)" + _EXPRESSION_END
 
 # `\b` is not enough to keep an identifier off a longer one here: in `total_widgets_height`
 # the position before `widgets` sits between two word characters, so `\b` does not match --
@@ -111,17 +110,14 @@ CHECKS = [
 ]
 
 
-def find_widget_row_gap(text: str) -> float | None:
-    """The inter-row gap in `LGraphNode.computeSize`: `widgets_height += widget_height + 4`.
-
-    Anchored on the accumulator name and on `widget_height` so it cannot match the
-    block pad two lines below, which assigns a bare number to the same accumulator.
-    """
-    m = re.search(
-        _NOT_IDENT + r"widgets_height\s*\+=\s*" + _NOT_IDENT + r"widget_height\s*\+\s*" + _NUMBER,
-        active_typescript(text),
-    )
-    return float(m.group(1)) if m else None
+def find_widget_row_gap(text: str, globals_text: str = "") -> float | None:
+    """Read the row-gap literal or resolve the constant used in its place."""
+    active = active_typescript(text)
+    row_gap = _NOT_IDENT + r"widgets_height\s*\+=\s*widget_height\s*\+\s*"
+    if re.search(row_gap + r"LiteGraph\.NODE_WIDGET_GAP" + _EXPRESSION_END, active):
+        return find_assignment(globals_text, "NODE_WIDGET_GAP")
+    match = re.search(row_gap + _NUMBER, active)
+    return float(match.group(1)) if match else None
 
 
 def find_widget_block_pad(text: str) -> float | None:
@@ -188,13 +184,6 @@ def find_multiline_min_node_width(text: str) -> float | None:
 # Constants upstream states but not as a `NAME = value` declaration, so `find_assignment`
 # cannot reach them. (upstream file, finder, upstream description, layout.py name, ours)
 DERIVED_CHECKS: list[tuple[str, Callable[[str], float | None], str, str, float]] = [
-    (
-        NODE_PATH,
-        find_widget_row_gap,
-        "computeSize widget row gap",
-        "_WIDGET_ROW_GAP",
-        layout._WIDGET_ROW_GAP,
-    ),
     (
         NODE_PATH,
         find_widget_block_pad,
@@ -431,7 +420,7 @@ def unnameable_bindings() -> set[str]:
 def coverage() -> dict[str, set[str]]:
     """Which bucket each geometry constant falls in, and what falls in none."""
     checked = {name for _, _, name, _ in CHECKS} | {"_CHAR_W"}
-    derived = {name for _, _, _, name, _ in DERIVED_CHECKS}
+    derived = {name for _, _, _, name, _ in DERIVED_CHECKS} | {"_WIDGET_ROW_GAP"}
     fitted = {name for name, _, _, _ in BROWSER_FITTED}
     classified = checked | derived | fitted | PLACER_POLICY
     return {
@@ -607,6 +596,16 @@ def main(ref: str = "main", source_dir: str | None = None) -> int:
             console.print(f"ok  {ours_name:20} {theirs}   ({description})")
 
     if NODE_PATH not in unread:
+        row_gap = find_widget_row_gap(sources[NODE_PATH], sources.get(GLOBALS_PATH, ""))
+        if row_gap is None:
+            missing.append("computeSize widget row gap could not be resolved -- reshaped upstream")
+        elif row_gap != layout._WIDGET_ROW_GAP:
+            mismatches.append(
+                f"computeSize widget row gap: upstream {row_gap}, layout.py _WIDGET_ROW_GAP = {layout._WIDGET_ROW_GAP}"
+            )
+        else:
+            console.print(f"ok  {'_WIDGET_ROW_GAP':20} {row_gap}   (computeSize widget row gap)")
+
         char_w = find_char_fallback(sources[NODE_PATH])
         if char_w is None:
             missing.append(f"compute_text_size glyph fallback not found in {NODE_PATH}")
