@@ -84,6 +84,17 @@ every mint creates a server-side session.
   Cloud jobs it submitted keep renewing. With no cached token they make no
   request; a failed revoke warns.
 - Only base URLs with a known comfy-api (prod, staging, test) get a token.
+- A token handed in through `COMFY_CLOUD_AUTH_TOKEN` (a local agent passes the
+  fifteen minute Comfy Desktop token) gives way to the stored sign-in's
+  partner-node token when its `sub` and `workspace_id` claims name the same
+  user and workspace as that sign-in. The handed-in token is never exchanged
+  or refreshed. It is sent as before when it names another account, when its
+  claims cannot be read, or when no partner-node token can be had. The
+  sign-in's own access token never replaces it.
+- `comfy run --wait` queues a run once more when a partner node fails with
+  ComfyUI's 401 text and resolving the credential again gives a different
+  token. A second refusal is reported. A handed-in token resolves to itself,
+  so such a run is not queued again.
 
 ## What we reject
 
