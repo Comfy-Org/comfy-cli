@@ -788,6 +788,29 @@ def test_loose_columns_budget_an_empty_middle_depth():
     assert max(xs) + size[0] - min(xs) <= layout._WRAP_W
 
 
+@pytest.mark.parametrize("loose", [1, 12])
+def test_loose_nodes_wrap_below_a_flow_too_deep_to_sit_beside(loose):
+    # An 8-deep chain leaves no usable room inside _WRAP_W: loose nodes used to stack in
+    # one column to its right (the #1225 drift) and push the block past the wrap width.
+    specs = [{"op": "add_node", "class_type": "A", "as": f"c{i}"} for i in range(8)]
+    specs += [{"op": "add_node", "class_type": "A", "as": f"l{i}"} for i in range(loose)]
+    specs += [{"op": "connect", "from": f"c{i}.o0", "to": f"c{i + 1}.i0"} for i in range(7)]
+    out = layout.assign_positions({"nodes": []}, _FakeGraph(), specs)
+    at = {s["as"]: s["at"] for s in out if s.get("op") == "add_node"}
+    size = layout.estimate_size(2, 1, 2, input_labels=("i0", "i1"), output_labels=("o0",), widget_labels=("a", "b"))
+    flow = [at[f"c{i}"] for i in range(8)]
+    rest = [at[f"l{i}"] for i in range(loose)]
+    assert min(y for _, y in rest) > max(y for _, y in flow) + size[1]  # below the flow
+    assert min(x for x, _ in rest) == min(x for x, _ in flow)
+    assert max(x for x, _ in rest) - min(x for x, _ in rest) + size[0] <= layout._WRAP_W
+    if loose > 1:
+        assert rest[1][1] == rest[0][1]  # rows, not a column
+    rects = [layout.occupied(p, size) for p in at.values()]
+    for i, a in enumerate(rects):
+        for b in rects[i + 1 :]:
+            assert not layout._overlaps(a, b, margin=0)
+
+
 def test_batch_wired_only_through_pinned_nodes_grids_its_movable_nodes():
     # A batch whose only connect joins two pinned nodes has no movable flow block. Its
     # movable nodes must still wrap into rows, not stack in depth 0 (the #1225 drift).
