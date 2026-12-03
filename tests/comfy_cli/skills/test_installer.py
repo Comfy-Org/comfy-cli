@@ -743,6 +743,15 @@ def test_build_skills_name_the_pins_the_builder_installs():
         assert ".whl" in text, f"{name} should name the wheel exception"
 
 
+def test_build_failures_skill_discloses_what_a_dropped_pack_takes_with_it():
+    """Dropping the pack that failed can turn the release green while the
+    workflow loses its nodes, so the freeze row points at the rule that says so."""
+    text = " ".join(skill_content("comfy-build-failures").split())
+    assert "or drop the pack (**Before dropping or replacing a pack**)" in text
+    assert "name the workflow node classes that come from the pack" in text
+    assert "A different repository, pack or version is a change you name and the user approves" in text
+
+
 def test_build_pins_skill_keeps_a_needed_nvidia_vfx_pin():
     """The builder installs an exact `nvidia-vfx` pin, so the delete rule for
     `nvidia-*` exempts one a pack needs, as the keep rule says."""

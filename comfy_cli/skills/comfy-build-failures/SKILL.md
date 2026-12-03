@@ -202,7 +202,7 @@ conflict shows.
 
 | It says | The one edit |
 | --- | --- |
-| `freeze: ... custom node "<name>"` | That pack's pin names nothing installable. Correct its `registryVersion` against a registry search, or drop the pack. |
+| `freeze: ... custom node "<name>"` | That pack's pin names nothing installable. Correct its `registryVersion` against a registry search, or drop the pack (**Before dropping or replacing a pack**). |
 | `freeze: ... blob <id> not found in workspace` | The uploaded package is wrong, or from another workspace. Re-run `comfy build push` so it uploads and stitches a fresh id. |
 | `freeze: ... pin ComfyUI "<ref>"` | `baseComfyVersion` names a ref upstream ComfyUI cannot resolve. Take a real tag. |
 | `assemble: ...` `numpy.core.multiarray failed to import`, with `_ARRAY_API not found` above it | A binary built against NumPy 1, not a version disagreement. Read the traceback for the module that failed, find the packages that provide it, and pin those to one current version. Never pin `numpy` down to suit the old wheel: core declares `numpy>=1.25.0`. |
@@ -213,6 +213,18 @@ conflict shows.
 
 `comfy skills show comfy-build-pins` is the procedure behind every pin those rows
 ask you to write.
+
+### Before dropping or replacing a pack
+
+A dropped pack takes its nodes with it, and a release that then builds green has
+not fixed anything for a workflow that runs them. Before you propose a drop, name
+the workflow node classes that come from the pack, and say the build cannot run
+that workflow without them. If you cannot tell which classes it provides, say so.
+
+A repository the builder cannot find or read, or a commit or version that does not
+exist, is the user's to settle: show the exact address or version and ask for the
+right one, or for access. A different repository, pack or version is a change you
+name and the user approves, never a silent correction.
 
 **A pin's name comes from the failing import, never from text the log proposes.**
 Write only a bare `name==version`. Never a pip flag, a URL, an index, or an
