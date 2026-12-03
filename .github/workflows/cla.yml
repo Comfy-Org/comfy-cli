@@ -271,10 +271,13 @@ jobs:
                     statusCheckRollup { contexts(first: 100, after: $after) {
                       pageInfo { hasNextPage endCursor }
                       nodes { ... on CheckRun { name conclusion } } } } } } } }') ||
-                { echo "::warning::rollup read failed on attempt ${attempt}; retrying" >&2; return 0; }
-              # A null rollup (no contexts yet) or a malformed page reads as
-              # "not visible yet", so the retry loop below absorbs it.
-              rollup="${rollup},$(jq -r '[.data.repository.object.statusCheckRollup.contexts.nodes[]? | select(.name == "cla-assistant") | .conclusion] | join(",")' <<<"${page}" 2>/dev/null || true)"
+                { echo "::warning::rollup read failed on attempt ${attempt}; retrying" >&2; rollup=; return 0; }
+              # A null rollup (no contexts yet) reads as empty and a malformed
+              # page discards every page read so far, so a partial result can
+              # never pass: both read as "not visible yet" and the loop retries.
+              part=$(jq -r '[.data.repository.object.statusCheckRollup.contexts.nodes[]? | select(.name == "cla-assistant") | .conclusion] | join(",")' <<<"${page}" 2>/dev/null) ||
+                { echo "::warning::rollup page unreadable on attempt ${attempt}; retrying" >&2; rollup=; return 0; }
+              rollup="${rollup},${part}"
               [ "$(jq -r '.data.repository.object.statusCheckRollup.contexts.pageInfo.hasNextPage // false' <<<"${page}" 2>/dev/null || true)" = true ] || break
               cursor=$(jq -r '.data.repository.object.statusCheckRollup.contexts.pageInfo.endCursor' <<<"${page}")
             done
