@@ -34,6 +34,7 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import knowledge, tracking, workflow_ops
+from comfy_cli.caller import stream_is_tty
 from comfy_cli.file_utils import atomic_write_bytes, cache_dir
 from comfy_cli.http import ResponseTooLarge, plain_urlopen, read_capped
 from comfy_cli.output import get_renderer, rprint
@@ -2323,7 +2324,7 @@ def _enforce_spend_gate(
             "partner_nodes": paid_nodes,
             "gallery_signals": gallery_signals,
         }
-        if renderer.is_pretty() and sys.stdin and sys.stdin.isatty():
+        if renderer.is_pretty() and stream_is_tty(getattr(sys, "stdin", None)):
             rprint(
                 f"[yellow]⚠ Template [bold]{escape(name)}[/bold] uses partner-API nodes that spend Comfy credits.[/yellow]"
             )
