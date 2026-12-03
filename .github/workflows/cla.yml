@@ -238,12 +238,22 @@ jobs:
           # Prove the merge gate now reads it, rather than trusting the POST:
           # the head's check rollup is what the required check evaluates.
           owner="${REPO%/*}"; name="${REPO#*/}"
-          # shellcheck disable=SC2016 # $owner etc. are GraphQL variables
-          rollup=$(gh api graphql -F owner="${owner}" -F name="${name}" -F sha="${HEAD_SHA}" -f query='
-            query($owner: String!, $name: String!, $sha: GitObjectID!) {
-              repository(owner: $owner, name: $name) { object(oid: $sha) { ... on Commit {
-                statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { name conclusion } } } } } } } }' \
-            --jq '[.data.repository.object.statusCheckRollup.contexts.nodes[] | select(.name == "cla-assistant") | .conclusion] | join(",")')
+          # Page through the whole rollup: `first` is a page limit, so on a head
+          # with more than 100 contexts a single page could miss cla-assistant.
+          rollup=; cursor=
+          while :; do
+            # shellcheck disable=SC2016 # $owner etc. are GraphQL variables
+            page=$(gh api graphql -F owner="${owner}" -F name="${name}" -F sha="${HEAD_SHA}" \
+              ${cursor:+-F after="${cursor}"} -f query='
+              query($owner: String!, $name: String!, $sha: GitObjectID!, $after: String) {
+                repository(owner: $owner, name: $name) { object(oid: $sha) { ... on Commit {
+                  statusCheckRollup { contexts(first: 100, after: $after) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { ... on CheckRun { name conclusion } } } } } } } }')
+            rollup="${rollup},$(jq -r '[.data.repository.object.statusCheckRollup.contexts.nodes[] | select(.name == "cla-assistant") | .conclusion] | join(",")' <<<"${page}")"
+            [ "$(jq -r '.data.repository.object.statusCheckRollup.contexts.pageInfo.hasNextPage' <<<"${page}")" = true ] || break
+            cursor=$(jq -r '.data.repository.object.statusCheckRollup.contexts.pageInfo.endCursor' <<<"${page}")
+          done
           case ",${rollup}," in
             *,SUCCESS,*) [ "$(latest)" = success ] && { echo "cla-assistant reads SUCCESS on ${HEAD_SHA}"; exit 0; } ;;
           esac
