@@ -331,7 +331,7 @@ class TestSpecialNodes:
         # The value flowed from primitive into the consuming node's inputs
         assert result["2"]["inputs"]["width"] == 1024
 
-    @pytest.mark.parametrize("named", [None, {"width": 640, "height": 512, "batch_size": 1}])
+    @pytest.mark.parametrize("named", [None, {"width": 800, "height": 512, "batch_size": 1}])
     def test_primitive_value_beats_stale_target_slot(self, object_info, named):
         target = _node(2, "EmptyLatentImage", inputs=[{"name": "width", "link": 5}], widgets=[640, 512, 1])
         if named is not None:
@@ -346,6 +346,53 @@ class TestSpecialNodes:
         }
         inputs = convert_ui_to_api(workflow, object_info)["2"]["inputs"]
         assert (inputs["width"], inputs["height"]) == (1024, 512)
+
+    @pytest.mark.parametrize(
+        ("value", "expected", "properties"),
+        [
+            ("a {red|blue} hat/* comment */", {"a red hat", "a blue hat"}, {}),
+            ("", {""}, {}),
+            (None, {None}, {}),
+            ("%date:yyyy%", {"saved text"}, {"Run widget replace on values": True}),
+        ],
+    )
+    def test_direct_primitive_uses_target_serialization(self, object_info, value, expected, properties):
+        object_info["CLIPTextEncode"]["input"]["required"]["text"][1]["dynamicPrompts"] = True
+        workflow = {
+            "nodes": [
+                {**_node(1, "PrimitiveNode", outputs=[{"links": [5]}], widgets=[value]), "properties": properties},
+                _node(2, "CLIPTextEncode", inputs=[{"name": "text", "link": 5}], widgets=["saved text"]),
+            ],
+            "links": [[5, 1, 0, 2, 0, "STRING"]],
+        }
+        assert convert_ui_to_api(workflow, object_info)["2"]["inputs"]["text"] in expected
+
+    def test_direct_primitive_keeps_saved_dynamic_combo_branch(self):
+        object_info = {
+            "Shape": {
+                "input": {
+                    "required": {
+                        "shape": [
+                            "COMFY_DYNAMICCOMBO_V3",
+                            {
+                                "options": [
+                                    {"key": "circle", "inputs": {"required": {"radius": ["FLOAT"]}}},
+                                    {"key": "square", "inputs": {"required": {"side": ["FLOAT"]}}},
+                                ],
+                            },
+                        ],
+                    },
+                },
+            },
+        }
+        workflow = {
+            "nodes": [
+                _node(1, "PrimitiveNode", widgets=["square"]),
+                _node(2, "Shape", inputs=[{"name": "shape", "link": 5}], widgets=["circle", 2.0]),
+            ],
+            "links": [[5, 1, 0, 2, 0, "COMBO"]],
+        }
+        assert convert_ui_to_api(workflow, object_info)["2"]["inputs"] == {"shape": "circle", "shape.radius": 2.0}
 
     def test_primitive_behind_reroute_does_not_overwrite_target(self, object_info):
         # The frontend copies a PrimitiveNode's value only to directly linked widgets.
