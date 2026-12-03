@@ -1,4 +1,4 @@
-"""The Comfy Cloud project a command acts in (ADR-CLOUD-0021).
+"""The Comfy Cloud project a command acts in (ADR-PROJECT-SELECTION-0021).
 
 Precedence: ``--cloud-project`` > ``COMFY_CLOUD_PROJECT_ID`` > the
 ``cloud_project_id`` config key > none (the workspace's default project).

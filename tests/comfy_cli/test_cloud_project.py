@@ -1,4 +1,4 @@
-"""Cloud project selection: precedence, header gating and refusal mapping (ADR-CLOUD-0021)."""
+"""Cloud project selection: precedence, header gating and refusal mapping (ADR-PROJECT-SELECTION-0021)."""
 
 from __future__ import annotations
 
