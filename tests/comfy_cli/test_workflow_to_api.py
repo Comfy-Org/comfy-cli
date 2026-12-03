@@ -331,6 +331,41 @@ class TestSpecialNodes:
         # The value flowed from primitive into the consuming node's inputs
         assert result["2"]["inputs"]["width"] == 1024
 
+    @pytest.mark.parametrize("named", [None, {"width": 640, "height": 512, "batch_size": 1}])
+    def test_primitive_value_beats_stale_target_slot(self, object_info, named):
+        target = _node(2, "EmptyLatentImage", inputs=[{"name": "width", "link": 5}], widgets=[640, 512, 1])
+        if named is not None:
+            target["widgets_values_named"] = named
+        workflow = {
+            "nodes": [
+                _node(1, "PrimitiveNode", outputs=[{"links": [5]}], widgets=[1024, "fixed"]),
+                {**target, "outputs": [{"links": [99]}]},
+                _node(3, "PreviewImage", inputs=[{"name": "images", "link": 99}]),
+            ],
+            "links": [[5, 1, 0, 2, 0, "INT"], [99, 2, 0, 3, 0, "LATENT"]],
+        }
+        inputs = convert_ui_to_api(workflow, object_info)["2"]["inputs"]
+        assert (inputs["width"], inputs["height"]) == (1024, 512)
+
+    def test_primitive_behind_reroute_does_not_overwrite_target(self, object_info):
+        # The frontend copies a PrimitiveNode's value only to directly linked widgets.
+        workflow = {
+            "nodes": [
+                _node(1, "PrimitiveNode", outputs=[{"links": [4]}], widgets=[1024, "fixed"]),
+                _node(4, "Reroute", inputs=[{"name": "", "link": 4}], outputs=[{"links": [5]}]),
+                _node(
+                    2,
+                    "EmptyLatentImage",
+                    inputs=[{"name": "width", "link": 5}],
+                    outputs=[{"links": [99]}],
+                    widgets=[640, 512, 1],
+                ),
+                _node(3, "PreviewImage", inputs=[{"name": "images", "link": 99}]),
+            ],
+            "links": [[4, 1, 0, 4, 0, "INT"], [5, 4, 0, 2, 0, "INT"], [99, 2, 0, 3, 0, "LATENT"]],
+        }
+        assert convert_ui_to_api(workflow, object_info)["2"]["inputs"]["width"] == 640
+
     def test_reroute_is_transparent(self, object_info):
         workflow = {
             "nodes": [

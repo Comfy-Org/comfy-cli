@@ -1715,6 +1715,7 @@ def _build_api_node(
 
     link_inputs: dict[str, list] = {}
     primitive_inputs: dict[str, Any] = {}
+    driven: set[str] = set()
     # A malformed node can carry a truthy non-list here (``"inputs": 1``). The
     # per-node guard in the caller would turn the TypeError into a dropped node;
     # treating it as "no inputs" converts the widgets instead.
@@ -1748,6 +1749,8 @@ def _build_api_node(
         actual_id_str = str(actual_id)
         if actual_id_str in primitive_values:
             primitive_inputs[input_name] = _wrap_widget_value(primitive_values[actual_id_str])
+            if str(ld["source_id"]) == actual_id_str and primitive_values[actual_id_str] is not None:
+                driven.add(input_name)
         elif actual_id_str in nodes_to_exclude:
             continue
         elif actual_id_str in bypassed:
@@ -1760,6 +1763,7 @@ def _build_api_node(
         node_type,
         object_info,
         link_inputs,
+        primitive_names=driven,
         report_widget_disagreements=report_widget_disagreements,
     )
     # ``widget_inputs`` is the save's own positional fill, so it is what tells a
@@ -1767,6 +1771,11 @@ def _build_api_node(
     # ``_saved_widget_names``.
     saved_widget_names = _saved_widget_names(node, schema, widget_inputs)
     default_inputs = _collect_default_inputs(schema, widget_inputs, primitive_inputs, link_inputs, saved_widget_names)
+    # A directly linked PrimitiveNode drives its target: the frontend copies its
+    # value onto the widget before building the prompt, so the target's own saved
+    # copy is stale whenever the two differ. The copy does not pass through a
+    # Reroute, so there the target's saved value stands.
+    widget_inputs.update({name: primitive_inputs[name] for name in driven if name in widget_inputs})
 
     ordered = _get_ordered_input_names(node_type, node, object_info)
     if ordered:
@@ -2653,6 +2662,7 @@ def _collect_widget_inputs(
     object_info: dict,
     link_inputs: dict[str, list],
     *,
+    primitive_names: Iterable[str] = (),
     report_widget_disagreements: bool,
 ) -> dict[str, Any]:
     widget_values = node.get("widgets_values")
@@ -2756,7 +2766,7 @@ def _collect_widget_inputs(
             widget_values,
             node_type=node_type,
             node=node,
-            linked_widgets=link_inputs,
+            linked_widgets={*link_inputs, *primitive_names},
             report_widget_disagreements=report_widget_disagreements,
         )
         if schema
