@@ -272,15 +272,20 @@ jobs:
                       pageInfo { hasNextPage endCursor }
                       nodes { ... on CheckRun { name conclusion } } } } } } } }') ||
                 { echo "::warning::rollup read failed on attempt ${attempt}; retrying" >&2; rollup=; return 0; }
-              # A null rollup (no contexts yet) reads as empty and a malformed
-              # page discards every page read so far, so a partial result can
-              # never pass: both read as "not visible yet" and the loop retries.
+              # A page with no contexts connection (null rollup: none yet, or a
+              # later page that came back incomplete), a malformed page, and a
+              # read still paging at the cap all discard every page read so
+              # far, so a partial result can never pass: each reads as "not
+              # visible yet" and the loop retries.
+              [ "$(jq -r '.data.repository.object.statusCheckRollup.contexts != null' <<<"${page}" 2>/dev/null)" = true ] ||
+                { echo "::warning::rollup page has no contexts on attempt ${attempt}; retrying" >&2; rollup=; return 0; }
               part=$(jq -r '[.data.repository.object.statusCheckRollup.contexts.nodes[]? | select(.name == "cla-assistant") | .conclusion] | join(",")' <<<"${page}" 2>/dev/null) ||
                 { echo "::warning::rollup page unreadable on attempt ${attempt}; retrying" >&2; rollup=; return 0; }
               rollup="${rollup},${part}"
-              [ "$(jq -r '.data.repository.object.statusCheckRollup.contexts.pageInfo.hasNextPage // false' <<<"${page}" 2>/dev/null || true)" = true ] || break
+              [ "$(jq -r '.data.repository.object.statusCheckRollup.contexts.pageInfo.hasNextPage // false' <<<"${page}" 2>/dev/null || true)" = true ] || return 0
               cursor=$(jq -r '.data.repository.object.statusCheckRollup.contexts.pageInfo.endCursor' <<<"${page}")
             done
+            echo "::warning::rollup still paging after 20 pages on attempt ${attempt}; retrying" >&2; rollup=
           }
           # Both views can lag the POST briefly; read up to three times.
           for attempt in 1 2 3; do
