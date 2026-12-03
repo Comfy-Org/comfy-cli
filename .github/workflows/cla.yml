@@ -11,8 +11,12 @@ on:
 # report job's check run for the same head. `queue: max` keeps every waiting
 # run: the default keeps one pending run and cancels it when the next event
 # arrives, so an unrelated comment could cancel a queued signing comment.
+# Only CLA-relevant events share the PR's group: any other comment gets a
+# group of its own (its run id), so bot and reviewer chatter can neither
+# queue ahead of nor cancel a signing or `recheck` run. A PR reopened after
+# its head moved or its author signed is re-evaluated by commenting `recheck`.
 concurrency:
-  group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: cla-${{ github.event.pull_request.number || github.event.issue.number }}${{ github.event_name == 'issue_comment' && github.event.comment.body != 'recheck' && github.event.comment.body != 'I have read and agree to the Contributor License Agreement' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: false
   queue: max
 
@@ -28,15 +32,18 @@ jobs:
     outputs:
       head_sha: ${{ steps.head.outputs.sha }}
     steps:
-      # Pin the head BEFORE the action evaluates it, so the report job below
-      # can only ever vouch for the commit the action actually saw.
+      # Pin the head BEFORE the action evaluates it. The report job re-reads
+      # the head before posting and refuses if it moved, so it never vouches
+      # for a commit other than this one.
       - name: Record the PR head the action will evaluate
         id: head
         if: github.event_name == 'issue_comment' && github.event.issue.pull_request
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.issue.number }}
-        run: echo "sha=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}" --jq .head.sha)" >> "$GITHUB_OUTPUT"
+        run: |
+          sha=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}" --jq .head.sha)
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
 
       # The CLA action normally requires every commit author in a PR to sign.
       # We only want the PR author to sign, so we allowlist all other committers
@@ -62,7 +69,10 @@ jobs:
             echo "Failed to fetch pull request commits" >&2
             exit 1
           fi
-          others=$(printf '%s\n' "$commit_authors" | sort -u | grep -vix "${PR_AUTHOR}" | paste -sd, -)
+          # A raw git name is committer-controlled. One containing `*` or `,`
+          # would inject a wildcard or extra entries into this comma-separated
+          # list, so drop it; that committer then has to sign like anyone else.
+          others=$(printf '%s\n' "$commit_authors" | sort -u | grep -vix "${PR_AUTHOR}" | grep -v '[*,]' | paste -sd, - || true)
           if [ -n "$others" ]; then
             echo "allowlist=${BASE_ALLOWLIST},${others}" >> "$GITHUB_OUTPUT"
           else
@@ -158,6 +168,7 @@ jobs:
         github.event.comment.body == 'I have read and agree to the Contributor License Agreement'
       )
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       checks: write
       contents: read
@@ -172,13 +183,14 @@ jobs:
           HEAD_SHA: ${{ needs.cla-assistant.outputs.head_sha }}
           PR_AUTHOR: ${{ github.event.issue.user.login }}
           PR_AUTHOR_ID: ${{ github.event.issue.user.id }}
+          PR_NUMBER: ${{ github.event.issue.number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          case "${HEAD_SHA}" in
-            [0-9a-f]*) ;;
-            *) echo "::error::no evaluated head recorded; reporting nothing." >&2; exit 1 ;;
-          esac
+          if ! [[ "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::no evaluated head recorded ('${HEAD_SHA}'); reporting nothing." >&2
+            exit 1
+          fi
           # A young PR's action already re-ran its own run and the head carries
           # a passing check; a second one would only add noise. Only the NEWEST
           # cla-assistant run counts: an older success that a later failure
@@ -226,6 +238,13 @@ jobs:
             echo "::error::the CLA action passed but ${PR_AUTHOR} (${PR_AUTHOR_ID}) has no signature on file after ${attempt} reads. Reporting nothing." >&2
             exit 1
           fi
+          # A push after the head was pinned means the action may have read a
+          # newer head than the one recorded. Do not vouch for either.
+          now=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq .head.sha)
+          if [ "${now}" != "${HEAD_SHA}" ]; then
+            echo "::error::the PR head moved from ${HEAD_SHA} to ${now} during this run; reporting nothing. Comment 'recheck' to evaluate the new head." >&2
+            exit 1
+          fi
           echo "${PR_AUTHOR} passes (${signed}); reporting cla-assistant on ${HEAD_SHA}"
           gh api -X POST "repos/${REPO}/check-runs" \
             -f name=cla-assistant \
@@ -240,22 +259,30 @@ jobs:
           owner="${REPO%/*}"; name="${REPO#*/}"
           # Page through the whole rollup: `first` is a page limit, so on a head
           # with more than 100 contexts a single page could miss cla-assistant.
-          rollup=; cursor=
-          while :; do
-            # shellcheck disable=SC2016 # $owner etc. are GraphQL variables
-            page=$(gh api graphql -F owner="${owner}" -F name="${name}" -F sha="${HEAD_SHA}" \
-              ${cursor:+-F after="${cursor}"} -f query='
-              query($owner: String!, $name: String!, $sha: GitObjectID!, $after: String) {
-                repository(owner: $owner, name: $name) { object(oid: $sha) { ... on Commit {
-                  statusCheckRollup { contexts(first: 100, after: $after) {
-                    pageInfo { hasNextPage endCursor }
-                    nodes { ... on CheckRun { name conclusion } } } } } } } }')
-            rollup="${rollup},$(jq -r '[.data.repository.object.statusCheckRollup.contexts.nodes[] | select(.name == "cla-assistant") | .conclusion] | join(",")' <<<"${page}")"
-            [ "$(jq -r '.data.repository.object.statusCheckRollup.contexts.pageInfo.hasNextPage' <<<"${page}")" = true ] || break
-            cursor=$(jq -r '.data.repository.object.statusCheckRollup.contexts.pageInfo.endCursor' <<<"${page}")
+          # Capped at 20 pages so a repeating cursor cannot spin the job.
+          read_rollup() {
+            rollup=; cursor=
+            for _ in $(seq 20); do
+              # shellcheck disable=SC2016 # $owner etc. are GraphQL variables
+              page=$(gh api graphql -f owner="${owner}" -f name="${name}" -f sha="${HEAD_SHA}" \
+                ${cursor:+-f after="${cursor}"} -f query='
+                query($owner: String!, $name: String!, $sha: GitObjectID!, $after: String) {
+                  repository(owner: $owner, name: $name) { object(oid: $sha) { ... on Commit {
+                    statusCheckRollup { contexts(first: 100, after: $after) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes { ... on CheckRun { name conclusion } } } } } } } }')
+              rollup="${rollup},$(jq -r '[.data.repository.object.statusCheckRollup.contexts.nodes[] | select(.name == "cla-assistant") | .conclusion] | join(",")' <<<"${page}")"
+              [ "$(jq -r '.data.repository.object.statusCheckRollup.contexts.pageInfo.hasNextPage' <<<"${page}")" = true ] || break
+              cursor=$(jq -r '.data.repository.object.statusCheckRollup.contexts.pageInfo.endCursor' <<<"${page}")
+            done
+          }
+          # Both views can lag the POST briefly; read up to three times.
+          for attempt in 1 2 3; do
+            [ "${attempt}" -gt 1 ] && sleep 5
+            read_rollup
+            case ",${rollup}," in
+              *,SUCCESS,*) [ "$(latest)" = success ] && { echo "cla-assistant reads SUCCESS on ${HEAD_SHA}"; exit 0; } ;;
+            esac
           done
-          case ",${rollup}," in
-            *,SUCCESS,*) [ "$(latest)" = success ] && { echo "cla-assistant reads SUCCESS on ${HEAD_SHA}"; exit 0; } ;;
-          esac
           echo "::error::posted cla-assistant=success on ${HEAD_SHA}, but the newest check run reads '$(latest)' and the rollup reads '${rollup}'. The PR is still blocked." >&2
           exit 1
