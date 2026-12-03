@@ -9,6 +9,7 @@ partner-API node detection (used to inject the right credential into
 
 from __future__ import annotations
 
+import functools
 import json
 import urllib.error
 
@@ -24,6 +25,22 @@ from comfy_cli.output.sanitize import sanitize_markup
 # (e.g. `partner/video/ByteDance`). The category prefix is only the fallback —
 # the authoritative signal is the `api_node: true` flag.
 PARTNER_NODE_CATEGORY_PREFIXES = ("partner/",)
+
+
+@functools.lru_cache(maxsize=1)
+def _static_partner_class_types() -> frozenset[str]:
+    """Bundled partner-node class types, generated from Comfy Cloud's catalog by
+    ``scripts/generate_partner_node_list.py``. Used only for class types the
+    target's ``object_info`` does not describe -- most often because the
+    catalog could not be loaded at all (BE-4370) -- so a known paid node still
+    asks for consent instead of failing open."""
+    from importlib import resources
+
+    try:
+        raw = resources.files("comfy_cli.cql.data").joinpath("partner_node_class_types.json").read_text("utf-8")
+        return frozenset(json.loads(raw)["class_types"])
+    except Exception:  # noqa: BLE001 -- a missing data file must not break run
+        return frozenset()
 
 # Cap on what we'll pull off the wire for /object_info, success or error. A
 # real schema dump is a few MiB at most; the bound is there so a wedged or
@@ -255,7 +272,9 @@ def _detect_partner_nodes(workflow: dict, object_info: dict) -> list[str]:
 
     Detection is primarily the authoritative ``api_node: true`` flag in
     object_info, with a ``partner/...`` category-prefix fallback for servers
-    that don't surface the flag.
+    that don't surface the flag. A class type the catalog does not describe
+    at all (including every class type when the catalog is ``{}``) is
+    checked against the bundled list from ``_static_partner_class_types``.
 
     A partner-API node call requires an ``api_key_comfy_org`` (or the
     OAuth-equivalent ``auth_token_comfy_org``) in ``extra_data`` at
@@ -271,8 +290,17 @@ def _detect_partner_nodes(workflow: dict, object_info: dict) -> list[str]:
             if isinstance(ct, str):
                 used.add(ct)
     out: list[str] = []
+    static = None
     for ct in used:
-        info = object_info.get(ct) or {}
+        info = object_info.get(ct)
+        if info is None:
+            # Not in the catalog (or no catalog at all): fall back to the
+            # bundled list rather than assuming the node is free.
+            if static is None:
+                static = _static_partner_class_types()
+            if ct in static:
+                out.append(ct)
+            continue
         if not isinstance(info, dict):
             continue
         if info.get("api_node") is True:

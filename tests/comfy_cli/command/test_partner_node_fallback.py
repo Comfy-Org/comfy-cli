@@ -1,0 +1,58 @@
+"""BE-4370: the spend gate must not fail open when object_info is unavailable."""
+
+import json
+from pathlib import Path
+
+from comfy_cli.command.run.preflight import _detect_partner_nodes, _static_partner_class_types
+
+DATA = Path(__file__).resolve().parents[3] / "comfy_cli" / "cql" / "data" / "partner_node_class_types.json"
+
+
+def _wf(*class_types):
+    return {str(i): {"class_type": ct, "inputs": {}} for i, ct in enumerate(class_types, 1)}
+
+
+def test_bundled_list_loads_and_is_sorted_unique():
+    listed = json.loads(DATA.read_text("utf-8"))["class_types"]
+    assert listed == sorted(set(listed))
+    assert len(listed) > 100
+    assert _static_partner_class_types() == frozenset(listed)
+
+
+def test_empty_catalog_flags_known_partner_node():
+    paid = sorted(_static_partner_class_types())[0]
+    assert _detect_partner_nodes(_wf("KSampler", paid), {}) == [paid]
+
+
+def test_empty_catalog_free_graph_stays_unflagged():
+    assert _detect_partner_nodes(_wf("CheckpointLoaderSimple", "KSampler", "SaveImage"), {}) == []
+
+
+def test_catalog_entry_wins_over_bundled_list():
+    paid = sorted(_static_partner_class_types())[0]
+    # The live catalog describes the node and does not mark it paid: trust it.
+    assert _detect_partner_nodes(_wf(paid), {paid: {"category": "image"}}) == []
+
+
+def test_class_missing_from_nonempty_catalog_uses_bundled_list():
+    paid = sorted(_static_partner_class_types())[0]
+    assert _detect_partner_nodes(_wf(paid, "KSampler"), {"KSampler": {"category": "sampling"}}) == [paid]
+
+
+def test_generator_check_passes_on_its_own_output(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "gen", Path(__file__).resolve().parents[3] / "scripts" / "generate_partner_node_list.py"
+    )
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    listed = json.loads(DATA.read_text("utf-8"))["class_types"]
+    dump = tmp_path / "oi.json"
+    dump.write_text(json.dumps({ct: {"api_node": True} for ct in listed} | {"KSampler": {"category": "sampling"}}))
+    assert gen.main([str(dump), "--check"]) == 0
+    dump.write_text(json.dumps({ct: {"api_node": True} for ct in listed[1:]}))
+    assert gen.main([str(dump), "--check"]) == 1
+    empty = tmp_path / "empty.json"
+    empty.write_text("{}")
+    assert gen.main([str(empty)]) == 2
