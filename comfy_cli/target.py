@@ -37,6 +37,7 @@ class Target:
     api_key: str | None = field(default=None, repr=False)
     host: str | None = None  # only for local — preserved for back-compat
     port: int | None = None  # only for local
+    project_id: str | None = None  # cloud only: sent as X-Comfy-Project-ID; None is the default project
 
     @property
     def is_cloud(self) -> bool:
@@ -87,6 +88,7 @@ def resolve_target(
 
     if decision.target is where_module.WhereTarget.CLOUD:
         from comfy_cli.cloud import get_base_url
+        from comfy_cli.cloud_project import get_project_id
         from comfy_cli.credentials import resolve_cloud_credential
 
         # Precedence: a credential handed in by env (COMFY_CLOUD_AUTH_TOKEN,
@@ -114,6 +116,7 @@ def resolve_target(
             jobs_path="jobs",
             auth_token=token,
             api_key=api_key,
+            project_id=get_project_id(),
         )
 
     # Local — resolve host/port by precedence: explicit flag > COMFY_LOCAL_URL

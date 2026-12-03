@@ -25,7 +25,7 @@ from typing import Annotated, Any
 import typer
 from rich import markup as rich_markup
 
-from comfy_cli import knowledge, tracking
+from comfy_cli import cloud_project, knowledge, tracking
 from comfy_cli.auth import store
 from comfy_cli.cloud import CLIENT_ID, CLIENT_NAME, CONFIG_KEY_BASE_URL, get_base_url, get_resource_url, get_scopes
 from comfy_cli.cloud.oauth import OAuthError, run_login
@@ -326,6 +326,12 @@ def whoami_cmd():
         payload["expired"] = expired
         payload["session"] = session.to_dict(redact=True)
         payload["stale_base_url"] = stale_base_url
+    project_id, project_source = cloud_project.resolve()
+    payload["cloud_project_id"] = project_id
+    payload["cloud_project_source"] = project_source
+    if renderer.is_pretty():
+        where = f"{project_id} [dim](from {project_source})[/dim]" if project_id else "the workspace's default project"
+        rprint(f"Cloud project: {where}")
 
     renderer.emit(payload, command="cloud whoami")
 
@@ -716,6 +722,52 @@ def set_base_url_cmd(
         command="cloud set-base-url",
         changed=True,
     )
+
+
+project_app = typer.Typer(
+    no_args_is_help=True,
+    help="Choose the Comfy Cloud project that cloud commands act in when --cloud-project is not given.",
+)
+app.add_typer(project_app, name="project")
+
+
+def _emit_project(renderer, command: str, *, changed: bool) -> None:
+    project_id, source = cloud_project.resolve()
+    if renderer.is_pretty():
+        where = project_id or "the workspace's default project"
+        rprint(f"[bold]Cloud project[/bold] → [cyan]{where}[/cyan]")
+        if source == "env":
+            rprint(f"[yellow]{cloud_project.ENV_VAR} is set and overrides the saved default.[/yellow]")
+    renderer.emit(
+        {
+            "saved_cloud_project_id": ConfigManager().get(cloud_project.CONFIG_KEY) or None,
+            "cloud_project_id": project_id,
+            "source": source,
+        },
+        command=command,
+        changed=changed,
+    )
+
+
+@project_app.command("use", help="Save the cloud project that cloud commands act in by default.")
+@tracking.track_command("cloud")
+def project_use_cmd(
+    project_id: Annotated[
+        str,
+        typer.Argument(help="The cloud project id.", callback=cloud_project.validate, show_default=False),
+    ],
+):
+    ConfigManager().set(cloud_project.CONFIG_KEY, project_id)
+    _emit_project(get_renderer(), "cloud project use", changed=True)
+
+
+@project_app.command("clear", help="Forget the saved cloud project; cloud commands use the default project.")
+@tracking.track_command("cloud")
+def project_clear_cmd():
+    config = ConfigManager()
+    changed = bool(config.get(cloud_project.CONFIG_KEY))
+    config.set(cloud_project.CONFIG_KEY, "")
+    _emit_project(get_renderer(), "cloud project clear", changed=changed)
 
 
 @app.command(

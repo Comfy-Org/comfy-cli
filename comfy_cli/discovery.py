@@ -33,6 +33,8 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy cloud logout": "auth",
     "comfy cloud whoami": "auth",
     "comfy cloud status": "cloud_status",
+    "comfy cloud project use": "cloud_project",
+    "comfy cloud project clear": "cloud_project",
     "comfy build init": "build_init",
     "comfy build push": "build_push",
     "comfy build pull": "build_pull",

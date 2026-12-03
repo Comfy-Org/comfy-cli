@@ -43,6 +43,9 @@ comfy build validate
 comfy cloud
 comfy cloud login
 comfy cloud logout
+comfy cloud project
+comfy cloud project clear
+comfy cloud project use
 comfy cloud set-base-url
 comfy cloud set-key
 comfy cloud status

@@ -282,6 +282,30 @@ def payment_required_error(
     }
 
 
+def project_refusal_error(status: int, body: str | None, details: dict) -> dict | None:
+    """The ``cloud_project_refused`` envelope fields when ``body`` refuses the selected project, else None."""
+    from comfy_cli.cloud_project import get_project_id, refusal
+
+    project_id = get_project_id()
+    refused = refusal(status, body) if project_id else None
+    if refused is None:
+        return None
+    return cloud_project_refused_error(project_id, *refused, details)
+
+
+def cloud_project_refused_error(project_id: str, reason: str, server_message: str, details: dict) -> dict:
+    return dict(
+        code="cloud_project_refused",
+        message=f"Comfy Cloud refused cloud project {project_id!r} ({reason})"
+        + (f": {server_message}" if server_message else ""),
+        hint=(
+            "check the project id and that you are a member of it; to use the workspace's default project, "
+            "drop `--cloud-project`, unset `COMFY_CLOUD_PROJECT_ID` or run `comfy cloud project clear`"
+        ),
+        details={**details, "cloud_project": project_id, "reason": reason},
+    )
+
+
 def emit_status_error(
     renderer,
     *,
@@ -313,6 +337,12 @@ def emit_status_error(
     ``scope_body`` / ``www_authenticate`` let a caller whose ``details`` omit
     the body (``run``'s poll) still have a 403 ``insufficient_scope`` detected.
     """
+    project_error = project_refusal_error(
+        status, scope_body if scope_body is not None else details.get("body"), details
+    )
+    if project_error is not None:
+        renderer.error(**project_error)
+        return
     scope_error = insufficient_scope_error(
         status,
         scope_body if scope_body is not None else details.get("body"),
@@ -394,7 +424,16 @@ def handle_cloud_http_error(
     """
     id_detail = {id_label: resource_id}
     if isinstance(e, urllib.error.HTTPError):
-        if e.code == 404:
+        from comfy_cli.cloud_project import get_project_id
+
+        # Cloud answers 404 for a project the caller cannot see.
+        project_404 = None
+        if e.code == 404 and get_project_id():
+            details = {"status": 404, "operation": operation, **id_detail}
+            project_404 = project_refusal_error(404, _read_error_body(e), details)
+        if project_404 is not None:
+            renderer.error(**project_404)
+        elif e.code == 404:
             renderer.error(
                 code=not_found_code,
                 message=not_found_message,
@@ -404,7 +443,9 @@ def handle_cloud_http_error(
         elif e.code in (401, 403):
             scope_body, body = read_unauthorized_body(e)
             details = {"status": e.code, "body": body, "operation": operation, **id_detail}
-            scope_error = insufficient_scope_error(e.code, scope_body, getattr(e, "headers", None), details=details)
+            scope_error = project_refusal_error(e.code, scope_body, details) or insufficient_scope_error(
+                e.code, scope_body, getattr(e, "headers", None), details=details
+            )
             if scope_error is not None:
                 renderer.error(**scope_error)
             else:

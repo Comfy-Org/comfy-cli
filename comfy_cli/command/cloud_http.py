@@ -39,11 +39,11 @@ def _authed_request(
     loosely to keep urllib out of the module's top-level imports."""
     import urllib.request
 
+    from comfy_cli.http import target_auth_headers
+
     req = urllib.request.Request(url, data=data, method=method)
-    if target.api_key:
-        req.add_header("X-API-Key", target.api_key)
-    elif target.auth_token:
-        req.add_header("Authorization", f"Bearer {target.auth_token}")
+    for name, value in target_auth_headers(target).items():
+        req.add_header(name, value)
     if content_type:
         req.add_header("Content-Type", content_type)
     return req
@@ -162,7 +162,14 @@ def handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | N
                 body = (e.read() or b"")[:1000].decode("utf-8", "replace")
             except (http.client.HTTPException, OSError):
                 body = ""
-        if e.code == 404:
+        from comfy_cli.command._cloud_errors import project_refusal_error
+
+        project_error = project_refusal_error(
+            e.code, scope_body if e.code in (401, 403) else body, {"status": e.code, "operation": operation}
+        )
+        if project_error is not None:
+            renderer.error(**project_error)
+        elif e.code == 404:
             renderer.error(
                 code="workflow_not_found",
                 message=f"no saved workflow with id {workflow_id!r}"

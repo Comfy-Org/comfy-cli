@@ -49,6 +49,9 @@ def _isolate_ambient_api_keys(monkeypatch):
     # turn every signed-in test into a token one.
     monkeypatch.delenv("COMFY_CLOUD_AUTH_TOKEN", raising=False)
     monkeypatch.delenv("COMFY_BUILDER_TOKEN", raising=False)
+    # A selected cloud project would add a header to every cloud request.
+    monkeypatch.delenv("COMFY_CLOUD_PROJECT_ID", raising=False)
+    monkeypatch.setattr("comfy_cli.cloud_project._flag_value", None)
 
 
 @pytest.fixture(autouse=True)

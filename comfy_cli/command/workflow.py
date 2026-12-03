@@ -30,6 +30,7 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import tracking
+from comfy_cli.cloud_project import CloudProjectOption
 from comfy_cli.file_utils import atomic_write_text
 
 # Aliased at module scope rather than lazy-imported: a class used in ``except``
@@ -2096,6 +2097,7 @@ def list_cmd(
         typer.Option("--order", help="Sort direction: asc | desc."),
     ] = "desc",
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
     import urllib.parse
@@ -2258,6 +2260,7 @@ def get_cmd(
         typer.Option("--out", "-o", show_default=False, help="Write JSON to this file instead of stdout."),
     ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
@@ -2370,6 +2373,7 @@ def save_cmd(
         ),
     ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
@@ -2553,6 +2557,7 @@ def delete_cmd(
         typer.Argument(help="Workflow id to delete: cloud UUID, or local path under workflows/ (e.g. flux.json)."),
     ],
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 

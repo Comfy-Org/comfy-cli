@@ -18,6 +18,7 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import tracking
+from comfy_cli.cloud_project import CloudProjectOption
 from comfy_cli.command.cloud_http import (
     ResponseUnparseable,
     cloud_target_or_local_error,
@@ -155,6 +156,7 @@ def ls_cmd(
         ),
     ] = True,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import http.client
     import urllib.error
@@ -283,6 +285,7 @@ def ensure_cmd(
         typer.Option("--tags", help="Comma-separated tags to attach (>=1 required by the API)."),
     ] = "input",
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import http.client
     import urllib.error
@@ -1063,6 +1066,7 @@ def upload_cmd(
         ),
     ] = False,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     get_renderer().info(DEPLOYMENT_POINTER)
     run_upload(file, folder, where=where, dry_run=dry_run, command="assets library upload")

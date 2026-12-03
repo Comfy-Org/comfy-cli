@@ -18,6 +18,7 @@ from comfy_cli import where as where_module
 from comfy_cli._lazy import LazyCommand, LazyModule, LazySubcommand, LazyTyperGroup
 from comfy_cli._safe_exec import resolve_required_binary
 from comfy_cli.caller import stream_is_tty
+from comfy_cli.cloud_project import CloudProjectOption
 from comfy_cli.command.version_validators import validate_optional_version, validate_version
 from comfy_cli.config_manager import ConfigManager
 from comfy_cli.constants import GPU_OPTION, CUDAVersion, ROCmVersion
@@ -1036,6 +1037,18 @@ def _usage_errors_as_envelopes(args: list[str] | None = None, ctx: click.Context
         if _click_error_is(error, "UsageError"):
             _emit_usage_error_envelope(error, args)
         elif ctx is not None and not _is_click_control_flow(error):
+            from comfy_cli.comfy_client import CloudProjectRefused
+
+            if isinstance(error, CloudProjectRefused):
+                # A refused project is the caller's input, not a crash: no traceback.
+                from comfy_cli.command._cloud_errors import cloud_project_refused_error
+
+                get_renderer().error(
+                    **cloud_project_refused_error(
+                        error.project_id, error.reason, error.server_message, {"status": error.status}
+                    )
+                )
+                raise typer.Exit(code=1) from None
             _emit_internal_error_envelope(error, ctx)
         raise
 
@@ -2070,6 +2083,7 @@ def run(
             ),
         ),
     ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     # Snapshot kwargs before the body mutates api_key/host/port — analytics should record what user actually supplied.
     _track_props = tracking.filter_command_kwargs(dict(locals()))
@@ -2443,6 +2457,7 @@ def download(
             help="Emit output URLs without downloading files. Useful for agents that pass URLs to other tools.",
         ),
     ] = False,
+    cloud_project: CloudProjectOption = None,
 ):
     config = ConfigManager()
     renderer = get_renderer()
