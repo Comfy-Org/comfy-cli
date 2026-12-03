@@ -65,6 +65,20 @@ class TestRedirectStripping:
         assert "Authorization" not in all_headers
         assert "authorization" not in {k.lower() for k in all_headers}
 
+    def test_strips_cloud_project_on_redirect(self):
+        handler = _DownloadRedirectHandler()
+        req = _make_request("https://cloud.example.com/api/view", X_Comfy_Project_ID="p-1", X_API_Key="secret")
+        new_req = handler.redirect_request(
+            req,
+            fp=io.BytesIO(),
+            code=302,
+            msg="Found",
+            headers={"Location": "https://storage.googleapis.com/signed"},
+            newurl="https://storage.googleapis.com/signed",
+        )
+        all_headers = {**new_req.headers, **new_req.unredirected_hdrs}
+        assert "x-comfy-project-id" not in {k.lower() for k in all_headers}
+
     def test_preserves_non_auth_headers(self):
         handler = _DownloadRedirectHandler()
         req = _make_request("https://cloud.example.com/api/view", X_API_Key="secret", User_Agent="comfy-cli")

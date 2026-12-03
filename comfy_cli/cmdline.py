@@ -14,6 +14,7 @@ import typer
 from rich.console import Console
 
 from comfy_cli import cancellation, constants, env_checker, logging, tracking, ui, utils
+from comfy_cli import cloud_project as cloud_project_mod
 from comfy_cli import where as where_module
 from comfy_cli._lazy import LazyCommand, LazyModule, LazySubcommand, LazyTyperGroup
 from comfy_cli._safe_exec import resolve_required_binary
@@ -1070,6 +1071,9 @@ class _RootGroup(LazyTyperGroup):
             return super().make_context(info_name, args, parent=parent, **kwargs)
 
     def invoke(self, ctx: click.Context):
+        # Subcommand options parse inside this call; drop any earlier invocation's
+        # `--cloud-project` so a command without the option cannot inherit it.
+        cloud_project_mod._flag_value = None
         # `ctx` turns on the crash envelope too: every command body runs inside
         # this call, so an exception no command caught ends `--json` with an
         # `internal_error` envelope instead of an empty stdout.

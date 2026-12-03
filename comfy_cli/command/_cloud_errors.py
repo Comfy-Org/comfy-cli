@@ -282,25 +282,54 @@ def payment_required_error(
     }
 
 
-def project_refusal_error(status: int, body: str | None, details: dict) -> dict | None:
-    """The ``cloud_project_refused`` envelope fields when ``body`` refuses the selected project, else None."""
+def project_refusal_error(status: int, body: str | None, details: dict, *, is_cloud: bool) -> dict | None:
+    """The ``cloud_project_refused`` envelope fields when a Cloud ``body`` refuses the selected project, else None."""
     from comfy_cli.cloud_project import get_project_id, refusal
 
-    project_id = get_project_id()
+    project_id = get_project_id() if is_cloud else None
     refused = refusal(status, body) if project_id else None
     if refused is None:
         return None
     return cloud_project_refused_error(project_id, *refused, details)
 
 
+def peek_project_refusal(
+    e: urllib.error.HTTPError, details: dict, *, is_cloud: bool
+) -> tuple[dict | None, urllib.error.HTTPError]:
+    """``(cloud_project_refused fields or None, e)`` for a caller that would read ``e`` as its own answer.
+
+    The body is read only while a project is selected; then the returned error is
+    a copy whose body can still be read.
+    """
+    import io
+
+    from comfy_cli.cloud_project import get_project_id
+
+    if not (is_cloud and get_project_id()):
+        return None, e
+    try:
+        raw = e.read(_MAX_SCOPE_BODY_BYTES) or b""
+    except Exception:  # noqa: BLE001 — a failed read must not pre-empt the caller's envelope
+        raw = b""
+    fresh = urllib.error.HTTPError(e.url, e.code, e.msg, e.headers, io.BytesIO(raw))
+    return project_refusal_error(e.code, raw.decode("utf-8", "replace"), details, is_cloud=True), fresh
+
+
+_PROJECT_REFUSAL_HINTS = {
+    "permission_denied": "your role in the project or in the workspace does not allow this; ask an admin",
+    "project_frozen": "the project takes no changes while the workspace's plan does not include Projects",
+}
+
+
 def cloud_project_refused_error(project_id: str, reason: str, server_message: str, details: dict) -> dict:
+    first = _PROJECT_REFUSAL_HINTS.get(reason, "check the project id and that you are a member of it")
     return dict(
         code="cloud_project_refused",
         message=f"Comfy Cloud refused cloud project {project_id!r} ({reason})"
         + (f": {server_message}" if server_message else ""),
         hint=(
-            "check the project id and that you are a member of it; to use the workspace's default project, "
-            "drop `--cloud-project`, unset `COMFY_CLOUD_PROJECT_ID` or run `comfy cloud project clear`"
+            f"{first}; to use the workspace's default project, drop `--cloud-project`, "
+            "unset `COMFY_CLOUD_PROJECT_ID` or run `comfy cloud project clear`"
         ),
         details={**details, "cloud_project": project_id, "reason": reason},
     )
@@ -318,6 +347,7 @@ def emit_status_error(
     rate_limited_next_step: str = _DEFAULT_RATE_LIMITED_NEXT_STEP,
     scope_body: str | None = None,
     www_authenticate: tuple[str, ...] | str | None = None,
+    is_cloud: bool = True,
 ) -> None:
     """Emit the envelope for a cloud HTTP status that has no caller-specific code.
 
@@ -338,7 +368,7 @@ def emit_status_error(
     the body (``run``'s poll) still have a 403 ``insufficient_scope`` detected.
     """
     project_error = project_refusal_error(
-        status, scope_body if scope_body is not None else details.get("body"), details
+        status, scope_body if scope_body is not None else details.get("body"), details, is_cloud=is_cloud
     )
     if project_error is not None:
         renderer.error(**project_error)
@@ -404,6 +434,7 @@ def handle_cloud_http_error(
     id_label: str,
     resource_id: str | None = None,
     not_found_details: dict | None = None,
+    is_cloud: bool = True,
 ) -> typer.Exit:
     """Map a cloud HTTP/URL failure to a structured error envelope.
 
@@ -421,19 +452,18 @@ def handle_cloud_http_error(
         resource_id: the id being operated on, or ``None`` for id-less
             operations (e.g. ``list``).
         not_found_details: extra ``details`` keys for the 404 envelope only.
+        is_cloud: False for a local target, whose errors are never project refusals.
     """
     id_detail = {id_label: resource_id}
+    project_error = None
     if isinstance(e, urllib.error.HTTPError):
-        from comfy_cli.cloud_project import get_project_id
-
-        # Cloud answers 404 for a project the caller cannot see.
-        project_404 = None
-        if e.code == 404 and get_project_id():
-            details = {"status": 404, "operation": operation, **id_detail}
-            project_404 = project_refusal_error(404, _read_error_body(e), details)
-        if project_404 is not None:
-            renderer.error(**project_404)
-        elif e.code == 404:
+        project_error, e = peek_project_refusal(
+            e, {"status": e.code, "operation": operation, **id_detail}, is_cloud=is_cloud
+        )
+    if project_error is not None:
+        renderer.error(**project_error)
+    elif isinstance(e, urllib.error.HTTPError):
+        if e.code == 404:
             renderer.error(
                 code=not_found_code,
                 message=not_found_message,
@@ -443,9 +473,7 @@ def handle_cloud_http_error(
         elif e.code in (401, 403):
             scope_body, body = read_unauthorized_body(e)
             details = {"status": e.code, "body": body, "operation": operation, **id_detail}
-            scope_error = project_refusal_error(e.code, scope_body, details) or insufficient_scope_error(
-                e.code, scope_body, getattr(e, "headers", None), details=details
-            )
+            scope_error = insufficient_scope_error(e.code, scope_body, getattr(e, "headers", None), details=details)
             if scope_error is not None:
                 renderer.error(**scope_error)
             else:
@@ -464,6 +492,7 @@ def handle_cloud_http_error(
                 message=f"HTTP {e.code} during {operation}",
                 hint="check `details.body` for the server's message",
                 details={"status": e.code, "body": _read_error_body(e), "operation": operation, **id_detail},
+                is_cloud=is_cloud,
             )
     else:
         renderer.error(

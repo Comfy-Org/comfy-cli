@@ -575,6 +575,21 @@ class TestTrackCommandRedaction:
         assert properties["folder"] == "loras"
         assert "private" not in str(properties)
 
+    def test_cloud_project_is_redacted(self, tracking_module):
+        tracking_module.config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+
+        @tracking_module.track_command("cloud")
+        def use(cloud_project=None, project_id=None, where="cloud"):
+            return None
+
+        use(cloud_project="p-private", project_id="p-private", where="cloud")
+
+        _, _, properties = _first_track_call(tracking_module.provider)
+        assert properties["cloud_project"] == "<redacted>"
+        assert properties["project_id"] == "<redacted>"
+        assert properties["where"] == "cloud"
+        assert "private" not in str(properties)
+
     def test_add_node_text_is_redacted(self, tracking_module):
         # `comfy workflow add-node <file> Note --text "..."` carries a note body
         # the user wrote: free-form prose that can hold anything (paths, prompts,

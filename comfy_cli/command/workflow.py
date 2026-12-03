@@ -1547,7 +1547,12 @@ def _cloud_folder_is_empty(target, folder: str) -> bool:
         _, body = _http_request(target.url("userdata") + "?" + query, target)
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return True
+            from comfy_cli.command._cloud_errors import peek_project_refusal
+
+            refused, readable = peek_project_refusal(e, {}, is_cloud=target.is_cloud)
+            if refused is None:
+                return True
+            raise readable from e
         raise
     return not body
 
@@ -1842,6 +1847,13 @@ def _cloud_replace_save(
     try:
         _, current = _userdata_request(_userdata_file_url(target, key), target)
     except urllib.error.HTTPError as e:
+        if e.code == 404:
+            from comfy_cli.command._cloud_errors import peek_project_refusal
+
+            refused, e = peek_project_refusal(e, {"status": 404, "operation": "save"}, is_cloud=target.is_cloud)
+            if refused is not None:
+                renderer.error(**refused)
+                raise typer.Exit(code=1) from e
         if e.code == 404:
             renderer.error(
                 code="workflow_replace_missing",

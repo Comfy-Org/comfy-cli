@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Annotated
 
 import typer
@@ -24,17 +25,23 @@ _REFUSALS = {
     404: frozenset({"not_found"}),
 }
 
-# Set by the option callback; a process runs one command.
+# Visible ASCII without `%`: one header token, and safe to store in the
+# interpolating config file.
+_VALID_ID = re.compile(r"[\x21-\x24\x26-\x7e]{1,128}")
+
+# Set by the option callback; the root command resets it before each invocation.
 _flag_value: str | None = None
 
 
-def validate(value: str | None) -> str | None:
-    """Strip ``value``; refuse one that cannot be sent as a single header token."""
+def validate(value: str | None, *, source: str | None = None) -> str | None:
+    """Strip ``value``; refuse one that is not a single visible-ASCII token without ``%``."""
     if value is None:
         return None
     cleaned = value.strip()
-    if not cleaned or len(cleaned) > 128 or any(c.isspace() or not c.isprintable() for c in cleaned):
-        raise typer.BadParameter("a cloud project id is one token of at most 128 printable characters")
+    if not _VALID_ID.fullmatch(cleaned):
+        raise typer.BadParameter(
+            "a cloud project id is 1-128 visible ASCII characters, without spaces or `%`", param_hint=source
+        )
     return cleaned
 
 
@@ -58,20 +65,31 @@ CloudProjectOption = Annotated[
 ]
 
 
-def resolve() -> tuple[str | None, str | None]:
-    """``(project_id, source)``; source is ``flag``, ``env`` or ``config``, or both are None."""
-    if _flag_value:
-        return _flag_value, "flag"
-    env = os.environ.get(ENV_VAR, "").strip()
-    if env:
-        return env, "env"
+def saved_project_id() -> str | None:
+    """The ``cloud_project_id`` config value, read without interpolation."""
     try:
         from comfy_cli.config_manager import ConfigManager
 
-        stored = (ConfigManager().get(CONFIG_KEY) or "").strip()
+        return ConfigManager().config["DEFAULT"].get(CONFIG_KEY, None, raw=True) or None
     except Exception:  # noqa: BLE001 — a bad config must not break target resolution
-        stored = ""
-    return (stored, "config") if stored else (None, None)
+        return None
+
+
+def resolve() -> tuple[str | None, str | None]:
+    """``(project_id, source)``; source is ``flag``, ``env`` or ``config``, or both are None.
+
+    A malformed env or saved value is a usage error naming where it came from,
+    never a silent fall back to the default project.
+    """
+    if _flag_value:
+        return _flag_value, "flag"
+    env = os.environ.get(ENV_VAR, "")
+    if env.strip():
+        return validate(env, source=ENV_VAR), "env"
+    stored = saved_project_id()
+    if stored and stored.strip():
+        return validate(stored, source="the saved default (`comfy cloud project use`)"), "config"
+    return None, None
 
 
 def get_project_id() -> str | None:

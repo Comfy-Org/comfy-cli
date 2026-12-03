@@ -17,19 +17,21 @@ history.
 
 ### Added
 
-- Comfy Cloud project selection. `comfy run`, `comfy download`, `comfy jobs`
-  (`ls`, `status`, `wait`, `watch`, `cancel`), `comfy workflow`
-  (`list`, `get`, `save`, `delete`, `check`) and `comfy assets library`
-  (`ls`, `ensure`, `upload`) take `--cloud-project <id>` to act in that
-  project. Without the flag, `COMFY_CLOUD_PROJECT_ID` and then the default
-  saved by `comfy cloud project use <id>` apply; with none of them, requests
-  act in the workspace's default project as before. `comfy cloud project
-  clear` forgets the saved default and `comfy cloud whoami` reports the
-  project in effect. The project is sent as the `X-Comfy-Project-ID` header
-  on Comfy Cloud requests only, never to a local ComfyUI or to
-  `comfy generate`. A project Cloud refuses is reported as the new
-  `cloud_project_refused` error code, with the server's reason in
-  `details.reason`.
+- Comfy Cloud project selection. `COMFY_CLOUD_PROJECT_ID`, or else the
+  default saved by `comfy cloud project use <id>`, selects the project every
+  Comfy Cloud command acts in; with neither, requests act in the workspace's
+  default project as before. `--cloud-project <id>` overrides both on
+  `comfy run`, `comfy download`, `comfy jobs` (`ls`, `status`, `wait`,
+  `watch`, `cancel`), `comfy workflow` (`list`, `get`, `save`, `delete`,
+  `check`) and `comfy assets library` (`ls`, `ensure`, `upload`).
+  `comfy cloud project clear` forgets the saved default and
+  `comfy cloud whoami` reports the project in effect. The project is sent as
+  the `X-Comfy-Project-ID` header only on requests to Comfy Cloud, and dropped
+  on download redirects that leave it, like the credential; it never goes to
+  a local ComfyUI or to `comfy generate`. A project Cloud refuses is reported
+  as the new `cloud_project_refused` error code, with the server's reason in
+  `details.reason`, and a malformed environment or saved id is a usage error
+  naming where it came from.
 - `comfy node validate` warns when an agent pack (or any pack with
   `--agent-pack`) redefines a node class that is already installed and moves
   its inputs. It loads the pack's classes with the workspace's Python and asks

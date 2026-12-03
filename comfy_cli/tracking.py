@@ -132,6 +132,10 @@ _SENSITIVE_EXACT = frozenset(
         # The kwarg is `workspace_id`, not `workspace`, so `deploy --workspace`
         # (a bool) stays measurable.
         "workspace_id",
+        # `--cloud-project` names a Comfy Cloud project, which can identify a
+        # customer, like `workspace_id`.
+        "cloud_project",
+        "project_id",
         "expected_sha256",
         # `--models-dir` (repeatable, so a list: the whole list is redacted) and
         # `--out` are local paths, typed `str` like `--workflow`.

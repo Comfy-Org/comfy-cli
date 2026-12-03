@@ -27,19 +27,31 @@ same word would make flags, config keys and errors ambiguous.
   option, the `COMFY_CLOUD_PROJECT_ID` environment variable, the
   `cloud_project_id` config key, the `comfy cloud project use|clear` commands
   and the `cloud_project_refused` error code.
-- The project a command acts in resolves once per process, in this order:
-  `--cloud-project`, then `COMFY_CLOUD_PROJECT_ID`, then `cloud_project_id`,
-  then none (the default project). Empty values count as unset at each level.
-  `comfy_cli/cloud_project.py` owns the resolution.
-- The header is sent only to Comfy Cloud. `resolve_target` puts the project on
-  the cloud `Target`, and `target_auth_headers` adds the header behind the same
-  `is_cloud` gate as the credential. Local targets, `Target`s built by hand
+- The project a command acts in resolves in this order: `--cloud-project`,
+  then `COMFY_CLOUD_PROJECT_ID`, then `cloud_project_id`, then none (the
+  default project). Empty values count as unset at each level. The environment
+  variable and the saved default apply to every Comfy Cloud command; the flag
+  exists only on the commands that run, list or move project content (`run`,
+  `download`, `jobs`, `workflow` list/get/save/delete/check and `assets
+  library`). A value is 1-128 visible ASCII characters without `%`; a
+  malformed environment or saved value is a usage error naming its source,
+  never a silent fall back to the default project. `comfy_cli/cloud_project.py`
+  owns the resolution, and the root command clears the flag before each
+  invocation.
+- The header is sent only on requests to Comfy Cloud, and dropped on download
+  redirects that leave it, like the credential. `resolve_target` puts the
+  project on the cloud `Target`, and `target_auth_headers` adds the header
+  behind the same `is_cloud` gate as the credential. Local targets, `Target`s built by hand
   (deploy and build APIs) and the Router path (`comfy generate`, which uses
   `comfy-sdk`) never carry it.
 - A refusal is reported as `cloud_project_refused`, with `details.cloud_project`
   and the server's code in `details.reason`, never as a traceback. The shared
-  cloud error handlers map it, and a refusal raised by the `Client` that no
-  command handles is mapped where the CLI catches uncaught errors.
+  cloud error handlers map it, so do the paths that read a 404 as their own
+  answer (an empty folder, a lost upload session), and a refusal raised by the
+  `Client` that no command handles is mapped where the CLI catches uncaught
+  errors. A local target's errors are never read as project refusals.
+  `permission_denied` can come from the caller's role in the project or in
+  the workspace.
 - A detached `comfy run` watcher is started with the run's project, so it polls
   the project the job was submitted to.
 
@@ -70,7 +82,8 @@ same word would make flags, config keys and errors ambiguous.
 
 ### Negative
 
-- The selection is process state set by the option callback; tests reset it.
+- The flag is module state set by the option callback and cleared by the
+  root command before each invocation.
 - A saved default applies to every cloud command, so a stale id fails every
   call until it is cleared; the error hint says how.
 
@@ -85,6 +98,9 @@ same word would make flags, config keys and errors ambiguous.
 - A job submitted with `--cloud-project` is not recorded with its project, so
   later `comfy jobs` calls need the same selection.
 - Listing, creating and managing projects and their members is not covered.
+- `cloud_http.http_request` follows redirects by default and keeps every
+  header, the credential included; the project header shares that existing
+  gap until the credential's is closed.
 
 ## Validation
 

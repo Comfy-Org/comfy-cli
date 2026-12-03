@@ -330,7 +330,11 @@ def whoami_cmd():
     payload["cloud_project_id"] = project_id
     payload["cloud_project_source"] = project_source
     if renderer.is_pretty():
-        where = f"{project_id} [dim](from {project_source})[/dim]" if project_id else "the workspace's default project"
+        where = (
+            f"{rich_markup.escape(project_id)} [dim](from {project_source})[/dim]"
+            if project_id
+            else "the workspace's default project"
+        )
         rprint(f"Cloud project: {where}")
 
     renderer.emit(payload, command="cloud whoami")
@@ -734,13 +738,13 @@ app.add_typer(project_app, name="project")
 def _emit_project(renderer, command: str, *, changed: bool) -> None:
     project_id, source = cloud_project.resolve()
     if renderer.is_pretty():
-        where = project_id or "the workspace's default project"
+        where = rich_markup.escape(project_id) if project_id else "the workspace's default project"
         rprint(f"[bold]Cloud project[/bold] → [cyan]{where}[/cyan]")
         if source == "env":
             rprint(f"[yellow]{cloud_project.ENV_VAR} is set and overrides the saved default.[/yellow]")
     renderer.emit(
         {
-            "saved_cloud_project_id": ConfigManager().get(cloud_project.CONFIG_KEY) or None,
+            "saved_cloud_project_id": cloud_project.saved_project_id(),
             "cloud_project_id": project_id,
             "source": source,
         },
@@ -754,7 +758,7 @@ def _emit_project(renderer, command: str, *, changed: bool) -> None:
 def project_use_cmd(
     project_id: Annotated[
         str,
-        typer.Argument(help="The cloud project id.", callback=cloud_project.validate, show_default=False),
+        typer.Argument(help="The cloud project id.", callback=lambda value: cloud_project.validate(value)),
     ],
 ):
     ConfigManager().set(cloud_project.CONFIG_KEY, project_id)
@@ -765,7 +769,7 @@ def project_use_cmd(
 @tracking.track_command("cloud")
 def project_clear_cmd():
     config = ConfigManager()
-    changed = bool(config.get(cloud_project.CONFIG_KEY))
+    changed = bool(cloud_project.saved_project_id())
     config.set(cloud_project.CONFIG_KEY, "")
     _emit_project(get_renderer(), "cloud project clear", changed=changed)
 

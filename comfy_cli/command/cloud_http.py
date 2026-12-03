@@ -143,7 +143,9 @@ def http_request(
         return status, None
 
 
-def handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | None = None) -> typer.Exit:
+def handle_cloud_http_error(
+    renderer, e, *, operation: str, workflow_id: str | None = None, is_cloud: bool = True
+) -> typer.Exit:
     """Map HTTP failures to envelope codes. Returns an Exit to ``raise from``."""
     import http.client
     import urllib.error
@@ -165,7 +167,10 @@ def handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | N
         from comfy_cli.command._cloud_errors import project_refusal_error
 
         project_error = project_refusal_error(
-            e.code, scope_body if e.code in (401, 403) else body, {"status": e.code, "operation": operation}
+            e.code,
+            scope_body if e.code in (401, 403) else body,
+            {"status": e.code, "operation": operation},
+            is_cloud=is_cloud,
         )
         if project_error is not None:
             renderer.error(**project_error)
@@ -204,6 +209,7 @@ def handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | N
                 message=f"HTTP {e.code} during {operation}",
                 hint="check `details.body` for the server's message",
                 details={"status": e.code, "body": body, "operation": operation},
+                is_cloud=is_cloud,
             )
     else:
         renderer.error(

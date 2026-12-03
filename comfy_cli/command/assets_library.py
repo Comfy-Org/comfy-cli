@@ -313,6 +313,12 @@ def ensure_cmd(
         )
         extra = None
         if isinstance(e, urllib.error.HTTPError) and e.code == 404:
+            from comfy_cli.command._cloud_errors import peek_project_refusal
+
+            refused, e = peek_project_refusal(e, {"status": 404, "operation": "ensure"}, is_cloud=target.is_cloud)
+            if refused is not None:
+                renderer.error(**refused)
+                raise typer.Exit(code=1) from e
             suggestions = _near_hash_suggestions(hash, target)
             if suggestions:
                 best = suggestions[0]
@@ -566,6 +572,13 @@ def _http_failure(renderer, e: Exception, operation: str, sign_in=None, body: st
         return typer.Exit(code=1)
     if body is None:
         body = _error_text(e)
+    from comfy_cli.command._cloud_errors import project_refusal_error
+
+    # Every caller here talks to Comfy Cloud (`cloud_target_or_local_error`).
+    project_error = project_refusal_error(e.code, body, {"status": e.code, "operation": operation}, is_cloud=True)
+    if project_error is not None:
+        renderer.error(**project_error)
+        return typer.Exit(code=1)
     try:
         parsed = json.loads(body)
     except (ValueError, RecursionError):
@@ -826,6 +839,11 @@ def _complete_upload(renderer, target, sign_in, upload_id: str, body: dict, *, r
         except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
             code = e.code if isinstance(e, urllib.error.HTTPError) else None
             if code == 404:
+                from comfy_cli.command._cloud_errors import peek_project_refusal
+
+                refused, e = peek_project_refusal(e, {}, is_cloud=target.is_cloud)
+                if refused is not None:
+                    raise _http_failure(renderer, e, "complete", sign_in) from None
                 raise SessionExpired() from None
             if (code is not None and code != 429 and code < 500) or _clock() - started >= STALL_SECONDS:
                 raise _http_failure(renderer, e, "complete", sign_in) from None

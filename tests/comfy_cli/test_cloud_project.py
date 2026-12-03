@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import pathlib
 import urllib.error
 
 import pytest
@@ -56,7 +57,7 @@ def test_precedence_is_flag_then_env_then_config(monkeypatch, flag, env, config,
     assert cloud_project.resolve() == expected
 
 
-@pytest.mark.parametrize("bad", ["", "  ", "p 1", "p-1\r\nX-Evil: 1", "x" * 129])
+@pytest.mark.parametrize("bad", ["", "  ", "p 1", "p-1\r\nX-Evil: 1", "x" * 129, "a%b", "%(user_id)s", "p-é"])
 def test_validate_refuses_values_that_are_not_one_header_token(bad):
     import typer
 
@@ -88,7 +89,7 @@ def test_cloud_project_use_refuses_a_bad_id_as_usage_error():
 
     result = CliRunner().invoke(app, ["--json", "cloud", "project", "use", "p 1"])
     assert result.exit_code == 2
-    assert "one token of at most 128 printable characters" in result.output
+    assert "1-128 visible ASCII characters" in result.output
     assert ConfigManager().get(cloud_project.CONFIG_KEY) in (None, "")
 
 
@@ -269,3 +270,212 @@ def test_unhandled_client_refusal_is_an_envelope_not_a_traceback(monkeypatch, si
     assert error["code"] == "cloud_project_refused"
     assert error["details"] == {"status": 403, "cloud_project": "p-x", "reason": "project_frozen"}
     assert "Traceback" not in result.output
+
+
+# --- review fixes ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", ["a%b", "%(user_id)s", "p-\u00e9"])
+def test_a_bad_env_value_is_a_usage_error_naming_the_variable(monkeypatch, bad):
+    import typer
+
+    monkeypatch.setenv(cloud_project.ENV_VAR, bad)
+    with pytest.raises(typer.BadParameter) as raised:
+        cloud_project.resolve()
+    assert cloud_project.ENV_VAR in raised.value.format_message() or raised.value.param_hint == cloud_project.ENV_VAR
+
+
+def test_a_bad_env_value_fails_the_command_without_a_traceback(monkeypatch, signed_in):
+    from comfy_cli.cmdline import app
+
+    monkeypatch.setenv(cloud_project.ENV_VAR, "a%b")
+    result = CliRunner().invoke(app, ["--json", "cloud", "whoami"])
+    assert result.exit_code == 2, result.output
+    assert cloud_project.ENV_VAR in result.output
+    assert "Traceback" not in result.output
+
+
+def test_a_saved_value_with_percent_is_read_raw_and_refused(monkeypatch):
+    import typer
+
+    # A hand-edited config: written raw so the interpolating parser does not reject it.
+    manager = ConfigManager()
+    manager.config.set("DEFAULT", cloud_project.CONFIG_KEY, "%(user_id)s")
+    assert cloud_project.saved_project_id() == "%(user_id)s"
+    with pytest.raises(typer.BadParameter) as raised:
+        cloud_project.resolve()
+    assert "saved default" in str(raised.value.param_hint)
+
+
+def test_a_second_invocation_does_not_inherit_the_flag(monkeypatch, signed_in):
+    import comfy_cli.http as http_mod
+    from comfy_cli.cmdline import app
+    from comfy_cli.command import jobs as jobs_mod
+
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+
+    class _Resp(io.BytesIO):
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(http_mod._AUTHED_OPENER, "open", lambda req, timeout=None: _Resp(b"{}"))
+    runner = CliRunner()
+    first = runner.invoke(app, ["--json", "jobs", "cancel", "job-1", "--where", "cloud", "--cloud-project", "p-flag"])
+    assert first.exit_code == 0, first.output
+    second = runner.invoke(app, ["--json", "cloud", "whoami"])
+    assert second.exit_code == 0, second.output
+    assert _last_envelope(second.output)["data"]["cloud_project_id"] is None
+
+
+def test_a_local_error_is_never_a_project_refusal(monkeypatch):
+    from comfy_cli.command import _cloud_errors
+
+    monkeypatch.setenv(cloud_project.ENV_VAR, "p-x")
+    body = json.dumps({"code": "not_found", "message": "Not found"})
+    assert _cloud_errors.project_refusal_error(404, body, {}, is_cloud=False) is None
+    assert _cloud_errors.project_refusal_error(404, body, {}, is_cloud=True)["code"] == "cloud_project_refused"
+
+    emitted: list[dict] = []
+
+    class _Renderer:
+        def error(self, **kw):
+            emitted.append(kw)
+
+    _cloud_errors.emit_status_error(
+        _Renderer(),
+        status=404,
+        retry_after=None,
+        operation="get",
+        message="m",
+        hint=None,
+        details={"body": body},
+        is_cloud=False,
+    )
+    assert emitted[0]["code"] == "cloud_http_error"
+
+
+def test_a_missing_job_in_a_project_keeps_its_ordinary_code_in_the_client(monkeypatch):
+    from comfy_cli import comfy_client
+    from comfy_cli.target import Target
+
+    def _open(req, timeout=None):
+        raise _http_error(404, {"code": "NOT_FOUND", "message": "Job not found"})
+
+    monkeypatch.setattr(comfy_client._OPENER, "open", _open)
+    target = Target(
+        kind="cloud",
+        base_url="https://cloud.comfy.org",
+        path_prefix="/api",
+        jobs_path="jobs",
+        api_key="k",
+        project_id="p-x",
+    )
+    assert comfy_client.Client(target).get_job_status("job-1") is None
+
+
+def test_permission_denied_hint_names_project_or_workspace_role(monkeypatch, signed_in):
+    error = _cancel(monkeypatch, _http_error(403, {"code": "permission_denied"}), "--cloud-project", "p-x")
+    assert "project or in the workspace" in error["hint"]
+
+
+def _cloud_target(**kw):
+    from comfy_cli.target import Target
+
+    return Target(kind="cloud", base_url="https://cloud.comfy.org", path_prefix="/api", api_key="k", **kw)
+
+
+class _Renderer:
+    def __init__(self):
+        self.errors: list[dict] = []
+
+    def error(self, code, message, **kw):
+        self.errors.append({"code": code, "message": message, **kw})
+
+
+_REFUSED_404 = {"code": "not_found", "message": "Not found"}
+
+
+def test_folder_check_does_not_read_a_project_refusal_as_an_empty_folder(monkeypatch):
+    from comfy_cli.command import workflow as workflow_mod
+
+    monkeypatch.setenv(cloud_project.ENV_VAR, "p-x")
+
+    def _raise(*a, **kw):
+        raise _http_error(404, _REFUSED_404)
+
+    monkeypatch.setattr(workflow_mod, "_http_request", _raise)
+    with pytest.raises(urllib.error.HTTPError) as raised:
+        workflow_mod._cloud_folder_is_empty(_cloud_target(), "folder")
+    # The body is still there for the save path's error mapping.
+    assert json.loads(raised.value.read()) == _REFUSED_404
+
+    monkeypatch.delenv(cloud_project.ENV_VAR)
+    assert workflow_mod._cloud_folder_is_empty(_cloud_target(), "folder") is True
+
+
+def test_replace_read_reports_a_project_refusal_not_a_missing_file(monkeypatch):
+    import typer
+
+    from comfy_cli.command import workflow as workflow_mod
+
+    monkeypatch.setenv(cloud_project.ENV_VAR, "p-x")
+
+    def _raise(*a, **kw):
+        raise _http_error(404, _REFUSED_404)
+
+    monkeypatch.setattr(workflow_mod, "_userdata_request", _raise)
+    renderer = _Renderer()
+    with pytest.raises(typer.Exit):
+        workflow_mod._cloud_replace_save(
+            renderer,
+            _cloud_target(),
+            path=pathlib.Path("wf.json"),
+            text="{}",
+            key="f.json",
+            expected_sha256=None,
+            name_ignored=False,
+            description=None,
+            deployment=None,
+            workflow_links=False,
+        )
+    assert renderer.errors[0]["code"] == "cloud_project_refused"
+
+
+def test_assets_ensure_reports_a_project_refusal_before_suggesting_hashes(monkeypatch, signed_in):
+    from comfy_cli.cmdline import app
+    from comfy_cli.command import assets_library
+
+    monkeypatch.setenv(cloud_project.ENV_VAR, "p-x")
+
+    def _raise(*a, **kw):
+        raise _http_error(404, _REFUSED_404)
+
+    monkeypatch.setattr(assets_library, "http_request", _raise)
+    monkeypatch.setattr(
+        assets_library, "_near_hash_suggestions", lambda *a: pytest.fail("no suggestion lookup for a refusal")
+    )
+    result = CliRunner().invoke(app, ["--json", "assets", "library", "ensure", "--hash", "abc", "--where", "cloud"])
+    assert result.exit_code == 1, result.output
+    assert _last_envelope(result.output)["error"]["code"] == "cloud_project_refused"
+
+
+def test_upload_complete_reports_a_project_refusal_not_an_expired_session(monkeypatch):
+    import typer
+
+    from comfy_cli.command import assets_library
+
+    monkeypatch.setenv(cloud_project.ENV_VAR, "p-x")
+
+    def _raise(*a, **kw):
+        raise _http_error(404, _REFUSED_404)
+
+    monkeypatch.setattr(assets_library, "_send", _raise)
+    renderer = _Renderer()
+    with pytest.raises(typer.Exit):
+        assets_library._complete_upload(renderer, _cloud_target(), None, "u-1", {}, resumable=True)
+    assert renderer.errors[0]["code"] == "cloud_project_refused"
