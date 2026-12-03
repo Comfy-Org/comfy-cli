@@ -874,6 +874,24 @@ class Port:
         hits = [str(o) for o in self.enum_values if _leading_token(o) == token]
         return hits[0] if len(hits) == 1 else None
 
+    def is_model_port(self) -> bool:
+        """Whether this COMBO lists model files (a model loader's file widget)."""
+        from comfy_cli.cql.model_assets import MODEL_FILE
+
+        return self.type == "COMBO" and any(isinstance(o, str) and MODEL_FILE.search(o) for o in self.enum_values or [])
+
+    def is_cloud_model_asset(self, value: Any) -> bool:
+        """Whether ``value`` is a model Cloud loads from its asset library
+        although this catalog does not list it (see :mod:`comfy_cli.cql.model_assets`).
+
+        Asked only for a model port, so a filename never satisfies a dropdown of
+        some other kind."""
+        if not self.is_model_port():
+            return False
+        from comfy_cli.cql.model_assets import model_asset_exists
+
+        return model_asset_exists(value)
+
     def _note_precision_sibling(self, warning: dict, value: Any) -> None:
         """Name the option that is ``value`` in another precision, when there
         is exactly one: an unavailable ``*_int8_convrot`` file whose ``*_fp16``
@@ -884,6 +902,38 @@ class Port:
         if sibling is not None:
             warning["precision_sibling"] = sibling
             warning["message"] += f" ({sibling!r} is the same model in another precision: set it)"
+
+    def coerce(self, value: Any) -> Any:
+        """``value`` as an edit should write it: an INT port given a string of
+        ASCII digits (optional leading ``-``, surrounding whitespace ignored)
+        gets the int, so ``"424242"`` is stored as the JSON number ``424242``.
+        Anything else comes back unchanged for :meth:`validate_shape` to judge.
+
+        Narrower than :meth:`server_coercion`: ``int()`` also takes ``"+5"``,
+        ``"4_2"`` and non-ASCII digits, which an edit should not rewrite
+        silently. Python ints are unbounded, so a seed above 2**53 stays exact.
+        """
+        if self.type != "INT" or not isinstance(value, str):
+            return value
+        text = value.strip()
+        digits = text[1:] if text.startswith("-") else text
+        if digits.isascii() and digits.isdigit():
+            return int(text)
+        return value
+
+    def coerce_with_note(self, value: Any, field: str) -> tuple[Any, dict | None]:
+        """:meth:`coerce` plus the ``normalized_value`` warning that records the
+        rewrite (op-vocabulary amendment v1.18), or ``None`` when nothing changed."""
+        coerced = self.coerce(value)
+        if coerced is value:
+            return value, None
+        return coerced, {
+            "code": "normalized_value",
+            "field": field,
+            "message": f"{field} is an INT widget; wrote {value!r} as the number {coerced}",
+            "from": value,
+            "to": coerced,
+        }
 
     def validate_shape(self, value: Any) -> str | None:
         """Hard-reject on JSON-shape mismatch. Returns error message or None."""
@@ -988,7 +1038,11 @@ class Port:
             if isinstance(value, float) and value.is_integer():
                 candidates.add(str(int(value)))
             enum_str = {str(e) for e in self.enum_values}
-            if not (candidates & enum_str) and not self._numeric_combo_member(value):
+            if (
+                not (candidates & enum_str)
+                and not self._numeric_combo_member(value)
+                and not self.is_cloud_model_asset(value)
+            ):
                 suggestions = self.suggest_combo(value, limit=ENUM_SUGGEST_MAX)
                 best = self.best_combo_match(value)
                 if best is not None:
@@ -1871,6 +1925,23 @@ class Graph:
         if not isinstance(name, str):
             return None
         return self._nodes.get(name)
+
+    def admit_combo_value(self, class_type: str, input_name: str, value: Any) -> bool:
+        """Accept ``value`` as one more option of a COMBO input, in this Graph only.
+
+        For a value the target runs although its catalog does not list it:
+        Comfy Cloud's ``object_info`` lists Cloud's own models, never the ones a
+        workspace uploaded (see :mod:`comfy_cli.cloud_own_models`). Returns
+        whether the input exists and is a COMBO.
+        """
+        m = self.node(class_type)
+        port = next((p for p in m.inputs if p.name == input_name), None) if m is not None else None
+        if port is None or port.type != "COMBO":
+            return False
+        if value not in port.enum_values:
+            # A new list: the old one can be the catalog payload's own.
+            port.enum_values = [*port.enum_values, value]
+        return True
 
     def all_nodes(self) -> list[Morphism]:
         return sorted(self._nodes.values(), key=lambda m: m.id)
@@ -6245,10 +6316,13 @@ def _write_widget(node: dict, input_name: str, value: Any, graph: Graph, *, exte
 
     warnings: list[dict] = []
     if port:
+        value, note = port.coerce_with_note(value, input_name)
         err = port.validate_shape(value)
         if err:
             raise ValueError(err)
         warnings = port.validate_catalog(value)
+        if note:
+            warnings = [note, *warnings]
         if any(p.is_dynamic_group and input_name.startswith(f"{p.name}.") for p in m.inputs):
             fatal = next((finding for finding in warnings if finding.get("severity") == SEVERITY_ERROR), None)
             if fatal:
@@ -6863,10 +6937,13 @@ def _apply_one_slot_impl(workflow: dict, addr: str, value: Any, graph: Graph) ->
         _class, port = promoted_source_port(sg, pi, _subgraph_defs_by_id(workflow), graph)
         warnings: list[dict] = []
         if port is not None:
+            value, note = port.coerce_with_note(value, addr)
             err = port.validate_shape(value)
             if err:
                 raise ValueError(err)
             warnings = [dict(w, field=addr) for w in port.validate_catalog(value)]
+            if note:
+                warnings = [note, *warnings]
         plan = _promoted.plan_proxy_migration(workflow, instance, graph)
         if target.repair is not None or plan:
             # A legacy ``proxyWidgets`` promotion: run the frontend's forward
