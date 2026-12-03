@@ -368,7 +368,24 @@ class TestPlacementScore:
 
     def test_unlinked_batch_measures_to_the_nearest_node(self):
         nodes = {"src": _n(0, 0), "near": _n(300, 0), "new": _n(600, 0)}
-        assert score_placement(nodes, [], {"new"}).gap == pytest.approx(100)
+        s = score_placement(nodes, [], {"new"})
+        assert s.gap == pytest.approx(100)
+        assert s.nearest_fallback
+
+    def test_an_unwired_neighbour_does_not_hide_a_far_wired_node(self):
+        # "near" sits beside new "a"; new "b" is wired to "src" 3000px away. The old
+        # min over (new, linked old) paired "a" with "src" and could pass a batch whose
+        # wired node is stranded; the worst actual edge is what a user sees.
+        nodes = {"src": _n(0, 0), "a": _n(300, 0), "b": _n(3200, 0)}
+        s = score_placement(nodes, [("src", "b"), ("src", "a")], {"a", "b"})
+        assert s.gap == pytest.approx(3200 - 200)
+        assert not s.nearest_fallback
+
+    def test_linked_neighbour_without_geometry_is_marked_as_fallback(self):
+        nodes = {"src": {"id": "src"}, "near": _n(300, 0), "new": _n(600, 0)}
+        s = score_placement(nodes, [("src", "new")], {"new"})
+        assert s.gap == pytest.approx(100)
+        assert s.nearest_fallback
 
     def test_overlap_with_existing_nodes_is_reported(self):
         nodes = {"a": _n(0, 0, 100, 100), "new": _n(50, 0, 100, 100)}

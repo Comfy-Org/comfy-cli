@@ -229,9 +229,12 @@ class PlacementScore:
     """
 
     gap: float
-    """Px between the batch and what it should sit next to: the nearest existing node
-    it is linked to, or the nearest existing node when it is linked to none. 0 when
-    touching or overlapping. A large value is a batch shoved away from its neighbour."""
+    """Px between the batch and what it should sit next to. With at least one edge
+    between a new node and an existing one (both with geometry), the WORST such edge:
+    one wired node landing far from its neighbour is the regression this catches, and
+    an unrelated node sitting close must not hide it. With no such edge, the distance
+    to the nearest existing node of any kind, and `nearest_fallback` is True. 0 when
+    touching or overlapping."""
 
     overlap_area: float
     """Px^2 of the batch covering existing nodes (title bands included)."""
@@ -239,6 +242,11 @@ class PlacementScore:
     aspect: float
     """Long side over short side of the whole graph after the addition. 1.0 is square;
     a run of additions strung along one row drives it up."""
+
+    nearest_fallback: bool = False
+    """True when `gap` is the nearest-node fallback because no edge joins a new node to
+    an existing one with readable geometry. Callers comparing gaps across batches can
+    then tell an edge length from a proximity reading."""
 
 
 def _rect_gap(a: tuple, b: tuple) -> float:
@@ -261,9 +269,11 @@ def score_placement(nodes: dict, edges: list[tuple], new_ids) -> PlacementScore 
     if not new or not old:
         return None
 
-    linked = {o for a, b in edges for n, o in ((a, b), (b, a)) if n in new and o in old}
-    targets = linked or old
-    gap = min(_rect_gap(rects[n], rects[o]) for n in new for o in targets)
+    pairs = {(n, o) for a, b in edges for n, o in ((a, b), (b, a)) if n in new and o in old}
+    if pairs:
+        gap = max(_rect_gap(rects[n], rects[o]) for n, o in pairs)
+    else:
+        gap = min(_rect_gap(rects[n], rects[o]) for n in new for o in old)
 
     overlap = 0.0
     for n in new:
@@ -281,4 +291,4 @@ def score_placement(nodes: dict, edges: list[tuple], new_ids) -> PlacementScore 
     height = max(r[1] + r[3] for r in rects.values()) - top
     short = min(width, height)
     aspect = max(width, height) / short if short > 0 else math.inf
-    return PlacementScore(gap=gap, overlap_area=overlap, aspect=aspect)
+    return PlacementScore(gap=gap, overlap_area=overlap, aspect=aspect, nearest_fallback=not pairs)
