@@ -50,9 +50,24 @@ def test_generator_check_passes_on_its_own_output(tmp_path):
     listed = json.loads(DATA.read_text("utf-8"))["class_types"]
     dump = tmp_path / "oi.json"
     dump.write_text(json.dumps({ct: {"api_node": True} for ct in listed} | {"KSampler": {"category": "sampling"}}))
-    assert gen.main([str(dump), "--check"]) == 0
+    assert gen.main(["--object-info", str(dump), "--check"]) == 0
     dump.write_text(json.dumps({ct: {"api_node": True} for ct in listed[1:]}))
-    assert gen.main([str(dump), "--check"]) == 1
+    assert gen.main(["--object-info", str(dump), "--check"]) == 1
     empty = tmp_path / "empty.json"
     empty.write_text("{}")
-    assert gen.main([str(empty)]) == 2
+    assert gen.main(["--object-info", str(empty)]) == 2
+
+
+def test_core_scanner_reads_v1_and_v3_node_ids(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "gen", Path(__file__).resolve().parents[3] / "scripts" / "generate_partner_node_list.py"
+    )
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    nodes = tmp_path / "comfy_api_nodes"
+    nodes.mkdir()
+    (nodes / "nodes_a.py").write_text('class A:\n    NODE_ID = "PaidV1Node"\n', "utf-8")
+    (nodes / "nodes_b.py").write_text('IO.Schema(\n    node_id="PaidV3Node",\n)\n', "utf-8")
+    assert gen.core_class_types(tmp_path) == ["PaidV1Node", "PaidV3Node"]
