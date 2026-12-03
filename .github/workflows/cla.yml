@@ -8,10 +8,13 @@ on:
 
 # One run per PR at a time, so a `synchronize` run that read the signature
 # store before a signature landed cannot finish after, and override, the
-# report job's check run for the same head.
+# report job's check run for the same head. `queue: max` keeps every waiting
+# run: the default keeps one pending run and cancels it when the next event
+# arrives, so an unrelated comment could cancel a queued signing comment.
 concurrency:
   group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
   cancel-in-progress: false
+  queue: max
 
 permissions:
   actions: write
@@ -177,11 +180,15 @@ jobs:
             *) echo "::error::no evaluated head recorded; reporting nothing." >&2; exit 1 ;;
           esac
           # A young PR's action already re-ran its own run and the head carries
-          # a passing check; a second one would only add noise.
-          passing=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/check-runs?check_name=cla-assistant" \
-            --jq '[.check_runs[] | select(.conclusion == "success")] | length')
-          if [ "${passing}" != "0" ]; then
-            echo "cla-assistant already passes on ${HEAD_SHA}; nothing to report"
+          # a passing check; a second one would only add noise. Only the NEWEST
+          # cla-assistant run counts: an older success that a later failure
+          # superseded does not satisfy the required check.
+          latest() {
+            gh api "repos/${REPO}/commits/${HEAD_SHA}/check-runs?check_name=cla-assistant&filter=all&per_page=100" \
+              --jq '[.check_runs[]] | max_by(.id) | .conclusion // "none"'
+          }
+          if [ "$(latest)" = success ]; then
+            echo "the newest cla-assistant check run on ${HEAD_SHA} passes; nothing to report"
             exit 0
           fi
           # The action exempts bot authors through its allowlist; do the same.
@@ -228,3 +235,17 @@ jobs:
             -f details_url="${RUN_URL}" \
             -f 'output[title]=CLA signed' \
             -f "output[summary]=${PR_AUTHOR} passes the CLA check (signature in Comfy-Org/comfy-cla, or a bot author). Reported here because this head had no passing cla-assistant check run after the action ran: its pull_request_target run is older than 30 days or never started."
+          # Prove the merge gate now reads it, rather than trusting the POST:
+          # the head's check rollup is what the required check evaluates.
+          owner="${REPO%/*}"; name="${REPO#*/}"
+          # shellcheck disable=SC2016 # $owner etc. are GraphQL variables
+          rollup=$(gh api graphql -F owner="${owner}" -F name="${name}" -F sha="${HEAD_SHA}" -f query='
+            query($owner: String!, $name: String!, $sha: GitObjectID!) {
+              repository(owner: $owner, name: $name) { object(oid: $sha) { ... on Commit {
+                statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { name conclusion } } } } } } } }' \
+            --jq '[.data.repository.object.statusCheckRollup.contexts.nodes[] | select(.name == "cla-assistant") | .conclusion] | join(",")')
+          case ",${rollup}," in
+            *,SUCCESS,*) [ "$(latest)" = success ] && { echo "cla-assistant reads SUCCESS on ${HEAD_SHA}"; exit 0; } ;;
+          esac
+          echo "::error::posted cla-assistant=success on ${HEAD_SHA}, but the newest check run reads '$(latest)' and the rollup reads '${rollup}'. The PR is still blocked." >&2
+          exit 1
