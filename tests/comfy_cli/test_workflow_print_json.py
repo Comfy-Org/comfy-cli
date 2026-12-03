@@ -266,3 +266,56 @@ def test_unreadable_saved_layout_records_positional_values(sd15_graph):
     assert rec["widgets_positional"] == ksampler["widgets_values"]
     assert "class_unknown" not in rec
     assert any("widgets printed positionally" in w for w in res.warnings)
+
+
+# A frontend-shaped subgraph: two interior INT widgets promoted to the
+# instance, whose inputs the user renamed ``Width`` and ``Height``. The input
+# NAMES (``value``, ``value_1``) stay the address; the label rides alongside.
+_LABELS = FIXTURES / "promoted_widget_labels"
+
+
+def _labeled_case() -> tuple[dict, Graph]:
+    wf = json.loads((_LABELS / "workflow.json").read_text())
+    graph = Graph.from_object_info(json.loads((_LABELS / "object_info.json").read_text()))
+    return wf, graph
+
+
+def test_promoted_widget_records_carry_the_input_label():
+    wf, graph = _labeled_case()
+    res = render_py(wf, graph)
+    nodes = _by_id(res)
+    # Host key and value unchanged.
+    assert nodes["3"]["widgets"] == {"value": 512, "value_1": 768}
+    assert nodes["3"]["promoted"] == {}
+    # Interior target and promotion address unchanged; the label is added.
+    assert nodes["3/1"]["promoted"] == {"value": {"instance": "3", "widget": "value", "label": "Width"}}
+    assert nodes["3/2"]["promoted"] == {"value": {"instance": "3", "widget": "value_1", "label": "Height"}}
+    assert not any("_promoted_labels" in r for r in res.nodes)
+    assert_records_match_source(res)
+
+
+@pytest.mark.parametrize("label", [None, "", "   ", "value_1", 7])
+def test_promoted_widget_record_omits_a_missing_or_redundant_label(label):
+    """No label, a blank one, one equal to the name, or a non-string: the
+    entry keeps exactly its prior shape so existing consumers see no change."""
+    wf, graph = _labeled_case()
+    sg_input = wf["definitions"]["subgraphs"][0]["inputs"][1]
+    if label is None:
+        del sg_input["label"]
+    else:
+        sg_input["label"] = label
+    nodes = _by_id(render_py(wf, graph))
+    assert nodes["3/2"]["promoted"] == {"value": {"instance": "3", "widget": "value_1"}}
+    assert nodes["3/1"]["promoted"]["value"]["label"] == "Width"
+
+
+def test_promoted_widget_label_follows_every_instance():
+    wf, graph = _labeled_case()
+    twin = copy.deepcopy(wf["nodes"][0])
+    twin["id"] = 9
+    twin["widgets_values"] = [64, 32]
+    wf["nodes"].append(twin)
+    nodes = _by_id(render_py(wf, graph))
+    assert nodes["9"]["widgets"] == {"value": 64, "value_1": 32}
+    assert nodes["9/2"]["promoted"] == {"value": {"instance": "9", "widget": "value_1", "label": "Height"}}
+    assert nodes["3/2"]["promoted"] == {"value": {"instance": "3", "widget": "value_1", "label": "Height"}}
