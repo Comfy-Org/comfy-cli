@@ -372,14 +372,49 @@ class TestPlacementScore:
         assert s.gap == pytest.approx(100)
         assert s.nearest_fallback
 
-    def test_an_unwired_neighbour_does_not_hide_a_far_wired_node(self):
-        # "near" sits beside new "a"; new "b" is wired to "src" 3000px away. The old
-        # min over (new, linked old) paired "a" with "src" and could pass a batch whose
-        # wired node is stranded; the worst actual edge is what a user sees.
+    def test_a_well_placed_node_does_not_hide_a_far_wired_one(self):
+        # New "a" sits beside "src"; new "b", also wired to "src", is 3000px away. A
+        # single min over every (new, linked old) pair read "a"'s edge and passed the
+        # batch; the worst new node is what a user sees.
         nodes = {"src": _n(0, 0), "a": _n(300, 0), "b": _n(3200, 0)}
         s = score_placement(nodes, [("src", "b"), ("src", "a")], {"a", "b"})
         assert s.gap == pytest.approx(3200 - 200)
         assert not s.nearest_fallback
+
+    def test_fan_in_from_far_apart_nodes_has_no_floor(self):
+        # A node fed from x=0 and x=3000 cannot be near both. Placed beside one of
+        # them it is as good as it gets, so `gap` must not carry the existing spread.
+        nodes = {"l": _n(0, 0), "r": _n(3000, 0), "new": _n(300, 0)}
+        s = score_placement(nodes, [("l", "new"), ("r", "new")], {"new"})
+        assert s.gap == pytest.approx(100)
+        assert not s.nearest_fallback
+
+    def test_an_unwired_new_node_is_measured_even_when_another_is_wired(self):
+        nodes = {"src": _n(0, 0), "a": _n(300, 0), "note": _n(10_000, 0)}
+        s = score_placement(nodes, [("src", "a")], {"a", "note"})
+        assert s.gap == pytest.approx(10_000 - 200)
+        assert not s.nearest_fallback
+
+    def test_one_unwired_node_beside_the_graph_does_not_hide_a_stranded_one(self):
+        nodes = {"src": _n(0, 0), "a": _n(300, 0), "b": _n(10_000, 0)}
+        s = score_placement(nodes, [], {"a", "b"})
+        assert s.gap == pytest.approx(10_000 - 200)
+        assert s.nearest_fallback
+
+    def test_a_node_wired_only_to_new_nodes_is_measured_to_its_neighbour(self):
+        # "b" hangs off new "a", which is wired to the graph; "b" landing far from
+        # "a" is a stranded node even though no edge joins it to an old one.
+        nodes = {"src": _n(0, 0), "a": _n(300, 0), "b": _n(10_000, 0)}
+        s = score_placement(nodes, [("src", "a"), ("a", "b")], {"a", "b"})
+        assert s.gap == pytest.approx(10_000 - 500)
+
+    def test_a_new_chain_off_the_graph_is_measured_from_its_closest_member(self):
+        # A wired pair with no edge to the graph: tight to each other, but both 5000px
+        # out. Neighbour distances alone would read 100.
+        nodes = {"src": _n(0, 0), "a": _n(5000, 0), "b": _n(5300, 0)}
+        s = score_placement(nodes, [("a", "b")], {"a", "b"})
+        assert s.gap == pytest.approx(5000 - 200)
+        assert s.nearest_fallback
 
     def test_linked_neighbour_without_geometry_is_marked_as_fallback(self):
         nodes = {"src": {"id": "src"}, "near": _n(300, 0), "new": _n(600, 0)}
