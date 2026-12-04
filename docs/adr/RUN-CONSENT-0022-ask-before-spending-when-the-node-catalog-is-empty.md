@@ -18,7 +18,7 @@ binds this one until it is Accepted.
 target's `/object_info` catalog (`api_node: true`, or a `partner/` category).
 When the catalog cannot be loaded, or the host is not a loopback so it is never
 fetched, the catalog is `{}` and detection found nothing. The run then skipped
-the spend prompt and submitted, so a paid node ran without consent (BE-4370).
+the spend prompt and submitted, so a paid node ran without consent.
 
 ## Decision
 
