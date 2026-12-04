@@ -1434,6 +1434,7 @@ def _render_subgraph_instance_line(
     mapped_inputs = _promoted._mapped_instance_inputs(ctx.scope, node, sg_def, ctx.live_link_keys)
     mapped_entry_ids = {id(entry) for entry in mapped_inputs.values()}
     rendered: set[str] = set()
+    labels: list[str] = []
 
     def socket_text(iname: str, link_id: Any) -> str:
         link = ctx.link_map.get(_link_key(link_id)) if _is_link_id(link_id) else None
@@ -1447,8 +1448,13 @@ def _render_subgraph_instance_line(
             annotations.append(ann)
         return ref if ref is not None else "None"
 
+    sg_inputs = sg_def.get("inputs") or []
     for pi in _promoted.promoted_inputs(sg_def, state.promoted_defs):
         rendered.add(pi.name)
+        if pi.is_widget:
+            label = _promoted_input_label(sg_inputs, pi.index, pi.name)
+            if label is not None:
+                labels.append(f"{pi.name}={json.dumps(label, ensure_ascii=False)}")
         entry = mapped_inputs.get(pi.index)
         link_id = entry.get("link") if entry is not None else None
         text = None
@@ -1498,7 +1504,29 @@ def _render_subgraph_instance_line(
         line += f" mode={_MODE_LABELS[mode]}"
     for ann in annotations:
         line += ann
+    if labels:
+        # The canvas names; the argument names stay the edit address.
+        line += f" labels: {', '.join(labels)}"
     return line, prim_hits
+
+
+def _promoted_input_label(sg_inputs: list, index: int, name: str) -> str | None:
+    """The name the canvas shows for a promoted widget input, when the user
+    renamed it: the definition input's trimmed ``label``, only when it is a
+    non-blank string that differs from ``name`` (the address edits use). A
+    frontend promotes several ``PrimitiveBoolean``/``PrimitiveInt`` widgets as
+    ``value``, ``value_1``, ``value_2`` and shows them as "Enable LoRA",
+    "Width"; without this the printed line gives a reader only the
+    ``value_<n>`` names. The same rule the ``promoted`` record label follows."""
+    if not 0 <= index < len(sg_inputs) or not isinstance(sg_inputs[index], dict):
+        return None
+    label = sg_inputs[index].get("label")
+    if not isinstance(label, str):
+        return None
+    label = label.strip()
+    if not label or label == name:
+        return None
+    return label
 
 
 def _render_missing_subgraph_line(

@@ -229,9 +229,12 @@ class PlacementScore:
     """
 
     gap: float
-    """Px between the batch and what it should sit next to: the nearest existing node
-    it is linked to, or the nearest existing node when it is linked to none. 0 when
-    touching or overlapping. A large value is a batch shoved away from its neighbour."""
+    """Px between the batch and what it should sit next to: the WORST new node, each
+    measured to its nearest linked existing node, or its nearest wired new neighbour,
+    with every group of new nodes not wired to the graph also measured to the nearest
+    existing node (see `_batch_gap`). One node landing far away is the regression this
+    catches, and a well-placed node must not hide it. 0 when touching or
+    overlapping."""
 
     overlap_area: float
     """Px^2 of the batch covering existing nodes (title bands included)."""
@@ -240,6 +243,11 @@ class PlacementScore:
     """Long side over short side of the whole graph after the addition. 1.0 is square;
     a run of additions strung along one row drives it up."""
 
+    nearest_fallback: bool = False
+    """True when no edge joins a new node to an existing one with readable geometry, so
+    `gap` holds no new-to-existing edge length. False does not say where `gap` came
+    from: in a mixed batch an unwired group's proximity reading can still set it."""
+
 
 def _rect_gap(a: tuple, b: tuple) -> float:
     ax, ay, aw, ah = a
@@ -247,6 +255,57 @@ def _rect_gap(a: tuple, b: tuple) -> float:
     dx = max(bx - (ax + aw), ax - (bx + bw), 0.0)
     dy = max(by - (ay + ah), ay - (by + bh), 0.0)
     return math.hypot(dx, dy)
+
+
+def _batch_gap(rects: dict, edges: list[tuple], new: set, old: set) -> tuple[float, bool]:
+    """Worst per-new-node distance, and whether any new node is wired to an old one.
+
+    Every new node is measured, each against what it should sit next to, and the worst
+    reading wins, so one stranded node cannot hide behind a well-placed one:
+
+    - wired to existing nodes: its NEAREST linked existing node. Min, not max, because
+      a node fed from two far-apart nodes cannot be near both; that spread belongs to
+      the existing layout, and a max would put a floor under `gap` no placement beats.
+    - wired only to other new nodes: its nearest wired new neighbour, so a node pulled
+      off the end of its own chain still counts.
+    - each group of new nodes joined only to each other (an unwired node is a group
+      of one) also takes the distance from its closest member to the nearest existing
+      node, so a whole batch can't float off together.
+    """
+    linked_old: dict = {n: set() for n in new}
+    linked_new: dict = {n: set() for n in new}
+    for a, b in edges:
+        for n, o in ((a, b), (b, a)):
+            if n in new and o in old:
+                linked_old[n].add(o)
+            elif n in new and o in new and o != n:
+                linked_new[n].add(o)
+
+    def nearest(n, others) -> float:
+        return min(_rect_gap(rects[n], rects[o]) for o in others)
+
+    worst = 0.0
+    for n in new:
+        if linked_old[n]:
+            worst = max(worst, nearest(n, linked_old[n]))
+        elif linked_new[n]:
+            worst = max(worst, nearest(n, linked_new[n]))
+
+    seen: set = set()
+    for start in sorted(new, key=str):
+        if start in seen:
+            continue
+        group, stack = set(), [start]
+        while stack:
+            n = stack.pop()
+            if n not in group:
+                group.add(n)
+                stack.extend(linked_new[n] - group)
+        seen |= group
+        if not any(linked_old[n] for n in group):
+            worst = max(worst, min(nearest(n, old) for n in group))
+
+    return worst, any(linked_old.values())
 
 
 def score_placement(nodes: dict, edges: list[tuple], new_ids) -> PlacementScore | None:
@@ -261,9 +320,7 @@ def score_placement(nodes: dict, edges: list[tuple], new_ids) -> PlacementScore 
     if not new or not old:
         return None
 
-    linked = {o for a, b in edges for n, o in ((a, b), (b, a)) if n in new and o in old}
-    targets = linked or old
-    gap = min(_rect_gap(rects[n], rects[o]) for n in new for o in targets)
+    gap, anchored = _batch_gap(rects, edges, new, old)
 
     overlap = 0.0
     for n in new:
@@ -281,4 +338,4 @@ def score_placement(nodes: dict, edges: list[tuple], new_ids) -> PlacementScore 
     height = max(r[1] + r[3] for r in rects.values()) - top
     short = min(width, height)
     aspect = max(width, height) / short if short > 0 else math.inf
-    return PlacementScore(gap=gap, overlap_area=overlap, aspect=aspect)
+    return PlacementScore(gap=gap, overlap_area=overlap, aspect=aspect, nearest_fallback=not anchored)
