@@ -51,7 +51,6 @@ history.
 
 - Auto-layout keeps the rows of unconnected nodes in a wired batch level when
   node heights differ.
-
 - Nodes added with `comfy workflow add-node` or `apply` that are unwired to
   existing nodes land beside the last added piece and wrap below the active
   row. Parked nodes outside that row do not set the wrap origin or width.
