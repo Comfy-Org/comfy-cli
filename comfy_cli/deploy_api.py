@@ -18,6 +18,7 @@ from comfy_cli.deploy_api_errors import (
 )
 from comfy_cli.http import request_json
 from comfy_cli.target import Target
+from comfy_cli.workflow_source import workflow_source_headers
 
 DEFAULT_DEPLOY_URL: Final = "https://platformapi.comfy.org/deploy"
 _MAX_JSON: Final = 5 * 1024 * 1024
@@ -151,13 +152,17 @@ class DeployClient:
         return parsed if isinstance(parsed, dict) else {}
 
     def _send(self, url: str, request: _Request) -> tuple[int, dict | list | None]:
+        headers = request.headers
+        if request.operation in {"create", "move", "start"}:
+            headers = {**workflow_source_headers(), **(headers or {})} or None
+
         def send() -> tuple[int, dict | list | None]:
             return request_json(
                 url,
                 self.target,
                 method=request.method,
                 body=request.body,
-                headers=request.headers,
+                headers=headers,
                 max_bytes=request.max_bytes,
             )
 
@@ -320,16 +325,15 @@ class DeployClient:
             body["toRevision"] = to_revision
         return self._post("move", ("deployments", deployment_id, "rollback"), body)
 
-    def cancel_pending_update(self, deployment_id: str) -> dict:
-        """End the update the deployment waits on; it keeps serving its release, at the same revision.
+    def stop_kept_release(self, deployment_id: str, release_id: str) -> dict:
+        """PATCH /v1/deployments/{id}/releases/{releaseId}: stop a release's copy the deployment keeps.
 
-        The reply is the deployment, with ``cancelledUpdate`` naming the update
-        it ended. Where nothing waits, the service answers 409
-        NO_PENDING_UPDATE and nothing changes.
+        Stopping the release an update waits on ends that update first, even
+        when it shares the serving release id, and the deployment keeps serving
+        its release. Where the release is the one served and no update waits on
+        it, the service answers 409 CURRENT_RELEASE.
         """
-        return self._request(
-            _Request(operation="cancel", parts=("deployments", deployment_id, "pending-update"), method="DELETE")
-        )
+        return self._patch("cancel", ("deployments", deployment_id, "releases", release_id), {"status": "stopped"})
 
     def get_deployment_revisions(self, deployment_id: str) -> dict:
         """GET /v1/deployments/{id}/revisions: every revision, oldest first."""

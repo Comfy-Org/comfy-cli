@@ -29,7 +29,8 @@ DEFAULT_SIZE = (210.0, 100.0)
 # workflow_ops.UI_ONLY_NODE_TYPES — this is the authorable subset of it.
 AUTHORABLE_VIRTUAL_NODE_TYPES = frozenset({"Note", "MarkdownNote"})
 _MARGIN = 10.0
-_GUARD = 1000  # bounded collision-shift loop
+# About one 1080p screen of canvas at the default zoom.
+_WRAP_W = 2400.0
 _ORDER_SWEEPS = 4  # barycentre passes for crossing reduction; converges well before this
 
 # LiteGraph's NODE_TITLE_HEIGHT (LiteGraphGlobal.ts). A node's `pos` is the top-left
@@ -362,25 +363,84 @@ def _bbox(nodes: list) -> tuple[float, float, float, float] | None:
     )
 
 
+def _clear_down(rects: list[tuple], obstacles: list[tuple]) -> float:
+    """Return the first downward offset that clears the whole block."""
+    blocked = []
+    for x, y, w, h in rects:
+        for ox, oy, ow, oh in obstacles:
+            if x + w + _MARGIN <= ox or ox + ow + _MARGIN <= x:
+                continue
+            start = oy - _MARGIN - (y + h)
+            end = oy + oh + _MARGIN - y
+            if end > 0:
+                blocked.append((start, end))
+
+    # Each interval is open: touching the required margin is already clear.
+    offset = 0.0
+    for start, end in sorted(blocked):
+        if start >= offset:
+            break
+        offset = max(offset, end)
+    return offset
+
+
+def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
+    """Start beside the most recent row, or wrap under that row if it is full.
+
+    The caller clears collisions with nodes outside the active row. Return None
+    for an empty workflow.
+    """
+    dicts = [n for n in nodes if isinstance(n, dict)]
+    # Structured edits append to the workflow's node array, which CLI saves preserve.
+    # For imported workflows, the array order is the best available anchor. Skip
+    # nodes whose geometry is unreadable: their default rect sits at the origin and
+    # would anchor the block far from the real graph.
+    rects = []
+    for node in dicts:
+        pos, size = _pair(node.get("pos")), _pair(node.get("size"))
+        if pos and size and all(map(math.isfinite, (*pos, *size))) and min(size) > 0:
+            rects.append(occupied(pos, size))
+    if not rects:
+        box = _bbox(dicts)
+        return (box[2] + COL_GAP, box[1] + TITLE_H) if box else None
+
+    lx, ly, _, lh = rects[-1]
+    # Merge horizontal runs at the anchor's height. Allow up to two column
+    # gaps between pieces so a loosely spaced row still wraps as a unit.
+    band = sorted(r for r in rects if r[1] < ly + lh and ly < r[1] + r[3])
+    reach = 2 * COL_GAP
+    row_left, row_top, width, height = band[0]
+    row_right, row_bottom = row_left + width, row_top + height
+    for x, y, w, h in band[1:]:
+        if x > row_right + reach:
+            if x > lx:
+                break
+            row_left, row_right, row_bottom = x, x + w, y + h
+        else:
+            row_right = max(row_right, x + w)
+            row_bottom = max(row_bottom, y + h)
+
+    x = row_right + COL_GAP
+    if x + block_width - row_left <= _WRAP_W:
+        return x, ly + TITLE_H
+    return row_left, row_bottom + ROW_GAP + TITLE_H
+
+
 def cascade_pos(workflow: dict, size: list[float]) -> list[float]:
-    """Default position for a single minted node: right of the graph's bounding
-    box, top-aligned, sliding down past any collision.
+    """Default position for a single minted node: beside the last placed node (see
+    `free_spot`), sliding down past any collision.
 
     Returns a POS (body top-left). `_bbox` is in occupied space, which sits TITLE_H
     above the pos of its topmost node, so the vertical alignment converts back.
     """
     nodes = [n for n in workflow.get("nodes") or [] if isinstance(n, dict)]
-    box = _bbox(nodes)
-    if box is None:
+    wh = _pair(size) or DEFAULT_SIZE
+    spot = free_spot(nodes, wh[0])
+    if spot is None:
         return list(ORIGIN)
-    # box[1] is the top of the highest TITLE BAR; + TITLE_H puts this node's body top
-    # level with the others' rather than one title-height too high.
-    x, y = box[2] + COL_GAP, box[1] + TITLE_H
-    for _ in range(_GUARD):
-        if not any(_overlaps(occupied((x, y), size), _rect(n)) for n in nodes):
-            break
-        y += ROW_GAP
-    return [x, y]
+    x, y = spot
+    offset = _clear_down([occupied(spot, wh)], [_rect(n) for n in nodes])
+    return [x, y + offset]
 
 
 def rebase_template(existing_nodes: list, template: dict) -> None:
@@ -390,9 +450,7 @@ def rebase_template(existing_nodes: list, template: dict) -> None:
 
     Mutates `template` in place. Every node (and group) that carries a `pos`
     (or `bounding`) is shifted by the SAME delta, so the template's own
-    internal relative layout is preserved exactly -- this is a uniform
-    translation of the whole block, not a per-node reshuffle, the same
-    convention `cascade_pos` uses for a single new node.
+    internal relative layout is preserved exactly.
 
     A no-op when there is nothing to be beside (`existing_nodes` is empty) or
     nothing positioned to move (no template node carries a `pos`); an
@@ -408,7 +466,7 @@ def rebase_template(existing_nodes: list, template: dict) -> None:
         return
 
     template_box = _bbox(positioned)
-    # Mirrors cascade_pos: place the block to the right of the existing
+    # Place the template block to the right of the existing
     # bounding box, top-aligned with it. Both boxes are in the same
     # occupied-space (title bar included), and that band cancels out of a
     # delta, so it applies directly to `pos` values below.
@@ -428,6 +486,53 @@ def rebase_template(existing_nodes: list, template: dict) -> None:
             continue
         gx, gy = pair
         group["bounding"] = [gx + dx, gy + dy, *bounding[2:]]
+
+
+def _grid_cols(widths: list[float], limit: float) -> int:
+    """Widest column count whose columns, each as wide as its widest node, fit in `limit`."""
+
+    def _grid_width(cols: int) -> float:
+        col_w = [0.0] * cols
+        for n, w in enumerate(widths):
+            col_w[n % cols] = max(col_w[n % cols], w)
+        return sum(col_w) + COL_GAP * (cols - 1)
+
+    cols, run = 0, -COL_GAP
+    for w in widths:  # greedy upper bound: first nodes that fit side by side
+        if cols and run + COL_GAP + w > limit:
+            break
+        run += COL_GAP + w
+        cols += 1
+    while cols > 1 and _grid_width(cols) > limit:
+        cols -= 1
+    return max(cols, 1)
+
+
+def _place_loose_beside_flow(adds: dict, movable: list[str], wired: set[str]) -> list[str]:
+    """Move a wired batch's unconnected nodes into columns right of its dataflow block.
+
+    Returns the nodes that don't fit there and must go in rows below the block instead."""
+    loose = [k for k in movable if k not in wired]
+    if not loose:
+        return []
+    flow_w: dict[int, float] = {}
+    for k in movable:
+        if k in wired:
+            d = adds[k]["depth"]
+            flow_w[d] = max(flow_w.get(d, 0.0), adds[k]["size"][0])
+    first = max(flow_w) + 1
+    # Budget every depth left of the loose columns the way the column-stride pass will
+    # lay them out, empty depths included at NODE_W, or the grid overruns _WRAP_W.
+    used = sum(flow_w.get(d, NODE_W) for d in range(first)) + COL_GAP * first
+    widths = [adds[k]["size"][0] for k in loose]
+    cols = _grid_cols(widths, _WRAP_W - used)
+    # A deep flow leaves no usable grid: one column beside it would stack every loose
+    # node (the #1225 drift again), and a node wider than the room overruns _WRAP_W.
+    if cols < min(2, len(loose)) or widths[0] > _WRAP_W - used:
+        return loose
+    for n, k in enumerate(loose):
+        adds[k]["depth"] = first + n % cols
+    return []
 
 
 def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolver=None) -> list:
@@ -486,6 +591,7 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     edges: list[tuple[str, str]] = []
     src_anchors: list[dict] = []  # existing nodes that feed a new node (old -> new)
     dst_anchors: list[dict] = []  # existing nodes fed by a new node (new -> old)
+    wired: set[str] = set()  # new nodes with any connect in this batch
 
     def endpoint(ref):
         node_part = str(ref).partition(".")[0].strip()
@@ -505,6 +611,7 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
             continue
         skind, s = endpoint(spec.get("from", ""))
         tkind, t = endpoint(spec.get("to", ""))
+        wired.update(k for kind, k in ((skind, s), (tkind, t)) if kind == "new")
         if skind == "old" and tkind == "new":
             src_anchors.append(existing[s])
             adds[t]["depth"] = max(adds[t]["depth"], 1)
@@ -529,6 +636,31 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
             break
 
     movable = [k for k in order if adds[k]["pinned"] is None]
+    below: list[str] = []  # loose nodes laid in rows under the dataflow block
+
+    # A batch with no movable node wired (any connects join pinned nodes only) and
+    # nothing it feeds on the canvas has no dataflow order. Stacking it in one column made the next turn anchor on the
+    # column's bottom node, so repeated turns stepped down and right (#1225). Lay such a
+    # batch out in rows so the next turn continues beside it. A single row has no
+    # width bound (ten default-size nodes already pass _WRAP_W), so wrap the batch
+    # into a grid: node n goes to column n % cols, with cols the widest count whose
+    # columns, each as wide as its widest node, still fit inside _WRAP_W.
+    grid_cols = 0  # > 0 when the batch is laid out as an unwired grid (below)
+    if not dst_anchors and movable and wired.isdisjoint(movable):
+        cols = _grid_cols([adds[k]["size"][0] for k in movable], _WRAP_W)
+        for n, k in enumerate(movable):
+            adds[k]["depth"] = n % cols
+        grid_cols = cols
+    elif not dst_anchors:
+        # A wired batch can still carry nodes with no connect at all. They used to fall
+        # into depth 0 under the dataflow block, so when they came last in the batch the
+        # next turn anchored on that column's bottom and the down-and-right drift of
+        # #1225 returned. Give them their own columns right of the dataflow block, top
+        # aligned, wrapped inside what is left of _WRAP_W. Not done when the block feeds
+        # an existing node: it sits left of that node, and extra columns on its right
+        # would lie across those wires.
+        below = _place_loose_beside_flow(adds, movable, wired)
+    flow = [k for k in movable if k not in below]
 
     # Column stride must follow the widest node in each depth, not a constant.
     # Widths are content-derived now (see estimate_width), so a fixed NODE_W + COL_GAP
@@ -536,7 +668,7 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     # `collides()` cannot catch, because it only compares new nodes against EXISTING
     # workflow nodes, never against each other.
     depth_w: dict[int, float] = {}
-    for k in movable:
+    for k in flow:
         d = adds[k]["depth"]
         depth_w[d] = max(depth_w.get(d, 0.0), adds[k]["size"][0])
     max_depth = max(depth_w, default=0)
@@ -547,6 +679,10 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
         depth_dx[d] = _run
         _run += depth_w.get(d, NODE_W) + COL_GAP
     block_width = max(_run - COL_GAP, 0.0)  # trailing gap is not part of the block
+    below_cols = _grid_cols([adds[k]["size"][0] for k in below], _WRAP_W) if below else 0
+    below_w = [max(adds[k]["size"][0] for k in below[c::below_cols]) for c in range(below_cols)]
+    if below:
+        block_width = max(block_width, sum(below_w) + COL_GAP * (below_cols - 1))
 
     if src_anchors:
         # New nodes fed by existing ones: place right of the feeders, as before.
@@ -562,8 +698,10 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
         base_x = min(r[0] for r in drects) - block_width - COL_GAP
         base_y = min(r[1] for r in drects) + TITLE_H  # occupied-space top -> pos
     else:
-        box = _bbox(list(existing.values()))
-        base_x, base_y = (box[2] + COL_GAP, box[1] + TITLE_H) if box else ORIGIN
+        # Not wired to anything already on the canvas: next to the last piece, in
+        # rows (see free_spot), not past the right edge of the whole graph.
+        spot = free_spot(workflow.get("nodes") or [], block_width)
+        base_x, base_y = spot if spot is not None else ORIGIN
 
     # --- Sugiyama step 2: crossing reduction -----------------------------------
     # Layer assignment alone (step 1, above) decides WHICH column a node is in but not
@@ -572,8 +710,8 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     # no reason other than authoring order. Order each column by the barycentre of its
     # neighbours, the standard heuristic, with the insertion rank as a deterministic
     # tiebreak so the result stays replay-convergent.
-    preds: dict[str, list[str]] = {k: [] for k in movable}
-    succs: dict[str, list[str]] = {k: [] for k in movable}
+    preds: dict[str, list[str]] = {k: [] for k in flow}
+    succs: dict[str, list[str]] = {k: [] for k in flow}
     for s, t in edges:
         if s in preds and t in preds:
             succs[s].append(t)
@@ -581,7 +719,7 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
 
     rank = {k: i for i, k in enumerate(order)}
     cols: dict[int, list[str]] = {}
-    for k in movable:
+    for k in flow:
         cols.setdefault(adds[k]["depth"], []).append(k)
     slot = {k: i for d in cols for i, k in enumerate(cols[d])}
 
@@ -622,6 +760,27 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
             # Clear this node's body bottom, the gap, AND the next node's title bar.
             cursor = y + h + ROW_GAP + TITLE_H
 
+    if below:
+        top = max(adds[k]["pos"][1] + adds[k]["size"][1] for k in flow) + ROW_GAP + TITLE_H
+        cursors = [top] * below_cols
+        for n, k in enumerate(below):
+            c = n % below_cols
+            adds[k]["pos"] = [base_x + sum(below_w[:c]) + COL_GAP * c, cursors[c]]
+            cursors[c] += adds[k]["size"][1] + ROW_GAP + TITLE_H
+
+    # An unwired grid is a set of rows, not independent columns. Stacking each column by
+    # its own heights left a short column's next node level with nothing, so the next
+    # batch anchored on a lone node mid-grid and started past the wrap width. Give every
+    # node in a grid row the row's top, and advance by that row's tallest node. A
+    # homogeneous batch lands exactly where the column cursor put it.
+    if grid_cols:
+        row_top = base_y
+        for r in range(0, len(movable), grid_cols):
+            row = movable[r : r + grid_cols]
+            for k in row:
+                adds[k]["pos"][1] = row_top
+            row_top += max(adds[k]["size"][1] for k in row) + ROW_GAP + TITLE_H
+
     # --- collision resolution ---------------------------------------------------
     # Obstacles are every EXISTING node plus any new node pinned to an explicit `at`:
     # a pinned sibling is as real on the canvas as a pre-existing one, and nothing
@@ -631,28 +790,9 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     obstacles = [_rect(n) for n in existing.values()]
     obstacles += [occupied(adds[k]["pinned"], adds[k]["size"]) for k in order if adds[k]["pinned"] is not None]
 
-    def _overlap_depth() -> float:
-        """How far down the block must move to clear every obstacle, 0 if clear."""
-        worst = 0.0
-        for k in movable:
-            r = occupied(adds[k]["pos"], adds[k]["size"])
-            for o in obstacles:
-                if _overlaps(r, o):
-                    worst = max(worst, (o[1] + o[3] + _MARGIN) - r[1])
-        return worst
-
-    # Jump straight past the blocking obstacle instead of stepping ROW_GAP at a time.
-    # The old loop could march 1000 * ROW_GAP = 40,000px in 40px increments, which is
-    # both slow and lands the block far below where it needed to be.
-    for _ in range(_GUARD):
-        if not movable:
-            break
-        delta = _overlap_depth()
-        if delta <= 0:
-            break
-        for k in movable:
-            adds[k]["pos"][1] += delta
-
+    rects = [occupied(adds[k]["pos"], adds[k]["size"]) for k in movable]
+    offset = _clear_down(rects, obstacles)
     for k in movable:
-        out[adds[k]["i"]]["at"] = adds[k]["pos"]
+        x, y = adds[k]["pos"]
+        out[adds[k]["i"]]["at"] = [x, y + offset]
     return out

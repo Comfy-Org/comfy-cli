@@ -17,6 +17,22 @@ history.
 
 ### Added
 
+- `comfy node validate` warns when an agent pack (or any pack with
+  `--agent-pack`) redefines a node class that is already installed and moves
+  its inputs. It loads the pack's classes with the workspace's Python and asks
+  the running local agent (`POST /agent/catalog-changes`) for each class's
+  verdict (`compatible`, `migrates` or `breaking`), so the rule is the one the
+  agent's own edits use. With no agent running it prints a note. It never fails
+  validation.
+- `comfy workflow save --where cloud --replace <data.filename>` overwrites the
+  Workflows-sidebar file an earlier save made instead of making a new folder
+  (only an existing file; `workflow_replace_missing` otherwise), and
+  `--expected-sha256 <data.sha256>` refuses with `workflow_replace_changed`
+  when it was edited on Cloud since. Sidebar saves now return `replaced` and
+  `sha256`. A replace links the workflow only when Cloud's link resolver
+  (`GET /api/workflows/{id}/sidebar-file`) answers with the replaced file;
+  otherwise the link opens the folder (`record_stale`, with a
+  `workflow_record_stale` warning).
 - `comfy workflow define-subgraph <file> <definition-file> [--id <uuid>]`
   emits one `define_subgraph` op for the cloud merge consumer without touching
   the local workflow file. The id comes from `--id`, the definition's own `id`,
@@ -26,7 +42,83 @@ history.
   to persist the op locally. New frozen op kind, documented as amendment v1.17
   of `docs/op-vocabulary-v1.md`.
 
+- UI-to-API conversion now reports when a node's `widgets_values_named` value
+  disagrees with its positional `widgets_values` slot. The diagnostic identifies
+  the node, widget, and representation used without printing either value.
+  Dynamic selectors and row counts still use their positional values ([#1212](https://github.com/Comfy-Org/comfy-cli/issues/1212)).
+
 ### Fixed
+
+- Nodes added with `comfy workflow add-node` or `apply` that are unwired to
+  existing nodes land beside the last added piece and wrap below the active
+  row. Parked nodes outside that row do not set the wrap origin or width.
+  Template and subgraph insertion continue to place whole blocks beside the
+  existing graph. `layout_quality.score_placement` measures one addition's
+  gap, overlap with existing nodes, and resulting aspect ratio.
+
+- Several unconnected nodes added in one edit sit side by side instead of in a
+  column. The next edit anchored on the column's lowest node, so repeated
+  edits stepped down and to the right; they now wrap into rows (#1225). In a
+  batch that wires some of its nodes, the unconnected ones now sit in their own
+  columns right of the wired block instead of under its first column, unless
+  the block feeds a node already on the canvas. A batch wired only through
+  pinned nodes wraps its other nodes into rows the same way. When the wired
+  block is too deep to leave room beside it, they wrap into rows below it.
+
+
+- UI-to-API conversion now sends a `PrimitiveNode`'s value to a widget it is
+  directly linked to. It previously sent the target node's own saved copy, so a save where
+  the two differed ran with the stale value.
+- An INT widget set to a digit string is written as the number instead of
+  being refused. `comfy workflow set-widget`, `apply` and slot overrides
+  refused `"424242"` for a seed with `expected INT, got str`. A string of
+  ASCII digits, with an optional leading `-` and surrounding whitespace, is now
+  stored as a JSON number, exact above 2**53, and the edit reports a
+  `normalized_value` warning. Any other string (`"1.5"`, `"+5"`, `"0x10"`,
+  `""`) is refused as before, and so is a boolean. Recorded as op-vocabulary
+  amendment v1.18.
+- On Comfy Cloud, a model in the Cloud asset library is no longer reported as
+  missing because the node catalog does not list it. `/api/object_info` lists
+  only Cloud's curated model library, while a job loads any `models` asset,
+  owned by the caller or public, whose name matches exactly. After a catalog
+  miss on a model loader's file value, `validate`, `set-widget` and run
+  preflight ask `/api/assets` for that exact name, and a match is not a
+  finding. `templates fetch` keeps an asset-backed model instead of swapping in
+  another precision. Local targets are unchanged. A failed lookup keeps the
+  finding. `COMFY_CLI_NO_MODEL_ASSET_LOOKUP=1` turns the lookup off.
+
+- `comfy outdated` no longer flags a no-tag core checkout as outdated when its
+  abbreviated SHA happens to parse as a version (`0a12345` read as a
+  pre-release older than any tag).
+- `comfy deploy cancel` cancels again. It sent `DELETE
+  /v1/deployments/{id}/pending-update`, a route comfy-deploy never served, so
+  every cancel answered `deploy_updates_unavailable`. It now stops the copy the
+  deployment's `pendingUpdate` names, as the platform site does, and reads the
+  deployment until that update ends; rollbacks and GPU/region moves cancel
+  the same way. A deployment with nothing waiting exits 0 with `changed:
+  false`, as does a stop the service refuses with 409 `CURRENT_RELEASE`
+  because the update already landed or ended. A cancel racing another cancel
+  can still report `changed: true`: comfy-deploy accepts a stop of a copy that
+  is already stopped. Cancel waits up to ten minutes for the
+  waiting update to end, not for its copy to finish stopping: a cancelled
+  GPU/region move whose `pendingUpdate` reads `failed` has ended. An update
+  still waiting after that exits 75 with `deploy_watch_lost`.
+
+- Workflow conversion can restore an ordinary, non-structural widget from
+  `widgets_values_named` when the positional `widgets_values` array ends after
+  at least one corroborating slot. A complete `inputs[]` widget inventory
+  remains authoritative about which widgets the save actually carried.
+
+- `comfy model download --background` no longer drops the Hugging Face token
+  when the URL names the host in its fully-qualified, trailing-dot form
+  (`https://huggingface.co./org/repo/resolve/main/model.safetensors`). The
+  foreground resolved the file, decided the token was required and recorded
+  that; the background worker then re-checked the URL against a second,
+  separately written list of HF hosts that did not strip the trailing dot, sent
+  no `Authorization` header, and failed unauthorized against a repo the token
+  could read — while the same URL downloaded fine without `--background`. The
+  recognizer's host set and the token gate's are now derived from one tuple, so
+  adding a host to one and not the other fails a test instead of a download.
 
 - Telemetry no longer loses the last event of a run when `posthog` resolves to
   7.38.1 or newer. The CLI drops PostHog's own exit hook so its own 5-second,
@@ -46,6 +138,17 @@ history.
 
 ### Changed
 
+- `comfy knowledge resolve` resolves an exact canonical model id before any
+  case-folded alias. Two ids that differ only by letter case each resolve to
+  themselves by exact spelling, and any other casing of them resolves to
+  neither, where one of the two used to win. This replaces the 1.27.0 rule
+  that never suggested such an id: it now resolves to itself, so
+  `candidate_ids` may list it. The ambiguous folded spelling has no single
+  owner, so it is absent from alias-based `close_matches` and from the alias
+  count in `comfy knowledge status`. Suggestions also skip a name or alias
+  holding a non-ASCII letter, number, combining mark or control character,
+  and an id with surrounding whitespace is never suggested. Unicode
+  punctuation, symbols and separators still separate words.
 - The `comfy-build` skill now tells an agent not to write node code into a
   build for node classes nothing installable provides (`unresolvedClasses`). It
   stops before changing the spec, lists the classes, and asks the user how to go
@@ -62,6 +165,15 @@ history.
   now gets the ranked shortlist the resolver computed instead of a catalog it
   has to search by hand.
 
+- The `comfy-run-on-cloud` skill prepares everything it can without asking,
+  then asks every question in one stop (as question cards where the client has
+  them) and runs to the link without stopping again. It offers changing the
+  workflow or keeping it and making a custom build as one choice, the build
+  from the whole install or from the workflow alone, with the GPU and a cost
+  table; remembers a test-job yes for retries of the same workflow; shows the
+  steps left as a checklist; looks for a missing model's public source and
+  offers same-name variants only as a choice; ends a blocked report with ways
+  to unblock it; and replaces its earlier save with `workflow save --replace`.
 - `comfy build push` refuses a local custom node over 2 GiB before it uploads
   anything, and names the node, its size and the limit. It packages the custom
   nodes before it hashes any model, so the refusal comes before a long model
@@ -104,6 +216,20 @@ history.
 
 ### Fixed
 
+- `comfy run --where cloud` and `comfy workflow set-widget --where cloud` no
+  longer refuse a model the workspace uploaded to its Comfy Cloud model library
+  (`comfy model upload`). Cloud's node list only offers Cloud's own models, so
+  the pre-submit check failed every upload with `unknown_enum_value` (`run`:
+  `workflow_unknown_nodes`), although Cloud runs it. Before refusing a model
+  file value of an input that picks a model file, both commands now look it up
+  in the library, by the same lookup and matching rule as `comfy workflow
+  check`, and accept a value found there.
+  A model nobody holds is still refused, and the hint now says what the library
+  said: no such model, the upload's name when it sits under another folder, or
+  that the library could not be read. A workflow that names only Cloud's own
+  models makes no extra request. The library lookup, `comfy workflow check`'s
+  included, refuses a redirect instead of following it with the Cloud
+  credentials attached.
 - A `comfy workflow set-widget` edit keeps the frontend's name-keyed
   `widgets_values_named` register coherent, not just on DynamicGroup nodes.
   Editing any ordinary node published the new value positionally and left the

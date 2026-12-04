@@ -34,6 +34,7 @@ from comfy_cli.http import (
 )
 from comfy_cli.http import assert_safe_url as _assert_safe_url
 from comfy_cli.target import Target
+from comfy_cli.workflow_source import workflow_source_headers
 
 # Transient HTTP failures during polling should back off and retry, not abort.
 # Only idempotent requests are retried in-request, for 429 and transient 5xx
@@ -426,7 +427,13 @@ class Client:
                 request_payload["partial_execution_targets"] = list(output_node_ids)
             return request_payload
 
-        resp = self._request("POST", ("prompt",), body_factory=payload, timeout=timeout)
+        resp = self._request(
+            "POST",
+            ("prompt",),
+            body_factory=payload,
+            timeout=timeout,
+            headers=(workflow_source_headers() or None) if self.target.is_cloud else None,
+        )
         if not isinstance(resp, dict) or "prompt_id" not in resp:
             raise HTTPError(200, "missing prompt_id in response", json.dumps(resp) if resp else "")
         return SubmitResult(

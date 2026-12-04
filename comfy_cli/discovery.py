@@ -218,6 +218,8 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy outdated": "outdated",
     # per-pack declared-vs-installed Python dependency report
     "comfy node deps": "node_deps",
+    # independent Local validation and advisory Cloud route verdicts for a staged pack
+    "comfy node check-compatibility": "node_check_compatibility",
     # background server logs
     "comfy logs": "logs",
     # resource management (ComfyUI /system_stats + /free passthrough)

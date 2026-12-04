@@ -88,7 +88,12 @@ def _request(partner_credential: tuple[str, str] | None = None) -> JobSubmitRequ
     )
 
 
-def test_success_issues_exactly_one_post_without_empty_extra_data(monkeypatch):
+@pytest.mark.parametrize("source", [None, "run_on_cloud"])
+def test_success_issues_exactly_one_post_without_empty_extra_data(monkeypatch, source):
+    if source:
+        monkeypatch.setenv("COMFY_WORKFLOW_SOURCE", source)
+    else:
+        monkeypatch.delenv("COMFY_WORKFLOW_SOURCE", raising=False)
     # Given
     transport = _Transport((201, _JOB))
     monkeypatch.setattr("comfy_cli.deploy_jobs.request_json", transport)
@@ -103,7 +108,10 @@ def test_success_issues_exactly_one_post_without_empty_extra_data(monkeypatch):
     assert transport.calls[0]["method"] == "POST"
     assert transport.calls[0]["url"] == f"{_BASE_URL}/api/v2/jobs"
     assert transport.calls[0]["body"] == {"workflow": _WORKFLOW}
-    assert transport.calls[0]["headers"] == {"Idempotency-Key": _KEY}
+    assert transport.calls[0]["headers"] == {
+        "Idempotency-Key": _KEY,
+        **({"Comfy-Workflow-Source": source} if source else {}),
+    }
     assert transport.calls[0]["target"].auth_token == "jwt-token"
 
 

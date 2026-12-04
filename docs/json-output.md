@@ -984,6 +984,7 @@ removed. Read a code inside `data.warnings[]` as a warning either way.
 | Where | Field | Meaning |
 | ----- | ----- | ------- |
 | `unknown_enum_value` finding (the `set-widget` error's `details`, `validate` findings) | `best_match` (str, optional) | The ONE option sharing the rejected value's leading token (`'16:9 (Landscape)'` → `'16:9 (Widescreen)'`). It is also first in `did_you_mean`. It is never auto-applied, and is absent for filenames and ambiguous tokens |
+| `unknown_enum_value` / `no_options_available` (the `set-widget --where cloud` error's `details`) | `library` (str, optional) | What the workspace's Comfy Cloud model library said about a refused model file value: no upload by that name, the upload's name when it sits under another folder, several uploads that fit, or that the library could not be read. Also leads the hint. A value the library holds is not refused at all, since Cloud's dropdowns never list a workspace's uploads |
 | `unknown_dynamic_sub_input` warning (`set-slot`) | `revealed_by` (array of str, optional) | The options of the dynamic combo that reveal the requested sub-widget (`model.prompt_expansion_mode` → `["MiniMax H3 Max", "MiniMax H3 Max Turbo"]`). Set the selector to one of them first |
 | `workflow ls-nodes` rows | `ui_only` (true, optional) | A frontend-only node (Reroute, Note, MarkdownNote, PrimitiveNode, GetNode, SetNode). It is readable on the canvas but cannot be added with `add-node` or shown with `nodes show` |
 | `workflow ls-nodes` rows | `subgraph` (true, optional) | A subgraph instance: its `type` is the definition uuid, not a node class |
@@ -1052,9 +1053,14 @@ with exit code 1. When catalog ids or aliases contain the same family word and
 numeric components, in order, `error.details.candidate_ids` lists up to five
 sorted, distinct canonical ids. Omitted words are allowed for suggestions;
 substituted family words and different versions are not.
-Suggestions conservatively skip queries and catalog aliases containing non-ASCII
-letters or numbers rather than discard or normalize those qualifiers. Declared
-id and alias resolution still uses its existing rules.
+Suggestions conservatively skip queries and catalog aliases containing
+non-ASCII letters, numbers, combining marks, or controls rather than discard or
+normalize those qualifiers. Unicode punctuation, symbols, and separators remain
+valid token boundaries. Exact canonical ids resolve before case-folded aliases.
+If two canonical ids differ only by case, each remains reachable by its exact
+spelling and other casing variants remain ambiguous. The ambiguous folded key
+has no single owner, so it is absent from alias-based `close_matches` and from
+the alias count reported by `comfy knowledge status`.
 
 These are suggestions, even when there is only one. Ask which model is intended,
 then retry `comfy knowledge resolve <exact-id>`. They grant no permission to
