@@ -508,7 +508,13 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
         if is_note:
             size = note_size(class_type)
         elif m is not None:
-            widget_names = tuple(graph.widget_order(spec["class_type"]))
+            # Plan with the widgets a FRESH node renders, the same order add_node sizes and
+            # persists from. `widget_order` gives a dynamic combo only its selector slot, but
+            # add_node materializes the default option's sub-widgets, so the planner
+            # under-measured partner nodes (Seedream, Flux 2, Claude) by 48-72px and stacked
+            # the next node into them. Test doubles may only offer `widget_order`.
+            _order = getattr(graph, "widget_order_default", None) or graph.widget_order
+            widget_names = tuple(_order(spec["class_type"]))
             # object_info already marks multiline inputs; the catalog parses it into
             # PortOptions.multiline. Match by name because widget_order is the render
             # order, which is not the order inputs are declared in.
