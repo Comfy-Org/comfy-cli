@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/cloud_project_list.json",
+  "title": "comfy cloud project list --json data payload",
+  "description": "The workspace's cloud projects and project quota, from GET /api/v2/projects. Preview: available to workspaces with Projects enabled.",
+  "type": "object",
+  "required": ["projects", "quota", "projects_in_use"],
+  "additionalProperties": true,
+  "properties": {
+    "projects": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+    "quota": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "max_active": {"type": ["integer", "null"]},
+        "active": {"type": ["integer", "null"]},
+        "can_create": {"type": ["boolean", "null"]},
+        "denied_reasons": {"type": ["array", "null"]}
+      }
+    },
+    "projects_in_use": {"description": "Passed through from the server as sent."}
+  }
+}

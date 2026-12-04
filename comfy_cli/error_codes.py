@@ -439,6 +439,15 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "unset `COMFY_CLOUD_PROJECT_ID` or run `comfy cloud project clear`",
     ),
     ErrorCode(
+        "cloud_project_management_refused",
+        "Comfy Cloud refused a `comfy cloud project` list, create or member request. `details.reason` is the "
+        "server's code: `projects_not_available` (Projects is off for the workspace), `permission_denied` "
+        "(`details.permission` names the missing permission when sent), `project_frozen`, `not_found`, "
+        "`project_name_taken`, `project_limit_reached`, `not_workspace_member` (`details.user_ids`) or "
+        "`project_id_invalid`. Nothing changed.",
+        "follow the hint for `details.reason`; `comfy cloud project list` shows the projects and quota",
+    ),
+    ErrorCode(
         "cloud_rate_limited",
         "Comfy Cloud only: the cloud API throttled the request (HTTP 429). Throttling is not a verdict "
         "on the request, so do not edit it; `details.retry_after` carries the server's Retry-After seconds "

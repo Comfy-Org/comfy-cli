@@ -136,6 +136,11 @@ _SENSITIVE_EXACT = frozenset(
         # customer, like `workspace_id`.
         "cloud_project",
         "project_id",
+        # `comfy cloud project create|add-member|...`: user-written project
+        # text and the id of a person.
+        "project_name",
+        "project_description",
+        "user_id",
         "expected_sha256",
         # `--models-dir` (repeatable, so a list: the whole list is redacted) and
         # `--out` are local paths, typed `str` like `--workflow`.

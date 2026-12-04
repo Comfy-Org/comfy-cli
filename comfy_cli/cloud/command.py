@@ -18,6 +18,7 @@ live under ``comfy auth`` since they're not cloud-specific.
 
 from __future__ import annotations
 
+import re
 import urllib.error
 from datetime import datetime, timezone
 from typing import Annotated, Any
@@ -730,7 +731,10 @@ def set_base_url_cmd(
 
 project_app = typer.Typer(
     no_args_is_help=True,
-    help="Choose the Comfy Cloud project that cloud commands act in when --cloud-project is not given.",
+    help=(
+        "Choose the Comfy Cloud project that cloud commands act in when --cloud-project is not given, "
+        "and list and manage cloud projects and their members."
+    ),
 )
 app.add_typer(project_app, name="project")
 
@@ -772,6 +776,325 @@ def project_clear_cmd():
     changed = bool(cloud_project.saved_project_id())
     config.set(cloud_project.CONFIG_KEY, "")
     _emit_project(get_renderer(), "cloud project clear", changed=changed)
+
+
+# --- project and member management (preview) ---------------------------------
+
+_PREVIEW = " Preview: available to workspaces with Projects enabled."
+_PROJECTS_MAX_BYTES = 4 * 1024 * 1024
+_PROJECT_ID = re.compile(r"[\x21-\x7e]{1,128}")
+
+# Server refusal code -> (message, hint). Errors never echo the project id.
+_MANAGEMENT_REFUSALS = {
+    "projects_not_available": (
+        "Projects is not enabled for this workspace",
+        "ask a workspace owner to enable Projects; until then cloud commands use the workspace's default project",
+    ),
+    "permission_denied": (
+        "Your role does not allow this",
+        "ask a project or workspace admin for a role that grants it",
+    ),
+    "project_frozen": (
+        "The cloud project is frozen and takes no changes",
+        "the project takes no changes while the workspace's plan does not include Projects",
+    ),
+    "not_found": (
+        "Comfy Cloud found no such cloud project or member, or you cannot see it",
+        "check the ids with `comfy cloud project list` and `comfy cloud project members`",
+    ),
+    "project_name_taken": (
+        "A cloud project with that name already exists in this workspace",
+        "choose another name",
+    ),
+    "project_limit_reached": (
+        "The workspace has reached its limit of active cloud projects",
+        "see `quota` in `comfy cloud project list`",
+    ),
+    "not_workspace_member": (
+        "The user is not a member of this workspace",
+        "invite the user to the workspace first",
+    ),
+    "project_id_invalid": (
+        "Comfy Cloud refused the cloud project id as malformed",
+        "check the id with `comfy cloud project list`",
+    ),
+}
+
+
+def _project_id_arg(value: str) -> str:
+    if value in (".", "..") or not _PROJECT_ID.fullmatch(value):
+        raise typer.BadParameter("a cloud project id is 1-128 visible ASCII characters, and not `.` or `..`")
+    return value
+
+
+def _user_id_arg(value: str) -> str:
+    if value in ("", ".", ".."):
+        raise typer.BadParameter("a user id cannot be empty, `.` or `..`")
+    return value
+
+
+ProjectIdArg = Annotated[str, typer.Argument(help="The cloud project id.", callback=_project_id_arg)]
+UserIdArg = Annotated[str, typer.Argument(help="The member's user id.", callback=_user_id_arg)]
+RoleOption = Annotated[
+    str,
+    typer.Option("--role", help="The member's role, e.g. viewer, editor or project_admin."),
+]
+
+
+def _management_target(renderer):
+    """The signed-in cloud Target with no project selected: these calls name the project in the path."""
+    import dataclasses
+
+    from comfy_cli.target import resolve_target
+
+    target = resolve_target(where="cloud")
+    renderer.where = target.kind
+    if not target.auth_token and not target.api_key:
+        renderer.error(
+            code="cloud_not_configured",
+            message="No Comfy Cloud credential found.",
+            hint="run `comfy cloud login`",
+        )
+        raise typer.Exit(code=1)
+    return dataclasses.replace(target, project_id=None)
+
+
+def _management_refusal(raw: bytes) -> tuple[str, str, dict] | None:
+    """``(code, message, details)`` from a ``{"error": {...}}`` body whose code is a known refusal."""
+    import json
+
+    try:
+        err = json.loads(raw).get("error")
+    except (ValueError, RecursionError, AttributeError):
+        return None
+    code = err.get("code") if isinstance(err, dict) else None
+    if not isinstance(code, str) or code not in _MANAGEMENT_REFUSALS:
+        return None
+    message = err.get("message")
+    details = err.get("details")
+    return code, message[:300] if isinstance(message, str) else "", details if isinstance(details, dict) else {}
+
+
+def _management_http_error(renderer, e: urllib.error.HTTPError, operation: str) -> typer.Exit:
+    import io
+
+    from comfy_cli.command._cloud_errors import handle_cloud_http_error
+
+    try:
+        raw = e.read(64 * 1024) or b""
+    except Exception:  # noqa: BLE001 — a failed read must not pre-empt the envelope
+        raw = b""
+    refused = _management_refusal(raw)
+    if refused is None:
+        # No project header was sent, so a refusal here is never about the selected project.
+        fresh = urllib.error.HTTPError(e.url, e.code, e.msg, e.headers, io.BytesIO(raw))
+        return handle_cloud_http_error(
+            renderer,
+            fresh,
+            operation=operation,
+            not_found_code="cloud_http_error",
+            not_found_message=f"HTTP 404 during {operation}",
+            not_found_hint="check the ids with `comfy cloud project list`",
+            id_label="operation",
+            resource_id=operation,
+            is_cloud=False,
+        )
+    reason, server_message, server_details = refused
+    message, hint = _MANAGEMENT_REFUSALS[reason]
+    details: dict[str, Any] = {"status": e.code, "reason": reason, "operation": operation}
+    permission = server_details.get("permission")
+    if reason == "permission_denied" and isinstance(permission, str) and permission:
+        details["permission"] = permission
+        message = f"Your role does not grant the {permission!r} permission"
+    user_ids = server_details.get("user_ids")
+    if reason == "not_workspace_member" and isinstance(user_ids, list):
+        details["user_ids"] = [u for u in user_ids if isinstance(u, str)]
+        if details["user_ids"]:
+            message = f"Not members of this workspace: {', '.join(details['user_ids'])}"
+    if server_message:
+        details["server_message"] = server_message
+    renderer.error(code="cloud_project_management_refused", message=message, hint=hint, details=details)
+    return typer.Exit(code=1)
+
+
+def _management_call(renderer, target, operation: str, *parts: str, method: str = "GET", body: dict | None = None):
+    """``(status, parsed_body)`` for ``/api/v2/projects/<parts>``; every failure becomes an envelope."""
+    import urllib.parse
+
+    from comfy_cli.http import ResponseTooLarge, request_json
+
+    url = target.url("v2", "projects", *(urllib.parse.quote(p, safe="") for p in parts))
+    try:
+        return request_json(url, target, method=method, body=body, max_bytes=_PROJECTS_MAX_BYTES)
+    except urllib.error.HTTPError as e:
+        raise _management_http_error(renderer, e, operation) from e
+    except (urllib.error.URLError, OSError, ValueError, ResponseTooLarge) as e:
+        # These two messages carry the URL, and with it a project id.
+        unsafe_url = isinstance(e, ValueError)
+        reason = "response too large" if isinstance(e, ResponseTooLarge) else "unsafe URL" if unsafe_url else e
+        renderer.error(
+            code="cloud_http_error",
+            message=f"{operation} failed: {reason}",
+            hint=(
+                "the cloud base URL must be https (or loopback); fix it with `comfy cloud set-base-url`"
+                if unsafe_url
+                else "check network / `comfy cloud whoami`"
+            ),
+        )
+        raise typer.Exit(code=1) from e
+
+
+def _unexpected_response(renderer, operation: str) -> typer.Exit:
+    renderer.error(
+        code="cloud_http_error",
+        message=f"unexpected response from Comfy Cloud during {operation}",
+        hint="retry shortly; if it persists, update comfy-cli",
+    )
+    return typer.Exit(code=1)
+
+
+def _dicts(value: Any) -> list[dict]:
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
+@project_app.command("list", help="List the cloud projects in the workspace and its project quota." + _PREVIEW)
+@tracking.track_command("cloud")
+def project_list_cmd():
+    renderer = get_renderer()
+    target = _management_target(renderer)
+    _, body = _management_call(renderer, target, "list")
+    if not isinstance(body, dict) or not isinstance(body.get("projects"), list):
+        raise _unexpected_response(renderer, "list")
+    payload = {
+        "projects": _dicts(body["projects"]),
+        "quota": body.get("quota") if isinstance(body.get("quota"), dict) else None,
+        "projects_in_use": body.get("projects_in_use"),
+    }
+    if renderer.is_pretty():
+        from rich.table import Table
+
+        from comfy_cli.output.sanitize import sanitize_markup
+
+        tbl = Table(show_header=True, header_style="bold")
+        tbl.add_column("id", no_wrap=True)
+        tbl.add_column("name")
+        tbl.add_column("description", style="dim", overflow="fold")
+        for p in payload["projects"]:
+            tbl.add_row(*(sanitize_markup(p.get(k) or "") for k in ("id", "name", "description")))
+        renderer.console().print(tbl)
+        quota = payload["quota"] or {}
+        if "active" in quota or "max_active" in quota:
+            rprint(
+                f"[dim]Active projects: {sanitize_markup(quota.get('active'))} of "
+                f"{sanitize_markup(quota.get('max_active'))}[/dim]"
+            )
+        if quota.get("can_create") is False:
+            reasons = ", ".join(sanitize_markup(r) for r in quota.get("denied_reasons") or [])
+            rprint(f"[yellow]New projects cannot be created{f': {reasons}' if reasons else ''}.[/yellow]")
+    renderer.emit(payload, command="cloud project list")
+
+
+@project_app.command("create", help="Create a cloud project." + _PREVIEW)
+@tracking.track_command("cloud")
+def project_create_cmd(
+    project_name: Annotated[str, typer.Argument(metavar="NAME", help="The new project's name.")],
+    project_description: Annotated[
+        str | None, typer.Option("--description", show_default=False, help="A description of the project.")
+    ] = None,
+):
+    renderer = get_renderer()
+    target = _management_target(renderer)
+    request: dict[str, str] = {"name": project_name}
+    if project_description is not None:
+        request["description"] = project_description
+    _, body = _management_call(renderer, target, "create", method="POST", body=request)
+    if not isinstance(body, dict):
+        raise _unexpected_response(renderer, "create")
+    if renderer.is_pretty():
+        from comfy_cli.output.sanitize import sanitize_markup
+
+        rprint(
+            f"Created cloud project [bold]{sanitize_markup(body.get('name') or project_name)}[/bold] "
+            f"([cyan]{sanitize_markup(body.get('id') or '')}[/cyan])"
+        )
+    renderer.emit({"project": body}, command="cloud project create", changed=True)
+
+
+@project_app.command("members", help="List a cloud project's members and their roles." + _PREVIEW)
+@tracking.track_command("cloud")
+def project_members_cmd(project_id: ProjectIdArg):
+    renderer = get_renderer()
+    target = _management_target(renderer)
+    _, body = _management_call(renderer, target, "members", project_id, "members")
+    if not isinstance(body, dict) or not isinstance(body.get("members"), list):
+        raise _unexpected_response(renderer, "members")
+    payload: dict[str, Any] = {"project_id": project_id, "members": _dicts(body["members"])}
+    if isinstance(body.get("workspace_access"), list):
+        payload["workspace_access"] = body["workspace_access"]
+    if renderer.is_pretty():
+        from rich.table import Table
+
+        from comfy_cli.output.sanitize import sanitize_markup
+
+        tbl = Table(show_header=True, header_style="bold")
+        for column in ("user_id", "email", "role"):
+            tbl.add_column(column)
+        for m in payload["members"]:
+            tbl.add_row(*(sanitize_markup(m.get(k) or "") for k in ("user_id", "email", "role")))
+        renderer.console().print(tbl)
+    renderer.emit(payload, command="cloud project members")
+
+
+def _put_member(command: str, project_id: str, user_id: str, role: str) -> None:
+    renderer = get_renderer()
+    target = _management_target(renderer)
+    operation = command.rsplit(" ", 1)[-1]
+    _, body = _management_call(
+        renderer, target, operation, project_id, "members", user_id, method="PUT", body={"role": role}
+    )
+    if renderer.is_pretty():
+        from comfy_cli.output.sanitize import sanitize_markup
+
+        rprint(f"[bold]{sanitize_markup(user_id)}[/bold] → [cyan]{sanitize_markup(role)}[/cyan]")
+    renderer.emit(
+        {
+            "project_id": project_id,
+            "user_id": user_id,
+            "role": role,
+            "member": body if isinstance(body, dict) else None,
+        },
+        command=command,
+        changed=True,
+    )
+
+
+@project_app.command("add-member", help="Add a workspace member to a cloud project with a role." + _PREVIEW)
+@tracking.track_command("cloud")
+def project_add_member_cmd(project_id: ProjectIdArg, user_id: UserIdArg, role: RoleOption):
+    _put_member("cloud project add-member", project_id, user_id, role)
+
+
+@project_app.command("set-role", help="Change a cloud project member's role." + _PREVIEW)
+@tracking.track_command("cloud")
+def project_set_role_cmd(project_id: ProjectIdArg, user_id: UserIdArg, role: RoleOption):
+    _put_member("cloud project set-role", project_id, user_id, role)
+
+
+@project_app.command("remove-member", help="Remove a member from a cloud project." + _PREVIEW)
+@tracking.track_command("cloud")
+def project_remove_member_cmd(project_id: ProjectIdArg, user_id: UserIdArg):
+    renderer = get_renderer()
+    target = _management_target(renderer)
+    _management_call(renderer, target, "remove-member", project_id, "members", user_id, method="DELETE")
+    if renderer.is_pretty():
+        from comfy_cli.output.sanitize import sanitize_markup
+
+        rprint(f"Removed [bold]{sanitize_markup(user_id)}[/bold] from the cloud project")
+    renderer.emit(
+        {"project_id": project_id, "user_id": user_id, "removed": True},
+        command="cloud project remove-member",
+        changed=True,
+    )
 
 
 @app.command(

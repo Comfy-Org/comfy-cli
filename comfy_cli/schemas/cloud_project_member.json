@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/cloud_project_member.json",
+  "title": "comfy cloud project add-member|set-role|remove-member --json data payload",
+  "description": "One cloud project member that was added, given a role, or removed. Preview: available to workspaces with Projects enabled.",
+  "type": "object",
+  "required": ["project_id", "user_id"],
+  "additionalProperties": true,
+  "properties": {
+    "project_id": {"type": "string"},
+    "user_id": {"type": "string"},
+    "role": {"type": "string", "description": "The role sent; roles are open strings (add-member, set-role)."},
+    "member": {"type": ["object", "null"], "description": "The server's response body (add-member, set-role)."},
+    "removed": {"type": "boolean", "description": "Always true (remove-member)."}
+  }
+}

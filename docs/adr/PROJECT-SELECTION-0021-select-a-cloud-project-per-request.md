@@ -97,7 +97,11 @@ same word would make flags, config keys and errors ambiguous.
   `NOT_FOUND`.
 - A job submitted with `--cloud-project` is not recorded with its project, so
   later `comfy jobs` calls need the same selection.
-- Listing, creating and managing projects and their members is not covered.
+- Listing and creating projects and managing their members
+  (`comfy cloud project list|create|members|add-member|set-role|remove-member`)
+  name the project in the URL path and never send the header; their refusals
+  are `cloud_project_management_refused`, since they are not about the
+  selection. Archiving, renaming and deleting projects are not covered.
 - `cloud_http.http_request` follows redirects by default and keeps every
   header, the credential included; the project header shares that existing
   gap until the credential's is closed.

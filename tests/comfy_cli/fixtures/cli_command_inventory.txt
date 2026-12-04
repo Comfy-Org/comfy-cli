@@ -44,7 +44,13 @@ comfy cloud
 comfy cloud login
 comfy cloud logout
 comfy cloud project
+comfy cloud project add-member
 comfy cloud project clear
+comfy cloud project create
+comfy cloud project list
+comfy cloud project members
+comfy cloud project remove-member
+comfy cloud project set-role
 comfy cloud project use
 comfy cloud set-base-url
 comfy cloud set-key
