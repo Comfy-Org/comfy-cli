@@ -233,8 +233,7 @@ class PlacementScore:
     measured to its nearest linked existing node, or its nearest wired new neighbour,
     with every group of new nodes not wired to the graph also measured to the nearest
     existing node (see `_batch_gap`). One node landing far away is the regression this
-    catches, and a well-placed node must not hide it. `nearest_fallback` is True when
-    no new node is wired to an existing one with geometry. 0 when touching or
+    catches, and a well-placed node must not hide it. 0 when touching or
     overlapping."""
 
     overlap_area: float
@@ -245,9 +244,9 @@ class PlacementScore:
     a run of additions strung along one row drives it up."""
 
     nearest_fallback: bool = False
-    """True when `gap` is the nearest-node fallback because no edge joins a new node to
-    an existing one with readable geometry. Callers comparing gaps across batches can
-    then tell an edge length from a proximity reading."""
+    """True when no edge joins a new node to an existing one with readable geometry, so
+    `gap` holds no new-to-existing edge length. False does not say where `gap` came
+    from: in a mixed batch an unwired group's proximity reading can still set it."""
 
 
 def _rect_gap(a: tuple, b: tuple) -> float:
