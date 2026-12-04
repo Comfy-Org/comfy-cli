@@ -758,6 +758,7 @@ def test_build_failures_skill_discloses_what_a_dropped_pack_takes_with_it():
     )
     assert "If the workflow uses none of them, say that instead" in text
     assert "name the workflow node classes that come from the pack" in text
+    assert "Do not drop a pack until the user approves it" in text
     assert "A different repository, pack or version is a change you name and the user approves" in text
 
 

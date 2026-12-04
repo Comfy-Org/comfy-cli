@@ -229,6 +229,7 @@ the workflow node classes that come from the pack, and say the build cannot run
 that workflow without them. If the workflow uses none of them, say that instead.
 With no workflow to read, or when you cannot tell which classes the pack
 provides, say that the effect is unknown.
+Do not drop a pack until the user approves it.
 
 A repository the builder cannot find or read, or a commit or version that does not
 exist, is the user's to settle: show the exact address or version and ask for the
