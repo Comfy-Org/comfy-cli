@@ -42,6 +42,11 @@ history.
   to persist the op locally. New frozen op kind, documented as amendment v1.17
   of `docs/op-vocabulary-v1.md`.
 
+- UI-to-API conversion now reports when a node's `widgets_values_named` value
+  disagrees with its positional `widgets_values` slot. The diagnostic identifies
+  the node, widget, and representation used without printing either value.
+  Dynamic selectors and row counts still use their positional values ([#1212](https://github.com/Comfy-Org/comfy-cli/issues/1212)).
+
 ### Fixed
 
 - Nodes added with `comfy workflow add-node` or `apply` that are unwired to
@@ -57,6 +62,10 @@ history.
   covers batches with no wiring at all; a batch that wires any of its nodes
   still lays out by dataflow, and its loose nodes share the first column.
 
+
+- UI-to-API conversion now sends a `PrimitiveNode`'s value to a widget it is
+  directly linked to. It previously sent the target node's own saved copy, so a save where
+  the two differed ran with the stale value.
 - An INT widget set to a digit string is written as the number instead of
   being refused. `comfy workflow set-widget`, `apply` and slot overrides
   refused `"424242"` for a seed with `expected INT, got str`. A string of
@@ -96,6 +105,17 @@ history.
   `widgets_values_named` when the positional `widgets_values` array ends after
   at least one corroborating slot. A complete `inputs[]` widget inventory
   remains authoritative about which widgets the save actually carried.
+
+- `comfy model download --background` no longer drops the Hugging Face token
+  when the URL names the host in its fully-qualified, trailing-dot form
+  (`https://huggingface.co./org/repo/resolve/main/model.safetensors`). The
+  foreground resolved the file, decided the token was required and recorded
+  that; the background worker then re-checked the URL against a second,
+  separately written list of HF hosts that did not strip the trailing dot, sent
+  no `Authorization` header, and failed unauthorized against a repo the token
+  could read — while the same URL downloaded fine without `--background`. The
+  recognizer's host set and the token gate's are now derived from one tuple, so
+  adding a host to one and not the other fails a test instead of a download.
 
 - Telemetry no longer loses the last event of a run when `posthog` resolves to
   7.38.1 or newer. The CLI drops PostHog's own exit hook so its own 5-second,
