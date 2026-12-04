@@ -606,6 +606,27 @@ class TestEnforceSpendGate:
             )
         assert exc.value.exit_code == 1
 
+    def test_closed_stdin_falls_through_to_hard_fail(self, monkeypatch):
+        # A closed file object stays truthy, so a bare `sys.stdin.isatty()`
+        # raises ValueError here. The gate must fail closed like `comfy run`'s
+        # does, not crash on the path that decides whether credits are spent.
+        import io
+
+        renderer = _force_pretty_renderer()
+        closed = io.StringIO()
+        closed.close()
+        monkeypatch.setattr("sys.stdin", closed, raising=False)
+        with pytest.raises(typer.Exit) as exc:
+            templates_cmd._enforce_spend_gate(
+                renderer,
+                name="api_flux2",
+                workflow=_PAID_WORKFLOW,
+                row=_OSS_ROW,
+                object_info=OBJECT_INFO,
+                allow_spend=False,
+            )
+        assert exc.value.exit_code == 1
+
 
 def test_bad_port_terminates_the_stream_with_an_envelope(app, gallery_file, template_body, run_spy, monkeypatch):
     """A host/port usage error must not leave stdout empty.
