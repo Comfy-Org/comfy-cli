@@ -535,6 +535,15 @@ def _place_loose_beside_flow(adds: dict, movable: list[str], wired: set[str]) ->
     return []
 
 
+def _level_rows(adds: dict, keys: list[str], cols: int, top: float) -> None:
+    """Give each row of `cols` nodes one top y, advancing by the row's tallest node."""
+    for r in range(0, len(keys), cols):
+        row = keys[r : r + cols]
+        for k in row:
+            adds[k]["pos"][1] = top
+        top += max(adds[k]["size"][1] for k in row) + ROW_GAP + TITLE_H
+
+
 def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolver=None) -> list:
     """Fill `at` on every add_node spec that lacks one, using the batch's own
     connects for dataflow layering. Returns spec copies; non-add specs and
@@ -637,6 +646,8 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
 
     movable = [k for k in order if adds[k]["pinned"] is None]
     below: list[str] = []  # loose nodes laid in rows under the dataflow block
+    beside: list[str] = []  # loose nodes laid in rows right of it
+    beside_cols = 0
 
     # A batch with no movable node wired (any connects join pinned nodes only) and
     # nothing it feeds on the canvas has no dataflow order. Stacking it in one column made the next turn anchor on the
@@ -660,6 +671,8 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
         # an existing node: it sits left of that node, and extra columns on its right
         # would lie across those wires.
         below = _place_loose_beside_flow(adds, movable, wired)
+        beside = [k for k in movable if k not in wired and k not in below]
+        beside_cols = len({adds[k]["depth"] for k in beside})
     flow = [k for k in movable if k not in below]
 
     # Column stride must follow the widest node in each depth, not a constant.
@@ -762,24 +775,18 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
 
     if below:
         top = max(adds[k]["pos"][1] + adds[k]["size"][1] for k in flow) + ROW_GAP + TITLE_H
-        cursors = [top] * below_cols
         for n, k in enumerate(below):
             c = n % below_cols
-            adds[k]["pos"] = [base_x + sum(below_w[:c]) + COL_GAP * c, cursors[c]]
-            cursors[c] += adds[k]["size"][1] + ROW_GAP + TITLE_H
+            adds[k]["pos"] = [base_x + sum(below_w[:c]) + COL_GAP * c, top]
+        _level_rows(adds, below, below_cols, top)
 
-    # An unwired grid is a set of rows, not independent columns. Stacking each column by
-    # its own heights left a short column's next node level with nothing, so the next
-    # batch anchored on a lone node mid-grid and started past the wrap width. Give every
-    # node in a grid row the row's top, and advance by that row's tallest node. A
-    # homogeneous batch lands exactly where the column cursor put it.
+    # A grid is a set of rows, not independent columns. Stacking each column by its own
+    # heights left a short column's next node level with nothing, so the next batch
+    # anchored on a lone node mid-grid and started past the wrap width.
     if grid_cols:
-        row_top = base_y
-        for r in range(0, len(movable), grid_cols):
-            row = movable[r : r + grid_cols]
-            for k in row:
-                adds[k]["pos"][1] = row_top
-            row_top += max(adds[k]["size"][1] for k in row) + ROW_GAP + TITLE_H
+        _level_rows(adds, movable, grid_cols, base_y)
+    if beside:
+        _level_rows(adds, beside, beside_cols, base_y)
 
     # --- collision resolution ---------------------------------------------------
     # Obstacles are every EXISTING node plus any new node pinned to an explicit `at`:
