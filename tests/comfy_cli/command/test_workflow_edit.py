@@ -1567,6 +1567,88 @@ class TestLsNodes:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("command", ["add-node", "apply"])
+@pytest.mark.parametrize("parked", [None, [-8000, 0], [0, 20000]], ids=["control", "far-left", "far-below"])
+def test_unwired_turns_follow_addition_order(command, parked, patched_graph, tmp_path, capsys, monkeypatch):
+    workflow = {
+        "nodes": [{"id": i + 1, "type": "Note", "pos": [i * 450, 0], "size": [300, 260]} for i in range(5)],
+        "links": [],
+        "last_node_id": 5,
+        "last_link_id": 0,
+    }
+    if parked is not None:
+        workflow["nodes"].insert(0, {"id": 6, "type": "Note", "pos": parked, "size": [210, 100]})
+        workflow["last_node_id"] = 6
+    path = _write(tmp_path, workflow)
+    draws = iter(range(9_000, 8_982, -1))
+    monkeypatch.setattr(workflow_ops.random, "getrandbits", lambda bits: next(draws))
+    if command == "apply":
+        ops_path = tmp_path / "ops.json"
+        ops_path.write_text(
+            json.dumps(
+                [
+                    {"op": "add_node", "class_type": "CheckpointLoaderSimple", "as": "loader"},
+                    {"op": "add_node", "class_type": "CLIPTextEncode", "as": "encoder"},
+                    {"op": "connect", "from": "loader.CLIP", "to": "encoder.clip"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        args = ["apply", str(path), "--ops", str(ops_path)]
+    else:
+        args = ["add-node", str(path), "CheckpointLoaderSimple"]
+
+    turns = []
+    for _ in range(6):
+        result = _run(args, capsys)
+        assert result["ok"], result
+        saved = json.loads(path.read_text())
+        old_nodes = workflow["nodes"]
+        assert saved["nodes"][: len(old_nodes)] == old_nodes
+        turns.append(saved["nodes"][len(old_nodes)]["pos"])
+        workflow = saved
+
+    # Follow the previous piece across each row, then wrap when the batch no longer fits.
+    if command == "apply":
+        assert turns == [[0, 330], [830, 330], [0, 636], [830, 636], [0, 942], [830, 942]]
+    else:
+        assert turns == [[x, 330] for x in range(0, 2100, 350)]
+
+
+def test_unwired_batch_clears_a_dense_column(patched_graph, tmp_path, capsys):
+    workflow = {
+        "nodes": [{"id": i + 1, "type": "Note", "pos": [290, 50 + 300 * i], "size": [700, 270]} for i in range(1001)]
+        + [{"id": 1002, "type": "Note", "pos": [0, 0], "size": [210, 10]}],
+        "links": [],
+        "last_node_id": 1002,
+        "last_link_id": 0,
+    }
+    path = _write(tmp_path, workflow)
+    ops_path = tmp_path / "ops.json"
+    ops_path.write_text(
+        json.dumps(
+            [
+                {"op": "add_node", "class_type": "CheckpointLoaderSimple", "as": "loader"},
+                {"op": "add_node", "class_type": "CLIPTextEncode", "as": "encoder"},
+                {"op": "connect", "from": "loader.CLIP", "to": "encoder.clip"},
+                {"op": "add_node", "class_type": "Note", "at": [290, 300360]},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    result = _run(["apply", str(path), "--ops", str(ops_path)], capsys)
+    assert result["ok"], result
+    saved = json.loads(path.read_text())["nodes"]
+    assert saved[:1002] == workflow["nodes"]
+    loader, encoder, pinned = saved[1002:]
+    assert pinned["pos"] == [290, 300360]
+    assert loader["pos"][0] == 290
+    assert encoder["pos"][0] - loader["pos"][0] == 350
+    assert encoder["pos"][1] == loader["pos"][1]
+    assert loader["pos"][1] - 30 >= pinned["pos"][1] + pinned["size"][1] + 10
+
+
 class TestApplyBatch:
     def _empty(self, tmp_path):
         return _write(tmp_path, {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0})
@@ -1703,6 +1785,30 @@ class TestApplyBatch:
         positions = [tuple(n["pos"]) for n in wf["nodes"]]
         assert len(set(positions)) == len(positions)
         assert (0, 0) not in positions
+
+    def test_apply_specs_unwired_placement_does_not_depend_on_id_order(self, monkeypatch):
+        """PR #1220 review (KishoreBot): ``mint_id`` is random, so the highest id is not
+        the newest node. Six unwired two-node turns must land in the same places whether
+        the minted ids ascend or descend; with descending ids turn 1 holds the maximum
+        forever, and an id-keyed anchor stacked every later turn under it."""
+
+        def turns(ids):
+            it = iter(ids)
+            monkeypatch.setattr(workflow_ops, "mint_id", lambda: next(it))
+            wf: dict = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
+            for _ in range(6):
+                specs = [
+                    {"op": "add_node", "class_type": "KSampler", "as": "a"},
+                    {"op": "add_node", "class_type": "KSampler", "as": "b"},
+                ]
+                wf, _, _ = workflow_ops.apply_specs(wf, _graph(), specs)
+            return wf["nodes"]
+
+        up = turns(range(2**52, 2**53, 7919))
+        down = turns(range(2**53, 2**52, -7919))
+        assert [n["id"] for n in down] == sorted((n["id"] for n in down), reverse=True)
+        assert [n["pos"] for n in down] == [n["pos"] for n in up]
+        assert len({tuple(n["pos"]) for n in down}) == len(down)
 
     def test_apply_specs_preserves_typed_catalog_refusal(self):
         workflow = _base_workflow()

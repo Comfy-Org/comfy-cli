@@ -217,3 +217,68 @@ def score_workflow(workflow: dict) -> LayoutScore:
                     edges.append((src, str(n["id"])))
 
     return score(nodes, edges)
+
+
+@dataclass(frozen=True)
+class PlacementScore:
+    """Where one batch of new nodes landed relative to the graph it joined.
+
+    `score` judges a whole layout; this judges a single addition, which is what a
+    user sees go wrong first ("the new nodes are so far away", "they stack"). Lower
+    is better on every field.
+    """
+
+    gap: float
+    """Px between the batch and what it should sit next to: the nearest existing node
+    it is linked to, or the nearest existing node when it is linked to none. 0 when
+    touching or overlapping. A large value is a batch shoved away from its neighbour."""
+
+    overlap_area: float
+    """Px^2 of the batch covering existing nodes (title bands included)."""
+
+    aspect: float
+    """Long side over short side of the whole graph after the addition. 1.0 is square;
+    a run of additions strung along one row drives it up."""
+
+
+def _rect_gap(a: tuple, b: tuple) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    dx = max(bx - (ax + aw), ax - (bx + bw), 0.0)
+    dy = max(by - (ay + ah), ay - (by + bh), 0.0)
+    return math.hypot(dx, dy)
+
+
+def score_placement(nodes: dict, edges: list[tuple], new_ids) -> PlacementScore | None:
+    """Score how the nodes in `new_ids` were placed among the rest of `nodes`.
+
+    Same inputs as `score`, plus the ids minted in this batch. None when the batch or
+    the existing graph has no readable geometry: nothing to be near, nothing to judge.
+    """
+    rects = {k: r for k, v in nodes.items() if (r := _rect(v)) is not None}
+    new = {k for k in new_ids if k in rects}
+    old = {k for k in rects if k not in new}
+    if not new or not old:
+        return None
+
+    linked = {o for a, b in edges for n, o in ((a, b), (b, a)) if n in new and o in old}
+    targets = linked or old
+    gap = min(_rect_gap(rects[n], rects[o]) for n in new for o in targets)
+
+    overlap = 0.0
+    for n in new:
+        nx, ny, nw, nh = rects[n]
+        for o in old:
+            ox, oy, ow, oh = rects[o]
+            dx = min(nx + nw, ox + ow) - max(nx, ox)
+            dy = min(ny + nh, oy + oh) - max(ny, oy)
+            if dx > 0 and dy > 0:
+                overlap += dx * dy
+
+    left = min(r[0] for r in rects.values())
+    top = min(r[1] for r in rects.values())
+    width = max(r[0] + r[2] for r in rects.values()) - left
+    height = max(r[1] + r[3] for r in rects.values()) - top
+    short = min(width, height)
+    aspect = max(width, height) / short if short > 0 else math.inf
+    return PlacementScore(gap=gap, overlap_area=overlap, aspect=aspect)

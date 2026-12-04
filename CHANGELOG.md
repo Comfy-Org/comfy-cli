@@ -49,6 +49,13 @@ history.
 
 ### Fixed
 
+- Nodes added with `comfy workflow add-node` or `apply` that are unwired to
+  existing nodes land beside the last added piece and wrap below the active
+  row. Parked nodes outside that row do not set the wrap origin or width.
+  Template and subgraph insertion continue to place whole blocks beside the
+  existing graph. `layout_quality.score_placement` measures one addition's
+  gap, overlap with existing nodes, and resulting aspect ratio.
+
 - UI-to-API conversion now sends a `PrimitiveNode`'s value to a widget it is
   directly linked to. It previously sent the target node's own saved copy, so a save where
   the two differed ran with the stale value.
