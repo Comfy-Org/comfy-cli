@@ -133,21 +133,23 @@ def test_assign_positions_sizes_a_note_by_name_not_catalog():
         def widget_order(self, _ct):
             return []
 
+    # One existing feeder wired to both puts them in the same layer, so they stack in a
+    # column. (An unwired batch is laid out as a row since #1225.)
+    feeder = {"nodes": [{"id": 1, "pos": [0, 0], "size": [200, 100]}], "links": []}
+    wires = [{"op": "connect", "from": "1.0", "to": "n.0"}, {"op": "connect", "from": "1.0", "to": "s.0"}]
     specs = [
         {"op": "add_node", "class_type": "Note", "as": "n"},
         {"op": "add_node", "class_type": "Sampler", "as": "s"},
     ]
-    out = layout.assign_positions({"nodes": [], "links": []}, _NoCatalog(), specs)
+    out = layout.assign_positions(feeder, _NoCatalog(), specs + wires)
     note_h = layout.note_size("Note")[1]
     assert note_h > layout.DEFAULT_SIZE[1], "precondition: a note is taller than the anonymous fallback"
-    # Same layer (no edges) -> stacked in a column below the note. The gap must
+    # Same layer -> stacked in a column below the note. The gap must
     # clear the NOTE's body; sized as DEFAULT_SIZE the sampler would land inside it.
     gap = out[1]["at"][1] - out[0]["at"][1]
     assert gap >= note_h + layout.TITLE_H
     # And the unknown-type fallback really is smaller, so this test can fail.
-    fallback = layout.assign_positions(
-        {"nodes": [], "links": []}, _NoCatalog(), [{**specs[0], "class_type": "Zote"}, specs[1]]
-    )
+    fallback = layout.assign_positions(feeder, _NoCatalog(), [{**specs[0], "class_type": "Zote"}, specs[1]] + wires)
     assert fallback[1]["at"][1] - fallback[0]["at"][1] < gap
 
 
@@ -468,14 +470,6 @@ def test_pinned_siblings_are_obstacles_for_movable_nodes():
     )
 
 
-# NOTE: the direct-jump collision change (replacing a ROW_GAP-at-a-time march that could
-# run _GUARD * ROW_GAP = 40,000px) ships WITHOUT a red-green regression test. Every fixture
-# tried either did not reach the collision branch or was cleared by the old march too, so
-# the intended proof -- old code exhausts its budget and leaves an overlap -- was not
-# demonstrated. It is a robustness and efficiency change, not a verified bug fix; treat it
-# as unproven until someone builds a case that actually exhausts the guard.
-
-
 # --- multiline widget height, solved from rendered geometry ---------------------------
 #
 # These numbers are not read off the frontend source, they are fitted to what a real
@@ -634,3 +628,156 @@ def test_under_estimating_width_is_what_causes_overlap():
     """
     w = layout.estimate_width("CLIP Text Encode (Prompt)", ("clip",), ("CONDITIONING",), ("text",), 1)
     assert w >= 400.0
+
+
+# --- blocks not wired to the graph ("new nodes go farther and farther away") ---
+# They used to go right of the WHOLE graph's box, top row, so a run of unrelated agent
+# additions became one ever-longer ribbon and each new piece landed farther from the
+# user's work. They now go beside the last piece and wrap into rows.
+
+
+def _unwired_pair_turns(seed, turns):
+    wf = {"nodes": [dict(n) for n in seed], "links": []}
+    next_id = max(n["id"] for n in seed)
+    scores = []
+    for _ in range(turns):
+        specs = [
+            {"op": "add_node", "class_type": "A", "as": "a"},
+            {"op": "add_node", "class_type": "B", "as": "b"},
+            {"op": "connect", "from": "a.0", "to": "b.i0"},
+        ]
+        out = layout.assign_positions(wf, _FakeGraph(), specs)
+        size = layout.estimate_size(2, 1, 2, input_labels=("i0", "i1"), output_labels=("o0",), widget_labels=("a", "b"))
+        new = []
+        for s in out:
+            if s.get("op") == "add_node":
+                next_id += 1
+                new.append(_node(next_id, s["at"], size))
+        wf["nodes"] += new
+        scores.append(
+            quality.score_placement(
+                {str(n["id"]): n for n in wf["nodes"]},
+                [(str(new[0]["id"]), str(new[1]["id"]))],
+                {str(n["id"]) for n in new},
+            )
+        )
+    return wf, scores
+
+
+_ROW_SEED = [_node(i + 1, (i * 380, 0), (300, 260)) for i in range(5)]
+
+
+def test_unwired_additions_wrap_into_rows_instead_of_one_ribbon():
+    wf, scores = _unwired_pair_turns(_ROW_SEED, 6)
+    box = layout._bbox(wf["nodes"])
+    # The old rule made this 6,020 x 290 (aspect ~21). Rows keep it near the seed's width.
+    assert box[2] - box[0] <= layout._WRAP_W
+    assert scores[-1].aspect < 4
+    assert all(s.overlap_area == 0 for s in scores)
+    assert all(s.gap <= layout.COL_GAP + layout._MARGIN for s in scores)
+
+
+def test_unwired_addition_goes_beside_the_last_piece_not_past_the_graph():
+    # A far-off user note used to drag every unrelated addition 8,000px to the right.
+    seed = [_node(1, (0, 0)), _node(2, (8000, 0)), _node(3, (300, 0))]
+    out = layout.assign_positions({"nodes": seed}, _FakeGraph(), [{"op": "add_node", "class_type": "A"}])
+    x, _ = out[0]["at"]
+    assert x < 1000
+    assert x >= 300 + 210  # right of the last piece (id 3), clear of it
+
+
+def test_cascade_pos_follows_the_last_piece_and_wraps():
+    seed = [_node(i + 1, (i * 290, 0)) for i in range(8)]
+    x, y = layout.cascade_pos({"nodes": seed}, [210, 100])
+    assert (x, y) == (0, layout._bbox(seed)[3] + layout.ROW_GAP + layout.TITLE_H)
+
+
+def test_free_spot_follows_array_order_with_string_ids():
+    seed = [_node(4, (0, 0)), _node("sub:1", (0, 300))]
+    assert layout.free_spot(seed, 210) == (210 + layout.COL_GAP, 300)
+
+
+def test_cascade_pos_never_lands_inside_a_very_tall_neighbour():
+    seed = [_node(1, (290, 0), (210, 50000)), _node(2, (0, 0))]
+    x, y = layout.cascade_pos({"nodes": seed}, [210, 100])
+    rect = layout.occupied((x, y), [210, 100])
+    assert not any(layout._overlaps(rect, layout._rect(n)) for n in seed)
+
+
+# PR #1220 review findings: free_spot must read the anchor's row, not one array entry
+# and not the whole graph's box.
+
+
+def test_free_spot_reverse_order_batch_goes_right_of_the_row_not_on_the_loader():
+    # `add encoder; add loader`: the loader (column 0) is last in the array.
+    seed = [_node(1, (300, 0)), _node(2, (0, 0))]
+    x, y = layout.free_spot(seed, 210)
+    assert (x, y) == (300 + 210 + layout.COL_GAP, 0)
+
+
+def test_free_spot_skips_a_last_node_with_unreadable_geometry():
+    seed = [_node(1, (5000, 5000)), {"id": 2, "type": "A", "pos": None, "size": None}]
+    x, y = layout.free_spot(seed, 210)
+    assert (x, y) == (5000 + 210 + layout.COL_GAP, 5000)
+
+
+def test_free_spot_far_left_outlier_at_another_height_does_not_force_a_wrap():
+    seed = [_node(1, (-8000, 3000)), _node(2, (0, 0))]
+    x, y = layout.free_spot(seed, 210)
+    assert (x, y) == (210 + layout.COL_GAP, 0)
+
+
+def test_cascade_pos_accepts_mapping_form_size():
+    seed = [_node(1, (0, 0))]
+    assert layout.cascade_pos({"nodes": seed}, {"0": 210, "1": 100}) == layout.cascade_pos({"nodes": seed}, [210, 100])
+
+
+def test_large_unwired_batch_wraps_inside_wrap_width():
+    # One row had no width bound: 20 default-size nodes became one ~5,800px ribbon.
+    # The batch now wraps into a grid whose width stays inside _WRAP_W, without overlap.
+    seed = [_node(1, (0, 0))]
+    specs = [{"op": "add_node", "class_type": "A", "as": f"n{i}"} for i in range(20)]
+    out = layout.assign_positions({"nodes": seed}, _FakeGraph(), specs)
+    size = layout.estimate_size(2, 1, 2, input_labels=("i0", "i1"), output_labels=("o0",), widget_labels=("a", "b"))
+    rects = [layout.occupied(s["at"], size) for s in out if s.get("op") == "add_node"]
+    assert len(rects) == 20
+    left = min(r[0] for r in rects)
+    right = max(r[0] + r[2] for r in rects)
+    assert right - left <= layout._WRAP_W
+    assert len({r[1] for r in rects}) > 1  # more than one row
+    for i, a in enumerate(rects):
+        for b in rects[i + 1 :]:
+            assert a[0] + a[2] <= b[0] or b[0] + b[2] <= a[0] or a[1] + a[3] <= b[1] or b[1] + b[3] <= a[1]
+
+
+def test_mixed_height_unwired_batches_keep_rows_and_wrap():
+    # #1226 review: a tall node stacked its grid column independently, so the batch's last
+    # node sat alone below the rest. The next batch anchored on it and started mid-grid,
+    # spanning 3,280px against a 2,400px wrap width. Grid rows now share a top y.
+    sizes = {"Tall": [400, 1046], "Short": [400, 216]}
+    kinds = ["Short", "Short", "Tall"] + ["Short"] * 5
+
+    class _NoCatalog:
+        def node(self, _ct):
+            return None
+
+        def widget_order(self, _ct):
+            return []
+
+    wf: dict = {"nodes": [], "links": []}
+    batches = []
+    for tag in ("a", "b"):
+        specs = [{"op": "add_node", "class_type": k, "as": f"{tag}{i}"} for i, k in enumerate(kinds)]
+        out = layout.assign_positions(wf, _NoCatalog(), specs, unknown_size_resolver=sizes.get)
+        for s in out:
+            wf["nodes"].append({"id": len(wf["nodes"]) + 1, "pos": s["at"], "size": sizes[s["class_type"]]})
+        batches.append(out)
+    for out in batches:
+        assert len({s["at"][1] for s in out}) == 2  # 8 nodes of width 400 -> two grid rows
+        assert out[5]["at"][1] == out[7]["at"][1]  # the row under the tall node stays level
+    assert batches[1][0]["at"][0] == batches[0][0]["at"][0]  # the next batch wraps to the left edge
+    left = min(n["pos"][0] for n in wf["nodes"])
+    right = max(n["pos"][0] + n["size"][0] for n in wf["nodes"])
+    assert right - left <= layout._WRAP_W
+    rects = [layout.occupied(n["pos"], n["size"]) for n in wf["nodes"]]
+    assert not any(layout._overlaps(a, b, 0) for i, a in enumerate(rects) for b in rects[i + 1 :])

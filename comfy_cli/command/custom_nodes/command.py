@@ -1231,6 +1231,59 @@ def _report_agent_pack_hygiene(force: bool) -> None:
         print(f"[yellow]Agent pack hygiene: not checked: {sanitize_markup(note)}[/yellow]")
 
 
+MAX_CATALOG_CHANGES_SHOWN = 20
+
+
+def _report_catalog_changes(force: bool) -> None:
+    """Advisory: installed classes this pack redefines whose inputs move. Never fails."""
+    from comfy_cli.command.custom_nodes import agent_pack_hygiene, catalog_advisory
+    from comfy_cli.host_port import resolve_host_port
+    from comfy_cli.output.sanitize import sanitize_markup
+
+    pack = pathlib.Path.cwd()
+    notes: list[str] = []
+    try:
+        # Loading the classes imports the pack, so it runs for agent packs (or
+        # on request), the same gate as the hygiene check.
+        if not (force or agent_pack_hygiene.is_agent_pack(pack)):
+            return
+        agent = catalog_advisory.find_local_agent()
+        if agent is None:
+            notes.append("no local agent is running, so nothing judged input-order changes")
+            changes = []
+        else:
+            workspace = workspace_manager.workspace_path
+            host, port = resolve_host_port(None, None)
+            changes = catalog_advisory.check_pack(
+                pack, agent, workspace, resolve_workspace_python(workspace), host, port, notes
+            )
+    except Exception as e:  # noqa: BLE001 - advisory only: never block the publishing checks
+        print(f"[yellow]Input order check could not run: {sanitize_markup(str(e))}[/yellow]")
+        return
+    if not changes and not notes:
+        print("[green]Input order check: no installed node class changes its inputs.[/green]")
+        return
+    if changes:
+        print(
+            f"[yellow]Input order check: {len(changes)} installed node class(es) change their inputs "
+            "(validation does not fail on these):[/yellow]"
+        )
+    for change in changes[:MAX_CATALOG_CHANGES_SHOWN]:
+        meaning = {
+            "breaking": "saved workflows using it would load values into the wrong inputs",
+            "migrates": "saved workflows are migrated to the new order",
+            "compatible": "inputs only appended, saved workflows are unaffected",
+        }.get(change.compatibility, change.compatibility)
+        print(
+            f"[yellow]  {sanitize_markup(change.class_type)} ({sanitize_markup(change.compatibility)}): "
+            f"{sanitize_markup(catalog_advisory.describe(change))}. {sanitize_markup(meaning)}[/yellow]"
+        )
+    if len(changes) > MAX_CATALOG_CHANGES_SHOWN:
+        print(f"[yellow]  ... and {len(changes) - MAX_CATALOG_CHANGES_SHOWN} more[/yellow]")
+    for note in notes:
+        print(f"[yellow]Input order check: not checked: {sanitize_markup(note)}[/yellow]")
+
+
 @app.command("validate", help="Validate this custom node for registry publishing")
 @tracking.track_command("publish")
 def validate(
@@ -1238,8 +1291,9 @@ def validate(
         bool,
         typer.Option(
             "--agent-pack",
-            help="Also run the advisory agent-pack hygiene check. It runs on its own when the pack "
-            "carries the local agent's install record or an `agent.` extension name.",
+            help="Also run the advisory agent-pack checks: hygiene, and whether the pack changes the "
+            "inputs of node classes already installed (asks the running local agent). They run on their "
+            "own when the pack carries the local agent's install record or an `agent.` extension name.",
         ),
     ] = False,
 ):
@@ -1247,6 +1301,7 @@ def validate(
     Run validation checks that would be performed during publishing.
     """
     _report_agent_pack_hygiene(agent_pack)
+    _report_catalog_changes(agent_pack)
     validate_node_for_publishing()
 
 

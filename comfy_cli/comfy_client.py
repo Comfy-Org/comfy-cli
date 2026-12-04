@@ -34,6 +34,7 @@ from comfy_cli.http import (
 )
 from comfy_cli.http import assert_safe_url as _assert_safe_url
 from comfy_cli.target import Target
+from comfy_cli.workflow_source import workflow_source_headers
 
 # Transient HTTP failures during polling should back off and retry, not abort.
 # Only idempotent requests are retried in-request, for 429 and transient 5xx
@@ -426,7 +427,13 @@ class Client:
                 request_payload["partial_execution_targets"] = list(output_node_ids)
             return request_payload
 
-        resp = self._request("POST", ("prompt",), body_factory=payload, timeout=timeout)
+        resp = self._request(
+            "POST",
+            ("prompt",),
+            body_factory=payload,
+            timeout=timeout,
+            headers=(workflow_source_headers() or None) if self.target.is_cloud else None,
+        )
         if not isinstance(resp, dict) or "prompt_id" not in resp:
             raise HTTPError(200, "missing prompt_id in response", json.dumps(resp) if resp else "")
         return SubmitResult(
@@ -565,6 +572,7 @@ class Client:
         poll_interval: float = 2.0,
         timeout: float = 600.0,
         progress_probe=None,
+        ended_probe=None,
     ) -> dict:
         """Block until the prompt finishes; return the final history record.
 
@@ -583,6 +591,13 @@ class Client:
         nothing about the job, which is usually still running. A little
         jitter on the interval keeps concurrent waiters from synchronizing
         into request bursts that trip cloud rate limits.
+
+        ``ended_probe(history_record)`` runs after ``progress_probe`` on every
+        poll whose history record is not yet done. A non-None return ends the
+        wait and is returned in place of the history record. Cloud uses it to
+        stop on a job its jobs endpoint already reports as failed or
+        cancelled: such a job may never get a done history record, so without
+        it the wait would only end on the silence timeout.
         """
         sentinel = object()
         last_signal = sentinel
@@ -610,6 +625,10 @@ class Client:
                 if signal != last_signal:
                     last_signal = signal
                     last_change = time.time()
+            if ended_probe is not None:
+                ended = ended_probe(record)
+                if ended is not None:
+                    return ended
             if time.time() - last_change >= timeout:
                 raise TimeoutError(f"workflow {prompt_id} reported no progress for {timeout}s")
             nap = poll_interval + random.uniform(0, min(poll_interval, 1.0) * 0.5)

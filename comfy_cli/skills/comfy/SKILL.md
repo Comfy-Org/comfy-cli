@@ -741,13 +741,15 @@ When the cloud workspace has `cli_cloud_save_enabled` on (`GET /api/features`),
 `workflow save` of an editor-format workflow (`nodes[]`) instead writes the
 file into a new folder in the Cloud Workflows sidebar, named after `--name`
 (`<name> (2)` and so on when the folder has files or a workflow of that name
-exists; nothing is ever replaced), and `data.url` is a link that opens that
-folder. `data.workflow_id` is still the saved workflow's id. When
+exists; a plain save never replaces anything, while `--replace <data.filename>`
+overwrites the file an earlier save made), and `data.url` is a link that opens
+that folder. `data.workflow_id` is still the saved workflow's id. When
 `private_saved_file_links_enabled` is also on, the link opens only that
 workflow (`workflowId=<data.workflow_id>`) instead; `data.url_opens` is
 `workflow` or `folder`, and for a folder link `data.folder_link_reason` says
 why (`workflow_links_off`, `record_not_found`, `record_ambiguous`,
-`record_lookup_failed`); treat a value not listed here as `folder`. Hand back
+`record_lookup_failed`, or `record_stale` after a `--replace` whose record Cloud
+does not resolve to the file); treat a value not listed here as `folder`. Hand back
 `data.url` as returned. The link opens
 Comfy Cloud itself unless `--deployment <id>` names a build. `data.warnings[]`
 may carry `description_ignored`, `workspace_unknown` or
@@ -963,7 +965,8 @@ subgraph contains a partner node. If no partner credential is sent, it may fail
 mid-run with `execution_error`. On a
 `--where cloud --wait` run, `data.warnings` reports `partial_execution` with `missing_output_node_ids`
 when a targeted node returned nothing, and `partial_execution_targets_ignored`
-when the server ran untargeted nodes anyway. Without `--wait`, the same check
+when the server ran untargeted *output* nodes anyway (a replayed cached preview
+from an intermediate node does not warn). Without `--wait`, the same check
 runs when the job is followed with `comfy jobs watch <prompt_id> --where cloud`
 (or `comfy jobs status`): read `data.warnings` there.
 

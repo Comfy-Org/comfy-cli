@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import random
 import re
 from collections.abc import Iterable
@@ -114,12 +115,13 @@ def is_subgraph_uuid(node_type: Any) -> bool:
     return tuple(len(p) for p in parts) == (8, 4, 4, 4, 12)
 
 
-def convert_ui_to_api(workflow: dict, object_info: dict) -> dict:
+def convert_ui_to_api(workflow: dict, object_info: dict, *, report_widget_disagreements: bool = True) -> dict:
     """Convert a UI-format workflow to API format.
 
     Args:
         workflow: UI workflow with ``nodes`` and ``links`` keys.
         object_info: ``/object_info`` response: ``{node_type: schema}``.
+        report_widget_disagreements: Disable for synthetic coverage probes.
 
     Returns:
         API-format dict: ``{node_id_str: {class_type, inputs, _meta}}``.
@@ -127,12 +129,12 @@ def convert_ui_to_api(workflow: dict, object_info: dict) -> dict:
     from comfy_cli.cql.promoted import PromotionTraversalLimitError
 
     try:
-        return _convert_ui_to_api(workflow, object_info)
+        return _convert_ui_to_api(workflow, object_info, report_widget_disagreements=report_widget_disagreements)
     except PromotionTraversalLimitError as exc:
         raise WorkflowConversionError(str(exc)) from exc
 
 
-def _convert_ui_to_api(workflow: dict, object_info: dict) -> dict:
+def _convert_ui_to_api(workflow: dict, object_info: dict, *, report_widget_disagreements: bool) -> dict:
     if is_api_format(workflow):
         return workflow
     if not isinstance(workflow, dict):
@@ -201,6 +203,7 @@ def _convert_ui_to_api(workflow: dict, object_info: dict) -> dict:
                 primitive_values=primitive_values,
                 bypassed=bypassed,
                 nodes_to_exclude=nodes_to_exclude,
+                report_widget_disagreements=report_widget_disagreements,
             )
         except DynamicGroupBindingError as exc:
             raise WorkflowConversionError(f"Node {node_id_str} ({node_type}): {exc}") from exc
@@ -1696,6 +1699,7 @@ def _build_api_node(
     primitive_values: dict[str, Any],
     bypassed: set[str],
     nodes_to_exclude: set[str],
+    report_widget_disagreements: bool,
 ) -> dict:
     api_node: dict = {"inputs": {}, "class_type": node_type}
     # Resolve the schema once via _schema_for so every consumer
@@ -1711,6 +1715,8 @@ def _build_api_node(
 
     link_inputs: dict[str, list] = {}
     primitive_inputs: dict[str, Any] = {}
+    primitive_overrides: dict[str, Any] = {}
+    dynamic_prompt_names = _dynamic_prompt_input_names(node_type, node, object_info)
     # A malformed node can carry a truthy non-list here (``"inputs": 1``). The
     # per-node guard in the caller would turn the TypeError into a dropped node;
     # treating it as "no inputs" converts the widgets instead.
@@ -1743,7 +1749,28 @@ def _build_api_node(
 
         actual_id_str = str(actual_id)
         if actual_id_str in primitive_values:
-            primitive_inputs[input_name] = _wrap_widget_value(primitive_values[actual_id_str])
+            value = primitive_values[actual_id_str]
+            primitive_inputs[input_name] = _wrap_widget_value(value)
+            # The frontend copies only to immediate target widgets. Legacy
+            # Reroute nodes can resolve a source without copying its value.
+            if str(ld["source_id"]) != actual_id_str:
+                continue
+            spec = _declared_input_spec(_schema_input_def(schema), input_name)
+            if _is_widget_input(spec)[1]:
+                # The saved selector determines the layout of its dependent widgets.
+                continue
+            properties = tracers.node_by_id[actual_id_str].get("properties")
+            if (
+                isinstance(properties, dict)
+                and properties.get("Run widget replace on values")
+                and isinstance(value, str)
+                and re.search(r"%[^%]+%", value)
+            ):
+                # Use the saved target copy when the frontend expands tokens.
+                continue
+            serialized = _serialize_widget_value(input_name, value, dynamic_prompt_names)
+            primitive_inputs[input_name] = serialized
+            primitive_overrides[input_name] = serialized
         elif actual_id_str in nodes_to_exclude:
             continue
         elif actual_id_str in bypassed:
@@ -1751,13 +1778,20 @@ def _build_api_node(
         else:
             link_inputs[input_name] = [actual_id_str, actual_slot]
 
-    widget_inputs = _collect_widget_inputs(node, node_type, object_info, link_inputs)
+    widget_inputs = _collect_widget_inputs(
+        node,
+        node_type,
+        object_info,
+        link_inputs,
+        primitive_overrides=primitive_overrides,
+        dynamic_prompt_names=dynamic_prompt_names,
+        report_widget_disagreements=report_widget_disagreements,
+    )
     # ``widget_inputs`` is the save's own positional fill, so it is what tells a
     # complete widget inventory from a legacy converted-only marker list — see
     # ``_saved_widget_names``.
     saved_widget_names = _saved_widget_names(node, schema, widget_inputs)
     default_inputs = _collect_default_inputs(schema, widget_inputs, primitive_inputs, link_inputs, saved_widget_names)
-
     ordered = _get_ordered_input_names(node_type, node, object_info)
     if ordered:
         # First widget-like values in the declared order, then link inputs.
@@ -1939,12 +1973,59 @@ def _dynamic_combo_option_keys(input_spec: Any) -> list[Any]:
     return [option.get("key") for option in options if isinstance(option, dict)]
 
 
+def _values_disagree(positional: Any, named: Any) -> bool:
+    """True when a positional slot and its named entry hold different values.
+
+    ``True == 1`` in Python, but a Boolean widget holding ``1`` (or an INT
+    holding ``true``) is exactly the kind of drift worth reporting, so a
+    bool-versus-non-bool pair always disagrees.
+    """
+    if isinstance(positional, bool) != isinstance(named, bool):
+        return True
+    if isinstance(positional, list) and isinstance(named, list):
+        return len(positional) != len(named) or any(
+            _values_disagree(left, right) for left, right in zip(positional, named)
+        )
+    if isinstance(positional, dict) and isinstance(named, dict):
+        return positional.keys() != named.keys() or any(
+            _values_disagree(value, named[key]) for key, value in positional.items()
+        )
+    if isinstance(positional, float) and isinstance(named, float) and math.isnan(positional) and math.isnan(named):
+        return False
+    return positional != named
+
+
+def _usable_named_values(node: dict | None) -> dict[str, Any] | None:
+    """A node's ``widgets_values_named`` map when it is usable, else ``None``.
+
+    Ports ``usableNamedValues`` from ``@comfyorg/api-to-workflow``
+    (``src/converter/widgetMapper.ts`` in ``Comfy-Org/comfy-cloud-mcp-server``,
+    the package ``cql/engine.py``'s A23 write-side mirroring already follows).
+    A non-object or an array both read as absent -- ``isinstance(named, dict)``
+    covers both in Python, where a list is never a dict.
+
+    An EMPTY map is absent too. ``serialize()`` writes ``{}`` only when the node
+    has no widget it serializes at all, so an empty map carries no widget value
+    by construction, while treating it as present would be enough to make the
+    walk below run against a named map for a node whose ``widgets_values`` is
+    missing entirely -- fabricating values for widgets the file never mentioned.
+    """
+    if not isinstance(node, dict):
+        return None
+    named = node.get("widgets_values_named")
+    if not isinstance(named, dict) or not named:
+        return None
+    return named
+
+
 def _schema_widget_pairs(
     schema: Any,
     widget_values: list[Any],
     *,
     node_type: str | None = None,
     node: dict | None = None,
+    linked_widgets: Iterable[str] = (),
+    report_widget_disagreements: bool = True,
 ) -> list[tuple[str, Any]]:
     """Pair a schema's widget inputs with their ``widgets_values`` slots.
 
@@ -2025,7 +2106,12 @@ def _schema_widget_pairs(
             names = listed + [n for n in names if n not in listed]
         ordered.extend((n, section_def[n]) for n in names)
 
-    def walk(strict: bool, saved_node: dict | None = node) -> tuple[list[tuple[str, Any]], bool, list[tuple[Any, ...]]]:
+    # Only the named walk records disagreements, and only an accepted walk emits them.
+    disagreements: dict[str, bool] = {}
+
+    def walk(
+        strict: bool, saved_node: dict | None = node, use_named: dict[str, Any] | None = None
+    ) -> tuple[list[tuple[str, Any]], bool, list[tuple[Any, ...]]]:
         # ``saved_node`` is the node whose recorded widget order sub-inputs are
         # expanded in; ``None`` means "ignore the save, use the catalog order".
         # ``strict`` assumes the current frontend's slot layout: every exact
@@ -2033,6 +2119,15 @@ def _schema_widget_pairs(
         # control keyword there is always consumed. Returns the pairs and
         # whether the walk used every value with no widget left short, plus
         # the warnings it would log (only the chosen walk's are emitted).
+        #
+        # ``use_named`` resolves each widget's value by name against
+        # ``widgets_values_named`` INSIDE this same walk, with a per-widget
+        # positional fallback -- not post-hoc substitution over the pairs this
+        # walk returns, which cannot work: a slot the array ran out of never
+        # gets a pair appended at all (see ``short`` below), so there would be
+        # nothing to substitute into. ``None`` leaves every widget positional,
+        # which is how the layout-selection calls below establish the
+        # candidate test's basis before any named lookup is attempted.
         pairs: list[tuple[str, Any]] = []
         warnings: list[tuple[Any, ...]] = []
         vidx = 0
@@ -2068,7 +2163,14 @@ def _schema_widget_pairs(
                     ):
                         legacy_buttons_consumed = True
                         vidx += 1
-            if vidx >= len(widget_values):
+            # A named hit can supply a widget after the positional array is
+            # exhausted.  This is the package reader's name-first rule: the
+            # array still determines slot consumption when a slot exists, but
+            # it does not prevent a current frontend's named register from
+            # restoring a truncated tail.
+            structural = spec[0] == "COMFY_DYNAMICGROUP_V3" or is_dynamic
+            named_hit = use_named is not None and not structural and name in use_named and use_named[name] is not None
+            if vidx >= len(widget_values) and not named_hit:
                 if legacy_buttons_consumed:
                     # A save truncated after its button markers still names this
                     # LOAD_3D slot; emit the component's empty state rather than
@@ -2077,8 +2179,38 @@ def _schema_widget_pairs(
                     return
                 short = True
                 return
-            value = widget_values[vidx]
-            vidx += 1
+            # A positional slot, when present, is consumed either way, so the
+            # named map changes only the VALUE in the pair.  With no slot, a
+            # named hit still emits the widget and consumes nothing.
+            #
+            # EXCEPT where the value is not just a value: a dynamic group's
+            # value is its ROW COUNT and a dynamic combo's is its SELECTOR, and
+            # both decide how many further slots the walk consumes below. Those
+            # two stay positional, because the slot arithmetic is a statement
+            # about ``widgets_values`` and a map that disagrees with it there
+            # does not merely report a different value -- it desynchronises the
+            # walk from the array it is walking. Measured on
+            # ``dynamic_group.json``'s ``populated`` case: a map whose ``loras``
+            # read 1 against an array holding 2 rows put ``C.safetensors`` into
+            # the node's trailing ``after`` STRING input, and one reading 3
+            # raised ``DynamicGroup row count does not match the saved widget
+            # values`` on a workflow that converts cleanly. Neither is a value
+            # disagreement the map can legitimately express.
+            if named_hit:
+                value = use_named[name]
+            else:
+                value = widget_values[vidx]
+            if vidx < len(widget_values):
+                if report_widget_disagreements and use_named is not None and name not in linked_widgets:
+                    positional_value = widget_values[vidx]
+                    named_value = use_named.get(name)
+                    if (
+                        positional_value is not None
+                        and named_value is not None
+                        and _values_disagree(positional_value, named_value)
+                    ):
+                        disagreements[name] = structural
+                vidx += 1
             if spec[0] == "COMFY_DYNAMICGROUP_V3":
                 template = spec[1].get("template", {})
                 fields = [(n, s) for section in ("required", "optional") for n, s in template.get(section, {}).items()]
@@ -2100,8 +2232,8 @@ def _schema_widget_pairs(
                     # schema (model renamed/removed server-side, or object_info /
                     # workflow version skew). Its sub-input value slots go
                     # unconsumed, so every following widget reads a shifted slot.
-                    # We can't recover the alignment, but warn so the corruption
-                    # isn't silent.
+                    # We can't recover the alignment, so this is reported so the
+                    # corruption isn't silent.
                     warnings.append(
                         (
                             "Dynamic-combo input %r selector %r matched no option in the current "
@@ -2140,8 +2272,11 @@ def _schema_widget_pairs(
     # the current layout first and keep it only when it accounts for every
     # value exactly; otherwise fall back to the lenient walk, which refuses to
     # take a keyword the next COMBO lists.
+    chosen_strict = True
+    chosen_saved_node = node
     pairs, exact, warnings = walk(strict=True)
     if not exact:
+        chosen_strict = False
         pairs, exact, warnings = walk(strict=False)
     if not exact and node is not None:
         # Neither stream shape accounts for the array under the SAVED sub-order.
@@ -2165,10 +2300,96 @@ def _schema_widget_pairs(
         for catalog_strict in (True, False):
             catalog_pairs, catalog_exact, catalog_warnings = walk(strict=catalog_strict, saved_node=None)
             if catalog_exact:
-                pairs, warnings = catalog_pairs, catalog_warnings
+                pairs, exact, warnings = catalog_pairs, catalog_exact, catalog_warnings
+                chosen_strict, chosen_saved_node = catalog_strict, None
                 break
+
+    # Candidate test for ``widgets_values_named``, applied against the layout
+    # this walk already chose above (purely from the positional structure,
+    # unaffected by any named lookup). Mirrors the package's basis
+    # (``widgetMapper.ts:1660-1664``): every widget this positional-only pass
+    # sourced from a REAL (non-``None``) slot must be present, and non-``None``,
+    # in the map. An empty basis is not enough to trust a map-only walk:
+    # without one real positional slot there is no evidence that the map
+    # belongs to this saved layout rather than an older or foreign one.
+    #
+    # Two slots are excluded from the requirement, and they are NOT symmetric:
+    #
+    # * A widget with no slot at all is absent from the candidate requirement.
+    #   The positional walk stays short, while the named walk may emit it from
+    #   the map. This mirrors the package's name-first read and restores a
+    #   truncated tail without pretending a positional slot was consumed.
+    # * A ``None`` slot -- what ``serialize()`` leaves for a widget it does not
+    #   serialize -- is excluded so a map need not carry it, which is what makes
+    #   the per-widget fallback work. The map MAY still name it, and then the
+    #   named walk emits that value in place of the ``None``. So the two
+    #   readings do not agree here; the map wins, consistent with preferring it
+    #   everywhere else.
+    named = _usable_named_values(node)
+    if named is not None:
+        positional_names = {name for name, value in pairs if value is not None}
+        if positional_names and all(name in named and named[name] is not None for name in positional_names):
+            named_pairs, named_exact, named_warnings = walk(
+                strict=chosen_strict, saved_node=chosen_saved_node, use_named=named
+            )
+            # Adopt the named walk only when it preserves the positional
+            # walk's structure. It may extend that structure with a named-only
+            # tail after the array ran out (A-3), so the positional names must
+            # be an exact prefix rather than the whole list. Keeping the group
+            # row count and the dynamic-combo
+            # selector positional above should already make that identity hold
+            # by construction, since nothing else in ``consume`` derives slot
+            # consumption from the value -- this enforces it instead of relying
+            # on that staying true. A named walk that diverges is not a
+            # different set of values, it is a walk desynchronised from the
+            # array, and the positional result is the one to keep.
+            positional_pair_names = [name for name, _ in pairs]
+            named_pair_names = [name for name, _ in named_pairs]
+            preserves_positional_structure = named_pair_names[: len(positional_pair_names)] == positional_pair_names
+            filled_widget_names = [name for name, value in pairs if value is not None]
+            saved_widget_names = _saved_widget_names(node, schema, filled_widget_names)
+            if saved_widget_names is not None:
+                marker_coverage = _marker_coverage(saved_widget_names)
+                socketless_names = {name for name, spec in ordered if _is_socketless_widget(spec)}
+                named_prefix = [
+                    positional_pair
+                    if positional_pair[1] is None
+                    and positional_pair[0] not in marker_coverage
+                    and positional_pair[0] not in socketless_names
+                    else named_pair
+                    for positional_pair, named_pair in zip(
+                        pairs, named_pairs[: len(positional_pair_names)], strict=True
+                    )
+                ]
+                named_pairs = named_prefix + [
+                    pair
+                    for pair in named_pairs[len(positional_pair_names) :]
+                    if pair[0] in marker_coverage or pair[0] in socketless_names
+                ]
+            if preserves_positional_structure and (not exact or named_exact):
+                pairs, warnings = named_pairs, named_warnings
+                for name, structural in disagreements.items():
+                    warnings.append(
+                        (
+                            "Node %s (%s) widget %r: widgets_values_named disagrees with widgets_values. "
+                            "Conversion uses the %s value. Check both entries in the saved workflow.",
+                            str(node.get("id")).replace(":", "/"),
+                            node_type,
+                            name,
+                            "positional" if structural else "named",
+                        )
+                    )
+
     for warning in warnings:
-        logger.warning(*warning)
+        # ERROR, not WARNING, for the same reason `tracking.py` gives for its
+        # own: the CLI's default LOG_LEVEL is ERROR (see
+        # `comfy_cli.logging.setup_logging`, which `cmdline` runs at import), so
+        # a WARNING here is dropped before it reaches a handler and the caller
+        # never learns the graph it just converted is misaligned. Both of these
+        # mean "the emitted API graph does not match the saved one", which is a
+        # wrong-output condition rather than advice. The envelope has no
+        # warnings field, so stderr is the only channel there is.
+        logger.error(*warning)
     return pairs
 
 
@@ -2450,16 +2671,28 @@ def _widget_rejects_control_value(input_spec: Any, value: str) -> bool:
     return False
 
 
+def _serialize_widget_value(name: str, value: Any, dynamic_prompt_names: set[str]) -> Any:
+    if name in dynamic_prompt_names and isinstance(value, str):
+        value = process_dynamic_prompt(value)
+    return _wrap_widget_value(value)
+
+
 def _collect_widget_inputs(
-    node: dict, node_type: str, object_info: dict, link_inputs: dict[str, list]
+    node: dict,
+    node_type: str,
+    object_info: dict,
+    link_inputs: dict[str, list],
+    *,
+    primitive_overrides: dict[str, Any],
+    dynamic_prompt_names: set[str],
+    report_widget_disagreements: bool,
 ) -> dict[str, Any]:
     widget_values = node.get("widgets_values")
-    dynamic_prompt_names = _dynamic_prompt_input_names(node_type, node, object_info)
 
     def emit(name: str, value: Any) -> Any:
-        if name in dynamic_prompt_names and isinstance(value, str):
-            value = process_dynamic_prompt(value)
-        return _wrap_widget_value(value)
+        if name in primitive_overrides:
+            return primitive_overrides[name]
+        return _serialize_widget_value(name, value, dynamic_prompt_names)
 
     out: dict[str, Any] = {}
     schema = _schema_for(node_type, node, object_info)
@@ -2513,7 +2746,31 @@ def _collect_widget_inputs(
     if not isinstance(widget_values, list):
         return {}
 
-    if any(isinstance(v, dict) for v in widget_values):
+    # The Lora-stack shortcut below is for nodes with NO declared widget slots
+    # of their own (the dynamic Power Lora Loader row list). A node that DOES
+    # declare a widget absorbs its own dict-shaped value through the ordinary
+    # schema walk below instead -- otherwise a drawn curve's own ``{"type":
+    # "linear", "points": [...]}`` gets read as a self-naming Lora entry and
+    # lands under a bogus ``linear`` input while ``curve`` falls back to its
+    # schema default (comfy-cli#1171 review, CurveEditor.curve).
+    pre_absorb_schema_widgets = any(_is_widget_input(spec)[0] for spec in input_specs) if schema else False
+    # A legacy "no rows yet" save -- e.g. ``[{}, ""]`` -- carries no entry
+    # ``_is_absorbable_dict`` recognizes, since an empty dict names nothing.
+    # Falling through from there sent ``{}``/``""`` down the positional walk,
+    # landing them on real sockets like ``model``/``clip`` instead of being
+    # skipped the same way a non-empty absorbable list skips them.
+    # An all-empty-markers save needs at least one empty DICT to be a "no rows
+    # yet" lora save. A list of bare scalars -- e.g. ``[""]`` with no schema --
+    # is not one: routing it to the absorber emits ``{"➕ Add Lora": ""}`` and
+    # drops the marked widget's value, where the positional fallback keeps it
+    # under its own widget name. So require a dict marker, not merely the
+    # absence of anything else.
+    only_empty_markers = (
+        widget_values
+        and any(isinstance(v, dict) and not v for v in widget_values)
+        and all((isinstance(v, dict) and not v) or v == "" for v in widget_values)
+    )
+    if not pre_absorb_schema_widgets and (any(_is_absorbable_dict(v) for v in widget_values) or only_empty_markers):
         _absorb_dict_widget_values(widget_values, out, link_inputs)
         return out
 
@@ -2524,7 +2781,18 @@ def _collect_widget_inputs(
     # ``model`` before ``seed``). It also skips connection-only sub-inputs
     # (e.g. ``COMFY_AUTOGROW_V3`` images) so they never consume a value slot.
     schema = _schema_for(node_type, node, object_info)
-    pairs = _schema_widget_pairs(schema, widget_values, node_type=node_type, node=node) if schema else []
+    pairs = (
+        _schema_widget_pairs(
+            schema,
+            widget_values,
+            node_type=node_type,
+            node=node,
+            linked_widgets={*link_inputs, *primitive_overrides},
+            report_widget_disagreements=report_widget_disagreements,
+        )
+        if schema
+        else []
+    )
     schema_widgets = any(_is_widget_input(spec)[0] for spec in input_specs) if schema else False
     if pairs or schema_widgets:
         for name, value in pairs:
@@ -2562,6 +2830,20 @@ def _collect_widget_inputs(
     return out
 
 
+def _is_absorbable_dict(value: Any) -> bool:
+    """True only for the self-naming dict entries ``_absorb_dict_widget_values`` understands.
+
+    ``type``'s value becomes an input NAME, so it must be a non-empty string --
+    an unhashable value (a list or dict) raises ``TypeError`` at the lookup in
+    ``link_inputs`` and loses the whole node; ``None`` or ``""`` would silently
+    name nothing while still discarding the node's other widgets.
+    """
+    if not isinstance(value, dict) or not value:
+        return False
+    type_value = value.get("type")
+    return (isinstance(type_value, str) and bool(type_value)) or "lora" in value
+
+
 def _absorb_dict_widget_values(widget_values: list[Any], out: dict[str, Any], link_inputs: dict[str, list]) -> None:
     lora_counter = 0
     for value in widget_values:
@@ -2570,8 +2852,18 @@ def _absorb_dict_widget_values(widget_values: list[Any], out: dict[str, Any], li
                 continue
             if "type" in value:
                 name = value.get("type")
-                if name and name not in link_inputs:
+                # The name must be a STRING before it reaches the membership test
+                # below. ``_is_absorbable_dict`` admits the whole list when ANY
+                # entry qualifies, so a list like
+                # ``[{"lora": "a.safetensors"}, {"type": ["bad"], "value": 1}]``
+                # arrives here on the strength of its lora entry and then hands an
+                # unhashable list to ``in link_inputs`` -- a TypeError that escapes
+                # ``_collect_widget_inputs`` and drops the ENTIRE node, valid lora
+                # row included. A malformed name belongs in the warning branch.
+                if isinstance(name, str) and name and name not in link_inputs:
                     out[name] = value
+                else:
+                    logger.warning("Dict-absorb dropped a type-keyed widget value with no usable name: %r", value)
             elif "lora" in value:
                 lora_counter += 1
                 name = f"lora_{lora_counter}"
@@ -2579,9 +2871,16 @@ def _absorb_dict_widget_values(widget_values: list[Any], out: dict[str, Any], li
                     continue
                 clean = {k: v for k, v in value.items() if k != "strengthTwo" or v is not None}
                 out[name] = clean
+            else:
+                # Routing is all-or-nothing: one absorbable entry sends the whole
+                # list here, so a record this function does not understand is
+                # otherwise discarded with nothing to show for it.
+                logger.warning("Dict-absorb dropped a widget value it does not understand: %r", value)
         elif isinstance(value, str) and value == "":
             # Frontend's "Add Lora" button serializes as an empty string trailer.
             out.setdefault("➕ Add Lora", value)
+        else:
+            logger.warning("Dict-absorb dropped a scalar widget value: %r", value)
 
 
 def _saved_widget_names(

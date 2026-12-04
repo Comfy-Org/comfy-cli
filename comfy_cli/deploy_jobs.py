@@ -13,6 +13,7 @@ from comfy_cli.command.build_spec import JsonObject
 from comfy_cli.deploy_api_errors import DeployAPIError, assert_safe_deploy_url
 from comfy_cli.http import ResponseTooLarge, encode_json_body, read_capped, request_json
 from comfy_cli.target import Target
+from comfy_cli.workflow_source import workflow_source_headers
 
 _MAX_JSON: Final = 5 * 1024 * 1024
 # Ceiling on the server sentence carried into the envelope: far above the
@@ -58,6 +59,14 @@ _SUBMIT_ERRORS: Final = {
     (422, "invalid_workflow"): {
         "code": "deploy_workflow_invalid",
         "message": "the workflow is invalid",
+    },
+    (422, "model_not_ready"): {
+        "code": "deploy_model_not_ready",
+        "message": "a model file the workflow names is still being added to the deployment",
+    },
+    (422, "model_failed"): {
+        "code": "deploy_model_failed",
+        "message": "a model file the workflow names was not added to the deployment",
     },
     (422, "workflow_format_ui"): {
         "code": "deploy_workflow_invalid",
@@ -215,7 +224,7 @@ class DeployJobClient:
         if size > _MAX_REQUEST_BODY:
             raise self._too_large(request.deployment_id, size)
         url = self.target.url("jobs")
-        headers = {"Idempotency-Key": request.idempotency_key}
+        headers = {"Idempotency-Key": request.idempotency_key, **workflow_source_headers()}
 
         for attempt in range(_MAX_ATTEMPTS):
             try:
