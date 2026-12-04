@@ -488,6 +488,53 @@ def rebase_template(existing_nodes: list, template: dict) -> None:
         group["bounding"] = [gx + dx, gy + dy, *bounding[2:]]
 
 
+def _grid_cols(widths: list[float], limit: float) -> int:
+    """Widest column count whose columns, each as wide as its widest node, fit in `limit`."""
+
+    def _grid_width(cols: int) -> float:
+        col_w = [0.0] * cols
+        for n, w in enumerate(widths):
+            col_w[n % cols] = max(col_w[n % cols], w)
+        return sum(col_w) + COL_GAP * (cols - 1)
+
+    cols, run = 0, -COL_GAP
+    for w in widths:  # greedy upper bound: first nodes that fit side by side
+        if cols and run + COL_GAP + w > limit:
+            break
+        run += COL_GAP + w
+        cols += 1
+    while cols > 1 and _grid_width(cols) > limit:
+        cols -= 1
+    return max(cols, 1)
+
+
+def _place_loose_beside_flow(adds: dict, movable: list[str], wired: set[str]) -> list[str]:
+    """Move a wired batch's unconnected nodes into columns right of its dataflow block.
+
+    Returns the nodes that don't fit there and must go in rows below the block instead."""
+    loose = [k for k in movable if k not in wired]
+    if not loose:
+        return []
+    flow_w: dict[int, float] = {}
+    for k in movable:
+        if k in wired:
+            d = adds[k]["depth"]
+            flow_w[d] = max(flow_w.get(d, 0.0), adds[k]["size"][0])
+    first = max(flow_w) + 1
+    # Budget every depth left of the loose columns the way the column-stride pass will
+    # lay them out, empty depths included at NODE_W, or the grid overruns _WRAP_W.
+    used = sum(flow_w.get(d, NODE_W) for d in range(first)) + COL_GAP * first
+    widths = [adds[k]["size"][0] for k in loose]
+    cols = _grid_cols(widths, _WRAP_W - used)
+    # A deep flow leaves no usable grid: one column beside it would stack every loose
+    # node (the #1225 drift again), and a node wider than the room overruns _WRAP_W.
+    if cols < min(2, len(loose)) or widths[0] > _WRAP_W - used:
+        return loose
+    for n, k in enumerate(loose):
+        adds[k]["depth"] = first + n % cols
+    return []
+
+
 def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolver=None) -> list:
     """Fill `at` on every add_node spec that lacks one, using the batch's own
     connects for dataflow layering. Returns spec copies; non-add specs and
@@ -544,6 +591,7 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     edges: list[tuple[str, str]] = []
     src_anchors: list[dict] = []  # existing nodes that feed a new node (old -> new)
     dst_anchors: list[dict] = []  # existing nodes fed by a new node (new -> old)
+    wired: set[str] = set()  # new nodes with any connect in this batch
 
     def endpoint(ref):
         node_part = str(ref).partition(".")[0].strip()
@@ -563,6 +611,7 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
             continue
         skind, s = endpoint(spec.get("from", ""))
         tkind, t = endpoint(spec.get("to", ""))
+        wired.update(k for kind, k in ((skind, s), (tkind, t)) if kind == "new")
         if skind == "old" and tkind == "new":
             src_anchors.append(existing[s])
             adds[t]["depth"] = max(adds[t]["depth"], 1)
@@ -587,35 +636,31 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
             break
 
     movable = [k for k in order if adds[k]["pinned"] is None]
+    below: list[str] = []  # loose nodes laid in rows under the dataflow block
 
-    # A batch with no wiring among its own nodes and nothing on the canvas to attach to
-    # has no dataflow order. Stacking it in one column made the next turn anchor on the
+    # A batch with no movable node wired (any connects join pinned nodes only) and
+    # nothing it feeds on the canvas has no dataflow order. Stacking it in one column made the next turn anchor on the
     # column's bottom node, so repeated turns stepped down and right (#1225). Lay such a
     # batch out in rows so the next turn continues beside it. A single row has no
     # width bound (ten default-size nodes already pass _WRAP_W), so wrap the batch
     # into a grid: node n goes to column n % cols, with cols the widest count whose
     # columns, each as wide as its widest node, still fit inside _WRAP_W.
     grid_cols = 0  # > 0 when the batch is laid out as an unwired grid (below)
-    if not edges and not src_anchors and not dst_anchors and movable:
-        widths = [adds[k]["size"][0] for k in movable]
-
-        def _grid_width(cols: int) -> float:
-            col_w = [0.0] * cols
-            for n, w in enumerate(widths):
-                col_w[n % cols] = max(col_w[n % cols], w)
-            return sum(col_w) + COL_GAP * (cols - 1)
-
-        cols, run = 0, -COL_GAP
-        for w in widths:  # greedy upper bound: first nodes that fit side by side
-            if cols and run + COL_GAP + w > _WRAP_W:
-                break
-            run += COL_GAP + w
-            cols += 1
-        while cols > 1 and _grid_width(cols) > _WRAP_W:
-            cols -= 1
+    if not dst_anchors and movable and wired.isdisjoint(movable):
+        cols = _grid_cols([adds[k]["size"][0] for k in movable], _WRAP_W)
         for n, k in enumerate(movable):
             adds[k]["depth"] = n % cols
         grid_cols = cols
+    elif not dst_anchors:
+        # A wired batch can still carry nodes with no connect at all. They used to fall
+        # into depth 0 under the dataflow block, so when they came last in the batch the
+        # next turn anchored on that column's bottom and the down-and-right drift of
+        # #1225 returned. Give them their own columns right of the dataflow block, top
+        # aligned, wrapped inside what is left of _WRAP_W. Not done when the block feeds
+        # an existing node: it sits left of that node, and extra columns on its right
+        # would lie across those wires.
+        below = _place_loose_beside_flow(adds, movable, wired)
+    flow = [k for k in movable if k not in below]
 
     # Column stride must follow the widest node in each depth, not a constant.
     # Widths are content-derived now (see estimate_width), so a fixed NODE_W + COL_GAP
@@ -623,7 +668,7 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     # `collides()` cannot catch, because it only compares new nodes against EXISTING
     # workflow nodes, never against each other.
     depth_w: dict[int, float] = {}
-    for k in movable:
+    for k in flow:
         d = adds[k]["depth"]
         depth_w[d] = max(depth_w.get(d, 0.0), adds[k]["size"][0])
     max_depth = max(depth_w, default=0)
@@ -634,6 +679,10 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
         depth_dx[d] = _run
         _run += depth_w.get(d, NODE_W) + COL_GAP
     block_width = max(_run - COL_GAP, 0.0)  # trailing gap is not part of the block
+    below_cols = _grid_cols([adds[k]["size"][0] for k in below], _WRAP_W) if below else 0
+    below_w = [max(adds[k]["size"][0] for k in below[c::below_cols]) for c in range(below_cols)]
+    if below:
+        block_width = max(block_width, sum(below_w) + COL_GAP * (below_cols - 1))
 
     if src_anchors:
         # New nodes fed by existing ones: place right of the feeders, as before.
@@ -661,8 +710,8 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     # no reason other than authoring order. Order each column by the barycentre of its
     # neighbours, the standard heuristic, with the insertion rank as a deterministic
     # tiebreak so the result stays replay-convergent.
-    preds: dict[str, list[str]] = {k: [] for k in movable}
-    succs: dict[str, list[str]] = {k: [] for k in movable}
+    preds: dict[str, list[str]] = {k: [] for k in flow}
+    succs: dict[str, list[str]] = {k: [] for k in flow}
     for s, t in edges:
         if s in preds and t in preds:
             succs[s].append(t)
@@ -670,7 +719,7 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
 
     rank = {k: i for i, k in enumerate(order)}
     cols: dict[int, list[str]] = {}
-    for k in movable:
+    for k in flow:
         cols.setdefault(adds[k]["depth"], []).append(k)
     slot = {k: i for d in cols for i, k in enumerate(cols[d])}
 
@@ -710,6 +759,14 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
             adds[k]["pos"] = [base_x + depth_dx[d], y]
             # Clear this node's body bottom, the gap, AND the next node's title bar.
             cursor = y + h + ROW_GAP + TITLE_H
+
+    if below:
+        top = max(adds[k]["pos"][1] + adds[k]["size"][1] for k in flow) + ROW_GAP + TITLE_H
+        cursors = [top] * below_cols
+        for n, k in enumerate(below):
+            c = n % below_cols
+            adds[k]["pos"] = [base_x + sum(below_w[:c]) + COL_GAP * c, cursors[c]]
+            cursors[c] += adds[k]["size"][1] + ROW_GAP + TITLE_H
 
     # An unwired grid is a set of rows, not independent columns. Stacking each column by
     # its own heights left a short column's next node level with nothing, so the next

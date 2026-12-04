@@ -750,6 +750,107 @@ def test_large_unwired_batch_wraps_inside_wrap_width():
             assert a[0] + a[2] <= b[0] or b[0] + b[2] <= a[0] or a[1] + a[3] <= b[1] or b[1] + b[3] <= a[1]
 
 
+def test_loose_nodes_in_a_wired_batch_sit_beside_the_flow_not_under_it():
+    # #1225's row layout only covered fully unwired batches. In a wired batch, nodes with
+    # no connect fell into depth 0 under the dataflow block; coming last, they became the
+    # next turn's anchor at the column bottom and the down-and-right drift came back.
+    seed = [_node(1, (0, 0))]
+    specs = [
+        {"op": "add_node", "class_type": "A", "as": "a"},
+        {"op": "add_node", "class_type": "A", "as": "b"},
+        {"op": "add_node", "class_type": "A", "as": "c"},
+        {"op": "add_node", "class_type": "A", "as": "d"},
+        {"op": "connect", "from": "a.o0", "to": "b.i0"},
+    ]
+    out = layout.assign_positions({"nodes": seed}, _FakeGraph(), specs)
+    at = {s["as"]: s["at"] for s in out if s.get("op") == "add_node"}
+    size = layout.estimate_size(2, 1, 2, input_labels=("i0", "i1"), output_labels=("o0",), widget_labels=("a", "b"))
+    flow_right = max(at[k][0] + size[0] for k in "ab")
+    assert at["c"][0] >= flow_right + layout.COL_GAP
+    assert at["d"][0] > at["c"][0]
+    assert at["c"][1] == at["d"][1] == at["a"][1]  # top aligned with the flow, not stacked below it
+
+
+def test_loose_columns_budget_an_empty_middle_depth():
+    # a -> pinned p -> b puts b at depth 2 and leaves depth 1 with no movable node. The
+    # column-stride pass still reserves NODE_W for that depth, so the loose grid's width
+    # budget must count it too, or the block runs past _WRAP_W.
+    specs = [
+        {"op": "add_node", "class_type": "A", "as": "a"},
+        {"op": "add_node", "class_type": "A", "as": "p", "at": [0, 5000]},
+        {"op": "add_node", "class_type": "A", "as": "b"},
+    ]
+    specs += [{"op": "add_node", "class_type": "A", "as": f"l{i}"} for i in range(12)]
+    specs += [{"op": "connect", "from": "a.o0", "to": "p.i0"}, {"op": "connect", "from": "p.o0", "to": "b.i0"}]
+    out = layout.assign_positions({"nodes": []}, _FakeGraph(), specs)
+    size = layout.estimate_size(2, 1, 2, input_labels=("i0", "i1"), output_labels=("o0",), widget_labels=("a", "b"))
+    xs = [s["at"][0] for s in out if s.get("op") == "add_node" and s["as"] != "p"]
+    assert max(xs) + size[0] - min(xs) <= layout._WRAP_W
+
+
+@pytest.mark.parametrize("loose", [1, 12])
+def test_loose_nodes_wrap_below_a_flow_too_deep_to_sit_beside(loose):
+    # An 8-deep chain leaves no usable room inside _WRAP_W: loose nodes used to stack in
+    # one column to its right (the #1225 drift) and push the block past the wrap width.
+    specs = [{"op": "add_node", "class_type": "A", "as": f"c{i}"} for i in range(8)]
+    specs += [{"op": "add_node", "class_type": "A", "as": f"l{i}"} for i in range(loose)]
+    specs += [{"op": "connect", "from": f"c{i}.o0", "to": f"c{i + 1}.i0"} for i in range(7)]
+    out = layout.assign_positions({"nodes": []}, _FakeGraph(), specs)
+    at = {s["as"]: s["at"] for s in out if s.get("op") == "add_node"}
+    size = layout.estimate_size(2, 1, 2, input_labels=("i0", "i1"), output_labels=("o0",), widget_labels=("a", "b"))
+    flow = [at[f"c{i}"] for i in range(8)]
+    rest = [at[f"l{i}"] for i in range(loose)]
+    assert min(y for _, y in rest) > max(y for _, y in flow) + size[1]  # below the flow
+    assert min(x for x, _ in rest) == min(x for x, _ in flow)
+    assert max(x for x, _ in rest) - min(x for x, _ in rest) + size[0] <= layout._WRAP_W
+    if loose > 1:
+        assert rest[1][1] == rest[0][1]  # rows, not a column
+    rects = [layout.occupied(p, size) for p in at.values()]
+    for i, a in enumerate(rects):
+        for b in rects[i + 1 :]:
+            assert not layout._overlaps(a, b, margin=0)
+
+
+def test_batch_wired_only_through_pinned_nodes_grids_its_movable_nodes():
+    # A batch whose only connect joins two pinned nodes has no movable flow block. Its
+    # movable nodes must still wrap into rows, not stack in depth 0 (the #1225 drift).
+    specs = [
+        {"op": "add_node", "class_type": "A", "as": "p", "at": [0, 0]},
+        {"op": "add_node", "class_type": "A", "as": "q", "at": [400, 0]},
+        {"op": "add_node", "class_type": "A", "as": "x"},
+        {"op": "add_node", "class_type": "A", "as": "y"},
+        {"op": "add_node", "class_type": "A", "as": "z"},
+        {"op": "connect", "from": "p.o0", "to": "q.i0"},
+    ]
+    out = layout.assign_positions({"nodes": []}, _FakeGraph(), specs)
+    at = {s["as"]: s["at"] for s in out if s.get("op") == "add_node"}
+    assert at["x"][1] == at["y"][1] == at["z"][1]
+    assert at["x"][0] < at["y"][0] < at["z"][0]
+
+
+def test_pinned_only_wiring_keeps_mixed_height_grid_rows_level():
+    # #1227 review: with only pinned nodes wired, grid columns stacked by their own
+    # heights, so a tall first node pushed the second row's tops out of line.
+    sizes = {"Tall": [270, 598], "Short": [270, 138]}
+
+    class _NoCatalog:
+        def node(self, _ct):
+            return None
+
+        def widget_order(self, _ct):
+            return []
+
+    specs = [
+        {"op": "add_node", "class_type": "Short", "as": "p", "at": [0, -2000]},
+        {"op": "add_node", "class_type": "Short", "as": "q", "at": [400, -2000]},
+    ]
+    specs += [{"op": "add_node", "class_type": "Tall" if i == 0 else "Short", "as": f"n{i}"} for i in range(9)]
+    specs.append({"op": "connect", "from": "p.o0", "to": "q.i0"})
+    out = layout.assign_positions({"nodes": []}, _NoCatalog(), specs, unknown_size_resolver=sizes.get)
+    ys = [s["at"][1] for s in out if s.get("op") == "add_node" and s["as"].startswith("n")]
+    assert len(set(ys)) == 2
+
+
 def test_mixed_height_unwired_batches_keep_rows_and_wrap():
     # #1226 review: a tall node stacked its grid column independently, so the batch's last
     # node sat alone below the rest. The next batch anchored on it and started mid-grid,
