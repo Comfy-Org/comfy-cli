@@ -49,6 +49,23 @@ history.
 
 ### Fixed
 
+- Nodes added with `comfy workflow add-node` or `apply` that are unwired to
+  existing nodes land beside the last added piece and wrap below the active
+  row. Parked nodes outside that row do not set the wrap origin or width.
+  Template and subgraph insertion continue to place whole blocks beside the
+  existing graph. `layout_quality.score_placement` measures one addition's
+  gap, overlap with existing nodes, and resulting aspect ratio.
+
+- Several unconnected nodes added in one edit sit side by side instead of in a
+  column. The next edit anchored on the column's lowest node, so repeated
+  edits stepped down and to the right; they now wrap into rows (#1225). In a
+  batch that wires some of its nodes, the unconnected ones now sit in their own
+  columns right of the wired block instead of under its first column, unless
+  the block feeds a node already on the canvas. A batch wired only through
+  pinned nodes wraps its other nodes into rows the same way. When the wired
+  block is too deep to leave room beside it, they wrap into rows below it.
+
+
 - UI-to-API conversion now sends a `PrimitiveNode`'s value to a widget it is
   directly linked to. It previously sent the target node's own saved copy, so a save where
   the two differed ran with the stale value.
