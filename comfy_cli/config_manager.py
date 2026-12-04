@@ -1,5 +1,6 @@
 import configparser
 import io
+import locale
 import os
 from collections.abc import Callable
 from importlib.metadata import version
@@ -7,6 +8,43 @@ from pathlib import Path
 
 from comfy_cli import constants, logging
 from comfy_cli.utils import get_os, is_running, singleton
+
+
+def _locale_encoding() -> str:
+    """Encoding ``open()`` used for ``config.ini`` before writes were UTF-8.
+
+    ``locale.getencoding`` ignores Python UTF-8 mode, matching a Windows
+    cp1252 install with ``-X utf8`` off. Python 3.10 only has
+    ``getpreferredencoding(False)``; with UTF-8 mode off that is the same
+    locale encoding.
+    """
+    getencoding = getattr(locale, "getencoding", None)
+    if getencoding is not None:
+        return getencoding()
+    return locale.getpreferredencoding(False)
+
+
+def _read_config_text(path: Path) -> str:
+    """Decode ``config.ini`` so a locale file and a UTF-8 file agree.
+
+    Every writer encodes UTF-8. A file saved before that used the locale
+    encoding (cp1252 on Windows). An accented path in that file is not valid
+    UTF-8, so UTF-8 is tried first and the locale encoding is used only when
+    those bytes are not UTF-8. A path saved now is valid UTF-8, so it is not
+    passed through cp1252 and comes back unchanged with UTF-8 mode off.
+    """
+    data = path.read_bytes()
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode(_locale_encoding())
+
+
+def _parser_from_path(path: Path) -> configparser.ConfigParser:
+    parser = configparser.ConfigParser()
+    if path.is_file():
+        parser.read_file(io.StringIO(_read_config_text(path)), source=str(path))
+    return parser
 
 
 @singleton
@@ -57,10 +95,7 @@ class ConfigManager:
 
         path = Path(self.get_config_file_path())
         with locking.file_lock(path.with_name("config.ini.lock")):
-            fresh = configparser.ConfigParser()
-            if path.exists():
-                with path.open(encoding="utf-8") as handle:
-                    fresh.read_file(handle)
+            fresh = _parser_from_path(path)
             mutate(fresh)
             payload = io.StringIO()
             fresh.write(payload)
@@ -124,8 +159,7 @@ class ConfigManager:
     def load(self):
         config_file_path = self.get_config_file_path()
         if os.path.exists(config_file_path):
-            self.config = configparser.ConfigParser()
-            self.config.read(config_file_path)
+            self.config = _parser_from_path(Path(config_file_path))
 
         # TODO: We need a policy for clearing the tmp directory.
         tmp_path = os.path.join(self.get_config_path(), "tmp")

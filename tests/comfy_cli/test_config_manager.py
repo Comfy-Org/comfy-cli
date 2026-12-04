@@ -1,9 +1,11 @@
 import configparser
+import io
 import os
 from unittest.mock import patch
 
 import pytest
 
+from comfy_cli import config_manager as config_manager_module
 from comfy_cli import constants
 from comfy_cli.config_manager import ConfigManager
 
@@ -76,6 +78,58 @@ class TestLoad:
         mgr = _make_config_manager(config_dir, is_running_val=False)
         assert mgr.background is None
         assert mgr.get(constants.CONFIG_KEY_BACKGROUND_LOG) == "/ws/user/comfyui_8188.log"
+
+
+class TestConfigEncoding:
+    """Windows configs written before UTF-8 saves use cp1252 when UTF-8 mode is off.
+
+    This machine's locale is not cp1252, so the legacy encoding is mocked.
+    ``python -X utf8=0`` is how CI runs the same file with UTF-8 mode disabled.
+    """
+
+    def test_cp1252_file_round_trips_when_utf8_mode_is_off(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(config_manager_module, "_locale_encoding", lambda: "cp1252")
+        legacy = "C:\\Users\\José\\ComfyUI"
+        updated = "C:\\Users\\José\\作品"
+        with pytest.raises(UnicodeEncodeError):
+            updated.encode("cp1252")
+
+        config_dir = tmp_path / "comfy-cli"
+        config_dir.mkdir()
+        path = config_dir / "config.ini"
+        parser = configparser.ConfigParser()
+        parser["DEFAULT"][constants.CONFIG_KEY_DEFAULT_WORKSPACE] = legacy
+        payload = io.StringIO()
+        parser.write(payload)
+        path.write_bytes(payload.getvalue().encode("cp1252"))
+        with pytest.raises(UnicodeDecodeError):
+            path.read_bytes().decode("utf-8")
+
+        # The path stays patched for the whole test: load() and the reload
+        # inside set() have to be the same file.
+        with (
+            patch.object(_ConfigManagerCls, "get_config_path", return_value=str(config_dir)),
+            patch("comfy_cli.config_manager.is_running", return_value=True),
+        ):
+            mgr = _ConfigManagerCls()
+            assert mgr.get(constants.CONFIG_KEY_DEFAULT_WORKSPACE) == legacy
+
+            # The reload inside set() has to read the cp1252 file, keep the path,
+            # and publish a UTF-8 file. A later load must not pass that UTF-8
+            # through cp1252.
+            mgr.set("added", "value")
+            assert mgr.get(constants.CONFIG_KEY_DEFAULT_WORKSPACE) == legacy
+            assert mgr.get("added") == "value"
+            reread = path.read_bytes()
+            assert reread.decode("utf-8")
+            assert legacy.encode("utf-8") in reread
+            assert b"\xe9" not in reread
+
+            reloaded = _ConfigManagerCls()
+            assert reloaded.get(constants.CONFIG_KEY_DEFAULT_WORKSPACE) == legacy
+            reloaded.set(constants.CONFIG_KEY_DEFAULT_WORKSPACE, updated)
+            assert path.read_bytes().decode("utf-8")
+            assert _ConfigManagerCls().get(constants.CONFIG_KEY_DEFAULT_WORKSPACE) == updated
 
 
 class TestWriteConfig:
