@@ -21,17 +21,24 @@ From the staged package directory, run:
 comfy node check-compatibility --routeguard /absolute/path/to/routeguard
 ```
 
-The command writes one JSON object to stdout and exits 0 when it emits a result.
-A caller must read the fields independently. Each verdict is one of `passed`,
-`failed`, or `unknown`.
+The command always writes one terminal `envelope/1` object to stdout, following
+ADR-AUTOMATION-0003, and exits 0 when it emits a result. The verdicts are in
+`data`, described by `comfy_cli/schemas/node_check_compatibility.json`. A caller
+must read the fields independently. Each verdict is one of `passed`, `failed`,
+or `unknown`.
 
 ```json
-{"schema_version":1,"local_validation":"passed","cloud_compatibility":"failed","cloud_check":"routeguard"}
+{"schema":"envelope/1","type":"envelope","ok":true,"command":"node check-compatibility",
+ "data":{"local_validation":"passed","cloud_compatibility":"failed","cloud_check":"routeguard"}, ...}
 ```
 
 - `local_validation` uses the publishing validator's metadata and Ruff checks.
-  A publishing validation rejection is `failed`. An unavailable or incomplete
-  Ruff check is `unknown`. The existing `comfy node validate` and Local install
+  A publishing validation rejection is `failed`. Security-rule findings stay
+  warnings, as in `comfy node validate`. An unreadable file, an unavailable
+  Ruff, or a Ruff run that could not parse every file is `unknown`. Ruff runs
+  from a neutral working directory with `--isolated --no-cache`, so the pack
+  can neither supply the `ruff` module, nor configure findings away, nor gain
+  cache files. The existing `comfy node validate` and Local install
   retain their current behavior.
 - `cloud_compatibility` covers RouteGuard's scan of the staged bytes. A violation
   is `failed`. A complete scan with no warnings or violations is `passed`.
@@ -40,7 +47,8 @@ A caller must read the fields independently. Each verdict is one of `passed`,
   Treat the result as advisory for Local installation.
 
 Provision the host-specific RouteGuard executable from a trusted Cloud source
-revision outside the staged directory. The caller owns provisioning and pin
+revision outside the staged directory. A path that resolves inside the pack is
+`unknown`. The caller owns provisioning and pin
 verification. The CLI performs no download or publication.
 
 Cloud review runs the same deterministic routing gate and applies any Cloud
@@ -49,7 +57,7 @@ Cloud admission, overlay application, Python security review, dependency
 resolution, import and runtime execution require separate evidence. Treat those
 outcomes as unknown for a staged pack.
 
-The optional report contains no source, paths, package identifiers, or raw
+The report contains no source, paths, package identifiers, or raw
 diagnostics. Consumers should record only the derived status, check and schema
 version from stdout. Diagnostics on stderr are for people inspecting the CLI.
 

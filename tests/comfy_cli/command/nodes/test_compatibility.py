@@ -7,6 +7,7 @@ import pytest
 from typer.testing import CliRunner
 
 from comfy_cli.command.custom_nodes.command import app
+from comfy_cli.output.renderer import reset_renderer_for_testing
 
 runner = CliRunner()
 
@@ -22,16 +23,28 @@ def pack(tmp_path, monkeypatch):
 
 
 def verdict(*args):
+    # One envelope per process; each invocation here stands in for a fresh process.
+    reset_renderer_for_testing()
     result = runner.invoke(app, ["check-compatibility", *args])
     assert result.exit_code == 0, (result.output, result.exception)
-    output = json.loads(result.stdout)
-    assert output == {
-        "schema_version": 1,
-        "local_validation": output["local_validation"],
-        "cloud_compatibility": output["cloud_compatibility"],
+    return read_envelope(result.stdout)
+
+
+def read_envelope(stdout):
+    lines = stdout.splitlines()
+    assert len(lines) == 1, stdout
+    envelope = json.loads(lines[0])
+    assert envelope["schema"] == "envelope/1"
+    assert envelope["type"] == "envelope"
+    assert envelope["ok"] is True
+    assert envelope["command"] == "node check-compatibility"
+    data = envelope["data"]
+    assert data == {
+        "local_validation": data["local_validation"],
+        "cloud_compatibility": data["cloud_compatibility"],
         "cloud_check": "routeguard",
     }
-    return output["local_validation"], output["cloud_compatibility"]
+    return data["local_validation"], data["cloud_compatibility"]
 
 
 @pytest.mark.parametrize(
@@ -75,6 +88,86 @@ def test_unreadable_local_metadata_is_unknown(pack):
     assert verdict() == ("unknown", "unknown")
 
 
+def test_pack_cannot_replace_ruff(pack):
+    marker = pack.parent / "pack-code-ran"
+    (pack / "ruff.py").write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+    (pack / "ruff").mkdir()
+    (pack / "ruff" / "__main__.py").write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+    assert verdict()[0] == "passed"
+    assert not marker.exists()
+
+
+def test_pack_config_cannot_hide_findings_or_change_bytes(pack):
+    with open(pack / "pyproject.toml", "a", encoding="utf-8") as f:
+        f.write('[tool.ruff]\nexclude = ["*.py"]\ncache-dir = "../ruff-cache"\n')
+    (pack / "nodes.py").write_text("x = (\n", encoding="utf-8")
+    before = sorted(p.name for p in pack.iterdir())
+    assert verdict()[0] == "unknown"
+    assert sorted(p.name for p in pack.iterdir()) == before
+    assert not (pack.parent / "ruff-cache").exists()
+
+
+def test_security_findings_are_warnings(pack):
+    (pack / "nodes.py").write_text('exec("1")\n', encoding="utf-8")
+    assert verdict()[0] == "passed"
+
+
+def test_markup_in_pack_output_is_not_parsed(pack):
+    (pack / "nodes.py").write_text('exec("1")  # [/bold]\n', encoding="utf-8")
+    env = {**os.environ, "COMFY_OUTPUT": "pretty"}
+    for args in (["node", "validate"], ["node", "check-compatibility"]):
+        result = subprocess.run([sys.executable, "-m", "comfy_cli", *args], capture_output=True, text=True, env=env)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert "MarkupError" not in result.stdout + result.stderr
+    assert read_envelope(result.stdout) == ("passed", "unknown")
+
+
+def test_unexpected_local_error_does_not_hide_cloud_denial(pack, monkeypatch):
+    scanner = pack.parent / "routeguard"
+    run = subprocess.run
+
+    def run_check(args, **kwargs):
+        if args[0] == str(scanner):
+            return subprocess.CompletedProcess(args, 0, '{"violations": 1, "warnings": 0}', "")
+        return run(args, **kwargs)
+
+    def explode(*args, **kwargs):
+        raise RecursionError("deeply nested")
+
+    monkeypatch.setattr(subprocess, "run", run_check)
+    monkeypatch.setattr("comfy_cli.command.custom_nodes.command.extract_node_configuration", explode)
+    assert verdict("--routeguard", str(scanner)) == ("unknown", "failed")
+
+
+def test_scanner_inside_pack_is_not_trusted(pack, monkeypatch):
+    def forbid(args, **kwargs):
+        raise AssertionError("ran a scanner from inside the pack")
+
+    (pack / "routeguard").write_text("", encoding="utf-8")
+    monkeypatch.setattr("comfy_cli.command.custom_nodes.compatibility.subprocess.run", forbid)
+    assert verdict("--routeguard", str(pack / "routeguard"))[1] == "unknown"
+    outside = pack.parent / "link-to-pack-routeguard"
+    outside.symlink_to(pack / "routeguard")
+    assert verdict("--routeguard", str(outside))[1] == "unknown"
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permissions as non-root")
+def test_unreadable_dynamic_version_is_unknown(pack):
+    (pack / "pyproject.toml").write_text(
+        '[project]\nname = "generated-pack"\ndynamic = ["version"]\nlicense = "MIT"\n'
+        '[tool.comfy.version]\npath = "_version.py"\n',
+        encoding="utf-8",
+    )
+    version = pack / "_version.py"
+    version.write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+    assert verdict()[0] == "passed"
+    version.chmod(0)
+    try:
+        assert verdict()[0] == "unknown"
+    finally:
+        version.chmod(0o644)
+
+
 def test_unavailable_local_check_does_not_mask_cloud_denial(pack, monkeypatch):
     scanner = pack.parent / "routeguard"
 
@@ -111,9 +204,4 @@ def test_pinned_routeguard_matches_cloud(pack, source, expected):
         text=True,
         check=True,
     )
-    assert json.loads(result.stdout) == {
-        "schema_version": 1,
-        "local_validation": "passed",
-        "cloud_compatibility": expected,
-        "cloud_check": "routeguard",
-    }
+    assert read_envelope(result.stdout) == ("passed", expected)

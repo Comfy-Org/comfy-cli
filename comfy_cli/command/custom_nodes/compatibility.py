@@ -13,6 +13,14 @@ def check_cloud_routes(pack: Path, routeguard: Path | None) -> Verdict:
     # the trusted executable; a missing tool is incomplete evidence.
     if routeguard is None or not routeguard.is_absolute():
         return "unknown"
+    try:
+        # A scanner inside the pack would let the pack choose its own verdict.
+        routeguard.resolve().relative_to(pack.resolve())
+        return "unknown"
+    except ValueError:
+        pass
+    except OSError:
+        return "unknown"
 
     try:
         result = subprocess.run(

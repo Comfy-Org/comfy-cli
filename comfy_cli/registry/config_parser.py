@@ -548,7 +548,7 @@ def initialize_project_config():
         raise OSError("Failed to write 'pyproject.toml'") from e
 
 
-def _resolve_dynamic_version(pyproject_dir: pathlib.Path, rel_path: str) -> str:
+def _resolve_dynamic_version(pyproject_dir: pathlib.Path, rel_path: str, *, raise_io_errors: bool = False) -> str:
     """Read a version from a source file referenced by `[tool.comfy.version].path`.
 
     No Python execution — just text I/O and a regex, matching the contract
@@ -583,6 +583,8 @@ def _resolve_dynamic_version(pyproject_dir: pathlib.Path, rel_path: str) -> str:
         # add one, and it would defeat the `^__version__` anchor otherwise.
         text = resolved.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as e:
+        if raise_io_errors and isinstance(e, OSError) and not isinstance(e, FileNotFoundError):
+            raise
         typer.echo(f"Warning: could not read version file `{rel_path}`: {e}. No version will be populated.")
         return ""
 
@@ -641,7 +643,7 @@ def _parse_dynamic_fields(project_data) -> list[str]:
     return [str(d) for d in dynamic_raw]
 
 
-def _extract_version(project_data, comfy_data, pyproject_dir: pathlib.Path) -> str:
+def _extract_version(project_data, comfy_data, pyproject_dir: pathlib.Path, *, raise_io_errors: bool = False) -> str:
     """Return the project version, honoring PEP 621 `dynamic = ["version"]`.
 
     - Static `project.version` wins if present.
@@ -701,7 +703,7 @@ def _extract_version(project_data, comfy_data, pyproject_dir: pathlib.Path) -> s
         )
         return ""
 
-    return _resolve_dynamic_version(pyproject_dir, path_value)
+    return _resolve_dynamic_version(pyproject_dir, path_value, raise_io_errors=raise_io_errors)
 
 
 def extract_node_configuration(
@@ -783,7 +785,7 @@ def extract_node_configuration(
         )
 
     pyproject_dir = pathlib.Path(path).parent
-    version = _extract_version(project_data, comfy_data, pyproject_dir)
+    version = _extract_version(project_data, comfy_data, pyproject_dir, raise_io_errors=raise_io_errors)
 
     project = ProjectConfig(
         name=project_data.get("name", ""),
