@@ -42,6 +42,7 @@ def _static_partner_class_types() -> frozenset[str]:
     except Exception:  # noqa: BLE001 -- a missing data file must not break run
         return frozenset()
 
+
 # Cap on what we'll pull off the wire for /object_info, success or error. A
 # real schema dump is a few MiB at most; the bound is there so a wedged or
 # hostile server can't stream us out of memory.
