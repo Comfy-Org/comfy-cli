@@ -5,6 +5,7 @@ import time
 from unittest.mock import MagicMock, patch
 
 import pytest
+import typer
 
 from comfy_cli import constants, credentials, locking
 from comfy_cli.auth import store as auth_store
@@ -1427,6 +1428,78 @@ class TestDisclosureSaveKeepsNewerSettings:
             tracking_module.record_workspace_disclosure(accepted)
         expected = str(tracking_module.WORKSPACE_TRACKING_CONSENT_VERSION) if answers[-1] else "0"
         assert cfg.get(constants.CONFIG_KEY_TRACKING_CONSENT_VERSION) == expected
+
+
+class TestExplicitConsentReportsAnUnsavedChoice:
+    """``enable`` and ``disable`` are the command. A save that does not land
+    must not tell the person it did, and a failed opt-out must leave the
+    workspace on the next build or deploy.
+    """
+
+    def _readonly_config(self, cfg):
+        """A writable config.ini in a directory that cannot hold the lock or temp file."""
+        config_dir = os.path.join(os.path.dirname(cfg.get_config_file_path()), "tracking-config")
+        os.mkdir(config_dir, 0o700)
+        return config_dir
+
+    def test_failed_disable_keeps_workspace_on_the_next_command(self, tracking_module, monkeypatch, capsys):
+        cfg = tracking_module.config_manager
+        cfg.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        cfg.set(
+            constants.CONFIG_KEY_TRACKING_CONSENT_VERSION,
+            str(tracking_module.WORKSPACE_TRACKING_CONSENT_VERSION),
+        )
+        token = TestTrackCommandWorkspace._jwt({"workspace_id": "ws-signed-in", "exp": int(time.time()) + 3600})
+        monkeypatch.setenv("COMFY_CLOUD_AUTH_TOKEN", token)
+        monkeypatch.setattr(oauth, "ensure_fresh_session", lambda **_: pytest.fail("telemetry refreshed a session"))
+        config_dir = self._readonly_config(cfg)
+        try:
+            with patch.object(type(cfg), "get_config_path", return_value=config_dir):
+                cfg.write_config()
+                os.chmod(config_dir, 0o500)
+                with pytest.raises(typer.Exit) as raised:
+                    tracking_module.disable()
+                assert raised.value.exit_code == 1
+                captured = capsys.readouterr()
+                assert "Tracking is now disabled." not in captured.out
+                assert "Tracking is now disabled." not in captured.err
+                assert "config.ini was not updated" in captured.err
+                saved = cfg.config.__class__()
+                saved.read(os.path.join(config_dir, "config.ini"))
+                assert saved["DEFAULT"][constants.CONFIG_KEY_ENABLE_TRACKING] == "True"
+                assert saved["DEFAULT"][constants.CONFIG_KEY_TRACKING_CONSENT_VERSION] == str(
+                    tracking_module.WORKSPACE_TRACKING_CONSENT_VERSION
+                )
+                assert cfg.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING) is True
+                assert tracking_module._workspace_tracking_consented() is True
+
+                @tracking_module.track_command("deploy")
+                def create():
+                    return "ok"
+
+                assert create() == "ok"
+        finally:
+            os.chmod(config_dir, 0o700)
+
+        for call in tracking_module.provider.track.call_args_list:
+            assert call.kwargs["properties"].get("workspace_id") == "ws-signed-in"
+
+    def test_failed_enable_does_not_report_success(self, tracking_module, capsys):
+        cfg = tracking_module.config_manager
+        config_dir = self._readonly_config(cfg)
+        try:
+            with patch.object(type(cfg), "get_config_path", return_value=config_dir):
+                cfg.write_config()
+                os.chmod(config_dir, 0o500)
+                with pytest.raises(typer.Exit) as raised:
+                    tracking_module.enable()
+                assert raised.value.exit_code == 1
+                captured = capsys.readouterr()
+                assert "Tracking is now enabled." not in captured.out
+                assert "Tracking is now enabled." not in captured.err
+                assert cfg.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING) is None
+        finally:
+            os.chmod(config_dir, 0o700)
 
 
 class TestInitTrackingRoundTrip:

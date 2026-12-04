@@ -53,8 +53,10 @@ change what the consent covered without asking.
   taken with timeout 0; contention skips the property. Saving a disclosure
   reloads `config.ini` under a lock, changes only the keys that answer set,
   and replaces the file atomically. An `OSError` leaves the previous file
-  and the in-memory answer unchanged, does not stop the command, and does
-  not count as version 2.
+  and the in-memory config unchanged and does not count as a saved answer.
+  A disclosure prompted during another command does not stop that command.
+  `comfy tracking enable` and `comfy tracking disable` report the unsaved
+  choice instead of printing success.
 
 ## Alternatives considered
 
@@ -73,6 +75,7 @@ change what the consent covered without asking.
 - Guessing a workspace from a credential the command did not use.
 - Sending a token, a refresh, or any claim other than the workspace id.
 - Letting a failed disclosure write abort the command the user ran.
+- Reporting that tracking was enabled or disabled when `config.ini` was not updated.
 - Treating `init_tracking(True)` or `comfy tracking enable` as workspace
   acceptance when this invocation already refused the disclosure.
 - Replacing `config.ini` from a stale in-memory snapshot.
@@ -87,8 +90,10 @@ record are what people run. Agent-copied prompts are not a separate source tag.
 
 `tests/comfy_cli/test_tracking.py` covers legacy consent, version 2, a declined
 disclosure, each credential source, an unreadable credential, redaction of a
-typed `workspace_id`, env opt-out, and a read-only `config.ini` that must not
-block the command or send a workspace id.
+typed `workspace_id`, env opt-out, a read-only `config.ini` that must not
+block another command or send a workspace id, and a failed `comfy tracking
+disable` that must not report success while build and deploy can still send
+the workspace.
 
 ## Revisit triggers
 

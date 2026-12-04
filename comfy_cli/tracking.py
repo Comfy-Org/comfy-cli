@@ -713,18 +713,19 @@ class ConsentResult:
 _invocation_consent: ConsentResult | None = None
 
 
-def _persist_consent(result: ConsentResult, store: ConfigManager | None = None) -> None:
+def _persist_consent(result: ConsentResult, store: ConfigManager | None = None) -> bool:
     """Write only the choices in ``result``. An ``OSError`` leaves the file alone.
 
     The save reloads the current file under a lock and replaces it atomically,
     so a newer opt-out or another setting is not overwritten by this process's
     old snapshot, and a failed write does not empty ``config.ini``. An unsaved
-    answer does not count as workspace consent. This runs from the root
-    callback, so a config directory the process cannot write must not stop the
-    command.
+    answer does not count as workspace consent. Returns False when the file
+    could not be updated. The root callback ignores that and continues, so a
+    config directory the process cannot write does not stop the command the
+    person actually ran. ``comfy tracking enable`` and ``disable`` do not.
     """
     if result.tracking is None and result.workspace is None:
-        return
+        return True
     cfg = config_manager if store is None else store
     fire_install = False
 
@@ -749,7 +750,7 @@ def _persist_consent(result: ConsentResult, store: ConfigManager | None = None) 
     try:
         cfg.rewrite(mutate)
     except OSError:
-        return
+        return False
 
     if result.tracking:
         global user_id
@@ -757,22 +758,32 @@ def _persist_consent(result: ConsentResult, store: ConfigManager | None = None) 
         if fire_install:
             logging.debug("Tracking install event.")
             track_event("install")
+    return True
 
 
-def apply_consent(result: ConsentResult, store: ConfigManager | None = None) -> None:
+def apply_consent(result: ConsentResult, store: ConfigManager | None = None) -> bool:
     """Remember ``result`` for this invocation and persist the choices it sets.
 
     Only the fields ``result`` sets are written. A later explicit answer
     replaces an earlier one. ``comfy tracking enable`` reads the remembered
     refusal and passes ``workspace=False`` so it does not treat "tracking on"
-    as acceptance.
+    as acceptance. Returns False when those choices could not be saved. The
+    remembered refusal still stands: a failed save is not a yes.
     """
     global _invocation_consent
     prior = _invocation_consent
     workspace = result.workspace if result.workspace is not None else (None if prior is None else prior.workspace)
     tracking_choice = result.tracking if result.tracking is not None else (None if prior is None else prior.tracking)
     _invocation_consent = ConsentResult(tracking=tracking_choice, workspace=workspace)
-    _persist_consent(result, store)
+    return _persist_consent(result, store)
+
+
+def _require_saved_consent(saved: bool, verb: str) -> None:
+    """``enable`` and ``disable`` must not claim a choice the file does not hold."""
+    if saved:
+        return
+    typer.echo(f"Could not {verb} tracking: config.ini was not updated.", err=True)
+    raise typer.Exit(code=1)
 
 
 def workspace_disclosure_pending(store: ConfigManager | None = None) -> bool:
@@ -835,14 +846,17 @@ def enable():
     given to the root prompt in this invocation is kept.
     """
     refused = _invocation_consent is not None and _invocation_consent.workspace is False
-    apply_consent(ConsentResult(tracking=True, workspace=not refused))
+    _require_saved_consent(
+        apply_consent(ConsentResult(tracking=True, workspace=not refused)),
+        "enable",
+    )
     typer.echo("Tracking is now enabled.")
 
 
 @app.command(help=TRACKING_OPT_OUT_HELP)
 def disable():
     """Opt out of usage analytics."""
-    apply_consent(ConsentResult(tracking=False))
+    _require_saved_consent(apply_consent(ConsentResult(tracking=False)), "disable")
     typer.echo("Tracking is now disabled.")
 
 
