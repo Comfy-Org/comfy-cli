@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/cloud_project_members.json",
+  "title": "comfy cloud project members --json data payload",
+  "description": "A cloud project's members, from GET /api/v2/projects/{id}/members. Preview: available to workspaces with Projects enabled.",
+  "type": "object",
+  "required": ["project_id", "members"],
+  "additionalProperties": true,
+  "properties": {
+    "project_id": {"type": "string"},
+    "members": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+    "workspace_access": {"type": "array", "description": "Present only when the server sends it."}
+  }
+}

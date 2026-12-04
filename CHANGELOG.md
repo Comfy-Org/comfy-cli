@@ -32,6 +32,16 @@ history.
   as the new `cloud_project_refused` error code, with the server's reason in
   `details.reason`, and a malformed environment or saved id is a usage error
   naming where it came from.
+- Comfy Cloud project and member management (preview: available to
+  workspaces with Projects enabled). `comfy cloud project list` shows the
+  workspace's projects and project quota, `comfy cloud project create <name>`
+  creates one, `comfy cloud project members <id>` lists who is in a project,
+  `set-role` adds a user with a role or changes their role, and
+  `remove-member` removes them. Roles are passed through as given. These
+  calls send no project header; those that address a project name it in the
+  URL path. A refusal is
+  reported as the new `cloud_project_management_refused` error code, with the
+  server's code in `details.reason`.
 - `comfy node validate` warns when an agent pack (or any pack with
   `--agent-pack`) redefines a node class that is already installed and moves
   its inputs. It loads the pack's classes with the workspace's Python and asks
