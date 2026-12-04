@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import random
 import re
 from collections.abc import Iterable
@@ -114,12 +115,13 @@ def is_subgraph_uuid(node_type: Any) -> bool:
     return tuple(len(p) for p in parts) == (8, 4, 4, 4, 12)
 
 
-def convert_ui_to_api(workflow: dict, object_info: dict) -> dict:
+def convert_ui_to_api(workflow: dict, object_info: dict, *, report_widget_disagreements: bool = True) -> dict:
     """Convert a UI-format workflow to API format.
 
     Args:
         workflow: UI workflow with ``nodes`` and ``links`` keys.
         object_info: ``/object_info`` response: ``{node_type: schema}``.
+        report_widget_disagreements: Disable for synthetic coverage probes.
 
     Returns:
         API-format dict: ``{node_id_str: {class_type, inputs, _meta}}``.
@@ -127,12 +129,12 @@ def convert_ui_to_api(workflow: dict, object_info: dict) -> dict:
     from comfy_cli.cql.promoted import PromotionTraversalLimitError
 
     try:
-        return _convert_ui_to_api(workflow, object_info)
+        return _convert_ui_to_api(workflow, object_info, report_widget_disagreements=report_widget_disagreements)
     except PromotionTraversalLimitError as exc:
         raise WorkflowConversionError(str(exc)) from exc
 
 
-def _convert_ui_to_api(workflow: dict, object_info: dict) -> dict:
+def _convert_ui_to_api(workflow: dict, object_info: dict, *, report_widget_disagreements: bool) -> dict:
     if is_api_format(workflow):
         return workflow
     if not isinstance(workflow, dict):
@@ -201,6 +203,7 @@ def _convert_ui_to_api(workflow: dict, object_info: dict) -> dict:
                 primitive_values=primitive_values,
                 bypassed=bypassed,
                 nodes_to_exclude=nodes_to_exclude,
+                report_widget_disagreements=report_widget_disagreements,
             )
         except DynamicGroupBindingError as exc:
             raise WorkflowConversionError(f"Node {node_id_str} ({node_type}): {exc}") from exc
@@ -1696,6 +1699,7 @@ def _build_api_node(
     primitive_values: dict[str, Any],
     bypassed: set[str],
     nodes_to_exclude: set[str],
+    report_widget_disagreements: bool,
 ) -> dict:
     api_node: dict = {"inputs": {}, "class_type": node_type}
     # Resolve the schema once via _schema_for so every consumer
@@ -1711,6 +1715,8 @@ def _build_api_node(
 
     link_inputs: dict[str, list] = {}
     primitive_inputs: dict[str, Any] = {}
+    primitive_overrides: dict[str, Any] = {}
+    dynamic_prompt_names = _dynamic_prompt_input_names(node_type, node, object_info)
     # A malformed node can carry a truthy non-list here (``"inputs": 1``). The
     # per-node guard in the caller would turn the TypeError into a dropped node;
     # treating it as "no inputs" converts the widgets instead.
@@ -1743,7 +1749,28 @@ def _build_api_node(
 
         actual_id_str = str(actual_id)
         if actual_id_str in primitive_values:
-            primitive_inputs[input_name] = _wrap_widget_value(primitive_values[actual_id_str])
+            value = primitive_values[actual_id_str]
+            primitive_inputs[input_name] = _wrap_widget_value(value)
+            # The frontend copies only to immediate target widgets. Legacy
+            # Reroute nodes can resolve a source without copying its value.
+            if str(ld["source_id"]) != actual_id_str:
+                continue
+            spec = _declared_input_spec(_schema_input_def(schema), input_name)
+            if _is_widget_input(spec)[1]:
+                # The saved selector determines the layout of its dependent widgets.
+                continue
+            properties = tracers.node_by_id[actual_id_str].get("properties")
+            if (
+                isinstance(properties, dict)
+                and properties.get("Run widget replace on values")
+                and isinstance(value, str)
+                and re.search(r"%[^%]+%", value)
+            ):
+                # Use the saved target copy when the frontend expands tokens.
+                continue
+            serialized = _serialize_widget_value(input_name, value, dynamic_prompt_names)
+            primitive_inputs[input_name] = serialized
+            primitive_overrides[input_name] = serialized
         elif actual_id_str in nodes_to_exclude:
             continue
         elif actual_id_str in bypassed:
@@ -1751,13 +1778,20 @@ def _build_api_node(
         else:
             link_inputs[input_name] = [actual_id_str, actual_slot]
 
-    widget_inputs = _collect_widget_inputs(node, node_type, object_info, link_inputs)
+    widget_inputs = _collect_widget_inputs(
+        node,
+        node_type,
+        object_info,
+        link_inputs,
+        primitive_overrides=primitive_overrides,
+        dynamic_prompt_names=dynamic_prompt_names,
+        report_widget_disagreements=report_widget_disagreements,
+    )
     # ``widget_inputs`` is the save's own positional fill, so it is what tells a
     # complete widget inventory from a legacy converted-only marker list — see
     # ``_saved_widget_names``.
     saved_widget_names = _saved_widget_names(node, schema, widget_inputs)
     default_inputs = _collect_default_inputs(schema, widget_inputs, primitive_inputs, link_inputs, saved_widget_names)
-
     ordered = _get_ordered_input_names(node_type, node, object_info)
     if ordered:
         # First widget-like values in the declared order, then link inputs.
@@ -1939,6 +1973,28 @@ def _dynamic_combo_option_keys(input_spec: Any) -> list[Any]:
     return [option.get("key") for option in options if isinstance(option, dict)]
 
 
+def _values_disagree(positional: Any, named: Any) -> bool:
+    """True when a positional slot and its named entry hold different values.
+
+    ``True == 1`` in Python, but a Boolean widget holding ``1`` (or an INT
+    holding ``true``) is exactly the kind of drift worth reporting, so a
+    bool-versus-non-bool pair always disagrees.
+    """
+    if isinstance(positional, bool) != isinstance(named, bool):
+        return True
+    if isinstance(positional, list) and isinstance(named, list):
+        return len(positional) != len(named) or any(
+            _values_disagree(left, right) for left, right in zip(positional, named)
+        )
+    if isinstance(positional, dict) and isinstance(named, dict):
+        return positional.keys() != named.keys() or any(
+            _values_disagree(value, named[key]) for key, value in positional.items()
+        )
+    if isinstance(positional, float) and isinstance(named, float) and math.isnan(positional) and math.isnan(named):
+        return False
+    return positional != named
+
+
 def _usable_named_values(node: dict | None) -> dict[str, Any] | None:
     """A node's ``widgets_values_named`` map when it is usable, else ``None``.
 
@@ -1968,6 +2024,8 @@ def _schema_widget_pairs(
     *,
     node_type: str | None = None,
     node: dict | None = None,
+    linked_widgets: Iterable[str] = (),
+    report_widget_disagreements: bool = True,
 ) -> list[tuple[str, Any]]:
     """Pair a schema's widget inputs with their ``widgets_values`` slots.
 
@@ -2047,6 +2105,9 @@ def _schema_widget_pairs(
             listed = [n for n in section_order if n in section_def]
             names = listed + [n for n in names if n not in listed]
         ordered.extend((n, section_def[n]) for n in names)
+
+    # Only the named walk records disagreements, and only an accepted walk emits them.
+    disagreements: dict[str, bool] = {}
 
     def walk(
         strict: bool, saved_node: dict | None = node, use_named: dict[str, Any] | None = None
@@ -2140,6 +2201,15 @@ def _schema_widget_pairs(
             else:
                 value = widget_values[vidx]
             if vidx < len(widget_values):
+                if report_widget_disagreements and use_named is not None and name not in linked_widgets:
+                    positional_value = widget_values[vidx]
+                    named_value = use_named.get(name)
+                    if (
+                        positional_value is not None
+                        and named_value is not None
+                        and _values_disagree(positional_value, named_value)
+                    ):
+                        disagreements[name] = structural
                 vidx += 1
             if spec[0] == "COMFY_DYNAMICGROUP_V3":
                 template = spec[1].get("template", {})
@@ -2298,6 +2368,17 @@ def _schema_widget_pairs(
                 ]
             if preserves_positional_structure and (not exact or named_exact):
                 pairs, warnings = named_pairs, named_warnings
+                for name, structural in disagreements.items():
+                    warnings.append(
+                        (
+                            "Node %s (%s) widget %r: widgets_values_named disagrees with widgets_values. "
+                            "Conversion uses the %s value. Check both entries in the saved workflow.",
+                            str(node.get("id")).replace(":", "/"),
+                            node_type,
+                            name,
+                            "positional" if structural else "named",
+                        )
+                    )
 
     for warning in warnings:
         # ERROR, not WARNING, for the same reason `tracking.py` gives for its
@@ -2590,16 +2671,28 @@ def _widget_rejects_control_value(input_spec: Any, value: str) -> bool:
     return False
 
 
+def _serialize_widget_value(name: str, value: Any, dynamic_prompt_names: set[str]) -> Any:
+    if name in dynamic_prompt_names and isinstance(value, str):
+        value = process_dynamic_prompt(value)
+    return _wrap_widget_value(value)
+
+
 def _collect_widget_inputs(
-    node: dict, node_type: str, object_info: dict, link_inputs: dict[str, list]
+    node: dict,
+    node_type: str,
+    object_info: dict,
+    link_inputs: dict[str, list],
+    *,
+    primitive_overrides: dict[str, Any],
+    dynamic_prompt_names: set[str],
+    report_widget_disagreements: bool,
 ) -> dict[str, Any]:
     widget_values = node.get("widgets_values")
-    dynamic_prompt_names = _dynamic_prompt_input_names(node_type, node, object_info)
 
     def emit(name: str, value: Any) -> Any:
-        if name in dynamic_prompt_names and isinstance(value, str):
-            value = process_dynamic_prompt(value)
-        return _wrap_widget_value(value)
+        if name in primitive_overrides:
+            return primitive_overrides[name]
+        return _serialize_widget_value(name, value, dynamic_prompt_names)
 
     out: dict[str, Any] = {}
     schema = _schema_for(node_type, node, object_info)
@@ -2688,7 +2781,18 @@ def _collect_widget_inputs(
     # ``model`` before ``seed``). It also skips connection-only sub-inputs
     # (e.g. ``COMFY_AUTOGROW_V3`` images) so they never consume a value slot.
     schema = _schema_for(node_type, node, object_info)
-    pairs = _schema_widget_pairs(schema, widget_values, node_type=node_type, node=node) if schema else []
+    pairs = (
+        _schema_widget_pairs(
+            schema,
+            widget_values,
+            node_type=node_type,
+            node=node,
+            linked_widgets={*link_inputs, *primitive_overrides},
+            report_widget_disagreements=report_widget_disagreements,
+        )
+        if schema
+        else []
+    )
     schema_widgets = any(_is_widget_input(spec)[0] for spec in input_specs) if schema else False
     if pairs or schema_widgets:
         for name, value in pairs:
