@@ -56,6 +56,13 @@ history.
   existing graph. `layout_quality.score_placement` measures one addition's
   gap, overlap with existing nodes, and resulting aspect ratio.
 
+- Several unconnected nodes added in one edit sit side by side instead of in a
+  column. The next edit anchored on the column's lowest node, so repeated
+  edits stepped down and to the right; they now wrap into rows (#1225). This
+  covers batches with no wiring at all; a batch that wires any of its nodes
+  still lays out by dataflow, and its loose nodes share the first column.
+
+
 - UI-to-API conversion now sends a `PrimitiveNode`'s value to a widget it is
   directly linked to. It previously sent the target node's own saved copy, so a save where
   the two differed ran with the stale value.

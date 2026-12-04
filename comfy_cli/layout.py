@@ -588,6 +588,35 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
 
     movable = [k for k in order if adds[k]["pinned"] is None]
 
+    # A batch with no wiring among its own nodes and nothing on the canvas to attach to
+    # has no dataflow order. Stacking it in one column made the next turn anchor on the
+    # column's bottom node, so repeated turns stepped down and right (#1225). Lay such a
+    # batch out in rows so the next turn continues beside it. A single row has no
+    # width bound (ten default-size nodes already pass _WRAP_W), so wrap the batch
+    # into a grid: node n goes to column n % cols, with cols the widest count whose
+    # columns, each as wide as its widest node, still fit inside _WRAP_W.
+    grid_cols = 0  # > 0 when the batch is laid out as an unwired grid (below)
+    if not edges and not src_anchors and not dst_anchors and movable:
+        widths = [adds[k]["size"][0] for k in movable]
+
+        def _grid_width(cols: int) -> float:
+            col_w = [0.0] * cols
+            for n, w in enumerate(widths):
+                col_w[n % cols] = max(col_w[n % cols], w)
+            return sum(col_w) + COL_GAP * (cols - 1)
+
+        cols, run = 0, -COL_GAP
+        for w in widths:  # greedy upper bound: first nodes that fit side by side
+            if cols and run + COL_GAP + w > _WRAP_W:
+                break
+            run += COL_GAP + w
+            cols += 1
+        while cols > 1 and _grid_width(cols) > _WRAP_W:
+            cols -= 1
+        for n, k in enumerate(movable):
+            adds[k]["depth"] = n % cols
+        grid_cols = cols
+
     # Column stride must follow the widest node in each depth, not a constant.
     # Widths are content-derived now (see estimate_width), so a fixed NODE_W + COL_GAP
     # stride of 320 lets a 360px depth-0 node reach 40px into depth 1 — an overlap
@@ -681,6 +710,19 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
             adds[k]["pos"] = [base_x + depth_dx[d], y]
             # Clear this node's body bottom, the gap, AND the next node's title bar.
             cursor = y + h + ROW_GAP + TITLE_H
+
+    # An unwired grid is a set of rows, not independent columns. Stacking each column by
+    # its own heights left a short column's next node level with nothing, so the next
+    # batch anchored on a lone node mid-grid and started past the wrap width. Give every
+    # node in a grid row the row's top, and advance by that row's tallest node. A
+    # homogeneous batch lands exactly where the column cursor put it.
+    if grid_cols:
+        row_top = base_y
+        for r in range(0, len(movable), grid_cols):
+            row = movable[r : r + grid_cols]
+            for k in row:
+                adds[k]["pos"][1] = row_top
+            row_top += max(adds[k]["size"][1] for k in row) + ROW_GAP + TITLE_H
 
     # --- collision resolution ---------------------------------------------------
     # Obstacles are every EXISTING node plus any new node pinned to an explicit `at`:

@@ -22,7 +22,7 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-from comfy_cli import workflow_ops
+from comfy_cli import layout, workflow_ops
 from comfy_cli.caller import Caller
 from comfy_cli.command import workflow as workflow_cmd
 from comfy_cli.command import workflow_edit
@@ -1809,6 +1809,29 @@ class TestApplyBatch:
         assert [n["id"] for n in down] == sorted((n["id"] for n in down), reverse=True)
         assert [n["pos"] for n in down] == [n["pos"] for n in up]
         assert len({tuple(n["pos"]) for n in down}) == len(down)
+
+    def test_apply_specs_unwired_batches_wrap_into_rows(self):
+        """#1225: two unconnected nodes per turn used to stack in a column, and the next
+        turn anchored on the lower one, so six turns stepped diagonally. A batch with no
+        wiring now sits in a row, and repeated turns wrap at the row width."""
+        wf: dict = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
+        for _ in range(6):
+            specs = [
+                {"op": "add_node", "class_type": "KSampler", "as": "a"},
+                {"op": "add_node", "class_type": "KSampler", "as": "b"},
+            ]
+            wf, _, _ = workflow_ops.apply_specs(wf, _graph(), specs)
+        nodes = wf["nodes"]
+        # Each batch's two nodes share a row.
+        for i in range(0, len(nodes), 2):
+            assert nodes[i]["pos"][1] == nodes[i + 1]["pos"][1]
+            assert nodes[i]["pos"][0] < nodes[i + 1]["pos"][0]
+        left = min(n["pos"][0] for n in nodes)
+        right = max(n["pos"][0] + n["size"][0] for n in nodes)
+        assert right - left <= layout._WRAP_W
+        assert len({n["pos"][1] for n in nodes}) >= 2  # wrapped, not one ribbon
+        rects = [layout.occupied(n["pos"], n["size"]) for n in nodes]
+        assert not any(layout._overlaps(a, b, 0) for i, a in enumerate(rects) for b in rects[i + 1 :])
 
     def test_apply_specs_preserves_typed_catalog_refusal(self):
         workflow = _base_workflow()
