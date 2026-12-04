@@ -6,6 +6,20 @@ on:
   pull_request_target:
     types: [opened, synchronize, closed]
 
+# One run per PR at a time, so a `synchronize` run that read the signature
+# store before a signature landed cannot finish after, and override, the
+# report job's check run for the same head. `queue: max` keeps every waiting
+# run: the default keeps one pending run and cancels it when the next event
+# arrives, so an unrelated comment could cancel a queued signing comment.
+# Only CLA-relevant events share the PR's group: any other comment gets a
+# group of its own (its run id), so bot and reviewer chatter can neither
+# queue ahead of nor cancel a signing or `recheck` run. A PR reopened after
+# its head moved or its author signed is re-evaluated by commenting `recheck`.
+concurrency:
+  group: cla-${{ github.event.pull_request.number || github.event.issue.number }}${{ github.event_name == 'issue_comment' && github.event.comment.body != 'recheck' && github.event.comment.body != 'I have read and agree to the Contributor License Agreement' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: false
+  queue: max
+
 permissions:
   actions: write
   contents: read # 'read' is enough because signatures live in a REMOTE repo
@@ -15,7 +29,22 @@ permissions:
 jobs:
   cla-assistant:
     runs-on: ubuntu-latest
+    outputs:
+      head_sha: ${{ steps.head.outputs.sha }}
     steps:
+      # Pin the head BEFORE the action evaluates it. The report job re-reads
+      # the head before posting and refuses if it moved, so it never vouches
+      # for a commit other than this one.
+      - name: Record the PR head the action will evaluate
+        id: head
+        if: github.event_name == 'issue_comment' && github.event.issue.pull_request
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          sha=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}" --jq .head.sha)
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
       # The CLA action normally requires every commit author in a PR to sign.
       # We only want the PR author to sign, so we allowlist all other committers
       # by computing them from the PR's commits and excluding the PR author.
@@ -40,7 +69,10 @@ jobs:
             echo "Failed to fetch pull request commits" >&2
             exit 1
           fi
-          others=$(printf '%s\n' "$commit_authors" | sort -u | grep -vix "${PR_AUTHOR}" | paste -sd, -)
+          # A raw git name is committer-controlled. One containing `*` or `,`
+          # would inject a wildcard or extra entries into this comma-separated
+          # list, so drop it; that committer then has to sign like anyone else.
+          others=$(printf '%s\n' "$commit_authors" | sort -u | grep -vix "${PR_AUTHOR}" | grep -v '[*,]' | paste -sd, - || true)
           if [ -n "$others" ]; then
             echo "allowlist=${BASE_ALLOWLIST},${others}" >> "$GITHUB_OUTPUT"
           else
@@ -94,3 +126,174 @@ jobs:
 
           custom-allsigned-prcomment: |
             ✅ All contributors have signed the CLA. Thank you! This PR is ready to be merged.
+
+
+  # The action clears the required `cla-assistant` check by RE-RUNNING the
+  # pull_request_target run that produced it. GitHub's retry API refuses a
+  # run older than 30 days, and the action logs that refusal without
+  # failing, so on a PR older than a month a valid signature leaves the
+  # required check red while the job still reports success. Seen on #284:
+  # the author signed 60 days after opening, the action logged "All
+  # contributors have signed the CLA" and then
+  #   Error occurred when re-running the workflow: HttpError: Unable to
+  #   retry this workflow run because it was created over a month ago
+  # and `cla-assistant` stayed at its September failure.
+  #
+  # The same dead end is reached at ANY age when that run never started:
+  # GitHub cannot re-run a run that ended `startup_failure` with no jobs.
+  # From 2026-12-02 ~23:00Z every pull_request_target run across Comfy-Org
+  # ended that way, so a push left `cla-assistant` missing and the PR
+  # BLOCKED even for an author with a signature on file.
+  #
+  # So produce the result the ruleset reads, directly. It has to be a CHECK
+  # RUN and not a commit status: `cla-assistant` is already a check run on
+  # these heads, and when a check and a status share a name GitHub requires
+  # BOTH to pass, so a status of that name would leave the stale failure
+  # standing and add a second thing to satisfy. A newer check run of the
+  # same name supersedes the older one, which is exactly the mechanism the
+  # action's own re-run path relies on when the run is young enough.
+  #
+  # It is its own job so that `checks: write` is granted to this job's
+  # script alone and never to the third-party action above. It runs only
+  # after the action passed, on an OPEN PR, and only for the head the action
+  # evaluated. The verdict mirrors the action's: every non-author committer
+  # is allowlisted there, so the PR author's signature (matched on numeric
+  # account id, stable across renames) or a bot author is what passes.
+  report-cla-assistant:
+    needs: cla-assistant
+    if: >
+      github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+      github.event.issue.state == 'open' && (
+        github.event.comment.body == 'recheck' ||
+        github.event.comment.body == 'I have read and agree to the Contributor License Agreement'
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      checks: write
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Report cla-assistant on the evaluated head when a re-run is impossible
+        env:
+          # comfy-cla is a public repo, so the repo-scoped token can read the
+          # signature store. The PAT the action needs is for WRITING it.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ needs.cla-assistant.outputs.head_sha }}
+          PR_AUTHOR: ${{ github.event.issue.user.login }}
+          PR_AUTHOR_ID: ${{ github.event.issue.user.id }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::no evaluated head recorded ('${HEAD_SHA}'); reporting nothing." >&2
+            exit 1
+          fi
+          # A young PR's action already re-ran its own run and the head carries
+          # a passing check; a second one would only add noise. Only the NEWEST
+          # cla-assistant run counts: an older success that a later failure
+          # superseded does not satisfy the required check.
+          latest() {
+            gh api "repos/${REPO}/commits/${HEAD_SHA}/check-runs?check_name=cla-assistant&filter=all&per_page=100" \
+              --jq '[.check_runs[]] | max_by(.id) | .conclusion // "none"'
+          }
+          if [ "$(latest)" = success ]; then
+            echo "the newest cla-assistant check run on ${HEAD_SHA} passes; nothing to report"
+            exit 0
+          fi
+          # The action exempts bot authors through its allowlist; do the same.
+          case "${PR_AUTHOR}" in
+            *'[bot]'|actions-user|ampagent|claude|comfy-pr-bot|github-actions|Glary-Bot) signed=bot ;;
+            *) signed= ;;
+          esac
+          # Read the store through the RAW media type. The JSON contents API
+          # base64-encodes the file and, once it passes 1 MB, answers with
+          # `content: ""` and `encoding: "none"` instead of failing, and an
+          # empty read must never be able to green an author, so the count is
+          # required to be a number. Match on the numeric account id ONLY: a
+          # login is freed when an account is renamed or deleted, and every
+          # record in the store carries an id. Retry briefly, because on a
+          # signing-phrase comment the action has only just written the record.
+          attempt=0
+          while [ -z "${signed}" ] || [ "${signed}" = 0 ]; do
+            [ "${signed}" = 0 ] && [ "${attempt}" -ge 3 ] && break
+            [ "${attempt}" -gt 0 ] && sleep 10
+            attempt=$((attempt + 1))
+            signed=$(gh api "repos/comfy-org/comfy-cla/contents/signatures/cla.json?ref=main" \
+              -H 'Accept: application/vnd.github.raw' \
+              | jq -r --argjson id "${PR_AUTHOR_ID}" \
+                  '[.signedContributors[]? | select(.id == $id)] | length')
+            case "${signed}" in
+              ''|*[!0-9]*)
+                echo "::error::could not count signatures for ${PR_AUTHOR} (${PR_AUTHOR_ID}): the store read produced '${signed}', not a number. Reporting nothing." >&2
+                exit 1
+                ;;
+            esac
+          done
+          if [ "${signed}" = 0 ]; then
+            # The action passed, so it and the store disagree. Fail loudly
+            # rather than leave the required check missing behind a green job.
+            echo "::error::the CLA action passed but ${PR_AUTHOR} (${PR_AUTHOR_ID}) has no signature on file after ${attempt} reads. Reporting nothing." >&2
+            exit 1
+          fi
+          # A push after the head was pinned means the action may have read a
+          # newer head than the one recorded. Do not vouch for either.
+          now=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq .head.sha)
+          if [ "${now}" != "${HEAD_SHA}" ]; then
+            echo "::error::the PR head moved from ${HEAD_SHA} to ${now} during this run; reporting nothing. Comment 'recheck' to evaluate the new head." >&2
+            exit 1
+          fi
+          echo "${PR_AUTHOR} passes (${signed}); reporting cla-assistant on ${HEAD_SHA}"
+          gh api -X POST "repos/${REPO}/check-runs" \
+            -f name=cla-assistant \
+            -f head_sha="${HEAD_SHA}" \
+            -f status=completed \
+            -f conclusion=success \
+            -f details_url="${RUN_URL}" \
+            -f 'output[title]=CLA signed' \
+            -f "output[summary]=${PR_AUTHOR} passes the CLA check (signature in Comfy-Org/comfy-cla, or a bot author). Reported here because this head had no passing cla-assistant check run after the action ran: its pull_request_target run is older than 30 days or never started."
+          # Prove the merge gate now reads it, rather than trusting the POST:
+          # the head's check rollup is what the required check evaluates.
+          owner="${REPO%/*}"; name="${REPO#*/}"
+          # Page through the whole rollup: `first` is a page limit, so on a head
+          # with more than 100 contexts a single page could miss cla-assistant.
+          # Capped at 20 pages so a repeating cursor cannot spin the job.
+          read_rollup() {
+            rollup=; cursor=
+            for _ in $(seq 20); do
+              # shellcheck disable=SC2016 # $owner etc. are GraphQL variables
+              page=$(gh api graphql -f owner="${owner}" -f name="${name}" -f sha="${HEAD_SHA}" \
+                ${cursor:+-f after="${cursor}"} -f query='
+                query($owner: String!, $name: String!, $sha: GitObjectID!, $after: String) {
+                  repository(owner: $owner, name: $name) { object(oid: $sha) { ... on Commit {
+                    statusCheckRollup { contexts(first: 100, after: $after) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes { ... on CheckRun { name conclusion } } } } } } } }') ||
+                { echo "::warning::rollup read failed on attempt ${attempt}; retrying" >&2; rollup=; return 0; }
+              # A page with no contexts connection (null rollup: none yet, or a
+              # later page that came back incomplete), a malformed page, and a
+              # read still paging at the cap all discard every page read so
+              # far, so a partial result can never pass: each reads as "not
+              # visible yet" and the loop retries.
+              [ "$(jq -r '.data.repository.object.statusCheckRollup.contexts != null' <<<"${page}" 2>/dev/null)" = true ] ||
+                { echo "::warning::rollup page has no contexts on attempt ${attempt}; retrying" >&2; rollup=; return 0; }
+              part=$(jq -r '[.data.repository.object.statusCheckRollup.contexts.nodes[]? | select(.name == "cla-assistant") | .conclusion] | join(",")' <<<"${page}" 2>/dev/null) ||
+                { echo "::warning::rollup page unreadable on attempt ${attempt}; retrying" >&2; rollup=; return 0; }
+              rollup="${rollup},${part}"
+              [ "$(jq -r '.data.repository.object.statusCheckRollup.contexts.pageInfo.hasNextPage // false' <<<"${page}" 2>/dev/null || true)" = true ] || return 0
+              cursor=$(jq -r '.data.repository.object.statusCheckRollup.contexts.pageInfo.endCursor' <<<"${page}")
+            done
+            echo "::warning::rollup still paging after 20 pages on attempt ${attempt}; retrying" >&2; rollup=
+          }
+          # Both views can lag the POST briefly; read up to three times.
+          for attempt in 1 2 3; do
+            [ "${attempt}" -gt 1 ] && sleep 5
+            read_rollup
+            case ",${rollup}," in
+              *,SUCCESS,*) [ "$(latest)" = success ] && { echo "cla-assistant reads SUCCESS on ${HEAD_SHA}"; exit 0; } ;;
+            esac
+          done
+          echo "::error::posted cla-assistant=success on ${HEAD_SHA}, but the newest check run reads '$(latest)' and the rollup reads '${rollup}'. The PR is still blocked." >&2
+          exit 1
