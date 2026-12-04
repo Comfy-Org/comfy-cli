@@ -361,6 +361,16 @@ def test_consented_handoff_forwards_allow_spend_so_run_does_not_regate(
     assert run_spy.calls[0]["allow_spend"] is True
 
 
+def test_no_paid_signal_does_not_forward_consent(app, gallery_file, template_body, server_up, run_spy):
+    # The gate saw no paid node in its catalog, so nothing was consented to.
+    # execute() fetches the catalog again; if that read reveals a paid class
+    # (registered between the two fetches), its own gate must still fire.
+    _force_json_renderer()
+    result = CliRunner().invoke(app, ["run-template", "--gallery", gallery_file, "image_local_sd", *HOSTPORT])
+    assert result.exit_code == 0, result.output
+    assert run_spy.calls[0]["allow_spend"] is False
+
+
 def test_interactive_decline_blocks_without_submitting(
     app, gallery_file, template_body, server_up, run_spy, monkeypatch
 ):
@@ -473,7 +483,7 @@ class TestEnforceSpendGate:
                 object_info=OBJECT_INFO,
                 allow_spend=True,
             )
-            is None
+            is True
         )
 
     def test_non_interactive_hard_fail(self, capsys):
@@ -513,7 +523,7 @@ class TestEnforceSpendGate:
         assert "declined" in out
 
     def test_interactive_accept_proceeds(self, monkeypatch):
-        # Pretty + tty + a "yes" at the prompt → run proceeds (returns None).
+        # Pretty + tty + a "yes" at the prompt → run proceeds and reports consent.
         # This branch had no coverage anywhere previously.
         renderer = _force_pretty_renderer()
         monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
@@ -527,7 +537,7 @@ class TestEnforceSpendGate:
                 object_info=OBJECT_INFO,
                 allow_spend=False,
             )
-            is None
+            is True
         )
 
     def test_no_paid_signals_never_prompts(self, monkeypatch):
@@ -548,7 +558,7 @@ class TestEnforceSpendGate:
                 object_info=OBJECT_INFO,
                 allow_spend=False,
             )
-            is None
+            is False
         )
 
     def test_gallery_signals_only(self, capsys):
@@ -573,7 +583,7 @@ class TestEnforceSpendGate:
     def test_bracket_name_does_not_crash_prompt(self, monkeypatch):
         # A template name containing Rich markup (e.g. "[test]") must be escaped
         # before hitting rprint, or the interactive warning raises MarkupError
-        # and crashes the consent prompt. Accept path → returns None cleanly.
+        # and crashes the consent prompt. Accept path → returns True cleanly.
         renderer = _force_pretty_renderer()
         monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
         monkeypatch.setattr("typer.confirm", lambda *a, **k: True)
@@ -586,7 +596,7 @@ class TestEnforceSpendGate:
                 object_info=OBJECT_INFO,
                 allow_spend=False,
             )
-            is None
+            is True
         )
 
     def test_none_stdin_falls_through_to_hard_fail(self, capsys, monkeypatch):
