@@ -2326,6 +2326,41 @@ def _schema_widget_pairs(
     #   readings do not agree here; the map wins, consistent with preferring it
     #   everywhere else.
     named = _usable_named_values(node)
+    if named is not None and not exact and chosen_saved_node is not None:
+        # The saved sub-order was kept although no walk under it is exact, and
+        # the catalog walk was not exact either (an extra trailing value, e.g.
+        # a second ``control_after_generate`` the frontend saves for a dynamic
+        # combo's seed). The ``widgets_values_named`` map is then the tie
+        # breaker, the way the frontend's by-name restore (ComfyUI_frontend
+        # #23246) settles it: take the catalog order when the map names every
+        # widget the catalog walk reads, agrees with each of its real values,
+        # and contradicts at least one value the saved walk read. Seen on the
+        # Seedream 5.5 image edit template, whose save marks only the two
+        # promoted subs (``model.width``/``model.height``): the saved walk read
+        # ``"Custom"`` into ``model.width`` and dropped ``size_preset``,
+        # ``background``, ``seed`` and ``watermark`` (comfy-cli #1152).
+        saved_names = [name for name, _ in pairs]
+
+        def map_agrees(walk_pairs: list[tuple[str, Any]]) -> bool:
+            return all(
+                name in named and named[name] is not None and not _values_disagree(value, named[name])
+                for name, value in walk_pairs
+                if value is not None
+            )
+
+        if not map_agrees(pairs):
+            for catalog_strict in (True, False):
+                catalog_pairs, _catalog_exact, catalog_warnings = walk(strict=catalog_strict, saved_node=None)
+                catalog_names = [name for name, _ in catalog_pairs]
+                if (
+                    catalog_names != saved_names
+                    and set(saved_names) <= set(catalog_names)
+                    and all(name in named for name in catalog_names)
+                    and map_agrees(catalog_pairs)
+                ):
+                    pairs, warnings = catalog_pairs, catalog_warnings
+                    chosen_strict, chosen_saved_node = catalog_strict, None
+                    break
     if named is not None:
         positional_names = {name for name, value in pairs if value is not None}
         if positional_names and all(name in named and named[name] is not None for name in positional_names):

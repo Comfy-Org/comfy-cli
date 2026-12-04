@@ -520,3 +520,107 @@ def test_bool_against_int_counts_as_a_disagreement():
 
     assert _values_disagree({"enabled": [True]}, {"enabled": [1]})
     assert not _values_disagree([{"value": float("nan")}], [{"value": float("nan")}])
+
+
+# --------------------------------------------------------------------------- #
+# A partial saved sub-order with a map that names the whole option (#1152).
+# --------------------------------------------------------------------------- #
+
+
+def _seedream_like_object_info() -> dict:
+    option_inputs = {
+        "required": {
+            "size_preset": ["COMBO", {"default": "(2K) Auto", "options": ["(2K) Auto", "Custom"]}],
+            "width": ["INT", {"default": 2048}],
+            "height": ["INT", {"default": 2048}],
+            "background": ["COMBO", {"default": "auto", "options": ["auto", "opaque"]}],
+            "images": [
+                "COMFY_AUTOGROW_V3",
+                {"template": {"input": {"required": {"image": ["IMAGE", {}]}}, "names": ["image_1"], "min": 0}},
+            ],
+            "seed": ["INT", {"default": 42, "control_after_generate": True}],
+            "watermark": ["BOOLEAN", {"default": False}],
+        }
+    }
+    return {
+        "PrimitiveInt": {
+            "input": {"required": {"value": ["INT", {"default": 0}]}},
+            "input_order": {"required": ["value"]},
+            "output": ["INT"],
+            "output_node": False,
+        },
+        "SeedreamLike": {
+            "input": {
+                "required": {
+                    "prompt": ["STRING", {"default": "", "multiline": True}],
+                    "model": ["COMFY_DYNAMICCOMBO_V3", {"options": [{"key": "seedream 5.5", "inputs": option_inputs}]}],
+                }
+            },
+            "input_order": {"required": ["prompt", "model"]},
+            "output": ["IMAGE"],
+            "output_node": True,
+        },
+    }
+
+
+# The Seedream 5.5 image edit template's save: only the two promoted subs carry
+# a ``widget`` marker, and a second trailing control value follows watermark.
+_SEEDREAM_VALUES = ["a prompt", "seedream 5.5", "Custom", 1024, 768, "opaque", 7, "fixed", True, "fixed"]
+_SEEDREAM_NAMED = {
+    "prompt": "a prompt",
+    "model": "seedream 5.5",
+    "model.size_preset": "Custom",
+    "model.width": 1024,
+    "model.height": 768,
+    "model.background": "opaque",
+    "model.seed": 7,
+    "control_after_generate#1": "fixed",
+    "model.watermark": True,
+    "control_after_generate": "fixed",
+}
+
+
+def _seedream_like_workflow(named) -> dict:
+    node = {
+        "id": 40,
+        "type": "SeedreamLike",
+        "inputs": [
+            {"name": "model.width", "type": "INT", "link": None, "widget": {"name": "model.width"}},
+            {"name": "model.height", "type": "INT", "link": None, "widget": {"name": "model.height"}},
+            {"name": "model.images.image_1", "type": "IMAGE", "link": None},
+        ],
+        "outputs": [],
+        "mode": 0,
+        "widgets_values": list(_SEEDREAM_VALUES),
+    }
+    if named is not None:
+        node["widgets_values_named"] = dict(named)
+    return {"nodes": [node], "links": []}
+
+
+def test_a_map_naming_the_whole_option_overrides_a_partial_saved_sub_order():
+    inputs = convert_ui_to_api(_seedream_like_workflow(_SEEDREAM_NAMED), _seedream_like_object_info())["40"]["inputs"]
+
+    assert inputs == {
+        "prompt": "a prompt",
+        "model": "seedream 5.5",
+        "model.size_preset": "Custom",
+        "model.width": 1024,
+        "model.height": 768,
+        "model.background": "opaque",
+        "model.seed": 7,
+        "model.watermark": True,
+    }
+
+
+def test_a_map_that_disagrees_with_the_catalog_walk_keeps_the_saved_sub_order():
+    named = {**_SEEDREAM_NAMED, "model.background": "auto"}
+    inputs = convert_ui_to_api(_seedream_like_workflow(named), _seedream_like_object_info())["40"]["inputs"]
+
+    assert "model.size_preset" not in inputs
+
+
+def test_without_a_map_the_partial_saved_sub_order_is_unchanged():
+    inputs = convert_ui_to_api(_seedream_like_workflow(None), _seedream_like_object_info())["40"]["inputs"]
+
+    assert "model.size_preset" not in inputs
