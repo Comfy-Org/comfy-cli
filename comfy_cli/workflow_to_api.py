@@ -2263,7 +2263,8 @@ def _schema_widget_pairs(
 
         for i, (input_name, input_spec) in enumerate(ordered):
             consume(input_name, input_spec, 0, next_widget_spec(ordered, i + 1))
-        return pairs, not short and vidx == len(widget_values), warnings
+        leftover = None if short else widget_values[vidx:]
+        return pairs, leftover == [], warnings, leftover
 
     # Two stream shapes exist. Current frontends save a companion slot after an
     # unflagged ``seed``/``noise_seed`` INT, and it may hold "randomize" even
@@ -2274,10 +2275,10 @@ def _schema_widget_pairs(
     # take a keyword the next COMBO lists.
     chosen_strict = True
     chosen_saved_node = node
-    pairs, exact, warnings = walk(strict=True)
+    pairs, exact, warnings, _leftover = walk(strict=True)
     if not exact:
         chosen_strict = False
-        pairs, exact, warnings = walk(strict=False)
+        pairs, exact, warnings, _leftover = walk(strict=False)
     if not exact and node is not None:
         # Neither stream shape accounts for the array under the SAVED sub-order.
         # One cause is a partial set of ``widget`` markers: a save that names
@@ -2298,7 +2299,7 @@ def _schema_widget_pairs(
         # partially-marked save the same way instead of disagreeing — the
         # failure this function's saved-order rule exists to prevent.
         for catalog_strict in (True, False):
-            catalog_pairs, catalog_exact, catalog_warnings = walk(strict=catalog_strict, saved_node=None)
+            catalog_pairs, catalog_exact, catalog_warnings, _leftover = walk(strict=catalog_strict, saved_node=None)
             if catalog_exact:
                 pairs, exact, warnings = catalog_pairs, catalog_exact, catalog_warnings
                 chosen_strict, chosen_saved_node = catalog_strict, None
@@ -2326,10 +2327,60 @@ def _schema_widget_pairs(
     #   readings do not agree here; the map wins, consistent with preferring it
     #   everywhere else.
     named = _usable_named_values(node)
+    override_warnings: list[tuple[Any, ...]] = []
+    if named is not None and not exact and chosen_saved_node is not None:
+        # The saved sub-order was kept although no walk under it is exact, and
+        # the catalog walk was not exact either (an extra trailing value, e.g.
+        # a second ``control_after_generate`` the frontend saves for a dynamic
+        # combo's seed). The ``widgets_values_named`` map is then the tie
+        # breaker, the way the frontend's by-name restore (ComfyUI_frontend
+        # #23246) settles it. Take the catalog order only when all of these hold:
+        #
+        # * it reads every widget the saved walk read, and at least one more;
+        # * the map backs each of its real values (a ``None`` slot needs no
+        #   entry), and it loses none of the saved walk's real values;
+        # * it leaves nothing over but control keywords, and runs short nowhere.
+        #
+        # Seen on the Seedream 5.5 image edit template, whose save marks only
+        # the two promoted subs (``model.width``/``model.height``): the saved
+        # walk read ``"Custom"`` into ``model.width`` and dropped
+        # ``size_preset``, ``background``, ``seed`` and ``watermark``
+        # (comfy-cli #1152). Markers that are a catalog prefix drop the tail the
+        # same way without misreading anything, so no contradiction is required.
+        #
+        # Not covered: a nested dynamic combo whose misaligned saved walk
+        # selects another branch reads a name the catalog walk lacks, so the
+        # superset test keeps the saved order.
+        saved_real = {name for name, value in pairs if value is not None}
+        saved_names = {name for name, _ in pairs}
+        for catalog_strict in (True, False):
+            catalog_pairs, _exact, catalog_warnings, leftover = walk(strict=catalog_strict, saved_node=None)
+            catalog_real = {name: value for name, value in catalog_pairs if value is not None}
+            if (
+                leftover is not None
+                and all(isinstance(v, str) and v in _CONTROL_AFTER_GENERATE_VALUES for v in leftover)
+                and saved_names < {name for name, _ in catalog_pairs}
+                and saved_real <= catalog_real.keys()
+                and all(
+                    named.get(name) is not None and not _values_disagree(value, named[name])
+                    for name, value in catalog_real.items()
+                )
+            ):
+                pairs, warnings = catalog_pairs, catalog_warnings
+                override_warnings.append(
+                    (
+                        "Node %s (%s): the saved widget markers do not fit widgets_values. "
+                        "Conversion uses the catalog order, which widgets_values_named confirms.",
+                        str(node.get("id")).replace(":", "/"),
+                        node_type,
+                    )
+                )
+                chosen_strict, chosen_saved_node = catalog_strict, None
+                break
     if named is not None:
         positional_names = {name for name, value in pairs if value is not None}
         if positional_names and all(name in named and named[name] is not None for name in positional_names):
-            named_pairs, named_exact, named_warnings = walk(
+            named_pairs, named_exact, named_warnings, _leftover = walk(
                 strict=chosen_strict, saved_node=chosen_saved_node, use_named=named
             )
             # Adopt the named walk only when it preserves the positional
@@ -2380,7 +2431,7 @@ def _schema_widget_pairs(
                         )
                     )
 
-    for warning in warnings:
+    for warning in override_warnings + warnings:
         # ERROR, not WARNING, for the same reason `tracking.py` gives for its
         # own: the CLI's default LOG_LEVEL is ERROR (see
         # `comfy_cli.logging.setup_logging`, which `cmdline` runs at import), so
