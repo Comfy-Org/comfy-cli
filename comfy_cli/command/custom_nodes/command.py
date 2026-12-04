@@ -1162,8 +1162,11 @@ def _require_complete_security_check(pack: pathlib.Path) -> None:
     """
     # Neutral cwd so `python -m` cannot import a pack-supplied `ruff`;
     # --isolated ignores pack config; --no-cache leaves the staged bytes alone.
+    # Replacing the default excludes and ignoring .gitignore makes Ruff see
+    # every staged file, and E902 reports files it could not read.
     cmd = [sys.executable, "-m", "ruff", "check", str(pack), "--isolated", "--no-cache", "-q"]
-    cmd += ["--select", ",".join(SECURITY_RULES), "--output-format", "json"]
+    cmd += ["--no-respect-gitignore", "--exclude", "__comfy_cli_exclude_nothing__"]
+    cmd += ["--select", ",".join((*SECURITY_RULES, "E902")), "--output-format", "json"]
     try:
         with tempfile.TemporaryDirectory() as neutral_cwd:
             result = subprocess.run(

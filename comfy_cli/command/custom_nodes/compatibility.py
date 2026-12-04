@@ -19,7 +19,8 @@ def check_cloud_routes(pack: Path, routeguard: Path | None) -> Verdict:
         return "unknown"
     except ValueError:
         pass
-    except OSError:
+    except (OSError, RuntimeError):
+        # RuntimeError: a symlink loop on Python 3.10.
         return "unknown"
 
     try:

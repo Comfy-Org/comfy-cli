@@ -38,7 +38,8 @@ or `unknown`.
   Ruff, or a Ruff run that could not parse every file is `unknown`. Ruff runs
   from a neutral working directory with `--isolated --no-cache`, so the pack
   can neither supply the `ruff` module, nor configure findings away, nor gain
-  cache files. The existing `comfy node validate` and Local install
+  cache files. Default excludes and `.gitignore` are disabled, and unreadable
+  files (E902) count as incomplete, so no staged file is silently skipped. The existing `comfy node validate` and Local install
   retain their current behavior.
 - `cloud_compatibility` covers RouteGuard's scan of the staged bytes. A violation
   is `failed`. A complete scan with no warnings or violations is `passed`.
