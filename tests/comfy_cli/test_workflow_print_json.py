@@ -358,3 +358,36 @@ def test_promoted_widgets_with_duplicate_input_names_keep_their_own_labels(secon
         "value": {"instance": "3", "widget": "value", "label": "Width"},
         "other": other,
     }
+
+
+def test_printed_instance_line_names_each_promoted_widget_label():
+    """The text a reader gets (print_workflow) names what the canvas shows, so
+    ``value_1`` is not guessed at from its position; argument names stay the
+    edit address."""
+    wf, graph = _labeled_case()
+    res = render_py(wf, graph)
+    line = res.source.split("\n")[0]
+    assert line.startswith('new_subgraph = Subgraph["New Subgraph"](value=512, value_1=768)  # 3 subgraph ')
+    assert line.endswith(' labels: value="Width", value_1="Height"')
+    assert_records_match_source(res)
+
+
+@pytest.mark.parametrize("label", [None, "", "   ", "value_1", " value_1 ", 7])
+def test_printed_instance_line_omits_a_missing_or_redundant_label(label):
+    wf, graph = _labeled_case()
+    sg_input = wf["definitions"]["subgraphs"][0]["inputs"][1]
+    if label is None:
+        del sg_input["label"]
+    else:
+        sg_input["label"] = label
+    line = render_py(wf, graph).source.split("\n")[0]
+    assert line.endswith(' labels: value="Width"')
+
+
+def test_printed_instance_line_escapes_a_label():
+    wf, graph = _labeled_case()
+    wf["definitions"]["subgraphs"][0]["inputs"][0]["label"] = 'Say "hi"\nnow'
+    res = render_py(wf, graph)
+    line = res.source.split("\n")[0]
+    assert line.endswith(' labels: value="Say \\"hi\\"\\nnow", value_1="Height"')
+    assert_records_match_source(res)
