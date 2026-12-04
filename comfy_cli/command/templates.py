@@ -2670,7 +2670,7 @@ def run_template_cmd(
             # execute(). That only holds when the gate read a real catalog: with
             # object_info == {} it could only see gallery signals and the
             # bundled list, so hand execute() the caller's raw flag and let its
-            # own fetch gate again (BE-4370).
+            # own fetch gate again.
             allow_spend=allow_spend or bool(object_info),
         )
     finally:

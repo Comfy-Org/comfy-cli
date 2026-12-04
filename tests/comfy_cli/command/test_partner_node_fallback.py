@@ -1,4 +1,4 @@
-"""BE-4370: the spend gate must not fail open when object_info is unavailable."""
+"""The spend gate must not fail open when object_info is unavailable."""
 
 import json
 from pathlib import Path
@@ -34,9 +34,11 @@ def test_catalog_entry_wins_over_bundled_list():
     assert _detect_partner_nodes(_wf(paid), {paid: {"category": "image"}}) == []
 
 
-def test_class_missing_from_nonempty_catalog_uses_bundled_list():
+def test_class_missing_from_nonempty_catalog_is_left_to_preflight():
+    # A server whose catalog lacks the class cannot run it; preflight reports
+    # workflow_unknown_nodes instead of a spend prompt for a node that won't run.
     paid = sorted(_static_partner_class_types())[0]
-    assert _detect_partner_nodes(_wf(paid, "KSampler"), {"KSampler": {"category": "sampling"}}) == [paid]
+    assert _detect_partner_nodes(_wf(paid, "KSampler"), {"KSampler": {"category": "sampling"}}) == []
 
 
 def test_generator_check_passes_on_its_own_output(tmp_path):

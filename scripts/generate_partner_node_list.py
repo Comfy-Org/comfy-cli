@@ -3,7 +3,7 @@
 
 The spend gate in ``comfy run`` / ``comfy run-template`` reads ``api_node`` from
 the target's ``/object_info``. When that catalog cannot be loaded it falls back
-to this static list so a known paid node still asks for consent (BE-4370).
+to this static list so a known paid node still asks for consent.
 
 Sources, unioned: a ComfyUI ``/object_info`` dump (normally Comfy Cloud's, which
 needs an API key) and/or a ComfyUI checkout's ``comfy_api_nodes/`` (public, no key).

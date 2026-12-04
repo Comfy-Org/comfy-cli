@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 import urllib.error
 
 import typer
@@ -30,16 +31,19 @@ PARTNER_NODE_CATEGORY_PREFIXES = ("partner/",)
 @functools.lru_cache(maxsize=1)
 def _static_partner_class_types() -> frozenset[str]:
     """Bundled partner-node class types, generated from Comfy Cloud's catalog by
-    ``scripts/generate_partner_node_list.py``. Used only for class types the
-    target's ``object_info`` does not describe -- most often because the
-    catalog could not be loaded at all (BE-4370) -- so a known paid node still
-    asks for consent instead of failing open."""
+    ``scripts/generate_partner_node_list.py``. Used only when the target's
+    ``object_info`` is empty -- the catalog could not be loaded, or the host is
+    not a loopback so it was never fetched -- so a known paid node still asks
+    for consent instead of failing open."""
     from importlib import resources
 
     try:
         raw = resources.files("comfy_cli.cql.data").joinpath("partner_node_class_types.json").read_text("utf-8")
         return frozenset(json.loads(raw)["class_types"])
-    except Exception:  # noqa: BLE001 -- a missing data file must not break run
+    except (OSError, ValueError, KeyError, TypeError) as exc:  # a missing data file must not break run
+        logging.getLogger(__name__).warning(
+            "bundled partner-node list unavailable (%s); spend gate cannot use it when the catalog is empty", exc
+        )
         return frozenset()
 
 
@@ -273,9 +277,11 @@ def _detect_partner_nodes(workflow: dict, object_info: dict) -> list[str]:
 
     Detection is primarily the authoritative ``api_node: true`` flag in
     object_info, with a ``partner/...`` category-prefix fallback for servers
-    that don't surface the flag. A class type the catalog does not describe
-    at all (including every class type when the catalog is ``{}``) is
-    checked against the bundled list from ``_static_partner_class_types``.
+    that don't surface the flag. When the catalog is ``{}`` (unavailable),
+    every class type is checked against the bundled list from
+    ``_static_partner_class_types``. A class type missing from a NON-empty
+    catalog is one the server cannot run, so it is left to preflight
+    validation (``workflow_unknown_nodes``) rather than flagged here.
 
     A partner-API node call requires an ``api_key_comfy_org`` (or the
     OAuth-equivalent ``auth_token_comfy_org``) in ``extra_data`` at
@@ -291,17 +297,13 @@ def _detect_partner_nodes(workflow: dict, object_info: dict) -> list[str]:
             if isinstance(ct, str):
                 used.add(ct)
     out: list[str] = []
-    static = None
+    if not object_info:
+        # No catalog at all: fall back to the bundled list rather than
+        # assuming every node is free.
+        static = _static_partner_class_types()
+        return sorted(ct for ct in used if ct in static)
     for ct in used:
         info = object_info.get(ct)
-        if info is None:
-            # Not in the catalog (or no catalog at all): fall back to the
-            # bundled list rather than assuming the node is free.
-            if static is None:
-                static = _static_partner_class_types()
-            if ct in static:
-                out.append(ct)
-            continue
         if not isinstance(info, dict):
             continue
         if info.get("api_node") is True:
