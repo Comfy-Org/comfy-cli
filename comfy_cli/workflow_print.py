@@ -903,9 +903,7 @@ class _RenderCtx:
     get_vars: dict[str, str]
     proxy_in_id: str | None = None
     proxy_in_names: dict[int, str] = field(default_factory=dict)
-    # Slot -> the friendly label a user gave that subgraph input (``Width`` on
-    # an input named ``value_1``), only where it differs from the name. The
-    # name stays the address; the label is carried for readers.
+    # Slot -> the trimmed friendly label a user gave that subgraph input.
     proxy_in_labels: dict[int, str] = field(default_factory=dict)
     addr_prefix: str | None = None
     # The definition whose interior this context renders (``None`` at top
@@ -922,13 +920,16 @@ class _RenderCtx:
 
     def in_ref(self, slot: Any) -> str:
         """``IN.<name>`` / ``IN["<name>"]`` for one input-proxy slot."""
-        ref = _member_ref("IN", self.proxy_in_name(slot))
+        name = self.proxy_in_name(slot)
+        ref = _member_ref("IN", name)
         rec = _RECORDER.get()
         if rec is not None:
-            rec.ins[ref] = self.proxy_in_name(slot)
+            rec.ins[ref] = name
             label = self.proxy_in_labels.get(slot)
-            if label:
+            if label and label != name:
                 rec.in_labels[ref] = label
+            else:
+                rec.in_labels.pop(ref, None)
         return ref
 
     def qualify(self, nid: Any) -> str:
@@ -1032,6 +1033,8 @@ class _NodeRecorder:
             r["promoted"][name] = self.ins[text]
             if text in self.in_labels:
                 r.setdefault(_PROMOTED_LABELS, {})[name] = self.in_labels[text]
+            elif _PROMOTED_LABELS in r:
+                r[_PROMOTED_LABELS].pop(name, None)
         elif literal is not None and literal[0] == text:
             r["widgets"][name] = literal[1]
         elif text == "None":
@@ -1185,7 +1188,9 @@ def _build_args(
     # dead-end (unlinked Reroute, unpublished SetNode variable) falls through
     # to the static value too — there's nothing better to show.
     live_link_refs: dict[str, str] = {}
-    widget_overrides: dict[str, str] = {}
+    # Register each reference when placing its argument. Different slots can
+    # render as the same reference text while carrying different labels.
+    widget_overrides: dict[str, int] = {}
     for inp in inputs:
         if "widget" not in inp:
             continue
@@ -1216,7 +1221,7 @@ def _build_args(
                     if src_node.get("mode") == 4:  # R12, same marker as the link pass
                         annotations.append(f" {name} via bypassed {rid_s}")
         elif outcome[0] == "in_proxy":
-            widget_overrides[name] = ctx.in_ref(outcome[1])
+            widget_overrides[name] = outcome[1]
         elif outcome[0] == "primitive_no_widget":
             prim_id = outcome[1]
             annotations.append(f" {name} from primitive {prim_id}")
@@ -1301,7 +1306,7 @@ def _build_args(
             if arg_name in live_link_refs:
                 continue  # already printed in the link pass above
             if arg_name in widget_overrides:
-                _place_arg(arg_name, widget_overrides[arg_name], args, extra)
+                _place_arg(arg_name, ctx.in_ref(widget_overrides[arg_name]), args, extra)
                 continue
             if (
                 entry.owner in dynamic_group_names
@@ -2011,12 +2016,9 @@ def _render_definition_block(
 
     proxy_in_names = {i: inp.get("name") for i, inp in enumerate(sg_def.get("inputs") or []) if isinstance(inp, dict)}
     proxy_in_labels = {
-        i: inp["label"]
+        i: label.strip()
         for i, inp in enumerate(sg_def.get("inputs") or [])
-        if isinstance(inp, dict)
-        and isinstance(inp.get("label"), str)
-        and inp["label"].strip()
-        and inp["label"] != inp.get("name")
+        if isinstance(inp, dict) and isinstance(label := inp.get("label"), str)
     }
     proxy_out_names = {i: o.get("name") for i, o in enumerate(sg_def.get("outputs") or []) if isinstance(o, dict)}
 
