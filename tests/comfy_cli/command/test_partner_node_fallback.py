@@ -53,11 +53,28 @@ def test_generator_check_passes_on_its_own_output(tmp_path):
     dump = tmp_path / "oi.json"
     dump.write_text(json.dumps({ct: {"api_node": True} for ct in listed} | {"KSampler": {"category": "sampling"}}))
     assert gen.main(["--object-info", str(dump), "--check"]) == 0
-    dump.write_text(json.dumps({ct: {"api_node": True} for ct in listed[1:]}))
+    # A Cloud-only node the list lacks is drift.
+    dump.write_text(
+        json.dumps(
+            {ct: {"api_node": True} for ct in listed}
+            | {"BrandNewPaidNode": {"api_node": True}, "KSampler": {"category": "sampling"}}
+        )
+    )
     assert gen.main(["--object-info", str(dump), "--check"]) == 1
+    # One source alone never reports removals: the list is a union.
+    dump.write_text(json.dumps({ct: {"api_node": True} for ct in listed[1:]} | {"KSampler": {}}))
+    assert gen.main(["--object-info", str(dump), "--check"]) == 0
+    # A one-source rewrite would shrink the list, so it is refused.
+    assert gen.main(["--object-info", str(dump)]) == 2
     empty = tmp_path / "empty.json"
     empty.write_text("{}")
     assert gen.main(["--object-info", str(empty)]) == 2
+    # An HTTP error body is a non-empty dict with no partner nodes.
+    err = tmp_path / "err.json"
+    err.write_text(json.dumps({"error": "unauthorized"}))
+    assert gen.main(["--object-info", str(err), "--check"]) == 2
+    # A --core path that is not a ComfyUI checkout is an error, not an empty source.
+    assert gen.main(["--core", str(tmp_path / "nope"), "--check"]) == 2
 
 
 def test_core_scanner_reads_v1_and_v3_node_ids(tmp_path):
@@ -72,4 +89,7 @@ def test_core_scanner_reads_v1_and_v3_node_ids(tmp_path):
     nodes.mkdir()
     (nodes / "nodes_a.py").write_text('class A:\n    NODE_ID = "PaidV1Node"\n', "utf-8")
     (nodes / "nodes_b.py").write_text('IO.Schema(\n    node_id="PaidV3Node",\n)\n', "utf-8")
-    assert gen.core_class_types(tmp_path) == ["PaidV1Node", "PaidV3Node"]
+    (nodes / "nodes_c.py").write_text(
+        'class C:\n    NODE_ID: str = "PaidAnnotated"\n    parent_node_id = "NotANode"\n', "utf-8"
+    )
+    assert gen.core_class_types(tmp_path) == ["PaidAnnotated", "PaidV1Node", "PaidV3Node"]
