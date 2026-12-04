@@ -706,8 +706,10 @@ def _extract_version(project_data, comfy_data, pyproject_dir: pathlib.Path) -> s
 
 def extract_node_configuration(
     path: str = os.path.join(os.getcwd(), "pyproject.toml"),
+    *,
+    raise_io_errors: bool = False,
 ) -> PyProjectConfig | None:
-    if not os.path.isfile(path):
+    if not raise_io_errors and not os.path.isfile(path):
         ui.display_error_message("No pyproject.toml file found in the current directory.")
         return None
 
@@ -718,7 +720,12 @@ def extract_node_configuration(
         # not an `OSError`, and would otherwise escape and crash the caller.
         with open(path, encoding="utf-8-sig") as file:
             data = tomlkit.load(file)
+    except FileNotFoundError:
+        ui.display_error_message("No pyproject.toml file found in the current directory.")
+        return None
     except (OSError, UnicodeDecodeError, tomlkit.exceptions.TOMLKitError) as e:
+        if raise_io_errors and isinstance(e, OSError):
+            raise
         ui.display_error_message(f"Could not parse `{path}`: {e}")
         return None
 

@@ -1157,7 +1157,11 @@ def validate_node_for_publishing(*, require_security_result: bool = False):
     """
     # Perform some validation logic here
     typer.echo("Validating node configuration...")
-    config = extract_node_configuration("pyproject.toml") if require_security_result else extract_node_configuration()
+    config = (
+        extract_node_configuration("pyproject.toml", raise_io_errors=True)
+        if require_security_result
+        else extract_node_configuration()
+    )
     if config is None:
         raise typer.Exit(code=1)
 

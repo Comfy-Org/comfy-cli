@@ -10,9 +10,8 @@ Proposed
 
 The Local Agent stages custom nodes before installation. Registry package
 validation and Cloud's custom-node preflight answer separate questions.
-[CLI #1238](https://github.com/Comfy-Org/comfy-cli/issues/1238) supplies an
-advisory result for the authoring funnel in
-[Cloud #20219](https://github.com/Comfy-Org/cloud/issues/20219).
+[CLI #1238](https://github.com/Comfy-Org/comfy-cli/issues/1238) calls for an
+advisory result for the authoring funnel.
 
 ## Decision
 
@@ -40,19 +39,15 @@ A caller must read the fields independently. Each verdict is one of `passed`,
   An omitted tool, scanner failure, timeout, or unusable report is `unknown`.
   Treat the result as advisory for Local installation.
 
-Provision the trusted executable outside the staged directory. The supported
-scanner source pin is Cloud
-[`725bac3c532d5de5b8d514e91fe014e55241fbc4`](https://github.com/Comfy-Org/cloud/tree/725bac3c532d5de5b8d514e91fe014e55241fbc4/services/ingest/scripts/routeguard).
-Build it from that Cloud checkout with
-`go build -o /absolute/path/to/routeguard ./services/ingest/scripts/routeguard`
-and use the resulting binary for the host OS and architecture. The caller owns
-provisioning and pin verification. The CLI performs no download or publication.
+Provision the host-specific RouteGuard executable from a trusted Cloud source
+revision outside the staged directory. The caller owns provisioning and pin
+verification. The CLI performs no download or publication.
 
-[Cloud's review workflow](https://github.com/Comfy-Org/cloud/blob/725bac3c532d5de5b8d514e91fe014e55241fbc4/.github/workflows/custom-node-review.yml)
-runs this same deterministic gate, applying any Cloud overlay first. The local
-check evaluates the exact bytes supplied. Cloud admission, overlay application,
-Python security review, dependency resolution, import and runtime execution
-require separate evidence. Treat those outcomes as unknown for a staged pack.
+Cloud review runs the same deterministic routing gate and applies any Cloud
+overlay before scanning. The local check evaluates the exact bytes supplied.
+Cloud admission, overlay application, Python security review, dependency
+resolution, import and runtime execution require separate evidence. Treat those
+outcomes as unknown for a staged pack.
 
 The optional report contains no source, paths, package identifiers, or raw
 diagnostics. Consumers should record only the derived status, check and schema

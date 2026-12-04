@@ -69,6 +69,12 @@ def test_invalid_local_metadata(pack):
     assert verdict() == ("failed", "unknown")
 
 
+def test_unreadable_local_metadata_is_unknown(pack):
+    (pack / "pyproject.toml").unlink()
+    (pack / "pyproject.toml").mkdir()
+    assert verdict() == ("unknown", "unknown")
+
+
 def test_unavailable_local_check_does_not_mask_cloud_denial(pack, monkeypatch):
     scanner = pack.parent / "routeguard"
 
