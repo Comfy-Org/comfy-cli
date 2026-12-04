@@ -828,6 +828,29 @@ def test_batch_wired_only_through_pinned_nodes_grids_its_movable_nodes():
     assert at["x"][0] < at["y"][0] < at["z"][0]
 
 
+def test_pinned_only_wiring_keeps_mixed_height_grid_rows_level():
+    # #1227 review: with only pinned nodes wired, grid columns stacked by their own
+    # heights, so a tall first node pushed the second row's tops out of line.
+    sizes = {"Tall": [270, 598], "Short": [270, 138]}
+
+    class _NoCatalog:
+        def node(self, _ct):
+            return None
+
+        def widget_order(self, _ct):
+            return []
+
+    specs = [
+        {"op": "add_node", "class_type": "Short", "as": "p", "at": [0, -2000]},
+        {"op": "add_node", "class_type": "Short", "as": "q", "at": [400, -2000]},
+    ]
+    specs += [{"op": "add_node", "class_type": "Tall" if i == 0 else "Short", "as": f"n{i}"} for i in range(9)]
+    specs.append({"op": "connect", "from": "p.o0", "to": "q.i0"})
+    out = layout.assign_positions({"nodes": []}, _NoCatalog(), specs, unknown_size_resolver=sizes.get)
+    ys = [s["at"][1] for s in out if s.get("op") == "add_node" and s["as"].startswith("n")]
+    assert len(set(ys)) == 2
+
+
 def test_mixed_height_unwired_batches_keep_rows_and_wrap():
     # #1226 review: a tall node stacked its grid column independently, so the batch's last
     # node sat alone below the rest. The next batch anchored on it and started mid-grid,

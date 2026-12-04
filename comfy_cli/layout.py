@@ -520,9 +520,7 @@ def _place_loose_beside_flow(adds: dict, movable: list[str], wired: set[str]) ->
         if k in wired:
             d = adds[k]["depth"]
             flow_w[d] = max(flow_w.get(d, 0.0), adds[k]["size"][0])
-    # No movable node is wired (the batch's only wiring touches pinned nodes): there is
-    # no flow block to sit beside, so grid from the first column over the full width.
-    first = max(flow_w) + 1 if flow_w else 0
+    first = max(flow_w) + 1
     # Budget every depth left of the loose columns the way the column-stride pass will
     # lay them out, empty depths included at NODE_W, or the grid overruns _WRAP_W.
     used = sum(flow_w.get(d, NODE_W) for d in range(first)) + COL_GAP * first
@@ -530,7 +528,7 @@ def _place_loose_beside_flow(adds: dict, movable: list[str], wired: set[str]) ->
     cols = _grid_cols(widths, _WRAP_W - used)
     # A deep flow leaves no usable grid: one column beside it would stack every loose
     # node (the #1225 drift again), and a node wider than the room overruns _WRAP_W.
-    if flow_w and (cols < min(2, len(loose)) or widths[0] > _WRAP_W - used):
+    if cols < min(2, len(loose)) or widths[0] > _WRAP_W - used:
         return loose
     for n, k in enumerate(loose):
         adds[k]["depth"] = first + n % cols
@@ -640,15 +638,15 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     movable = [k for k in order if adds[k]["pinned"] is None]
     below: list[str] = []  # loose nodes laid in rows under the dataflow block
 
-    # A batch with no wiring among its own nodes and nothing on the canvas to attach to
-    # has no dataflow order. Stacking it in one column made the next turn anchor on the
+    # A batch with no movable node wired (any connects join pinned nodes only) and
+    # nothing it feeds on the canvas has no dataflow order. Stacking it in one column made the next turn anchor on the
     # column's bottom node, so repeated turns stepped down and right (#1225). Lay such a
     # batch out in rows so the next turn continues beside it. A single row has no
     # width bound (ten default-size nodes already pass _WRAP_W), so wrap the batch
     # into a grid: node n goes to column n % cols, with cols the widest count whose
     # columns, each as wide as its widest node, still fit inside _WRAP_W.
     grid_cols = 0  # > 0 when the batch is laid out as an unwired grid (below)
-    if not edges and not src_anchors and not dst_anchors and movable:
+    if not dst_anchors and movable and wired.isdisjoint(movable):
         cols = _grid_cols([adds[k]["size"][0] for k in movable], _WRAP_W)
         for n, k in enumerate(movable):
             adds[k]["depth"] = n % cols
