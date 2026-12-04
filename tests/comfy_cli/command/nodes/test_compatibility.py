@@ -107,7 +107,9 @@ def test_pack_config_cannot_hide_findings_or_change_bytes(pack):
     assert not (pack.parent / "ruff-cache").exists()
 
 
-@pytest.mark.parametrize("hidden", ["dist/nodes.py", "node_modules/nodes.py", "ignored/nodes.py"])
+@pytest.mark.parametrize(
+    "hidden", ["dist/nodes.py", "node_modules/nodes.py", "ignored/nodes.py", "__comfy_cli_exclude_nothing__/nodes.py"]
+)
 def test_default_excludes_cannot_hide_unparsed_files(pack, hidden):
     (pack / ".git").mkdir()  # Ruff applies .gitignore inside a repository
     (pack / ".gitignore").write_text("ignored/\n", encoding="utf-8")
@@ -137,6 +139,40 @@ def test_scanner_symlink_loop_is_unknown(pack):
         assert verdict("--routeguard", str(loop))[1] == "unknown"
     finally:
         loop.unlink()
+
+
+def clean_scanner(pack, monkeypatch):
+    scanner = pack.parent / "routeguard"
+    run = subprocess.run
+
+    def run_check(args, **kwargs):
+        if args[0] == str(scanner):
+            return subprocess.CompletedProcess(args, 0, '{"violations": 0, "warnings": 0}', "")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_check)
+    return str(scanner)
+
+
+@pytest.mark.parametrize("hidden", ["node_modules/ui/extension.js", "venv/extension.mjs", ".git/x.vue"])
+def test_clean_scan_of_skipped_web_files_is_unknown(pack, monkeypatch, hidden):
+    scanner = clean_scanner(pack, monkeypatch)
+    assert verdict("--routeguard", scanner)[1] == "passed"
+    (pack / hidden).parent.mkdir(parents=True)
+    (pack / hidden).write_text("fetch('/interrupt', {method: 'POST'});\n", encoding="utf-8")
+    assert verdict("--routeguard", scanner)[1] == "unknown"
+
+
+def test_directory_symlink_leaves_both_checks_unknown(pack, monkeypatch):
+    scanner = clean_scanner(pack, monkeypatch)
+    target = pack.parent / "real-web"
+    target.mkdir()
+    (target / "extension.js").write_text("fetch('/interrupt', {method: 'POST'});\n", encoding="utf-8")
+    try:
+        (pack / "web").symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    assert verdict("--routeguard", scanner) == ("unknown", "unknown")
 
 
 def test_security_findings_are_warnings(pack):

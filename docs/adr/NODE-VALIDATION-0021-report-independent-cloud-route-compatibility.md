@@ -39,11 +39,17 @@ or `unknown`.
   from a neutral working directory with `--isolated --no-cache`, so the pack
   can neither supply the `ruff` module, nor configure findings away, nor gain
   cache files. Default excludes and `.gitignore` are disabled, and unreadable
-  files (E902) count as incomplete, so no staged file is silently skipped. The existing `comfy node validate` and Local install
+  files (E902) count as incomplete. Ruff does not follow directory symlinks,
+  so a pack containing one is `unknown`. The existing `comfy node validate` and Local install
   retain their current behavior.
 - `cloud_compatibility` covers RouteGuard's scan of the staged bytes. A violation
   is `failed`. A complete scan with no warnings or violations is `passed`.
   Warnings alone leave authentication unresolved and return `unknown`.
+  RouteGuard does not enter directory symlinks or `node_modules`, `venv`,
+  `.venv`, `.git` and `__pycache__`, so a clean scan of a pack with a directory
+  symlink, or with scannable web files under those names, is `unknown`.
+  `passed` means no unsupported route call was found in the files read. It is
+  not Cloud admission: a pack with no web files passes.
   An omitted tool, scanner failure, timeout, or unusable report is `unknown`.
   Treat the result as advisory for Local installation.
 

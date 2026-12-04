@@ -1160,12 +1160,18 @@ def _require_complete_security_check(pack: pathlib.Path) -> None:
     Raises ``typer.Exit(2)`` when Ruff cannot give a complete answer. Findings
     stay warnings, as in ``comfy node validate``.
     """
+    from comfy_cli.command.custom_nodes.compatibility import has_directory_symlink
+
+    if has_directory_symlink(pack):
+        print("[yellow]Ruff does not follow directory symlinks, so some staged files were not checked.[/yellow]")
+        raise typer.Exit(code=2)
+
     # Neutral cwd so `python -m` cannot import a pack-supplied `ruff`;
     # --isolated ignores pack config; --no-cache leaves the staged bytes alone.
     # Replacing the default excludes and ignoring .gitignore makes Ruff see
     # every staged file, and E902 reports files it could not read.
     cmd = [sys.executable, "-m", "ruff", "check", str(pack), "--isolated", "--no-cache", "-q"]
-    cmd += ["--no-respect-gitignore", "--exclude", "__comfy_cli_exclude_nothing__"]
+    cmd += ["--no-respect-gitignore", "--exclude", ""]
     cmd += ["--select", ",".join((*SECURITY_RULES, "E902")), "--output-format", "json"]
     try:
         with tempfile.TemporaryDirectory() as neutral_cwd:
