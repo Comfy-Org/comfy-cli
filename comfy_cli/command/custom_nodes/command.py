@@ -1,4 +1,5 @@
 import contextlib
+import json
 import os
 import pathlib
 import platform
@@ -1149,14 +1150,14 @@ def deps(
     )
 
 
-def validate_node_for_publishing():
+def validate_node_for_publishing(*, require_security_result: bool = False):
     """
     Validates node configuration and runs security checks.
     Returns the validated config if successful, raises typer.Exit if validation fails.
     """
     # Perform some validation logic here
     typer.echo("Validating node configuration...")
-    config = extract_node_configuration()
+    config = extract_node_configuration("pyproject.toml") if require_security_result else extract_node_configuration()
     if config is None:
         raise typer.Exit(code=1)
 
@@ -1174,23 +1175,27 @@ def validate_node_for_publishing():
     try:
         # Run ruff check with security rules and --exit-zero to only warn
         cmd = [sys.executable, "-m", "ruff", "check", ".", "-q", "--select", "S102,S307,E702", "--exit-zero"]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-
-        if result.stdout:
-            print("[yellow]Security warnings found:[/yellow]")
-            print(result.stdout)
-            print(
-                "[bold yellow]We will soon disable exec and eval, and multiple statements in a single line, so this will be an error soon.[/bold yellow]"
-            )
-        else:
-            print("[green]✓ All validation checks passed successfully[/green]")
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30 if require_security_result else None)
 
     except FileNotFoundError:
         print("[red]Ruff is not installed. Please install it with 'pip install ruff'[/red]")
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=2 if require_security_result else 1)
     except Exception as e:
         print(f"[red]Error running security check: {e}[/red]")
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=2 if require_security_result else 1)
+
+    if require_security_result and result.returncode != 0:
+        print("[yellow]Ruff could not complete the security check.[/yellow]")
+        raise typer.Exit(code=2)
+
+    if result.stdout:
+        print("[yellow]Security warnings found:[/yellow]")
+        print(result.stdout)
+        print(
+            "[bold yellow]We will soon disable exec and eval, and multiple statements in a single line, so this will be an error soon.[/bold yellow]"
+        )
+    else:
+        print("[green]✓ All validation checks passed successfully[/green]")
 
     return config
 
@@ -1303,6 +1308,39 @@ def validate(
     _report_agent_pack_hygiene(agent_pack)
     _report_catalog_changes(agent_pack)
     validate_node_for_publishing()
+
+
+@app.command("check-compatibility", help="Report Local validation and advisory Cloud route compatibility as JSON.")
+def check_compatibility(
+    routeguard: Annotated[
+        pathlib.Path | None,
+        typer.Option(help="Absolute path to a trusted, pinned Cloud RouteGuard executable."),
+    ] = None,
+) -> None:
+    from comfy_cli.command.custom_nodes.compatibility import check_cloud_routes
+
+    # Keep package diagnostics off the machine-readable stream. This command
+    # intentionally skips the publishing advisories that can import pack code.
+    with contextlib.redirect_stdout(sys.stderr):
+        try:
+            validate_node_for_publishing(require_security_result=True)
+            local_validation = "passed"
+        except typer.Exit as exc:
+            local_validation = "failed" if exc.exit_code == 1 else "unknown"
+        except (OSError, TypeError, ValueError, KeyError, AttributeError):
+            # Malformed or unreadable input can prevent a complete validation.
+            local_validation = "unknown"
+
+    typer.echo(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "local_validation": local_validation,
+                "cloud_compatibility": check_cloud_routes(pathlib.Path.cwd(), routeguard),
+                "cloud_check": "routeguard",
+            }
+        )
+    )
 
 
 def resolve_publish_changelog(changelog: str | None, changelog_file: str | None) -> str:

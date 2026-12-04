@@ -131,6 +131,7 @@ comfy node bisect bad
 comfy node bisect good
 comfy node bisect reset
 comfy node bisect start
+comfy node check-compatibility
 comfy node deps
 comfy node deps-in-workflow
 comfy node disable
