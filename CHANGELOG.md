@@ -58,6 +58,12 @@ history.
   `seed` and `watermark` instead of failing validation with four missing
   inputs (#1152).
 
+- Placement sizes a node with a dynamic combo (most partner nodes, such as
+  Seedream, Flux 2 and Claude) from the widgets the fresh node shows, the same
+  size `add-node` saves on it. The planner used to count only the combo's
+  selector, so it under-measured those nodes by 48-72px and placed the next
+  node over their lower rows.
+
 - Nodes added with `comfy workflow add-node` or `apply` that are unwired to
   existing nodes land beside the last added piece and wrap below the active
   row. Parked nodes outside that row do not set the wrap origin or width.
