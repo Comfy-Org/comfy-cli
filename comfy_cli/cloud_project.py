@@ -47,7 +47,7 @@ def validate(value: str | None, *, source: str | None = None) -> str | None:
 
 def _remember_flag(value: str | None) -> str | None:
     global _flag_value
-    _flag_value = validate(value)
+    _flag_value = validate(value) if value and value.strip() else None
     return _flag_value
 
 

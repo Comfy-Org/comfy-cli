@@ -544,8 +544,11 @@ class _ResumableRefused(Exception):
 
 
 def _error_text(e) -> str:
+    from comfy_cli.command._cloud_errors import _MAX_SCOPE_BODY_BYTES
+
+    # Whole (bounded) so a long refusal still parses; `details.body` is capped where it is emitted.
     try:
-        return (e.read(1000) or b"").decode("utf-8", "replace")
+        return (e.read(_MAX_SCOPE_BODY_BYTES) or b"").decode("utf-8", "replace")
     except Exception:  # noqa: BLE001 — a failed read must not pre-empt the envelope
         return ""
 
@@ -625,7 +628,7 @@ def _http_failure(renderer, e: Exception, operation: str, sign_in=None, body: st
             operation=operation,
             message=f"HTTP {e.code} during {operation}",
             hint="check `details.body` for the server's message",
-            details={"status": e.code, "body": body, "operation": operation},
+            details={"status": e.code, "body": body[:1000], "operation": operation},
         )
     return typer.Exit(code=1)
 
@@ -841,9 +844,10 @@ def _complete_upload(renderer, target, sign_in, upload_id: str, body: dict, *, r
             if code == 404:
                 from comfy_cli.command._cloud_errors import peek_project_refusal
 
-                refused, e = peek_project_refusal(e, {}, is_cloud=target.is_cloud)
+                refused, e = peek_project_refusal(e, {"status": 404, "operation": "complete"}, is_cloud=target.is_cloud)
                 if refused is not None:
-                    raise _http_failure(renderer, e, "complete", sign_in) from None
+                    renderer.error(**refused)
+                    raise typer.Exit(code=1) from None
                 raise SessionExpired() from None
             if (code is not None and code != 429 and code < 500) or _clock() - started >= STALL_SECONDS:
                 raise _http_failure(renderer, e, "complete", sign_in) from None

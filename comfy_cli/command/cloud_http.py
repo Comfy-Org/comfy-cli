@@ -160,15 +160,18 @@ def handle_cloud_http_error(
         else:
             # Best effort: a server that drops the connection partway through its
             # error body must not keep the status from being classified.
+            from comfy_cli.command._cloud_errors import _MAX_SCOPE_BODY_BYTES
+
             try:
-                body = (e.read() or b"")[:1000].decode("utf-8", "replace")
+                raw = e.read(_MAX_SCOPE_BODY_BYTES) or b""
             except (http.client.HTTPException, OSError):
-                body = ""
+                raw = b""
+            scope_body, body = raw.decode("utf-8", "replace"), raw[:1000].decode("utf-8", "replace")
         from comfy_cli.command._cloud_errors import project_refusal_error
 
         project_error = project_refusal_error(
             e.code,
-            scope_body if e.code in (401, 403) else body,
+            scope_body,
             {"status": e.code, "operation": operation},
             is_cloud=is_cloud,
         )

@@ -464,7 +464,12 @@ def test_assets_ensure_reports_a_project_refusal_before_suggesting_hashes(monkey
     assert _last_envelope(result.output)["error"]["code"] == "cloud_project_refused"
 
 
-def test_upload_complete_reports_a_project_refusal_not_an_expired_session(monkeypatch):
+# Longer than the 1000-character `details.body` cap: detection must see the whole body.
+_LONG_REFUSED_404 = {"code": "not_found", "message": "x" * 1200}
+
+
+@pytest.mark.parametrize("refusal", [_REFUSED_404, _LONG_REFUSED_404])
+def test_upload_complete_reports_a_project_refusal_not_an_expired_session(monkeypatch, refusal):
     import typer
 
     from comfy_cli.command import assets_library
@@ -472,10 +477,35 @@ def test_upload_complete_reports_a_project_refusal_not_an_expired_session(monkey
     monkeypatch.setenv(cloud_project.ENV_VAR, "p-x")
 
     def _raise(*a, **kw):
-        raise _http_error(404, _REFUSED_404)
+        raise _http_error(404, refusal)
 
     monkeypatch.setattr(assets_library, "_send", _raise)
     renderer = _Renderer()
     with pytest.raises(typer.Exit):
         assets_library._complete_upload(renderer, _cloud_target(), None, "u-1", {}, resumable=True)
     assert renderer.errors[0]["code"] == "cloud_project_refused"
+
+
+def test_asset_call_reports_a_long_project_refusal(monkeypatch):
+    from comfy_cli.command import assets_library
+
+    monkeypatch.setenv(cloud_project.ENV_VAR, "p-x")
+    renderer = _Renderer()
+    assets_library._http_failure(renderer, _http_error(404, _LONG_REFUSED_404), "start")
+    assert renderer.errors[0]["code"] == "cloud_project_refused"
+
+
+def test_workflow_call_reports_a_long_project_refusal(monkeypatch):
+    from comfy_cli.command import cloud_http
+
+    monkeypatch.setenv(cloud_project.ENV_VAR, "p-x")
+    renderer = _Renderer()
+    cloud_http.handle_cloud_http_error(renderer, _http_error(404, _LONG_REFUSED_404), operation="get")
+    assert renderer.errors[0]["code"] == "cloud_project_refused"
+
+
+def test_an_empty_flag_falls_back_to_the_env_value(monkeypatch):
+    monkeypatch.setenv(cloud_project.ENV_VAR, "p-env")
+    assert cloud_project._remember_flag("") is None
+    assert cloud_project._remember_flag("  ") is None
+    assert cloud_project.resolve() == ("p-env", "env")
