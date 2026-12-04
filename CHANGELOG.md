@@ -50,10 +50,10 @@ history.
 ### Fixed
 
 - UI-to-API conversion no longer drops a dynamic combo's sub-widgets when the
-  save marks only some of them and carries an extra trailing value. When
-  `widgets_values_named` names every widget of the catalog order and agrees
-  with each value read that way, while the saved order reads a value the map
-  contradicts, the catalog order wins, as in the frontend's by-name restore.
+  save marks only some of them and carries an extra trailing value. When the
+  catalog order reads more widgets, `widgets_values_named` agrees with each
+  value read that way, and only control keywords are left over, the catalog
+  order wins and conversion reports that it did.
   The Seedream 5.5 image edit template now keeps `size_preset`, `background`,
   `seed` and `watermark` instead of failing validation with four missing
   inputs (#1152).

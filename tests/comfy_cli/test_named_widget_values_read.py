@@ -613,7 +613,40 @@ def test_a_map_naming_the_whole_option_overrides_a_partial_saved_sub_order():
     }
 
 
+@pytest.mark.parametrize(
+    "markers",
+    [("model.size_preset", "model.width"), ("model.size_preset",)],
+)
+def test_a_map_backed_catalog_walk_restores_a_tail_dropped_by_prefix_markers(markers):
+    workflow = _seedream_like_workflow(_SEEDREAM_NAMED)
+    workflow["nodes"][0]["inputs"] = [
+        {"name": name, "type": "INT", "link": None, "widget": {"name": name}} for name in markers
+    ]
+    inputs = convert_ui_to_api(workflow, _seedream_like_object_info())["40"]["inputs"]
+
+    assert inputs["model.background"] == "opaque"
+    assert inputs["model.seed"] == 7
+    assert inputs["model.watermark"] is True
+
+
+def test_a_non_control_leftover_keeps_the_saved_sub_order():
+    workflow = _seedream_like_workflow(_SEEDREAM_NAMED)
+    workflow["nodes"][0]["widgets_values"].append("unexplained")
+    inputs = convert_ui_to_api(workflow, _seedream_like_object_info())["40"]["inputs"]
+
+    assert "model.size_preset" not in inputs
+
+
+def test_the_catalog_override_is_reported(caplog):
+    with caplog.at_level("ERROR", logger="comfy_cli.workflow_to_api"):
+        convert_ui_to_api(_seedream_like_workflow(_SEEDREAM_NAMED), _seedream_like_object_info())
+
+    assert "catalog order, which widgets_values_named confirms" in caplog.text
+
+
 def test_a_map_that_disagrees_with_the_catalog_walk_keeps_the_saved_sub_order():
+    # Known limitation, not desired output: required subs stay dropped when the
+    # map cannot confirm the catalog reading.
     named = {**_SEEDREAM_NAMED, "model.background": "auto"}
     inputs = convert_ui_to_api(_seedream_like_workflow(named), _seedream_like_object_info())["40"]["inputs"]
 
@@ -621,6 +654,7 @@ def test_a_map_that_disagrees_with_the_catalog_walk_keeps_the_saved_sub_order():
 
 
 def test_without_a_map_the_partial_saved_sub_order_is_unchanged():
+    # Known limitation, not desired output: with no map there is no tie breaker.
     inputs = convert_ui_to_api(_seedream_like_workflow(None), _seedream_like_object_info())["40"]["inputs"]
 
     assert "model.size_preset" not in inputs
