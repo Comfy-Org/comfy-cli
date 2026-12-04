@@ -1,4 +1,4 @@
-"""`comfy cloud project list|create|members|add-member|set-role|remove-member`."""
+"""`comfy cloud project list|create|members|set-role|remove-member`."""
 
 from __future__ import annotations
 
@@ -157,22 +157,57 @@ def test_members_without_workspace_access_omits_it(server):
     assert _envelope(result.output)["data"] == {"project_id": "p-1", "members": []}
 
 
-@pytest.mark.parametrize("command", ["add-member", "set-role"])
-def test_add_member_and_set_role_put_an_open_string_role(server, command):
-    server["answer"] = (200, {"user_id": "u 1", "role": "custom_role"})
-    result = _invoke(command, "p-1", "u 1", "--role", "custom_role")
+def test_set_role_puts_an_open_string_role(server):
+    server["answer"] = (200, {"user_id": "u/1", "role": "custom_role"})
+    result = _invoke("set-role", "p-1", "u/1", "--role", "custom_role")
     assert result.exit_code == 0, result.output
     env = _envelope(result.output)
-    assert env["command"] == f"cloud project {command}"
+    assert env["command"] == "cloud project set-role"
     assert env["changed"] is True
     assert env["data"] == {
         "project_id": "p-1",
-        "user_id": "u 1",
+        "user_id": "u/1",
         "role": "custom_role",
-        "member": {"user_id": "u 1", "role": "custom_role"},
+        "member": {"user_id": "u/1", "role": "custom_role"},
     }
     sent = server["sent"][0]
-    assert (sent["method"], sent["url"], sent["body"]) == ("PUT", f"{BASE}/p-1/members/u%201", {"role": "custom_role"})
+    assert (sent["method"], sent["url"], sent["body"]) == ("PUT", f"{BASE}/p-1/members/u%2F1", {"role": "custom_role"})
+
+
+def test_create_pretty(server):
+    server["answer"] = (201, {"id": "p-new", "name": "[red]Gamma"})
+    result = _invoke("create", "Gamma", json_mode=False)
+    assert result.exit_code == 0, result.output
+    assert "Created cloud project [red]Gamma (p-new)" in result.output
+
+
+def test_members_pretty(server):
+    server["answer"] = (200, {"members": [{"user_id": "u-1", "email": "a@example.com", "role": "editor"}]})
+    result = _invoke("members", "p-1", json_mode=False)
+    assert result.exit_code == 0, result.output
+    assert "u-1" in result.output and "a@example.com" in result.output and "editor" in result.output
+
+
+def test_set_role_pretty(server):
+    server["answer"] = (200, None)
+    result = _invoke("set-role", "p-1", "u-1", "--role", "viewer", json_mode=False)
+    assert result.exit_code == 0, result.output
+    assert "u-1 → viewer" in result.output
+
+
+def test_remove_member_pretty(server):
+    server["answer"] = (204, None)
+    result = _invoke("remove-member", "p-1", "u-1", json_mode=False)
+    assert result.exit_code == 0, result.output
+    assert "Removed u-1 from the cloud project" in result.output
+
+
+@pytest.mark.parametrize(("args", "body"), [(("create", "Gamma"), [1]), (("members", "p-1"), {"members": "x"})])
+def test_create_and_members_reject_an_unexpected_body(server, args, body):
+    server["answer"] = (200, body)
+    result = _invoke(*args)
+    assert result.exit_code == 1
+    assert _envelope(result.output)["error"]["code"] == "cloud_http_error"
 
 
 def test_remove_member_deletes_and_accepts_an_empty_204(server):
@@ -195,7 +230,6 @@ def test_payloads_validate_against_their_schemas(server):
         (("list",), (200, LISTING)),
         (("create", "Gamma"), (201, {"id": "p-new"})),
         (("members", "p-1"), (200, {"members": [], "workspace_access": []})),
-        (("add-member", "p-1", "u-1", "--role", "viewer"), (200, None)),
         (("set-role", "p-1", "u-1", "--role", "editor"), (200, {})),
         (("remove-member", "p-1", "u-1"), (204, None)),
     ]
@@ -225,7 +259,7 @@ def test_payloads_validate_against_their_schemas(server):
 )
 def test_each_refusal_maps_to_a_clear_message(server, status, code, message):
     server["answer"] = _refusal(status, code)
-    result = _invoke("add-member", "p-secret", "u-1", "--role", "viewer")
+    result = _invoke("set-role", "p-secret", "u-1", "--role", "viewer")
     assert result.exit_code == 1
     error = _envelope(result.output)["error"]
     assert error["code"] == "cloud_project_management_refused"
@@ -233,7 +267,7 @@ def test_each_refusal_maps_to_a_clear_message(server, status, code, message):
     assert error["hint"]
     assert error["details"]["reason"] == code
     assert error["details"]["status"] == status
-    assert error["details"]["server_message"] == "server says no"
+    assert "server_message" not in error["details"]
     assert "p-secret" not in error["message"]
 
 
@@ -244,9 +278,16 @@ def test_permission_denied_names_the_permission(server):
     assert error["details"]["permission"] == "project.members.manage"
 
 
+def test_permission_denied_without_a_named_permission(server):
+    server["answer"] = _refusal(403, "permission_denied", {})
+    error = _envelope(_invoke("set-role", "p-1", "u-1", "--role", "editor").output)["error"]
+    assert error["message"] == "Your role does not allow this"
+    assert "permission" not in error["details"]
+
+
 def test_not_workspace_member_lists_the_user_ids(server):
     server["answer"] = _refusal(400, "not_workspace_member", {"user_ids": ["u-7", "u-8"]})
-    error = _envelope(_invoke("add-member", "p-1", "u-7", "--role", "viewer").output)["error"]
+    error = _envelope(_invoke("set-role", "p-1", "u-7", "--role", "viewer").output)["error"]
     assert "u-7, u-8" in error["message"]
     assert error["details"]["user_ids"] == ["u-7", "u-8"]
 
@@ -274,9 +315,16 @@ def test_other_http_errors_use_the_shared_mapping(server, status, code):
     assert error["details"]["operation"] == "list"
 
 
-def test_network_failure_does_not_echo_the_url(server):
-    server["answer"] = urllib.error.URLError("connection refused")
-    error = _envelope(_invoke("members", "p-secret").output)["error"]
+@pytest.mark.parametrize("failure", ["url", "http_client"])
+def test_network_failure_does_not_echo_the_url(server, failure):
+    import http.client
+
+    server["answer"] = (
+        urllib.error.URLError("connection refused") if failure == "url" else http.client.IncompleteRead(b"", 10)
+    )
+    result = _invoke("members", "p-secret")
+    assert result.exit_code == 1
+    error = _envelope(result.output)["error"]
     assert error["code"] == "cloud_http_error"
     assert "p-secret" not in error["message"]
 
@@ -307,11 +355,14 @@ def test_bad_project_ids_are_refused_before_any_request(server, bad):
     assert server["sent"] == []
 
 
-@pytest.mark.parametrize("bad", ["", ".", ".."])
+@pytest.mark.parametrize("bad", ["", ".", "..", "y" * 129, "u 1", "u-\u00e9", "u\tv"])
 def test_bad_user_ids_are_refused_before_any_request(server, bad):
-    result = _invoke("remove-member", "p-1", bad)
-    assert result.exit_code == 2, result.output
-    assert "user id cannot be empty" in result.output
+    for args in (["remove-member", "p-1", bad], ["set-role", "p-1", bad, "--role", "viewer"]):
+        result = _invoke(*args)
+        assert result.exit_code == 2, result.output
+        assert "a user id is 1-128 visible ASCII characters" in result.output
+        if len(bad) > 2:
+            assert bad not in result.output
     assert server["sent"] == []
 
 
@@ -326,5 +377,5 @@ def test_telemetry_redacts_management_arguments():
         "user_id": "<redacted>",
         "project_name": "<redacted>",
         "project_description": "<redacted>",
-        "role": "viewer",
+        "role": "<redacted>",
     }

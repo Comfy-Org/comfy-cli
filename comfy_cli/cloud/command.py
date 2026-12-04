@@ -782,13 +782,13 @@ def project_clear_cmd():
 
 _PREVIEW = " Preview: available to workspaces with Projects enabled."
 _PROJECTS_MAX_BYTES = 4 * 1024 * 1024
-_PROJECT_ID = re.compile(r"[\x21-\x7e]{1,128}")
+_PATH_ID = re.compile(r"[\x21-\x7e]{1,128}")
 
 # Server refusal code -> (message, hint). Errors never echo the project id.
 _MANAGEMENT_REFUSALS = {
     "projects_not_available": (
         "Projects is not enabled for this workspace",
-        "ask a workspace owner to enable Projects; until then cloud commands use the workspace's default project",
+        "Projects is not enabled for this workspace; cloud commands use the workspace's default project",
     ),
     "permission_denied": (
         "Your role does not allow this",
@@ -796,7 +796,7 @@ _MANAGEMENT_REFUSALS = {
     ),
     "project_frozen": (
         "The cloud project is frozen and takes no changes",
-        "the project takes no changes while the workspace's plan does not include Projects",
+        "ask a workspace admin why it is frozen",
     ),
     "not_found": (
         "Comfy Cloud found no such cloud project or member, or you cannot see it",
@@ -821,16 +821,17 @@ _MANAGEMENT_REFUSALS = {
 }
 
 
-def _project_id_arg(value: str) -> str:
-    if value in (".", "..") or not _PROJECT_ID.fullmatch(value):
-        raise typer.BadParameter("a cloud project id is 1-128 visible ASCII characters, and not `.` or `..`")
-    return value
+def _path_id(what: str):
+    def check(value: str) -> str:
+        if value in (".", "..") or not _PATH_ID.fullmatch(value):
+            raise typer.BadParameter(f"a {what} is 1-128 visible ASCII characters, and not `.` or `..`")
+        return value
+
+    return check
 
 
-def _user_id_arg(value: str) -> str:
-    if value in ("", ".", ".."):
-        raise typer.BadParameter("a user id cannot be empty, `.` or `..`")
-    return value
+_project_id_arg = _path_id("cloud project id")
+_user_id_arg = _path_id("user id")
 
 
 ProjectIdArg = Annotated[str, typer.Argument(help="The cloud project id.", callback=_project_id_arg)]
@@ -859,8 +860,8 @@ def _management_target(renderer):
     return dataclasses.replace(target, project_id=None)
 
 
-def _management_refusal(raw: bytes) -> tuple[str, str, dict] | None:
-    """``(code, message, details)`` from a ``{"error": {...}}`` body whose code is a known refusal."""
+def _management_refusal(raw: bytes) -> tuple[str, dict] | None:
+    """``(code, details)`` from a ``{"error": {...}}`` body whose code is a known refusal."""
     import json
 
     try:
@@ -870,9 +871,8 @@ def _management_refusal(raw: bytes) -> tuple[str, str, dict] | None:
     code = err.get("code") if isinstance(err, dict) else None
     if not isinstance(code, str) or code not in _MANAGEMENT_REFUSALS:
         return None
-    message = err.get("message")
     details = err.get("details")
-    return code, message[:300] if isinstance(message, str) else "", details if isinstance(details, dict) else {}
+    return code, details if isinstance(details, dict) else {}
 
 
 def _management_http_error(renderer, e: urllib.error.HTTPError, operation: str) -> typer.Exit:
@@ -899,7 +899,7 @@ def _management_http_error(renderer, e: urllib.error.HTTPError, operation: str) 
             resource_id=operation,
             is_cloud=False,
         )
-    reason, server_message, server_details = refused
+    reason, server_details = refused
     message, hint = _MANAGEMENT_REFUSALS[reason]
     details: dict[str, Any] = {"status": e.code, "reason": reason, "operation": operation}
     permission = server_details.get("permission")
@@ -911,14 +911,13 @@ def _management_http_error(renderer, e: urllib.error.HTTPError, operation: str) 
         details["user_ids"] = [u for u in user_ids if isinstance(u, str)]
         if details["user_ids"]:
             message = f"Not members of this workspace: {', '.join(details['user_ids'])}"
-    if server_message:
-        details["server_message"] = server_message
     renderer.error(code="cloud_project_management_refused", message=message, hint=hint, details=details)
     return typer.Exit(code=1)
 
 
 def _management_call(renderer, target, operation: str, *parts: str, method: str = "GET", body: dict | None = None):
     """``(status, parsed_body)`` for ``/api/v2/projects/<parts>``; every failure becomes an envelope."""
+    import http.client
     import urllib.parse
 
     from comfy_cli.http import ResponseTooLarge, request_json
@@ -928,10 +927,18 @@ def _management_call(renderer, target, operation: str, *parts: str, method: str 
         return request_json(url, target, method=method, body=body, max_bytes=_PROJECTS_MAX_BYTES)
     except urllib.error.HTTPError as e:
         raise _management_http_error(renderer, e, operation) from e
-    except (urllib.error.URLError, OSError, ValueError, ResponseTooLarge) as e:
-        # These two messages carry the URL, and with it a project id.
+    except (urllib.error.URLError, OSError, ValueError, ResponseTooLarge, http.client.HTTPException) as e:
+        # Only fixed text: some of these messages carry the URL, and with it a project id.
         unsafe_url = isinstance(e, ValueError)
-        reason = "response too large" if isinstance(e, ResponseTooLarge) else "unsafe URL" if unsafe_url else e
+        reason = (
+            "response too large"
+            if isinstance(e, ResponseTooLarge)
+            else "unsafe URL"
+            if unsafe_url
+            else "connection error"
+            if isinstance(e, http.client.HTTPException)
+            else e
+        )
         renderer.error(
             code="cloud_http_error",
             message=f"{operation} failed: {reason}",
@@ -1045,12 +1052,17 @@ def project_members_cmd(project_id: ProjectIdArg):
     renderer.emit(payload, command="cloud project members")
 
 
-def _put_member(command: str, project_id: str, user_id: str, role: str) -> None:
+@project_app.command(
+    "set-role",
+    help="Give a user a role in a cloud project: adds them if they are not a member yet, else changes their role."
+    + _PREVIEW,
+)
+@tracking.track_command("cloud")
+def project_set_role_cmd(project_id: ProjectIdArg, user_id: UserIdArg, role: RoleOption):
     renderer = get_renderer()
     target = _management_target(renderer)
-    operation = command.rsplit(" ", 1)[-1]
     _, body = _management_call(
-        renderer, target, operation, project_id, "members", user_id, method="PUT", body={"role": role}
+        renderer, target, "set-role", project_id, "members", user_id, method="PUT", body={"role": role}
     )
     if renderer.is_pretty():
         from comfy_cli.output.sanitize import sanitize_markup
@@ -1063,21 +1075,9 @@ def _put_member(command: str, project_id: str, user_id: str, role: str) -> None:
             "role": role,
             "member": body if isinstance(body, dict) else None,
         },
-        command=command,
+        command="cloud project set-role",
         changed=True,
     )
-
-
-@project_app.command("add-member", help="Add a workspace member to a cloud project with a role." + _PREVIEW)
-@tracking.track_command("cloud")
-def project_add_member_cmd(project_id: ProjectIdArg, user_id: UserIdArg, role: RoleOption):
-    _put_member("cloud project add-member", project_id, user_id, role)
-
-
-@project_app.command("set-role", help="Change a cloud project member's role." + _PREVIEW)
-@tracking.track_command("cloud")
-def project_set_role_cmd(project_id: ProjectIdArg, user_id: UserIdArg, role: RoleOption):
-    _put_member("cloud project set-role", project_id, user_id, role)
 
 
 @project_app.command("remove-member", help="Remove a member from a cloud project." + _PREVIEW)

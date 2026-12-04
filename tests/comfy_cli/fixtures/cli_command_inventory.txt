@@ -44,7 +44,6 @@ comfy cloud
 comfy cloud login
 comfy cloud logout
 comfy cloud project
-comfy cloud project add-member
 comfy cloud project clear
 comfy cloud project create
 comfy cloud project list

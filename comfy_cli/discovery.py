@@ -38,7 +38,6 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy cloud project list": "cloud_project_list",
     "comfy cloud project create": "cloud_project_create",
     "comfy cloud project members": "cloud_project_members",
-    "comfy cloud project add-member": "cloud_project_member",
     "comfy cloud project set-role": "cloud_project_member",
     "comfy cloud project remove-member": "cloud_project_member",
     "comfy build init": "build_init",

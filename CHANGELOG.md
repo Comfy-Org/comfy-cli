@@ -35,10 +35,11 @@ history.
 - Comfy Cloud project and member management (preview: available to
   workspaces with Projects enabled). `comfy cloud project list` shows the
   workspace's projects and project quota, `comfy cloud project create <name>`
-  creates one, and `comfy cloud project members <id>`, `add-member`,
-  `set-role` and `remove-member` list and change who is in a project and
-  with what role. Roles are passed through as given. These calls name the
-  project in the path and never send `X-Comfy-Project-ID`. A refusal is
+  creates one, `comfy cloud project members <id>` lists who is in a project,
+  `set-role` adds a user with a role or changes their role, and
+  `remove-member` removes them. Roles are passed through as given. These
+  calls send no project header; those that address a project name it in the
+  URL path. A refusal is
   reported as the new `cloud_project_management_refused` error code, with the
   server's code in `details.reason`.
 - `comfy node validate` warns when an agent pack (or any pack with
