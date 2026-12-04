@@ -49,6 +49,9 @@ history.
 
 ### Fixed
 
+- UI-to-API conversion now sends a `PrimitiveNode`'s value to a widget it is
+  directly linked to. It previously sent the target node's own saved copy, so a save where
+  the two differed ran with the stale value.
 - An INT widget set to a digit string is written as the number instead of
   being refused. `comfy workflow set-widget`, `apply` and slot overrides
   refused `"424242"` for a seed with `expected INT, got str`. A string of
