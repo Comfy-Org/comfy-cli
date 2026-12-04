@@ -826,3 +826,36 @@ def test_batch_wired_only_through_pinned_nodes_grids_its_movable_nodes():
     at = {s["as"]: s["at"] for s in out if s.get("op") == "add_node"}
     assert at["x"][1] == at["y"][1] == at["z"][1]
     assert at["x"][0] < at["y"][0] < at["z"][0]
+
+
+def test_mixed_height_unwired_batches_keep_rows_and_wrap():
+    # #1226 review: a tall node stacked its grid column independently, so the batch's last
+    # node sat alone below the rest. The next batch anchored on it and started mid-grid,
+    # spanning 3,280px against a 2,400px wrap width. Grid rows now share a top y.
+    sizes = {"Tall": [400, 1046], "Short": [400, 216]}
+    kinds = ["Short", "Short", "Tall"] + ["Short"] * 5
+
+    class _NoCatalog:
+        def node(self, _ct):
+            return None
+
+        def widget_order(self, _ct):
+            return []
+
+    wf: dict = {"nodes": [], "links": []}
+    batches = []
+    for tag in ("a", "b"):
+        specs = [{"op": "add_node", "class_type": k, "as": f"{tag}{i}"} for i, k in enumerate(kinds)]
+        out = layout.assign_positions(wf, _NoCatalog(), specs, unknown_size_resolver=sizes.get)
+        for s in out:
+            wf["nodes"].append({"id": len(wf["nodes"]) + 1, "pos": s["at"], "size": sizes[s["class_type"]]})
+        batches.append(out)
+    for out in batches:
+        assert len({s["at"][1] for s in out}) == 2  # 8 nodes of width 400 -> two grid rows
+        assert out[5]["at"][1] == out[7]["at"][1]  # the row under the tall node stays level
+    assert batches[1][0]["at"][0] == batches[0][0]["at"][0]  # the next batch wraps to the left edge
+    left = min(n["pos"][0] for n in wf["nodes"])
+    right = max(n["pos"][0] + n["size"][0] for n in wf["nodes"])
+    assert right - left <= layout._WRAP_W
+    rects = [layout.occupied(n["pos"], n["size"]) for n in wf["nodes"]]
+    assert not any(layout._overlaps(a, b, 0) for i, a in enumerate(rects) for b in rects[i + 1 :])

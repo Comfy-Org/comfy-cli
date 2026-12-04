@@ -647,10 +647,12 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     # width bound (ten default-size nodes already pass _WRAP_W), so wrap the batch
     # into a grid: node n goes to column n % cols, with cols the widest count whose
     # columns, each as wide as its widest node, still fit inside _WRAP_W.
+    grid_cols = 0  # > 0 when the batch is laid out as an unwired grid (below)
     if not edges and not src_anchors and not dst_anchors and movable:
         cols = _grid_cols([adds[k]["size"][0] for k in movable], _WRAP_W)
         for n, k in enumerate(movable):
             adds[k]["depth"] = n % cols
+        grid_cols = cols
     elif not dst_anchors:
         # A wired batch can still carry nodes with no connect at all. They used to fall
         # into depth 0 under the dataflow block, so when they came last in the batch the
@@ -767,6 +769,19 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
             c = n % below_cols
             adds[k]["pos"] = [base_x + sum(below_w[:c]) + COL_GAP * c, cursors[c]]
             cursors[c] += adds[k]["size"][1] + ROW_GAP + TITLE_H
+
+    # An unwired grid is a set of rows, not independent columns. Stacking each column by
+    # its own heights left a short column's next node level with nothing, so the next
+    # batch anchored on a lone node mid-grid and started past the wrap width. Give every
+    # node in a grid row the row's top, and advance by that row's tallest node. A
+    # homogeneous batch lands exactly where the column cursor put it.
+    if grid_cols:
+        row_top = base_y
+        for r in range(0, len(movable), grid_cols):
+            row = movable[r : r + grid_cols]
+            for k in row:
+                adds[k]["pos"][1] = row_top
+            row_top += max(adds[k]["size"][1] for k in row) + ROW_GAP + TITLE_H
 
     # --- collision resolution ---------------------------------------------------
     # Obstacles are every EXISTING node plus any new node pinned to an explicit `at`:

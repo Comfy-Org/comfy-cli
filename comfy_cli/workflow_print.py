@@ -903,6 +903,8 @@ class _RenderCtx:
     get_vars: dict[str, str]
     proxy_in_id: str | None = None
     proxy_in_names: dict[int, str] = field(default_factory=dict)
+    # Slot -> the trimmed friendly label a user gave that subgraph input.
+    proxy_in_labels: dict[int, str] = field(default_factory=dict)
     addr_prefix: str | None = None
     # The definition whose interior this context renders (``None`` at top
     # level). A nested subgraph instance registers against it so its own
@@ -918,10 +920,16 @@ class _RenderCtx:
 
     def in_ref(self, slot: Any) -> str:
         """``IN.<name>`` / ``IN["<name>"]`` for one input-proxy slot."""
-        ref = _member_ref("IN", self.proxy_in_name(slot))
+        name = self.proxy_in_name(slot)
+        ref = _member_ref("IN", name)
         rec = _RECORDER.get()
         if rec is not None:
-            rec.ins[ref] = self.proxy_in_name(slot)
+            rec.ins[ref] = name
+            label = self.proxy_in_labels.get(slot)
+            if label and label != name:
+                rec.in_labels[ref] = label
+            else:
+                rec.in_labels.pop(ref, None)
         return ref
 
     def qualify(self, nid: Any) -> str:
@@ -1013,6 +1021,7 @@ class _NodeRecorder:
         self.record = record
         self.refs: dict[str, dict] = {}
         self.ins: dict[str, str] = {}
+        self.in_labels: dict[str, str] = {}
         self.last_literal: tuple[str, Any] | None = None
 
     def place(self, name: str, text: str) -> None:
@@ -1022,6 +1031,10 @@ class _NodeRecorder:
             r["links"][name] = dict(self.refs[text])
         elif text in self.ins:
             r["promoted"][name] = self.ins[text]
+            if text in self.in_labels:
+                r.setdefault(_PROMOTED_LABELS, {})[name] = self.in_labels[text]
+            elif _PROMOTED_LABELS in r:
+                r[_PROMOTED_LABELS].pop(name, None)
         elif literal is not None and literal[0] == text:
             r["widgets"][name] = literal[1]
         elif text == "None":
@@ -1029,6 +1042,10 @@ class _NodeRecorder:
         else:  # not expected; keep the text rather than drop the argument
             r["widgets"][name] = text
 
+
+# Record-local scratch key: interior widget -> its subgraph input's label.
+# ``_expand_records`` folds it into each ``promoted`` entry and removes it.
+_PROMOTED_LABELS = "_promoted_labels"
 
 _RECORDER: ContextVar[_NodeRecorder | None] = ContextVar("workflow_print_recorder", default=None)
 
@@ -1171,7 +1188,9 @@ def _build_args(
     # dead-end (unlinked Reroute, unpublished SetNode variable) falls through
     # to the static value too — there's nothing better to show.
     live_link_refs: dict[str, str] = {}
-    widget_overrides: dict[str, str] = {}
+    # Register each reference when placing its argument. Different slots can
+    # render as the same reference text while carrying different labels.
+    widget_overrides: dict[str, int] = {}
     for inp in inputs:
         if "widget" not in inp:
             continue
@@ -1202,7 +1221,7 @@ def _build_args(
                     if src_node.get("mode") == 4:  # R12, same marker as the link pass
                         annotations.append(f" {name} via bypassed {rid_s}")
         elif outcome[0] == "in_proxy":
-            widget_overrides[name] = ctx.in_ref(outcome[1])
+            widget_overrides[name] = outcome[1]
         elif outcome[0] == "primitive_no_widget":
             prim_id = outcome[1]
             annotations.append(f" {name} from primitive {prim_id}")
@@ -1287,7 +1306,7 @@ def _build_args(
             if arg_name in live_link_refs:
                 continue  # already printed in the link pass above
             if arg_name in widget_overrides:
-                _place_arg(arg_name, widget_overrides[arg_name], args, extra)
+                _place_arg(arg_name, ctx.in_ref(widget_overrides[arg_name]), args, extra)
                 continue
             if (
                 entry.owner in dynamic_group_names
@@ -1996,6 +2015,11 @@ def _render_definition_block(
     order = _toposort(printable, toposort_links)
 
     proxy_in_names = {i: inp.get("name") for i, inp in enumerate(sg_def.get("inputs") or []) if isinstance(inp, dict)}
+    proxy_in_labels = {
+        i: label.strip()
+        for i, inp in enumerate(sg_def.get("inputs") or [])
+        if isinstance(inp, dict) and isinstance(label := inp.get("label"), str)
+    }
     proxy_out_names = {i: o.get("name") for i, o in enumerate(sg_def.get("outputs") or []) if isinstance(o, dict)}
 
     binding_by_id = _build_bindings(order, state.defs_by_id)
@@ -2013,6 +2037,7 @@ def _render_definition_block(
         get_vars=get_vars,
         proxy_in_id=_PROXY_IN,
         proxy_in_names=proxy_in_names,
+        proxy_in_labels=proxy_in_labels,
         addr_prefix=first_instance,
         owner_def=def_id,
         broken_links=broken,
@@ -2287,6 +2312,8 @@ def _expand_records(state: _State) -> list[dict]:
     import copy as _copy
 
     out = [_copy.deepcopy(r) for r in state.records.get(None, [])]
+    for r in out:
+        r.pop(_PROMOTED_LABELS, None)
     for def_id in state.def_order:
         for addr in sorted(set(state.instance_addresses(def_id)), key=_sort_key):
             for r in state.records.get(def_id, []):
@@ -2296,6 +2323,10 @@ def _expand_records(state: _State) -> list[dict]:
                 for link in c["links"].values():
                     if link is not None:
                         link["node"] = f"{addr}/{link['node']}"
-                c["promoted"] = {k: {"instance": addr, "widget": v} for k, v in c["promoted"].items()}
+                labels = c.pop(_PROMOTED_LABELS, {})
+                c["promoted"] = {
+                    k: {"instance": addr, "widget": v, **({"label": labels[k]} if k in labels else {})}
+                    for k, v in c["promoted"].items()
+                }
                 out.append(c)
     return out
