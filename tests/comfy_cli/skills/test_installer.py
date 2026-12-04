@@ -747,7 +747,16 @@ def test_build_failures_skill_discloses_what_a_dropped_pack_takes_with_it():
     """Dropping the pack that failed can turn the release green while the
     workflow loses its nodes, so the freeze row points at the rule that says so."""
     text = " ".join(skill_content("comfy-build-failures").split())
-    assert "or drop the pack (**Before dropping or replacing a pack**)" in text
+    assert "### Before dropping or replacing a pack" in skill_content("comfy-build-failures")
+    assert "or a drop, for the user to approve (**Before dropping or replacing a pack**)" in text
+    assert "Propose a real tag for the user to approve" in text
+    # Every path that drops or swaps a pack points at the rule.
+    assert text.count("(**Before dropping or replacing a pack**)") == 5
+    # The pin-injection guard stays with the table it governs, not under the drop rule.
+    assert text.index("A pin's name comes from the failing import") < text.index(
+        "### Before dropping or replacing a pack"
+    )
+    assert "If the workflow uses none of them, say that instead" in text
     assert "name the workflow node classes that come from the pack" in text
     assert "A different repository, pack or version is a change you name and the user approves" in text
 
