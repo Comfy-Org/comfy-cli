@@ -903,3 +903,57 @@ def test_mixed_height_loose_nodes_in_a_wired_batch_keep_rows_level(flow):
     out = layout.assign_positions({"nodes": []}, _NoCatalog(), specs, unknown_size_resolver=sizes.get)
     ys = [s["at"][1] for s in out if s.get("op") == "add_node" and s["as"].startswith("l")]
     assert len(set(ys)) == 2
+
+
+# --- dynamic-combo nodes: planner footprint == persisted footprint ------------------
+# Most partner nodes pick their model with a dynamic combo. add_node sizes and persists
+# such a node with the default option's sub-widgets expanded; the planner used to count
+# only the selector, so it reserved 48-72px too little height and stacked the next node
+# over the lower rows.
+
+
+def _seedream_graph():
+    import json
+    from pathlib import Path
+
+    from comfy_cli.cql.engine import Graph
+
+    fixture = Path(__file__).parent / "fixtures" / "object_info_bytedance_seedream_v2.json"
+    object_info = json.loads(fixture.read_text(encoding="utf-8"))
+    object_info["ImageSink"] = {
+        "input": {"required": {"images": ["IMAGE"], "more": ["IMAGE"]}},
+        "output": [],
+        "output_name": [],
+        "name": "ImageSink",
+        "display_name": "ImageSink",
+        "category": "test",
+        "output_node": True,
+    }
+    return Graph.from_object_info(object_info)
+
+
+def test_planner_sizes_a_dynamic_combo_node_like_add_node_persists_it():
+    from comfy_cli import workflow_ops
+
+    graph = _seedream_graph()
+    cls = "ByteDanceSeedreamNodeV2"
+    assert len(graph.widget_order_default(cls)) > len(graph.widget_order(cls)), (
+        "precondition: the fixture's dynamic combo expands sub-widgets on a fresh node"
+    )
+    _, op = workflow_ops.add_node({"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}, graph, cls)
+    persisted = op["node"]["size"]
+
+    # Two Seedream nodes feeding one sink share depth 0, so they stack in one column.
+    specs = [
+        {"op": "add_node", "class_type": cls, "as": "a"},
+        {"op": "add_node", "class_type": cls, "as": "b"},
+        {"op": "add_node", "class_type": "ImageSink", "as": "s"},
+        {"op": "connect", "from": "a.0", "to": "s.images"},
+        {"op": "connect", "from": "b.0", "to": "s.more"},
+    ]
+    out = layout.assign_positions({"nodes": []}, graph, specs)
+    a, b = out[0]["at"], out[1]["at"]
+    assert a[0] == b[0], f"precondition: same-depth nodes share a column, got {a} and {b}"
+    upper, lower = sorted((a, b), key=lambda p: p[1])
+    gap = (lower[1] - layout.TITLE_H) - (upper[1] + persisted[1])
+    assert gap >= layout.ROW_GAP, f"stacked partner nodes must clear ROW_GAP at their saved size; got {gap}px"

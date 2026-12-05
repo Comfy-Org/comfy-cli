@@ -49,6 +49,21 @@ history.
 
 ### Fixed
 
+- UI-to-API conversion no longer drops a dynamic combo's sub-widgets when the
+  save marks only some of them and carries an extra trailing value. When the
+  catalog order reads more widgets, `widgets_values_named` agrees with each
+  value read that way, and only control keywords are left over, the catalog
+  order wins and conversion reports that it did.
+  The Seedream 5.5 image edit template now keeps `size_preset`, `background`,
+  `seed` and `watermark` instead of failing validation with four missing
+  inputs (#1152).
+
+- Placement sizes a node with a dynamic combo (most partner nodes, such as
+  Seedream, Flux 2 and Claude) from the widgets the fresh node shows, the same
+  size `add-node` saves on it. The planner used to count only the combo's
+  selector, so it under-measured those nodes by 48-72px and placed the next
+  node over their lower rows.
+
 - Auto-layout keeps the rows of unconnected nodes in a wired batch level when
   node heights differ.
 - Nodes added with `comfy workflow add-node` or `apply` that are unwired to
