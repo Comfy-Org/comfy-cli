@@ -1823,7 +1823,7 @@ def test_a_tool_is_not_aliased_onto_a_file_it_does_not_read():
     file only when one is passed to it. Resolving it to `agents-md` would report
     `wrote` and `Done` for an install the named agent never sees, so it is
     refused with the reason and the thing to do instead. (`codex` was refused
-    the same way until it got a target of its own, BE-27179.)"""
+    the same way until it got a target of its own.)"""
     import typer
 
     from comfy_cli.skills.command import _kinds
@@ -1844,7 +1844,7 @@ def test_a_tool_is_not_aliased_onto_a_file_it_does_not_read():
 
 
 def test_codex_is_its_own_target_writing_the_file_codex_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """BE-27179: `--target codex` writes ~/.codex/AGENTS.md at user scope, the
+    """`--target codex` writes ~/.codex/AGENTS.md at user scope, the
     only global file Codex reads, and the project AGENTS.md at project scope."""
     from comfy_cli.skills.command import _kinds
 
@@ -2280,7 +2280,7 @@ def test_an_agents_md_this_command_does_not_write_is_not_hinted_at_agents_md():
 
     from comfy_cli.skills.command import _kinds
 
-    # ~/.codex/AGENTS.md is the `codex` target's own file (BE-27179) and is
+    # ~/.codex/AGENTS.md is the `codex` target's own file and is
     # hinted at that target, never at agents-md.
     with pytest.raises(typer.BadParameter) as codex_path:
         _kinds(["~/.codex/AGENTS.md"])
