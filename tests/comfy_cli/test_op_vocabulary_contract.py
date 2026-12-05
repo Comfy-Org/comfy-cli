@@ -306,3 +306,80 @@ def test_int_non_digit_string_is_still_rejected_at_mint_and_replay(value):
     _, good = workflow_ops.set_widget(copy.deepcopy(wf), g, add_op["node_id"], "noise_seed", 1)
     with pytest.raises(ValueError, match=r"noise_seed: expected INT, got str"):
         workflow_ops.apply_op(copy.deepcopy(wf), dict(good, value=value), g)
+
+
+# --- Amendment numbering (section 9) ----------------------------------------
+#
+# Section 9 asks every post-freeze change for a numbered amendment appended to
+# this one shared file, and the next number is picked by hand. Two branches
+# in flight therefore both claim the same `## N. Amendment v1.M`, and git
+# merges them without a conflict whenever the sections land at different
+# offsets. Main has carried that collision once already and three open PRs
+# carried it at the same time. These tests make the duplicate fail CI instead
+# of shipping a document with two section 24s.
+
+_TOP_SECTION = re.compile(r"^## (\d+)\. (.*)$")
+_AMENDMENT = re.compile(r"^Amendment v1\.(\d+) — \d{4}-\d{2}-\d{2} \(.+\)$")
+# Section 10 is amendment v1.1; the offset is fixed by the frozen sections 1-9.
+_AMENDMENT_OFFSET = 9
+
+
+def _top_sections() -> list[tuple[int, int, str]]:
+    out = []
+    for lineno, line in enumerate(DOC.read_text(encoding="utf-8").splitlines(), 1):
+        m = _TOP_SECTION.match(line)
+        if m:
+            out.append((lineno, int(m.group(1)), m.group(2)))
+    return out
+
+
+def _renumber_hint(sections: list[tuple[int, int, str]]) -> str:
+    last = max(n for _, n, _ in sections)
+    return (
+        f"Renumber the newer amendment to the next free slot: "
+        f"`## {last + 1}. Amendment v1.{last + 1 - _AMENDMENT_OFFSET} — <date> (...)`. "
+        f"The amendment that reached main first keeps its number."
+    )
+
+
+def test_top_level_sections_are_numbered_once_and_in_order():
+    sections = _top_sections()
+    numbers = [n for _, n, _ in sections]
+    dupes = sorted({n for n in numbers if numbers.count(n) > 1})
+    assert not dupes, (
+        "section number claimed more than once: "
+        + ", ".join(f"§{n} at lines {[ln for ln, m, _ in sections if m == n]}" for n in dupes)
+        + ". "
+        + _renumber_hint(sections)
+    )
+    assert numbers == list(range(1, len(numbers) + 1)), (
+        f"sections must run 1..{len(numbers)} in file order with no gap; got {numbers}. " + _renumber_hint(sections)
+    )
+
+
+def test_every_amendment_section_carries_its_matching_version():
+    for lineno, number, title in _top_sections():
+        if number <= _AMENDMENT_OFFSET:
+            assert not title.startswith("Amendment v"), (
+                f"line {lineno}: §{number} is a frozen section, not an amendment"
+            )
+            continue
+        m = _AMENDMENT.match(title)
+        assert m, f"line {lineno}: §{number} must read `Amendment v1.<n> — YYYY-MM-DD (<what>)`; got {title!r}"
+        version = int(m.group(1))
+        assert version == number - _AMENDMENT_OFFSET, (
+            f"line {lineno}: §{number} is Amendment v1.{number - _AMENDMENT_OFFSET}, "
+            f"not v1.{version}. Section and version move together when an amendment is renumbered."
+        )
+
+
+def test_numbering_check_catches_a_duplicated_amendment(tmp_path, monkeypatch):
+    # The check above must be able to fail: replay the real collision shape.
+    text = DOC.read_text(encoding="utf-8")
+    last = _top_sections()[-1]
+    dup = f"\n## {last[1]}. Amendment v1.{last[1] - _AMENDMENT_OFFSET} — 2026-12-05 (a second branch)\n\nbody\n"
+    fake = tmp_path / "op-vocabulary-v1.md"
+    fake.write_text(text + dup, encoding="utf-8")
+    monkeypatch.setattr(__import__(__name__), "DOC", fake)
+    with pytest.raises(AssertionError, match=rf"§{last[1]} at lines .*Renumber the newer amendment"):
+        test_top_level_sections_are_numbered_once_and_in_order()
