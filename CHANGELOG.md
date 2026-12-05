@@ -49,6 +49,12 @@ history.
 
 ### Fixed
 
+- A local agent run with partner nodes no longer fails with "Unauthorized:
+  Please login first to use this node" when the agent's handed-in token
+  expires mid-run. On a loopback ComfyUI, the stored sign-in's renewable
+  partner-node token now outranks a `COMFY_CLOUD_AUTH_TOKEN` that names the
+  same user and workspace. A token for another account is still sent as is.
+
 - `comfy launch` on a machine with no `main.py` in the workspace (not
   installed, or an interrupted install) now fails with
   `not_in_workspace` and a hint to run `comfy install`, instead of crashing with
