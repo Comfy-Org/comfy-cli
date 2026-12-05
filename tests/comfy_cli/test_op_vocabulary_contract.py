@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import copy
 import re
+import sys
 import uuid
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -318,27 +320,58 @@ def test_int_non_digit_string_is_still_rejected_at_mint_and_replay(value):
 # carried it at the same time. These tests make the duplicate fail CI instead
 # of shipping a document with two section 24s.
 
-_TOP_SECTION = re.compile(r"^## (\d+)\. (.*)$")
-_AMENDMENT = re.compile(r"^Amendment v1\.(\d+) — \d{4}-\d{2}-\d{2} \(.+\)$")
+_TOP_SECTION = re.compile(r"^##\s+(\d+)\.\s+(.*)$")
+# Any level-2 ATX heading (up to 3 leading spaces), numbered or not.
+_LEVEL2 = re.compile(r"^ {0,3}##(?:\s|$)")
+_FENCE = re.compile(r"^ {0,3}(```|~~~)")
+_AMENDMENT = re.compile(r"^Amendment v1\.(\d+) — (\d{4}-\d{2}-\d{2}) \(.+\)$")
 # Section 10 is amendment v1.1; the offset is fixed by the frozen sections 1-9.
 _AMENDMENT_OFFSET = 9
 
 
+def _level2_headings() -> list[tuple[int, str]]:
+    """Every level-2 heading outside fenced code blocks, as (lineno, line)."""
+    out = []
+    fence = None
+    for lineno, line in enumerate(DOC.read_text(encoding="utf-8").splitlines(), 1):
+        m = _FENCE.match(line)
+        if m:
+            if fence is None:
+                fence = m.group(1)
+            elif m.group(1) == fence:
+                fence = None
+            continue
+        if fence is None and _LEVEL2.match(line):
+            out.append((lineno, line))
+    return out
+
+
 def _top_sections() -> list[tuple[int, int, str]]:
     out = []
-    for lineno, line in enumerate(DOC.read_text(encoding="utf-8").splitlines(), 1):
-        m = _TOP_SECTION.match(line)
+    for lineno, line in _level2_headings():
+        m = _TOP_SECTION.match(line.lstrip(" "))
         if m:
             out.append((lineno, int(m.group(1)), m.group(2)))
     return out
 
 
-def _renumber_hint(sections: list[tuple[int, int, str]]) -> str:
-    last = max(n for _, n, _ in sections)
+def _renumber_hint(slot: int) -> str:
     return (
-        f"Renumber the newer amendment to the next free slot: "
-        f"`## {last + 1}. Amendment v1.{last + 1 - _AMENDMENT_OFFSET} — <date> (...)`. "
+        f"Renumber the newer amendment to the free slot: "
+        f"`## {slot}. Amendment v1.{slot - _AMENDMENT_OFFSET} — <date> (...)`. "
         f"The amendment that reached main first keeps its number."
+    )
+
+
+def test_every_level2_heading_is_a_numbered_section():
+    # An unnumbered `## Amendment v1.19 — ...` or a typo like `## 28 Amendment`
+    # would be invisible to the numbering checks below, so two branches adding
+    # one each would collide silently.
+    bad = [(ln, line) for ln, line in _level2_headings() if not _TOP_SECTION.match(line.lstrip(" "))]
+    assert not bad, (
+        "every level-2 heading must read `## <n>. <title>` (amendments: "
+        "`## <n>. Amendment v1.<n-9> — YYYY-MM-DD (<what>)`); got "
+        + "; ".join(f"line {ln}: {line!r}" for ln, line in bad)
     )
 
 
@@ -350,10 +383,14 @@ def test_top_level_sections_are_numbered_once_and_in_order():
         "section number claimed more than once: "
         + ", ".join(f"§{n} at lines {[ln for ln, m, _ in sections if m == n]}" for n in dupes)
         + ". "
-        + _renumber_hint(sections)
+        + _renumber_hint(max(numbers) + 1)
     )
-    assert numbers == list(range(1, len(numbers) + 1)), (
-        f"sections must run 1..{len(numbers)} in file order with no gap; got {numbers}. " + _renumber_hint(sections)
+    expected = list(range(1, len(numbers) + 1))
+    mismatch = next((i for i, (got, want) in enumerate(zip(numbers, expected)) if got != want), None)
+    assert mismatch is None, (
+        f"sections must run 1..{len(numbers)} in file order with no gap; got {numbers}. "
+        f"Line {sections[mismatch][0]} is §{numbers[mismatch]} where §{expected[mismatch]} belongs. "
+        + _renumber_hint(expected[mismatch])
     )
 
 
@@ -367,6 +404,10 @@ def test_every_amendment_section_carries_its_matching_version():
         m = _AMENDMENT.match(title)
         assert m, f"line {lineno}: §{number} must read `Amendment v1.<n> — YYYY-MM-DD (<what>)`; got {title!r}"
         version = int(m.group(1))
+        try:
+            date.fromisoformat(m.group(2))
+        except ValueError:
+            pytest.fail(f"line {lineno}: §{number} carries an impossible date {m.group(2)!r}")
         assert version == number - _AMENDMENT_OFFSET, (
             f"line {lineno}: §{number} is Amendment v1.{number - _AMENDMENT_OFFSET}, "
             f"not v1.{version}. Section and version move together when an amendment is renumbered."
@@ -380,6 +421,55 @@ def test_numbering_check_catches_a_duplicated_amendment(tmp_path, monkeypatch):
     dup = f"\n## {last[1]}. Amendment v1.{last[1] - _AMENDMENT_OFFSET} — 2026-12-05 (a second branch)\n\nbody\n"
     fake = tmp_path / "op-vocabulary-v1.md"
     fake.write_text(text + dup, encoding="utf-8")
-    monkeypatch.setattr(__import__(__name__), "DOC", fake)
+    monkeypatch.setattr(sys.modules[__name__], "DOC", fake)
     with pytest.raises(AssertionError, match=rf"§{last[1]} at lines .*Renumber the newer amendment"):
         test_top_level_sections_are_numbered_once_and_in_order()
+
+
+def _check_fails_on(tmp_path, monkeypatch, extra: str, check, match: str):
+    fake = tmp_path / "op-vocabulary-v1.md"
+    fake.write_text(DOC.read_text(encoding="utf-8") + extra, encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "DOC", fake)
+    with pytest.raises(AssertionError, match=match):
+        check()
+
+
+def test_numbering_check_catches_a_gap_and_names_the_free_slot(tmp_path, monkeypatch):
+    n = _top_sections()[-1][1]
+    extra = f"\n## {n + 2}. Amendment v1.{n + 2 - _AMENDMENT_OFFSET} — 2026-12-05 (skips one)\n\nbody\n"
+    _check_fails_on(
+        tmp_path,
+        monkeypatch,
+        extra,
+        test_top_level_sections_are_numbered_once_and_in_order,
+        rf"§{n + 2} where §{n + 1} belongs.*`## {n + 1}\. Amendment",
+    )
+
+
+@pytest.mark.parametrize(
+    "heading",
+    ["## Amendment v1.99 — 2026-12-05 (unnumbered)", "## 99 Amendment v1.90 — 2026-12-05 (no dot)", "  ## 99. x"],
+)
+def test_heading_check_catches_an_uncounted_level2_heading(tmp_path, monkeypatch, heading):
+    if heading.startswith("  "):
+        # Indented but numbered: counted, so the numbering check must see it.
+        _check_fails_on(
+            tmp_path, monkeypatch, f"\n{heading}\n", test_top_level_sections_are_numbered_once_and_in_order, "§99"
+        )
+    else:
+        _check_fails_on(
+            tmp_path, monkeypatch, f"\n{heading}\n", test_every_level2_heading_is_a_numbered_section, "line "
+        )
+
+
+def test_headings_inside_code_fences_are_ignored(tmp_path, monkeypatch):
+    n = _top_sections()[-1][1]
+    fake = tmp_path / "op-vocabulary-v1.md"
+    fake.write_text(
+        DOC.read_text(encoding="utf-8")
+        + f"\n```\n## {n}. Amendment v1.{n - _AMENDMENT_OFFSET} — 2026-12-05 (quoted)\n```\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "DOC", fake)
+    test_top_level_sections_are_numbered_once_and_in_order()
+    test_every_level2_heading_is_a_numbered_section()
