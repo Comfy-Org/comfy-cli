@@ -362,8 +362,8 @@ def execute(
     # Spend gate: partner-API nodes spend Comfy credits. Require
     # explicit consent before resolving a credential or submitting. Fires
     # BEFORE _resolve_partner_credential() below so a refusal never triggers a
-    # network OAuth refresh. Detection stays fail-open (object_info == {} → no
-    # partner_nodes → no gate), same posture as run-template.
+    # network OAuth refresh. With object_info == {} detection uses the bundled
+    # partner-node list, so a known paid node still asks first.
     consent_nodes = _consent_partner_nodes(workflow, object_info, partner_nodes, output_node_ids)
     _spend_gate(
         renderer,
@@ -374,19 +374,21 @@ def execute(
     extra_data: dict | None = None
     if api_key:
         extra_data = {"api_key_comfy_org": api_key}
-    if partner_nodes:
+    from comfy_cli.cql._net import is_loopback_host
+
+    loopback = is_loopback_host(host.strip("[]"))
+    # With no catalog, detections come only from the bundled list of names an
+    # untrusted workflow can spell. Gate spend on them (above), but never use
+    # them to send the user's stored credential to a non-loopback host over
+    # plain http -- that host never got one before the bundled fallback existed.
+    credential_nodes = partner_nodes if (object_info or loopback) else []
+    if credential_nodes:
         # Only resolve an injected credential when an explicit --api-key hasn't
         # already satisfied the partner node: the resolver may perform a network
         # OAuth refresh, so skipping it here keeps an explicit-key run network-free.
         # Resolved once — the result feeds both the telemetry prop below and the
         # credential gate that follows.
-        from comfy_cli.cql._net import is_loopback_host
-
-        cred = (
-            _resolve_partner_credential(partner_node_token=is_loopback_host(host.strip("[]")))
-            if not extra_data
-            else None
-        )
+        cred = _resolve_partner_credential(partner_node_token=loopback) if not extra_data else None
         # Fired BEFORE the reject-for-missing-credential branch so runs that are
         # turned away are still counted: that funnel is exactly what the metric
         # is for, and `credential_present: False` marks them. class_types are
