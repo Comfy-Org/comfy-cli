@@ -519,6 +519,10 @@ def _do_skills(console) -> None:
     if (home / ".cursor").is_dir():
         detected.append("cursor")
         labels.append("Cursor")
+    if (home / ".codex").is_dir():
+        # Codex reads its global instructions only from ~/.codex/AGENTS.md.
+        detected.append("codex")
+        labels.append("Codex")
 
     # AGENTS.md is always an option
     detected.append("agents-md")
@@ -556,6 +560,7 @@ def _pretty_target(kind: str) -> str:
         "claude-code": ".claude/skills/",
         "cursor": ".cursor/rules/",
         "agents-md": "AGENTS.md",
+        "codex": "~/.codex/AGENTS.md",
     }.get(kind, kind)
 
 

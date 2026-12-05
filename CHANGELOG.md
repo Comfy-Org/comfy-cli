@@ -26,6 +26,12 @@ history.
   `model_download_option_conflict`; Comfy Cloud's refusals are
   `model_import_refused` (a plan without model imports, full model storage, or a
   url it cannot download), and a failed download task is `model_import_failed`.
+- `comfy skills install --target codex` writes the skills into
+  `~/.codex/AGENTS.md`, the only global instructions file Codex reads (at
+  `--scope project` it is the project `AGENTS.md`). It was refused before,
+  because no existing target wrote a file Codex loads. It is opt-in: an install
+  with no `--target` does not create `~/.codex/`. `comfy setup` adds it when
+  `~/.codex/` already exists, and `comfy skills uninstall` removes it.
 - `comfy node validate` warns when an agent pack (or any pack with
   `--agent-pack`) redefines a node class that is already installed and moves
   its inputs. It loads the pack's classes with the workspace's Python and asks
