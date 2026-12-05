@@ -99,12 +99,17 @@ PRs are squash-merged, so the PR title becomes the commit subject — write it i
 the same form. Keep a PR to one reviewable change; describe the user-visible
 effect, and link the issue it closes.
 
-Notable user-facing changes should be summarized in
-[`CHANGELOG.md`](CHANGELOG.md) under `## [Unreleased]`.
+Notable user-facing changes should be summarized as a fragment file in
+[`changelog.d/`](changelog.d/README.md) (`<slug>.<section>.md`, one file per
+change), which is folded into `CHANGELOG.md` under `## [Unreleased]` at release
+time. Editing `## [Unreleased]` directly still works, but every PR that does so
+conflicts with every other one that does.
 
 ## Cutting a release
 
-1. **Roll the changelog first**, in a PR merged before the release: rename
+1. **Roll the changelog first**, in a PR merged before the release: run
+   `python scripts/fold_changelog_fragments.py` to fold `changelog.d/` into
+   `## [Unreleased]` (it deletes the folded fragments), then rename
    `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`, give it the same
    `[Full notes](...)` header line the other releases carry, add its compare
    link at the bottom of the file and point `[Unreleased]` at `vX.Y.Z...HEAD`,
