@@ -884,6 +884,27 @@ def test_mixed_height_unwired_batches_keep_rows_and_wrap():
     assert not any(layout._overlaps(a, b, 0) for i, a in enumerate(rects) for b in rects[i + 1 :])
 
 
+@pytest.mark.parametrize("flow", [2, 8], ids=["beside-flow", "below-flow"])
+def test_mixed_height_loose_nodes_in_a_wired_batch_keep_rows_level(flow):
+    # #1227 review: loose columns stacked by their own heights, so a tall node pushed
+    # its column's next node out of line with the rest of that row.
+    sizes = {"Tall": [270, 598], "Short": [270, 138]}
+
+    class _NoCatalog:
+        def node(self, _ct):
+            return None
+
+        def widget_order(self, _ct):
+            return []
+
+    specs = [{"op": "add_node", "class_type": "Short", "as": f"c{i}"} for i in range(flow)]
+    specs += [{"op": "add_node", "class_type": "Tall" if i == 1 else "Short", "as": f"l{i}"} for i in range(9)]
+    specs += [{"op": "connect", "from": f"c{i}.o0", "to": f"c{i + 1}.i0"} for i in range(flow - 1)]
+    out = layout.assign_positions({"nodes": []}, _NoCatalog(), specs, unknown_size_resolver=sizes.get)
+    ys = [s["at"][1] for s in out if s.get("op") == "add_node" and s["as"].startswith("l")]
+    assert len(set(ys)) == 2
+
+
 # --- dynamic-combo nodes: planner footprint == persisted footprint ------------------
 # Most partner nodes pick their model with a dynamic combo. add_node sizes and persists
 # such a node with the default option's sub-widgets expanded; the planner used to count
