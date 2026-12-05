@@ -199,10 +199,13 @@ class TestLaunchEnvelope:
         launch_mod._emit_launch_success("127.0.0.1", 8188, 9999)
         assert capsys.readouterr().out == ""
 
-    def test_workspace_path_missing_on_disk_emits_not_in_workspace(self, capsys, tmp_path):
+    @pytest.mark.parametrize("exists", [False, True], ids=["missing", "empty"])
+    def test_workspace_without_install_emits_not_in_workspace(self, capsys, tmp_path, exists):
         # A fresh machine: the default workspace path resolves, but no ComfyUI is there.
         _json_renderer("launch")
         missing = tmp_path / "comfy" / "ComfyUI"
+        if exists:
+            missing.mkdir(parents=True)
         with patch.object(launch_mod.workspace_manager, "workspace_path", str(missing)):
             with pytest.raises(typer.Exit) as exc:
                 launch_mod.launch(background=True)

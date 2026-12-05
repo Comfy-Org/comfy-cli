@@ -49,7 +49,8 @@ history.
 
 ### Fixed
 
-- `comfy launch` on a machine with no ComfyUI installed now fails with
+- `comfy launch` on a machine with no `main.py` in the workspace (not
+  installed, or an interrupted install) now fails with
   `not_in_workspace` and a hint to run `comfy install`, instead of crashing with
   `FileNotFoundError` reported as `internal_error` ("a comfy-cli bug"). The
   default workspace path resolves even when nothing is installed there.

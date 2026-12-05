@@ -201,6 +201,7 @@ class TestLaunchManagerFlagInjection:
     @patch("comfy_cli.command.launch.workspace_manager")
     @patch("os.chdir")
     def test_launch_injects_enable_manager(self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui, tmp_path):
+        (tmp_path / "main.py").touch()
         mock_ws.workspace_path = str(tmp_path)
         mock_ws.workspace_type = "default"
         mock_ws.config_manager.config = {"DEFAULT": {}}
@@ -219,6 +220,7 @@ class TestLaunchManagerFlagInjection:
     @patch("comfy_cli.command.launch.workspace_manager")
     @patch("os.chdir")
     def test_launch_no_inject_when_disabled(self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui, tmp_path):
+        (tmp_path / "main.py").touch()
         mock_ws.workspace_path = str(tmp_path)
         mock_ws.workspace_type = "default"
         mock_ws.config_manager.config = {"DEFAULT": {}}
@@ -238,6 +240,7 @@ class TestLaunchManagerFlagInjection:
     def test_launch_injects_when_extra_is_none(
         self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui, tmp_path
     ):
+        (tmp_path / "main.py").touch()
         mock_ws.workspace_path = str(tmp_path)
         mock_ws.workspace_type = "not_default"
         mock_ws.config_manager.config = {"DEFAULT": {}}
@@ -255,6 +258,7 @@ class TestLaunchManagerFlagInjection:
     @patch("comfy_cli.command.launch.workspace_manager")
     @patch("os.chdir")
     def test_launch_injects_disable_gui_flags(self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui, tmp_path):
+        (tmp_path / "main.py").touch()
         mock_ws.workspace_path = str(tmp_path)
         mock_ws.workspace_type = "not_default"
         mock_ws.config_manager.config = {"DEFAULT": {}}
@@ -275,6 +279,7 @@ class TestLaunchManagerFlagInjection:
     @patch("comfy_cli.command.launch.workspace_manager")
     @patch("os.chdir")
     def test_launch_injects_legacy_gui_flags(self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui, tmp_path):
+        (tmp_path / "main.py").touch()
         mock_ws.workspace_path = str(tmp_path)
         mock_ws.workspace_type = "not_default"
         mock_ws.config_manager.config = {"DEFAULT": {}}

@@ -414,19 +414,21 @@ def launch(
 ):
     resolved_workspace = workspace_manager.workspace_path
 
-    # The default workspace path resolves even when nothing is installed there, so a
-    # path alone is not an install: without this check `os.chdir` below crashes with
-    # FileNotFoundError, reported as `internal_error` ("a comfy-cli bug").
-    if not resolved_workspace or not os.path.isdir(resolved_workspace):
+    # The default workspace path resolves even when nothing is installed there (or an
+    # interrupted install left it empty), so a path alone is not an install.
+    if not resolved_workspace or not os.path.isfile(os.path.join(resolved_workspace, "main.py")):
+        message = "ComfyUI is not available."
+        if resolved_workspace:
+            message = f"ComfyUI is not available: no main.py in {resolved_workspace}"
         print(
-            "\nComfyUI is not available.\nTo install ComfyUI, you can run:\n\n\tcomfy install\n\n",
+            f"\n{message}\nTo install ComfyUI, you can run:\n\n\tcomfy install\n\n",
             file=sys.stderr,
         )
         renderer = get_renderer()
         if renderer.is_json():
             renderer.error(
                 code="not_in_workspace",
-                message="ComfyUI is not available.",
+                message=message,
                 hint="run `comfy install`, or pass `--workspace`",
                 command="launch",
             )
@@ -442,10 +444,23 @@ def launch(
 
     print(f"\nLaunching ComfyUI from: {resolved_workspace}\n")
 
+    try:
+        os.chdir(resolved_workspace)
+    except OSError as e:
+        message = f"Cannot enter the ComfyUI directory: {e}"
+        print(f"\n{message}\n", file=sys.stderr)
+        renderer = get_renderer()
+        if renderer.is_json():
+            renderer.error(
+                code="launch_failed",
+                message=message,
+                hint="check the directory's permissions, or pass `--workspace`",
+                command="launch",
+            )
+        raise typer.Exit(code=1) from e
+
     # Update the recent workspace
     workspace_manager.set_recent_workspace(resolved_workspace)
-
-    os.chdir(resolved_workspace)
     python = resolve_workspace_python(resolved_workspace)
 
     # Inject manager flags based on config mode

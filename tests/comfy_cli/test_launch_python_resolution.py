@@ -40,6 +40,7 @@ class TestLaunchComfyui:
 
 class TestLaunchResolvesWorkspacePython:
     def test_resolves_and_passes_python(self, tmp_path):
+        (tmp_path / "main.py").touch()
         workspace = str(tmp_path)
         with (
             patch("comfy_cli.command.launch.resolve_workspace_python", return_value="/resolved/python") as mock_resolve,
