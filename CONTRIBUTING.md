@@ -117,7 +117,11 @@ conflicts with every other one that does.
    what a script sees (an output shape, an error code, an exit code, a removed
    command or option) `**Breaking:**` under Changed.
 2. **Create the GitHub release `vX.Y.Z` from `main` and publish it directly,
-   never as a draft.** `.github/workflows/publish_package.yml` runs only on the
+   never as a draft.** First run
+   `python scripts/fold_changelog_fragments.py --check --empty` on `main`: a
+   fragment merged after the roll PR is still in `changelog.d/`, and its change
+   would ship in X.Y.Z with its note in the next release. Fold it into
+   `## [X.Y.Z]` before tagging. `.github/workflows/publish_package.yml` runs only on the
    `release: created` event, which a draft never fires, and it takes the version
    from the tag with the `v` stripped. If the publish job failed before PyPI
    took any file (there is no page at `pypi.org/project/comfy-cli/X.Y.Z/`),
