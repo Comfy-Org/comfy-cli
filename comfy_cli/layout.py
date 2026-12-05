@@ -508,13 +508,14 @@ def _grid_cols(widths: list[float], limit: float) -> int:
     return max(cols, 1)
 
 
-def _place_loose_beside_flow(adds: dict, movable: list[str], wired: set[str]) -> list[str]:
+def _place_loose_beside_flow(adds: dict, movable: list[str], wired: set[str]) -> tuple[list[str], int]:
     """Move a wired batch's unconnected nodes into columns right of its dataflow block.
 
-    Returns the nodes that don't fit there and must go in rows below the block instead."""
+    Returns the nodes that don't fit there and must go in rows below the block instead,
+    and the column count used beside it (0 when none are placed there)."""
     loose = [k for k in movable if k not in wired]
     if not loose:
-        return []
+        return [], 0
     flow_w: dict[int, float] = {}
     for k in movable:
         if k in wired:
@@ -529,10 +530,10 @@ def _place_loose_beside_flow(adds: dict, movable: list[str], wired: set[str]) ->
     # A deep flow leaves no usable grid: one column beside it would stack every loose
     # node (the #1225 drift again), and a node wider than the room overruns _WRAP_W.
     if cols < min(2, len(loose)) or widths[0] > _WRAP_W - used:
-        return loose
+        return loose, 0
     for n, k in enumerate(loose):
         adds[k]["depth"] = first + n % cols
-    return []
+    return [], cols
 
 
 def _level_rows(adds: dict, keys: list[str], cols: int, top: float) -> None:
@@ -676,9 +677,8 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
         # aligned, wrapped inside what is left of _WRAP_W. Not done when the block feeds
         # an existing node: it sits left of that node, and extra columns on its right
         # would lie across those wires.
-        below = _place_loose_beside_flow(adds, movable, wired)
+        below, beside_cols = _place_loose_beside_flow(adds, movable, wired)
         beside = [k for k in movable if k not in wired and k not in below]
-        beside_cols = len({adds[k]["depth"] for k in beside})
     flow = [k for k in movable if k not in below]
 
     # Column stride must follow the widest node in each depth, not a constant.
