@@ -414,7 +414,10 @@ def launch(
 ):
     resolved_workspace = workspace_manager.workspace_path
 
-    if not resolved_workspace:
+    # The default workspace path resolves even when nothing is installed there, so a
+    # path alone is not an install: without this check `os.chdir` below crashes with
+    # FileNotFoundError, reported as `internal_error` ("a comfy-cli bug").
+    if not resolved_workspace or not os.path.isdir(resolved_workspace):
         print(
             "\nComfyUI is not available.\nTo install ComfyUI, you can run:\n\n\tcomfy install\n\n",
             file=sys.stderr,

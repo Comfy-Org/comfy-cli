@@ -49,6 +49,11 @@ history.
 
 ### Fixed
 
+- `comfy launch` on a machine with no ComfyUI installed now fails with
+  `not_in_workspace` and a hint to run `comfy install`, instead of crashing with
+  `FileNotFoundError` reported as `internal_error` ("a comfy-cli bug"). The
+  default workspace path resolves even when nothing is installed there.
+
 - UI-to-API conversion no longer drops a dynamic combo's sub-widgets when the
   save marks only some of them and carries an extra trailing value. When the
   catalog order reads more widgets, `widgets_values_named` agrees with each
