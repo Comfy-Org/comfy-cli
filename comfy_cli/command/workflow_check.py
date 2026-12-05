@@ -15,6 +15,7 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import tracking
+from comfy_cli.cloud_project import CloudProjectOption
 from comfy_cli.output import get_renderer
 
 _ASSET_PAGE = 200
@@ -244,6 +245,7 @@ def check_cmd(
         str | None,
         typer.Option("--out", show_default=False, help="Where --apply-remaps writes the remapped copy."),
     ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     """Report whether Comfy Cloud runs a workflow as it is, with model remaps, or only with a build."""
     from comfy_cli import workflow_coverage as cov

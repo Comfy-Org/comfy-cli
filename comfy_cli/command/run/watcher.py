@@ -153,6 +153,12 @@ def _spawn_watcher(
     if port:
         argv += ["--port", str(port)]
     argv += ["--notify"] if notify else ["--no-notify"]
+    if where == "cloud":
+        from comfy_cli.cloud_project import get_project_id
+
+        # The watcher must poll the project the job was submitted to.
+        if project_id := get_project_id():
+            argv += ["--cloud-project", project_id]
 
     kwargs: dict = {}
     if sys.platform == "win32":

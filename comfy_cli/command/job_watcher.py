@@ -22,6 +22,7 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import execution_errors, jobs_state
+from comfy_cli.cloud_project import CloudProjectOption
 
 app = typer.Typer(hidden=True)
 
@@ -69,6 +70,7 @@ def watch_job(
     host: Annotated[str | None, typer.Option("--host")] = None,
     port: Annotated[int | None, typer.Option("--port")] = None,
     notify: Annotated[bool, typer.Option("--notify/--no-notify")] = True,
+    cloud_project: CloudProjectOption = None,
 ):
     state = jobs_state.read(prompt_id)
     if state is None:
