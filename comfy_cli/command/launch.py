@@ -421,7 +421,7 @@ def launch(
         if resolved_workspace:
             message = f"ComfyUI is not available: no main.py in {resolved_workspace}"
         print(
-            f"\n{message}\nTo install ComfyUI, you can run:\n\n\tcomfy install\n\n",
+            f"\n{escape(message)}\nTo install ComfyUI, you can run:\n\n\tcomfy install\n\n",
             file=sys.stderr,
         )
         renderer = get_renderer()
@@ -448,7 +448,7 @@ def launch(
         os.chdir(resolved_workspace)
     except OSError as e:
         message = f"Cannot enter the ComfyUI directory: {e}"
-        print(f"\n{message}\n", file=sys.stderr)
+        print(f"\n{escape(message)}\n", file=sys.stderr)
         renderer = get_renderer()
         if renderer.is_json():
             renderer.error(
