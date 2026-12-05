@@ -1819,18 +1819,16 @@ def test_target_does_not_write_one_target_twice_for_two_spellings_of_it():
 
 
 def test_a_tool_is_not_aliased_onto_a_file_it_does_not_read():
-    """`codex` and `aider` are the names people type most after `claude`, and
-    neither reads what `agents-md` writes at the default scope: Codex takes its
-    global instructions from ~/.codex/AGENTS.md, and Aider loads a conventions
-    file only when one is passed to it. Resolving them to `agents-md` would
-    report `wrote` and `Done` for an install the named agent never sees, so they
-    are refused with the reason and the thing to do instead."""
+    """`aider` does not read what `agents-md` writes: it loads a conventions
+    file only when one is passed to it. Resolving it to `agents-md` would report
+    `wrote` and `Done` for an install the named agent never sees, so it is
+    refused with the reason and the thing to do instead. (`codex` was refused
+    the same way until it got a target of its own.)"""
     import typer
 
     from comfy_cli.skills.command import _kinds
 
     for name, expected in (
-        ("codex", "~/.codex/AGENTS.md"),
         ("aider", "--read"),
         ("agents", "ambiguous"),
     ):
@@ -1842,7 +1840,45 @@ def test_a_tool_is_not_aliased_onto_a_file_it_does_not_read():
     # And the alias table does not quietly contain them.
     from comfy_cli.skills.command import _TARGET_ALIASES
 
-    assert not {"codex", "aider", "agents"} & set(_TARGET_ALIASES)
+    assert not {"aider", "agents"} & set(_TARGET_ALIASES)
+
+
+def test_codex_is_its_own_target_writing_the_file_codex_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """`--target codex` writes ~/.codex/AGENTS.md at user scope, the
+    only global file Codex reads, and the project AGENTS.md at project scope."""
+    from comfy_cli.skills.command import _kinds
+
+    assert _kinds(["CODEX"]) == ["codex"]
+    monkeypatch.setenv("HOME", str(tmp_path))
+    name = default_skill_names()[0]
+    results = install(scope="user", targets=["codex"], skills=[name])
+    assert [(r.kind, r.action) for r in results] == [("codex", "wrote")]
+    codex_md = tmp_path / ".codex" / "AGENTS.md"
+    assert results[0].path == codex_md
+    assert f"<!-- {name}:start -->" in codex_md.read_text()
+    assert not (tmp_path / "AGENTS.md").exists()
+    # A bare uninstall removes the opt-in file too.
+    removed = uninstall(scope="user", skills=[name])
+    assert ("codex", "removed") in [(r.kind, r.action) for r in removed]
+    assert f"<!-- {name}:start -->" not in codex_md.read_text()
+
+
+def test_codex_is_not_in_the_default_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """An argument-free install must not create ~/.codex for someone who does not use Codex."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    plans = plan_install(scope="user", project_root=tmp_path)
+    assert "codex" not in {p.kind for p in plans}
+
+
+def test_codex_and_agents_md_at_project_scope_write_one_block(tmp_path: Path):
+    """At project scope Codex reads <root>/AGENTS.md, the agents-md file, so
+    naming both targets must not write or report the same block twice."""
+    name = default_skill_names()[0]
+    results = install(scope="project", project_root=tmp_path, targets=["agents-md", "codex"], skills=[name])
+    assert [(r.kind, r.path) for r in results] == [("agents-md", tmp_path / "AGENTS.md")]
+    assert (tmp_path / "AGENTS.md").read_text().count(f"<!-- {name}:start -->") == 1
+    only_codex = install(scope="project", project_root=tmp_path, targets=["codex"], skills=[name])
+    assert [r.path for r in only_codex] == [tmp_path / "AGENTS.md"]
 
 
 def test_unknown_target_says_which_mistake_it_looks_like():
@@ -2225,7 +2261,7 @@ def test_install_notice_does_not_promise_codex_reads_a_user_scope_agents_md(
     """
     flattened = _install_notice(tmp_path, monkeypatch, "user")
     assert "Codex not at all at --scope user" in flattened, flattened
-    assert "--scope project" in flattened, flattened
+    assert "--target codex" in flattened, flattened
     # The claim that cannot hold at user scope must be gone, not merely
     # qualified further down.
     assert "Codex when run from this directory" not in flattened, flattened
@@ -2244,7 +2280,13 @@ def test_an_agents_md_this_command_does_not_write_is_not_hinted_at_agents_md():
 
     from comfy_cli.skills.command import _kinds
 
-    for token in ("~/.codex/AGENTS.md", "~/.config/AGENTS.md"):
+    # ~/.codex/AGENTS.md is the `codex` target's own file and is
+    # hinted at that target, never at agents-md.
+    with pytest.raises(typer.BadParameter) as codex_path:
+        _kinds(["~/.codex/AGENTS.md"])
+    assert "pass `--target codex`" in str(codex_path.value), str(codex_path.value)
+
+    for token in ("~/.config/AGENTS.md",):
         with pytest.raises(typer.BadParameter) as refused:
             _kinds([token])
         message = str(refused.value)

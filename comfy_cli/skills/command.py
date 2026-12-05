@@ -84,7 +84,7 @@ def _print_skill_panel(title: str, body) -> None:
     get_renderer().console().print(branded_panel(body, title=title, version=ConfigManager().get_cli_version()))
 
 
-# The names people pass to ``--target``, mapped onto the three kinds that exist.
+# The names people pass to ``--target``, mapped onto the kinds that exist.
 # Only spellings of a kind this command actually writes are in here. Matching is
 # case-insensitive and ignores surrounding whitespace.
 _TARGET_ALIASES: dict[str, TargetKind] = {
@@ -97,22 +97,20 @@ _TARGET_ALIASES: dict[str, TargetKind] = {
     "agents.md": "agents-md",
     "agents_md": "agents-md",
     "agentsmd": "agents-md",
+    "codex": "codex",
 }
 
-_TARGET_CHOICES = ("claude-code", "cursor", "agents-md")
+_TARGET_CHOICES = ("claude-code", "cursor", "agents-md", "codex")
 
 # Names that are NOT aliases, each with the reason and what to do instead. A
 # tool only earns an alias when the file it actually reads is the file the
 # target writes; mapping it on anyway turns a loud refusal into a silent no-op,
 # which is strictly worse than being refused. ``agents-md`` writes
 # ``~/AGENTS.md`` at user scope and ``<project root>/AGENTS.md`` at project
-# scope, and that is the whole of what it writes.
+# scope, and that is the whole of what it writes. ``codex`` is a target of its
+# own: ``~/.codex/AGENTS.md`` at user scope, the project AGENTS.md at project
+# scope.
 _TARGET_NOT_AN_ALIAS: dict[str, str] = {
-    "codex": (
-        "Codex reads its global instructions from ~/.codex/AGENTS.md, which is not the ~/AGENTS.md "
-        "that `--target agents-md` writes at the default --scope user. Inside a repository, "
-        "`--target agents-md --scope project` writes an AGENTS.md that Codex does read"
-    ),
     "aider": (
         "Aider does not pick up AGENTS.md on its own: it reads a conventions file only when one is "
         "passed with --read or listed under read: in .aider.conf.yml. Install `--target agents-md` "
@@ -156,11 +154,10 @@ def _is_foreign_agents_md(parts: list[str]) -> bool:
 
     ``--target agents-md`` writes exactly ``~/AGENTS.md`` at ``--scope user``
     and ``<project root>/AGENTS.md`` at ``--scope project``. An AGENTS.md inside
-    a tool's own config directory is a different file: ``~/.codex/AGENTS.md`` is
-    where Codex reads its GLOBAL instructions, which is the whole reason ``codex``
-    is refused as an alias. Hinting ``--target agents-md`` for it sent the user to
-    a command that writes ``~/AGENTS.md`` and reports success, contradicting that
-    refusal two screens away.
+    a tool's own config directory is a different file, and hinting
+    ``--target agents-md`` for it sends the user to a command that writes
+    ``~/AGENTS.md`` and reports success. ``~/.codex/AGENTS.md`` is the one such
+    file this command does write, as the ``codex`` target, so it is not foreign.
 
     Identified by the parent segment being a dot-directory. ``.`` and ``..`` are
     not: ``./AGENTS.md`` and ``../AGENTS.md`` are ordinary project paths.
@@ -168,7 +165,8 @@ def _is_foreign_agents_md(parts: list[str]) -> bool:
     if len(parts) < 2 or parts[-1] != "agents.md":
         return False
     parent = parts[-2]
-    return parent.startswith(".") and parent not in (".", "..")
+    # ``.codex/AGENTS.md`` is the ``codex`` target's own destination.
+    return parent.startswith(".") and parent not in (".", "..", ".codex")
 
 
 def _is_skill_path(parts: list[str]) -> bool:
@@ -201,7 +199,7 @@ def _destination_hint(token: str) -> TargetKind | None:
     if not parts or _is_skill_path(parts) or _is_foreign_agents_md(parts):
         return None
     if parts[-1] == "agents.md":
-        return "agents-md"
+        return "codex" if len(parts) >= 2 and parts[-2] == ".codex" else "agents-md"
     for part in parts:
         kind = _DESTINATION_PARTS.get(part)
         if kind is not None:
@@ -239,7 +237,8 @@ def _unknown_target(token: str) -> typer.BadParameter:
             return typer.BadParameter(
                 f"--target got {token!r}, which is an AGENTS.md this command does not write. "
                 "`--target agents-md` writes ~/AGENTS.md at --scope user and "
-                "<project root>/AGENTS.md at --scope project, and nothing else"
+                "<project root>/AGENTS.md at --scope project, and `--target codex` writes "
+                "~/.codex/AGENTS.md; nothing else"
             )
         return typer.BadParameter(
             f"--target got {token!r}, which looks like a path. --target picks where skills are "
@@ -357,7 +356,7 @@ def install_cmd(
         list[str] | None,
         typer.Option(
             "--target",
-            help="Install only the named target(s): claude-code, cursor, agents-md. Repeatable. Default: all three.",
+            help="Install only the named target(s): claude-code, cursor, agents-md, codex. Repeatable. Default: claude-code, cursor, agents-md (codex is opt-in).",
         ),
     ] = None,
     skill: Annotated[
@@ -441,6 +440,7 @@ def install_cmd(
             # where it is. Saying "Done" and nothing else is how an install the
             # named agent never sees reads as a success.
             agents_md = [r for r in results if r.action == "wrote" and r.kind == "agents-md"]
+            wrote_codex = any(r.action == "wrote" and r.kind == "codex" for r in results)
             if agents_md:
                 # The Codex half is SCOPE-DEPENDENT, and getting it wrong is how
                 # this notice became the same silent no-op the alias refusals
@@ -454,9 +454,10 @@ def install_cmd(
                 codex_note = (
                     "Codex when run from this directory (globally it reads only ~/.codex/AGENTS.md)"
                     if s == "project"
+                    else "Codex reads the ~/.codex/AGENTS.md also written"
+                    if wrote_codex
                     else "Codex not at all at --scope user — it reads ~/.codex/AGENTS.md, never "
-                    "~/AGENTS.md, so run `comfy skill install --target agents-md --scope project` "
-                    "inside a repository for one it does read"
+                    "~/AGENTS.md, so run `comfy skill install --target codex` for the file it does read"
                 )
                 body = Group(
                     body,
@@ -484,7 +485,7 @@ def uninstall_cmd(
     scope: Annotated[str, typer.Option("--scope")] = "user",
     target: Annotated[
         list[str] | None,
-        typer.Option("--target", help="Remove from the named target(s): claude-code, cursor, agents-md."),
+        typer.Option("--target", help="Remove from the named target(s): claude-code, cursor, agents-md, codex."),
     ] = None,
     skill: Annotated[
         list[str] | None,
