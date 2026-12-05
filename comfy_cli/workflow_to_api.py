@@ -1778,7 +1778,7 @@ def _build_api_node(
         else:
             link_inputs[input_name] = [actual_id_str, actual_slot]
 
-    widget_inputs = _collect_widget_inputs(
+    widget_inputs, layout_confirmed = _collect_widget_inputs(
         node,
         node_type,
         object_info,
@@ -1792,9 +1792,12 @@ def _build_api_node(
     # ``_saved_widget_names``.
     saved_widget_names = _saved_widget_names(node, schema, widget_inputs)
     default_inputs = _collect_default_inputs(schema, widget_inputs, primitive_inputs, link_inputs, saved_widget_names)
-    default_inputs.update(
-        _collect_dynamic_sub_defaults(schema, node, widget_inputs, {**default_inputs, **primitive_inputs}, link_inputs)
-    )
+    if layout_confirmed:
+        default_inputs.update(
+            _collect_dynamic_sub_defaults(
+                schema, node, widget_inputs, {**default_inputs, **primitive_inputs}, link_inputs
+            )
+        )
     ordered = _get_ordered_input_names(node_type, node, object_info)
     if ordered:
         # First widget-like values in the declared order, then link inputs.
@@ -2032,6 +2035,26 @@ def _schema_widget_pairs(
     linked_widgets: Iterable[str] = (),
     report_widget_disagreements: bool = True,
 ) -> list[tuple[str, Any]]:
+    pairs, _ = _read_schema_widgets(
+        schema,
+        widget_values,
+        node_type=node_type,
+        node=node,
+        linked_widgets=linked_widgets,
+        report_widget_disagreements=report_widget_disagreements,
+    )
+    return pairs
+
+
+def _read_schema_widgets(
+    schema: Any,
+    widget_values: list[Any],
+    *,
+    node_type: str | None = None,
+    node: dict | None = None,
+    linked_widgets: Iterable[str] = (),
+    report_widget_disagreements: bool = True,
+) -> tuple[list[tuple[str, Any]], bool]:
     """Pair a schema's widget inputs with their ``widgets_values`` slots.
 
     One ordered walk that unifies name-order and control-marker filtering so the
@@ -2116,7 +2139,7 @@ def _schema_widget_pairs(
 
     def walk(
         strict: bool, saved_node: dict | None = node, use_named: dict[str, Any] | None = None
-    ) -> tuple[list[tuple[str, Any]], bool, list[tuple[Any, ...]]]:
+    ) -> tuple[list[tuple[str, Any]], bool, list[tuple[Any, ...]], list[Any] | None, bool]:
         # ``saved_node`` is the node whose recorded widget order sub-inputs are
         # expanded in; ``None`` means "ignore the save, use the catalog order".
         # ``strict`` assumes the current frontend's slot layout: every exact
@@ -2136,7 +2159,7 @@ def _schema_widget_pairs(
         pairs: list[tuple[str, Any]] = []
         warnings: list[tuple[Any, ...]] = []
         vidx = 0
-        short = False
+        missing_slots: list[tuple[str, int]] = []
 
         def consume(name: str, spec: Any, depth: int = 0, next_spec: Any = None) -> None:
             # ``next_spec`` is the schema of the widget that follows this one at the
@@ -2144,7 +2167,7 @@ def _schema_widget_pairs(
             # `seed` (partner nodes call it variation_seed/image_seed/...), so it
             # needs the next widget's schema to avoid eating a value that the next
             # COMBO legitimately lists as one of its own options.
-            nonlocal vidx, short
+            nonlocal vidx
             is_widget, is_dynamic = _is_widget_input(spec)
             if not is_widget:
                 return
@@ -2182,7 +2205,7 @@ def _schema_widget_pairs(
                     # dropping a required input.
                     pairs.append((name, ""))
                     return
-                short = True
+                missing_slots.append((name, depth))
                 return
             # A positional slot, when present, is consumed either way, so the
             # named map changes only the VALUE in the pair.  With no slot, a
@@ -2268,8 +2291,19 @@ def _schema_widget_pairs(
 
         for i, (input_name, input_spec) in enumerate(ordered):
             consume(input_name, input_spec, 0, next_widget_spec(ordered, i + 1))
-        leftover = None if short else widget_values[vidx:]
-        return pairs, leftover == [], warnings, leftover
+        leftover = None if missing_slots else widget_values[vidx:]
+        catalog_tail_only = False
+        if missing_slots and vidx == len(widget_values) and saved_node is not None and use_named is None:
+            read_names = {name for name, _ in pairs}
+            markers = _saved_widget_names(saved_node, schema, read_names)
+            if markers is not None:
+                coverage = _marker_coverage(markers)
+                catalog_tail_only = (
+                    read_names <= coverage
+                    and markers <= _marker_coverage(read_names | set(linked_widgets))
+                    and all(depth == 0 and name not in coverage for name, depth in missing_slots)
+                )
+        return pairs, leftover == [], warnings, leftover, catalog_tail_only
 
     # Two stream shapes exist. Current frontends save a companion slot after an
     # unflagged ``seed``/``noise_seed`` INT, and it may hold "randomize" even
@@ -2280,10 +2314,10 @@ def _schema_widget_pairs(
     # take a keyword the next COMBO lists.
     chosen_strict = True
     chosen_saved_node = node
-    pairs, exact, warnings, _leftover = walk(strict=True)
+    pairs, exact, warnings, _leftover, catalog_tail_only = walk(strict=True)
     if not exact:
         chosen_strict = False
-        pairs, exact, warnings, _leftover = walk(strict=False)
+        pairs, exact, warnings, _leftover, catalog_tail_only = walk(strict=False)
     if not exact and node is not None:
         # Neither stream shape accounts for the array under the SAVED sub-order.
         # One cause is a partial set of ``widget`` markers: a save that names
@@ -2304,7 +2338,7 @@ def _schema_widget_pairs(
         # partially-marked save the same way instead of disagreeing — the
         # failure this function's saved-order rule exists to prevent.
         for catalog_strict in (True, False):
-            catalog_pairs, catalog_exact, catalog_warnings, _leftover = walk(strict=catalog_strict, saved_node=None)
+            catalog_pairs, catalog_exact, catalog_warnings, _leftover, _ = walk(strict=catalog_strict, saved_node=None)
             if catalog_exact:
                 pairs, exact, warnings = catalog_pairs, catalog_exact, catalog_warnings
                 chosen_strict, chosen_saved_node = catalog_strict, None
@@ -2359,7 +2393,7 @@ def _schema_widget_pairs(
         saved_real = {name for name, value in pairs if value is not None}
         saved_names = {name for name, _ in pairs}
         for catalog_strict in (True, False):
-            catalog_pairs, _exact, catalog_warnings, leftover = walk(strict=catalog_strict, saved_node=None)
+            catalog_pairs, _exact, catalog_warnings, leftover, _ = walk(strict=catalog_strict, saved_node=None)
             catalog_real = {name: value for name, value in catalog_pairs if value is not None}
             if (
                 leftover is not None
@@ -2385,7 +2419,7 @@ def _schema_widget_pairs(
     if named is not None:
         positional_names = {name for name, value in pairs if value is not None}
         if positional_names and all(name in named and named[name] is not None for name in positional_names):
-            named_pairs, named_exact, named_warnings, _leftover = walk(
+            named_pairs, named_exact, named_warnings, _leftover, _ = walk(
                 strict=chosen_strict, saved_node=chosen_saved_node, use_named=named
             )
             # Adopt the named walk only when it preserves the positional
@@ -2446,7 +2480,11 @@ def _schema_widget_pairs(
         # wrong-output condition rather than advice. The envelope has no
         # warnings field, so stderr is the only channel there is.
         logger.error(*warning)
-    return pairs
+    # A complete saved walk can fall short of today's catalog when the catalog
+    # added top-level widgets after the saved ones. It still explains every saved
+    # slot. The corroborated catalog walk likewise explains every widget slot,
+    # leaving only control markers.
+    return pairs, exact or catalog_tail_only or bool(override_warnings)
 
 
 def _saved_sub_order(node: dict | None, parent: str, subs: list[tuple[str, Any]]) -> list[tuple[str, Any]]:
@@ -2742,7 +2780,7 @@ def _collect_widget_inputs(
     primitive_overrides: dict[str, Any],
     dynamic_prompt_names: set[str],
     report_widget_disagreements: bool,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], bool]:
     widget_values = node.get("widgets_values")
 
     def emit(name: str, value: Any) -> Any:
@@ -2782,7 +2820,7 @@ def _collect_widget_inputs(
             if e.owner in fields and e.name[len(e.owner) + 1 :].partition(".")[2] not in fields[e.owner]
         )
     if widget_values is None:
-        return {}
+        return {}, False
     if isinstance(widget_values, dict):
         # Already self-describing; drop UI-only keys and respect link overrides.
         for key, value in widget_values.items():
@@ -2798,9 +2836,9 @@ def _collect_widget_inputs(
             if key in link_inputs:
                 continue
             out[key] = emit(key, value)
-        return out
+        return out, True
     if not isinstance(widget_values, list):
-        return {}
+        return {}, False
 
     # The Lora-stack shortcut below is for nodes with NO declared widget slots
     # of their own (the dynamic Power Lora Loader row list). A node that DOES
@@ -2828,7 +2866,7 @@ def _collect_widget_inputs(
     )
     if not pre_absorb_schema_widgets and (any(_is_absorbable_dict(v) for v in widget_values) or only_empty_markers):
         _absorb_dict_widget_values(widget_values, out, link_inputs)
-        return out
+        return out, False
 
     # When a schema is available, a single walk pairs names with values while
     # expanding V3 dynamic combos and dropping control markers together — the
@@ -2837,8 +2875,8 @@ def _collect_widget_inputs(
     # ``model`` before ``seed``). It also skips connection-only sub-inputs
     # (e.g. ``COMFY_AUTOGROW_V3`` images) so they never consume a value slot.
     schema = _schema_for(node_type, node, object_info)
-    pairs = (
-        _schema_widget_pairs(
+    pairs, layout_confirmed = (
+        _read_schema_widgets(
             schema,
             widget_values,
             node_type=node_type,
@@ -2847,7 +2885,7 @@ def _collect_widget_inputs(
             report_widget_disagreements=report_widget_disagreements,
         )
         if schema
-        else []
+        else ([], False)
     )
     schema_widgets = any(_is_widget_input(spec)[0] for spec in input_specs) if schema else False
     if pairs or schema_widgets:
@@ -2855,7 +2893,7 @@ def _collect_widget_inputs(
             if not name or name in link_inputs:
                 continue
             out[name] = emit(name, value)
-        return out
+        return out, layout_confirmed
 
     # No schema, or the schema declares no widget inputs: fall back to the
     # positional control-marker heuristic + node-input name inspection, which
@@ -2875,7 +2913,7 @@ def _collect_widget_inputs(
                 node_type,
                 node.get("id"),
             )
-        return out
+        return out, False
     for i, value in enumerate(filtered):
         if i >= len(names):
             break
@@ -2883,7 +2921,7 @@ def _collect_widget_inputs(
         if not name or name in link_inputs:
             continue
         out[name] = emit(name, value)
-    return out
+    return out, False
 
 
 def _is_absorbable_dict(value: Any) -> bool:

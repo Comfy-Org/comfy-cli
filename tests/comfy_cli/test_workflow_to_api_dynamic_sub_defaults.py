@@ -1,5 +1,7 @@
 """A required dynamic-combo sub-widget the save predates is still emitted."""
 
+from copy import deepcopy
+
 import pytest
 
 from comfy_cli.workflow_to_api import convert_ui_to_api
@@ -46,13 +48,13 @@ OBJECT_INFO = {
 }
 
 
-def _convert(values, **node):
+def _convert(values, *, object_info=OBJECT_INFO, **node):
     inputs = [{"name": n, "link": None, "widget": {"name": n}} for n in ("texture", "texture.pbr")]
     workflow = {
         "nodes": [{"id": 1, "type": "Textured", "widgets_values": values, "inputs": inputs, **node}],
         "links": [],
     }
-    return convert_ui_to_api(workflow, OBJECT_INFO)["1"]["inputs"]
+    return convert_ui_to_api(workflow, object_info)["1"]["inputs"]
 
 
 def test_required_subs_missing_from_the_save_take_their_defaults():
@@ -62,6 +64,21 @@ def test_required_subs_missing_from_the_save_take_their_defaults():
         "texture.resolution": "2k",
         "texture.detail": "fine",
         "texture.detail.level": 3,
+    }
+
+
+def test_required_sub_default_with_new_top_level_catalog_tail():
+    # Older Meshy saves also predate a trailing top-level widget in the catalog.
+    object_info = deepcopy(OBJECT_INFO)
+    object_info["Textured"]["input"]["required"]["ultra_mode"] = ["BOOLEAN", {"default": False}]
+
+    assert _convert(["on", True], object_info=object_info) == {
+        "texture": "on",
+        "texture.pbr": True,
+        "texture.resolution": "2k",
+        "texture.detail": "fine",
+        "texture.detail.level": 3,
+        "ultra_mode": False,
     }
 
 
