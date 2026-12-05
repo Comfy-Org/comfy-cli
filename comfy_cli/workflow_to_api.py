@@ -1792,6 +1792,9 @@ def _build_api_node(
     # ``_saved_widget_names``.
     saved_widget_names = _saved_widget_names(node, schema, widget_inputs)
     default_inputs = _collect_default_inputs(schema, widget_inputs, primitive_inputs, link_inputs, saved_widget_names)
+    default_inputs.update(
+        _collect_dynamic_sub_defaults(schema, node, widget_inputs, {**default_inputs, **primitive_inputs}, link_inputs)
+    )
     ordered = _get_ordered_input_names(node_type, node, object_info)
     if ordered:
         # First widget-like values in the declared order, then link inputs.
@@ -1932,7 +1935,9 @@ def _is_load_3d_spec(input_spec: Any) -> bool:
     return isinstance(input_spec, (list, tuple)) and bool(input_spec) and input_spec[0] == "LOAD_3D"
 
 
-def _dynamic_combo_selected_subs(input_name: str, input_spec: Any, selected: Any) -> list[tuple[str, Any]]:
+def _dynamic_combo_selected_subs(
+    input_name: str, input_spec: Any, selected: Any, sections: tuple[str, ...] = ("required", "optional")
+) -> list[tuple[str, Any]]:
     """``(dotted_name, spec)`` pairs for the selected option's sub-inputs.
 
     The dynamic combo's ``widgets_values`` selector value picks one option; that
@@ -1955,7 +1960,7 @@ def _dynamic_combo_selected_subs(input_name: str, input_spec: Any, selected: Any
         if not isinstance(sub_def, dict):
             return []
         subs: list[tuple[str, Any]] = []
-        for section in ("required", "optional"):
+        for section in sections:
             section_def = sub_def.get(section) or {}
             if isinstance(section_def, dict):
                 for sub_name, sub_spec in section_def.items():
@@ -3129,6 +3134,64 @@ def _collect_default_inputs(
                 # declared default to offer instead.
                 defaults[input_name] = None
     return defaults
+
+
+def _collect_dynamic_sub_defaults(
+    schema: dict | None,
+    node: dict,
+    widget_inputs: dict[str, Any],
+    other_inputs: dict[str, Any],
+    link_inputs: dict[str, list],
+) -> dict[str, Any]:
+    """Values for required sub-widgets of a selected dynamic-combo option that conversion has none for.
+
+    A save made before an option gained a sub-input records no slot and no
+    marker for it, and the server rejects a prompt without a required input.
+    Same rule as ``@comfyorg/api-to-workflow``: the ``widgets_values_named``
+    entry when the map backs every value read from the save, else the schema
+    default, else a nested combo's first option.
+    """
+    input_def = _schema_input_def(schema)
+    values = {**other_inputs, **widget_inputs}
+    named = _usable_named_values(node)
+    read = [name for name, value in widget_inputs.items() if value is not None]
+    if named is not None and not (read and all(named.get(name) is not None for name in read)):
+        named = None
+    filled: dict[str, Any] = {}
+
+    def visit(name: str, spec: Any, selected: Any, depth: int) -> None:
+        if depth >= _MAX_DYNAMIC_COMBO_DEPTH:
+            return
+        required = {sub_name for sub_name, _ in _dynamic_combo_selected_subs(name, spec, selected, ("required",))}
+        for sub_name, sub_spec in _dynamic_combo_selected_subs(name, spec, selected):
+            is_widget, is_dynamic = _is_widget_input(sub_spec)
+            if not is_widget or sub_name in link_inputs:
+                continue
+            if sub_name in values:
+                value = values[sub_name]
+            elif sub_name in required:
+                value = named.get(sub_name) if named is not None else None
+                if value is None:
+                    value = _extract_default(sub_spec)
+                if value is _MISSING:
+                    keys = _dynamic_combo_option_keys(sub_spec) if is_dynamic else []
+                    if not keys:
+                        continue
+                    value = keys[0]
+                filled[sub_name] = _wrap_widget_value(value)
+            else:
+                continue
+            if is_dynamic:
+                visit(sub_name, sub_spec, value, depth + 1)
+
+    for section in ("required", "optional"):
+        section_def = input_def.get(section) or {}
+        if not isinstance(section_def, dict):
+            continue
+        for name, spec in section_def.items():
+            if _is_widget_input(spec)[1] and name in values and name not in link_inputs:
+                visit(name, spec, values[name], 0)
+    return filled
 
 
 def _is_socketless_widget(input_spec: Any) -> bool:

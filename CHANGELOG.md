@@ -49,6 +49,10 @@ history.
 
 ### Fixed
 
+- UI-to-API conversion fills a required dynamic-combo sub-widget the workflow
+  was saved without, such as `should_texture.texture_resolution` on Meshy
+  nodes, with its `widgets_values_named` entry or schema default. The server
+  rejects a prompt that omits it.
 - UI-to-API conversion no longer drops a dynamic combo's sub-widgets when the
   save marks only some of them and carries an extra trailing value. When the
   catalog order reads more widgets, `widgets_values_named` agrees with each
