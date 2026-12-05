@@ -557,8 +557,9 @@ def resolve_partner_credential(*, partner_node_token: bool = False) -> tuple[str
     3. a live OAuth session;
     4. the stored ``comfy cloud set-key`` key.
 
-    When 1 or 2 is set the session is not read, refreshed or rewritten. Empty
-    or whitespace-only env values count as unset.
+    When 1 or 2 is set the session is not read, refreshed or rewritten, except
+    the same-account case of 1 with ``partner_node_token=True`` described below.
+    Empty or whitespace-only env values count as unset.
 
     ``partner_node_token=True`` (a run on a loopback ComfyUI) sends the session's
     renewable partner-node token in place of its access token at 3
