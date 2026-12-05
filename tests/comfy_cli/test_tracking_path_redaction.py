@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 import sys
+import typing
 
 import click
 import typer
@@ -242,6 +243,25 @@ def _str_params() -> dict[str, list[str]]:
     return {name: [where for where, _ in sites] for name, sites in _str_param_sites().items()}
 
 
+def _is_str_param(p) -> bool:
+    """True for a ``str`` (or list-of-``str``) parameter on every supported typer.
+
+    typer <= 0.2x hands click a ``StringParamType`` on ``p.type`` (matched by class
+    name: typer may ship its own click). typer 0.29 vendors click and drops
+    ``p.type``; its ``bare_type()`` returns the annotation (or its name) with ``Optional`` peeled.
+    """
+    t = getattr(p, "type", None)
+    if t is not None:
+        return type(t).__name__ == "StringParamType"
+    bare = getattr(p, "bare_type", None)
+    if not callable(bare):
+        return False
+    resolved = bare()
+    if isinstance(resolved, str):  # name string, e.g. under ``from __future__ import annotations``
+        return resolved.replace(" ", "") in {"str", "list[str]", "List[str]"}
+    return resolved is str or typing.get_args(resolved) == (str,)
+
+
 def _str_param_sites() -> dict[str, list[tuple[str, list[str]]]]:
     """name -> [(command, option strings)] for every ``str``-typed parameter."""
     root = typer.main.get_command(app)
@@ -250,8 +270,7 @@ def _str_param_sites() -> dict[str, list[tuple[str, list[str]]]]:
 
     def walk(cmd, trail: list[str]) -> None:
         for p in cmd.params:
-            # By name: typer ships its own click, so the class is not click.types.StringParamType.
-            if type(p.type).__name__ == "StringParamType" and p.name:
+            if _is_str_param(p) and p.name:
                 found.setdefault(p.name, []).append((" ".join(["comfy", *trail]), list(p.opts)))
         # Duck-typed: the lazy root group is not a click.Group subclass.
         if hasattr(cmd, "list_commands"):
