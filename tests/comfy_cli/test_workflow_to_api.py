@@ -10,6 +10,7 @@ import pytest
 from comfy_cli.workflow_to_api import (
     WorkflowConversionError,
     _markers_omit_a_filled_widget,
+    _schema_widget_pairs,
     convert_ui_to_api,
     is_api_format,
     is_subgraph_uuid,
@@ -3496,3 +3497,54 @@ class TestShortOnlyByTrailingOptionals:
         assert inputs["sampling_mode.seed"] == 42
         assert inputs["thinking"] is True
         assert inputs["mode"] == "off"
+
+
+class TestPaddedWalkDoesNotPreemptTheRetry:
+    """A padded exact walk is exact on weaker evidence — it never read a value
+    for the widget it defaulted — so a lenient walk that reads the value
+    instead outranks it, and `node=None` (documented optional) must not raise.
+    Found in review of this PR."""
+
+    @staticmethod
+    def _schema():
+        return {
+            "input": {
+                "required": {"seed": ["INT", {}]},
+                "optional": {"mode": [["fixed", "randomize"], {"default": "fixed"}]},
+            }
+        }
+
+    def test_a_legacy_stream_keeps_its_saved_combo_selection(self):
+        """The strict walk takes 'randomize' as the seed's companion and pads
+        'mode' to its default; the lenient walk reads 'randomize' as the
+        COMBO's own value and is exact without padding — it wins."""
+        pairs = _schema_widget_pairs(
+            self._schema(),
+            [42, "randomize"],
+            node_type="T",
+            node={"id": 1, "type": "T", "widgets_values": [42, "randomize"]},
+        )
+        assert pairs == [("seed", 42), ("mode", "randomize")]
+
+    def test_a_three_slot_stream_keeps_the_strict_reading(self):
+        """With a companion slot in the array the strict walk is genuinely
+        right: the middle 'randomize' is a marker, the trailing 'fixed' is
+        mode's saved selection."""
+        pairs = _schema_widget_pairs(
+            self._schema(),
+            [42, "randomize", "fixed"],
+            node_type="T",
+            node={"id": 1, "type": "T", "widgets_values": [42, "randomize", "fixed"]},
+        )
+        assert pairs == [("seed", 42), ("mode", "fixed")]
+
+    def test_node_none_is_supported(self):
+        """`node` is documented as optional; the marker-coverage lookup used to
+        dereference it."""
+        pairs = _schema_widget_pairs(
+            {"input": {"optional": {"flag": ["BOOLEAN", {"default": False}]}}},
+            [],
+            node_type="T",
+            node=None,
+        )
+        assert pairs == [("flag", False)]

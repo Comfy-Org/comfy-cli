@@ -2040,6 +2040,9 @@ def _schema_widget_pairs(
         warnings: list[tuple[Any, ...]] = []
         vidx = 0
         short = False
+        # a trailing optional widget was defaulted instead of read: the walk is
+        # exact, but on weaker evidence than one that read every value
+        padded = False
 
         # Evidence for whether a widget the array ran out of values for was on
         # the saved node at all, computed lazily on the first padding decision.
@@ -2056,7 +2059,7 @@ def _schema_widget_pairs(
                 # legacy converted-only list rather than a complete inventory,
                 # and proves nothing about absence — issue #1152's
                 # promoted-sub-input save is exactly that shape.
-                saved = _saved_widget_names(node, schema, [n for n, _v in pairs])
+                saved = None if node is None else _saved_widget_names(node, schema, [n for n, _v in pairs])
                 coverage_state[0] = None if saved is None else _marker_coverage(saved)
             return coverage_state[0]
 
@@ -2066,7 +2069,7 @@ def _schema_widget_pairs(
             # `seed` (partner nodes call it variation_seed/image_seed/...), so it
             # needs the next widget's schema to avoid eating a value that the next
             # COMBO legitimately lists as one of its own options.
-            nonlocal vidx, short
+            nonlocal vidx, short, padded
             is_widget, is_dynamic = _is_widget_input(spec)
             if not is_widget:
                 return
@@ -2120,6 +2123,7 @@ def _schema_widget_pairs(
                     # stream shapes agree and keeps the omission.
                     default = _extract_default(spec)
                     pairs.append((name, None if default is _MISSING else default))
+                    padded = True
                     return
                 short = True
                 return
@@ -2177,7 +2181,7 @@ def _schema_widget_pairs(
 
         for i, (input_name, input_spec) in enumerate(ordered):
             consume(input_name, input_spec, 0, next_widget_spec(ordered, i + 1))
-        return pairs, not short and vidx == len(widget_values), warnings
+        return pairs, not short and vidx == len(widget_values), warnings, padded
 
     # Two stream shapes exist. Current frontends save a companion slot after an
     # unflagged ``seed``/``noise_seed`` INT, and it may hold "randomize" even
@@ -2186,9 +2190,15 @@ def _schema_widget_pairs(
     # the current layout first and keep it only when it accounts for every
     # value exactly; otherwise fall back to the lenient walk, which refuses to
     # take a keyword the next COMBO lists.
-    pairs, exact, warnings = walk(strict=True)
-    if not exact:
-        pairs, exact, warnings = walk(strict=False)
+    pairs, exact, warnings, padded = walk(strict=True)
+    if not exact or padded:
+        # A padded exact walk is exact on weaker evidence: it never read a
+        # value for the widget it defaulted, so a lenient walk that reads the
+        # value instead outranks it (a legacy stream without a companion slot
+        # used to lose its saved COMBO selection to the default).
+        alt_pairs, alt_exact, alt_warnings, alt_padded = walk(strict=False)
+        if (alt_exact and not alt_padded) or not exact:
+            pairs, exact, warnings, padded = alt_pairs, alt_exact, alt_warnings, alt_padded
     if not exact and node is not None:
         # Neither stream shape accounts for the array under the SAVED sub-order.
         # One cause is a partial set of ``widget`` markers: a save that names
@@ -2209,8 +2219,10 @@ def _schema_widget_pairs(
         # partially-marked save the same way instead of disagreeing — the
         # failure this function's saved-order rule exists to prevent.
         for catalog_strict in (True, False):
-            catalog_pairs, catalog_exact, catalog_warnings = walk(strict=catalog_strict, saved_node=None)
-            if catalog_exact:
+            catalog_pairs, catalog_exact, catalog_warnings, catalog_padded = walk(
+                strict=catalog_strict, saved_node=None
+            )
+            if catalog_exact and (not exact or not catalog_padded):
                 pairs, warnings = catalog_pairs, catalog_warnings
                 break
     for warning in warnings:
