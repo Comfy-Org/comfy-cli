@@ -442,7 +442,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "(HTTP 402, a legacy HTTP 429 with a plan-refusal type, or an HTTP 403 `FREE_TIER_NOT_ALLOWED` when a "
         "free-tier account sends an API key: free generations used up, subscription "
         "required, a partner node or model that needs a paid plan). Not throttling and not a problem with "
-        "the workflow; nothing was queued. `details.status` is the HTTP status, `details.reason` the "
+        "the workflow. On submit nothing was queued; a `FREE_TIER_NOT_ALLOWED` refusal while polling comes after "
+        "the job was submitted and does not establish its outcome. `details.status` is the HTTP status, `details.reason` the "
         "server's refusal type when it sent one, and `details.body` its message.",
         "do not retry or edit the workflow: tell the user the server's message; running it needs a plan that allows it",
     ),

@@ -1320,7 +1320,7 @@ def execute_cloud(
     (the ``comfy run --prompt`` injected default), mirroring :func:`execute`.
     """
     from comfy_cli.comfy_client import Client, HTTPError, Unauthenticated, _group_outputs
-    from comfy_cli.command._cloud_errors import emit_status_error, insufficient_scope_error
+    from comfy_cli.command._cloud_errors import emit_status_error, free_tier_refusal, insufficient_scope_error
     from comfy_cli.target import resolve_target
 
     renderer = get_renderer()
@@ -1747,14 +1747,19 @@ def execute_cloud(
                 )
             else:
                 state.status = "error"
-                # Record the same re-login verdict ``emit_status_error`` renders
-                # below, so a later `comfy jobs status` keeps the reason.
-                state.error = insufficient_scope_error(
-                    e.status,
-                    e.body,
-                    getattr(e, "www_authenticate", None),
-                    details={"status": e.status, "prompt_id": submit.prompt_id},
-                ) or {"code": "cloud_http_error", "message": str(e)}
+                # Record the same verdict ``emit_status_error`` renders below
+                # (re-login, or the free-tier API-key refusal), so a later
+                # `comfy jobs status` / `comfy jobs ls` keeps the reason.
+                state.error = (
+                    insufficient_scope_error(
+                        e.status,
+                        e.body,
+                        getattr(e, "www_authenticate", None),
+                        details={"status": e.status, "prompt_id": submit.prompt_id},
+                    )
+                    or free_tier_refusal("poll", e.status, e.body, {"status": e.status, "prompt_id": submit.prompt_id})
+                    or {"code": "cloud_http_error", "message": str(e)}
+                )
             jobs_state.write(state)
             emit_status_error(
                 renderer,

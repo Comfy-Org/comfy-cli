@@ -300,6 +300,20 @@ def free_tier_api_key_error(operation: str, server_message: str | None, details:
     return envelope
 
 
+def free_tier_refusal(operation: str, status: int, body: str | None, details: dict) -> dict | None:
+    """The ``FREE_TIER_NOT_ALLOWED`` envelope for a typed 403, else ``None``.
+
+    One classification for every caller, so ``run``'s poll persists the same
+    code in the job record that it renders. Any other 403 stays generic.
+    """
+    if status != 403:
+        return None
+    reason, server_message = _typed_error({"body": body})
+    if reason != "FREE_TIER_NOT_ALLOWED":
+        return None
+    return free_tier_api_key_error(operation, server_message, details)
+
+
 def emit_status_error(
     renderer,
     *,
@@ -346,9 +360,11 @@ def emit_status_error(
     if status == 403:
         # Same body source as the scope check: ``run``'s poll puts the body only
         # in ``scope_body``, and its submit truncates ``details.body``.
-        reason, server_message = _typed_error({"body": scope_body if scope_body is not None else details.get("body")})
-        if reason == "FREE_TIER_NOT_ALLOWED":
-            renderer.error(**free_tier_api_key_error(operation, server_message, details))
+        free_tier = free_tier_refusal(
+            operation, status, scope_body if scope_body is not None else details.get("body"), details
+        )
+        if free_tier is not None:
+            renderer.error(**free_tier)
             return
     if status != 429:
         renderer.error(code="cloud_http_error", message=message, hint=hint, details=details)
