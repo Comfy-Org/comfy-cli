@@ -323,7 +323,7 @@ def test_int_non_digit_string_is_still_rejected_at_mint_and_replay(value):
 _TOP_SECTION = re.compile(r"^##\s+(\d+)\.\s+(.*)$")
 # Any level-2 ATX heading (up to 3 leading spaces), numbered or not.
 _LEVEL2 = re.compile(r"^ {0,3}##(?:\s|$)")
-_FENCE = re.compile(r"^ {0,3}(```|~~~)")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _AMENDMENT = re.compile(r"^Amendment v1\.(\d+) — (\d{4}-\d{2}-\d{2}) \(.+\)$")
 # Section 10 is amendment v1.1; the offset is fixed by the frozen sections 1-9.
 _AMENDMENT_OFFSET = 9
@@ -338,7 +338,7 @@ def _level2_headings() -> list[tuple[int, str]]:
         if m:
             if fence is None:
                 fence = m.group(1)
-            elif m.group(1) == fence:
+            elif m[1][0] == fence[0] and len(m[1]) >= len(fence) and not m[2].strip():
                 fence = None
             continue
         if fence is None and _LEVEL2.match(line):
@@ -462,14 +462,23 @@ def test_heading_check_catches_an_uncounted_level2_heading(tmp_path, monkeypatch
         )
 
 
-def test_headings_inside_code_fences_are_ignored(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("opening", "interior", "closing"),
+    [
+        ("```", "", "```"),
+        ("````markdown", "```", "`````"),
+        ("~~~~markdown", "~~~~ still inside", "~~~~"),
+    ],
+)
+def test_headings_inside_code_fences_are_ignored(tmp_path, monkeypatch, opening, interior, closing):
     n = _top_sections()[-1][1]
     fake = tmp_path / "op-vocabulary-v1.md"
     fake.write_text(
         DOC.read_text(encoding="utf-8")
-        + f"\n```\n## {n}. Amendment v1.{n - _AMENDMENT_OFFSET} — 2026-12-05 (quoted)\n```\n",
+        + f"\n{opening}\n{interior}\n## {n}. Amendment v1.{n - _AMENDMENT_OFFSET} — 2026-12-05 (quoted)\n{closing}\n"
+        + "## visible after the fence\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(sys.modules[__name__], "DOC", fake)
+    assert [line for _, line in _level2_headings() if line == "## visible after the fence"]
     test_top_level_sections_are_numbered_once_and_in_order()
-    test_every_level2_heading_is_a_numbered_section()

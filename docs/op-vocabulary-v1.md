@@ -697,7 +697,8 @@ op log exists to keep.
 ## 9. Amendments
 
 * Post-freeze changes require a **versioned amendment section** appended to
-  this document (`## Amendment v1.x — <date>`), stating what changed and why.
+  this document (`## <section>. Amendment v1.<section-9> — YYYY-MM-DD (<what>)`),
+  stating what changed and why.
   Silent edits to frozen sections are not valid; the contract tests pin the
   frozen table against the code.
 * Downstream repos cite this document by commit SHA and upgrade by moving the
