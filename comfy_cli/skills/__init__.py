@@ -363,6 +363,12 @@ def _agents_fence(skill_name: str) -> tuple[str, str]:
     return (f"<!-- {skill_name}:start -->", f"<!-- {skill_name}:end -->")
 
 
+def codex_home() -> Path:
+    """Codex's home directory: ``$CODEX_HOME`` when set, else ``~/.codex``."""
+    env = os.environ.get("CODEX_HOME", "").strip()
+    return Path(env).expanduser() if env else Path.home() / ".codex"
+
+
 def _resolve_paths(*, skill_name: str, scope: Scope, project_root: Path) -> dict[TargetKind, Path]:
     """Map each target kind to the path it would be written to under `scope`.
 
@@ -375,8 +381,9 @@ def _resolve_paths(*, skill_name: str, scope: Scope, project_root: Path) -> dict
             "claude-code": home / ".claude" / "skills" / skill_name / "SKILL.md",
             "cursor": home / ".cursor" / "rules" / f"{skill_name}.mdc",
             "agents-md": home / "AGENTS.md",
-            # Codex reads its global instructions only from ~/.codex/AGENTS.md.
-            "codex": home / ".codex" / "AGENTS.md",
+            # Codex reads its global instructions from $CODEX_HOME/AGENTS.md
+            # (default ~/.codex/AGENTS.md).
+            "codex": codex_home() / "AGENTS.md",
         }
     # At project scope Codex reads <project root>/AGENTS.md, the same file
     # ``agents-md`` writes, so ``codex`` has no entry of its own here and
