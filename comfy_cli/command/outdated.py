@@ -117,6 +117,9 @@ def _cache_set(cache: dict[str, Any], key: str, value: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+_GIT_SHA_RE = re.compile(r"[0-9a-f]{7,40}")
+
+
 def _normalize_version(v: str | None) -> str | None:
     if not v:
         return v
@@ -145,15 +148,17 @@ def _is_outdated(installed: str | None, latest: str | None) -> bool:
 
     from packaging.version import InvalidVersion, parse
 
-    pi = pl = None
-    try:
-        pi = parse(ni)
-    except InvalidVersion:
-        pass
-    try:
-        pl = parse(nl)
-    except InvalidVersion:
-        pass
+    def _parse(v: str):
+        # An abbreviated git SHA can be valid PEP 440 by accident ("0a12345"
+        # is the pre-release 0a12345), so hex-only strings are never versions.
+        if _GIT_SHA_RE.fullmatch(v):
+            return None
+        try:
+            return parse(v)
+        except InvalidVersion:
+            return None
+
+    pi, pl = _parse(ni), _parse(nl)
 
     if pi is not None and pl is not None:
         return pi < pl

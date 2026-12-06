@@ -1328,6 +1328,99 @@ class TestCli:
         assert [c["id"] for c in data["capabilities"]] == ["audio-generation", "lipsync"]
         _validate(data)
 
+    def test_pick_miss_lists_ids_without_descriptions(self, tmp_path, monkeypatch, capsys):
+        """A miss is not a request for the catalog.
+
+        Measured on a production agent turn: one unresolved capability string
+        returned about 43 KB, almost all of it capability descriptions the
+        caller never read. The ids stay so the caller can still choose one; the
+        descriptions go.
+        """
+        _env_bundle(tmp_path, monkeypatch)
+        _, env = _run(["pick", "nope"], capsys)
+        caps = env["data"]["capabilities"]
+        assert [c["id"] for c in caps] == ["audio-generation", "lipsync"]
+        assert all("description" not in c for c in caps)
+        _validate(env["data"])
+
+    def test_the_bare_listing_keeps_its_descriptions(self, tmp_path, monkeypatch, capsys):
+        """The other half of the trade: asking for the catalog still gets one."""
+        _env_bundle(tmp_path, monkeypatch)
+        _, env = _run(["pick"], capsys)
+        caps = env["data"]["capabilities"]
+        assert [c["id"] for c in caps] == ["audio-generation", "lipsync"]
+        assert all(c["description"] for c in caps)
+        assert "candidates" not in env["data"]
+        _validate(env["data"])
+
+    def test_pick_miss_with_nothing_close_still_answers(self, tmp_path, monkeypatch, capsys):
+        """No candidate is a valid answer; the nudge falls back to the id list."""
+        _env_bundle(tmp_path, monkeypatch)
+        _, env = _run(["pick", "nope"], capsys)
+        data = env["data"]
+        assert data["candidates"] == []
+        assert "query one of the listed capability ids" in data["nudge"]
+        _validate(data)
+
+    def test_pick_miss_payload_is_far_smaller_than_the_listing(self, tmp_path, monkeypatch, capsys):
+        """The point of the change, asserted as a size rather than a shape.
+
+        The fixture bundle has two capabilities, so the absolute saving here is
+        small; production has sixty-odd. Pinning the inequality is what stops a
+        later edit quietly putting the descriptions back.
+        """
+        _env_bundle(tmp_path, monkeypatch)
+        _, miss = _run(["pick", "nope"], capsys)
+        _, listing = _run(["pick"], capsys)
+        assert len(json.dumps(miss["data"]["capabilities"])) < len(json.dumps(listing["data"]["capabilities"]))
+
+    @pytest.mark.parametrize("query", ["generate", "???", "生成视频"])
+    def test_pick_miss_answers_a_query_with_no_scoring_tokens(self, tmp_path, monkeypatch, capsys, query):
+        """The CLI-level half of the scorer's empty-mapping contract.
+
+        `nope` has tokens, so the existing miss test never reached the branch
+        that crashed. These do.
+        """
+        _env_bundle(tmp_path, monkeypatch)
+        rc, env = _run(["pick", query], capsys)
+        assert rc == 0
+        assert env["ok"] is True
+        data = env["data"]
+        assert data["zero_hit"] is True
+        assert data["candidates"] == []
+        _validate(data)
+
+    def test_pick_miss_scores_candidates_on_the_unclipped_query(self, tmp_path, monkeypatch, capsys):
+        """Suggestions must be scored on the text the resolver actually missed.
+
+        The echoed ``query`` is clipped to ``MAX_QUERY_CHARS`` and a clip can cut
+        a word in half, so scoring the clip would let the suggestion disagree
+        with the routing that just ran on the full string.
+
+        Asserted on the wiring rather than on an output, because the two strings
+        only diverge past the clip and a long query that still misses is not
+        constructible against this fixture: anything that scores here also wins
+        outright, so it is a hit and never reaches the miss path at all.
+        """
+        _env_bundle(tmp_path, monkeypatch)
+        seen: dict[str, str | None] = {}
+        real = knowledge_cmd._emit_capabilities
+
+        def _spy(renderer, bundle, *, query=None, score_query=None):
+            seen["query"] = query
+            seen["score_query"] = score_query
+            return real(renderer, bundle, query=query, score_query=score_query)
+
+        monkeypatch.setattr(knowledge_cmd, "_emit_capabilities", _spy)
+        # Long enough to be clipped, and matching nothing, so it reaches the
+        # miss path instead of resolving outright.
+        long_query = "zzzz " * 120 + "qqqq"
+        assert len(long_query) > knowledge.MAX_QUERY_CHARS
+        _run(["pick", long_query], capsys)
+        assert seen["query"] == long_query[: knowledge.MAX_QUERY_CHARS]
+        assert seen["score_query"] == long_query
+        assert len(seen["score_query"]) > len(seen["query"])
+
     def test_pick_miss_clips_a_long_query(self, tmp_path, monkeypatch, capsys):
         _env_bundle(tmp_path, monkeypatch)
         rc, env = _run(["pick", "x" * 500], capsys)
@@ -1469,6 +1562,68 @@ class TestCli:
         raw = FIXTURE_KNOWLEDGE.read_bytes()
         assert manifest["files"]["knowledge.json"]["sha256"] == hashlib.sha256(raw).hexdigest()
         assert manifest["files"]["knowledge.json"]["bytes"] == len(raw)
+
+
+class TestCapabilityCandidates:
+    """Ranking behind the miss payload's suggestions.
+
+    `_resolve_tokens` answers only when one capability wins outright, which is
+    right for routing: a tie must not silently become a guess. The cost is that
+    a tie used to produce nothing for the caller to act on. These are the rows
+    that scored at all, so a tie turns into two suggestions.
+    """
+
+    def test_a_scoring_query_is_offered_as_a_candidate(self, tmp_path, monkeypatch):
+        _env_bundle(tmp_path, monkeypatch)
+        bundle = knowledge.load_bundle()
+        assert knowledge.capability_candidates(bundle, "talking head video") == ["lipsync"]
+
+    def test_a_query_touching_both_rows_offers_both_most_likely_first(self, tmp_path, monkeypatch):
+        _env_bundle(tmp_path, monkeypatch)
+        bundle = knowledge.load_bundle()
+        assert knowledge.capability_candidates(bundle, "audio generation talking head") == [
+            "audio-generation",
+            "lipsync",
+        ]
+
+    def test_a_query_touching_nothing_offers_nothing(self, tmp_path, monkeypatch):
+        """A guess is worse than an empty list; the caller still has the id list."""
+        _env_bundle(tmp_path, monkeypatch)
+        bundle = knowledge.load_bundle()
+        assert knowledge.capability_candidates(bundle, "nope") == []
+
+    @pytest.mark.parametrize("query", ["generate", "create a", "???", "!!!", "生成视频", " "])
+    def test_a_query_with_no_scoring_tokens_returns_empty_not_none(self, tmp_path, monkeypatch, query):
+        """The scorer's empty-count branch must stay a mapping.
+
+        It used to be `_resolve_tokens`'s own early `return None`, absorbed by
+        that function's `if not scored` guard. Sharing the scorer gave it a
+        second caller with no such guard, so a query made only of filler or
+        punctuation raised `AttributeError` on `.items()` instead of answering.
+        """
+        _env_bundle(tmp_path, monkeypatch)
+        bundle = knowledge.load_bundle()
+        assert knowledge.capability_candidates(bundle, query) == []
+        assert knowledge._resolve_tokens(bundle, query) is None
+
+    def test_the_list_is_bounded(self, tmp_path, monkeypatch):
+        _env_bundle(tmp_path, monkeypatch)
+        bundle = knowledge.load_bundle()
+        assert knowledge.capability_candidates(bundle, "audio generation talking head", limit=1) == ["audio-generation"]
+        assert knowledge.capability_candidates(bundle, "audio generation talking head", limit=0) == []
+
+    def test_ranking_shares_one_implementation_with_the_resolver(self, tmp_path, monkeypatch):
+        """The winner, when there is one, must be the candidate list's head.
+
+        Two scoring loops would be free to disagree, and a disagreement here
+        means the suggestion contradicts the routing. One function, asserted.
+        """
+        _env_bundle(tmp_path, monkeypatch)
+        bundle = knowledge.load_bundle()
+        for query in ("talking head video", "lip sync a photo", "audio generation talking head"):
+            winner = knowledge._resolve_tokens(bundle, query)
+            if winner is not None:
+                assert knowledge.capability_candidates(bundle, query)[0] == winner
 
 
 class TestPickCheckLocal:
@@ -1763,6 +1918,8 @@ class TestNamedModelDisambiguation:
             "Qwen 2.1２",
             "Qwen 2.1K",
             "Qwen 2.1İ",
+            "Qwen\u0301 2.1",
+            "Qw\u200den 2.1",
             "Qwеn 2.1",  # Cyrillic e
         ],
     )
@@ -1782,6 +1939,8 @@ class TestNamedModelDisambiguation:
             "Qwen Image 2.1²",
             "Qwen Image 2.1K",
             "Qwen Image 2.1İ",
+            "Qwen\u0301 Image 2.1",
+            "Qw\u200den Image 2.1",
             "Qwеn Image 2.1",
         ],
     )
@@ -1852,11 +2011,61 @@ class TestNamedModelDisambiguation:
         assert knowledge.resolve_id(b, "Qwen Text 2.1") == "qwen-image-2-1"
         assert knowledge.model_candidates(b, "Qwen 2.1") == ["qwen-image-2-1"]
 
+    def test_case_distinct_canonical_candidates_resolve_to_their_own_rows(self, monkeypatch, capsys):
+        """A suggestion is actionable only when its exact id returns that id's row."""
+        ids = ["QWEN-IMAGE-2-1", "qwen-image-2-1"]
+        b = knowledge._index(
+            {
+                "models": {
+                    ids[0]: {"owner": "upper"},
+                    ids[1]: {"owner": "lower", "aliases": ["Qwen Photo 2.1"]},
+                }
+            },
+            None,
+            source="env",
+            stale=False,
+            path="fixture",
+            mtime=0,
+        )
+        monkeypatch.setattr(knowledge, "load_bundle", lambda **kw: b)
+
+        rc, env = _run(["resolve", "Qwen 2.1"], capsys)
+        assert rc == 1
+        assert env["error"]["code"] == "knowledge_unknown_model"
+        assert env["error"]["details"]["candidate_ids"] == sorted(ids)
+        for model_id in env["error"]["details"]["candidate_ids"]:
+            assert knowledge.resolve_id(b, model_id) == model_id
+            rc, resolved = _run(["resolve", model_id], capsys)
+            assert rc == 0
+            assert resolved["data"]["id"] == model_id
+            assert resolved["data"]["model"]["owner"] == ("upper" if model_id == ids[0] else "lower")
+
+        # Case folding cannot choose between distinct canonical ids. This is
+        # still an unknown-model error, not a fuzzy or single-candidate resolve.
+        ambiguous = "QwEn-ImAgE-2-1"
+        assert ambiguous not in b.models
+        assert knowledge.resolve_id(b, ambiguous) is None
+        rc, env = _run(["resolve", ambiguous], capsys)
+        assert rc == 1
+        assert env["error"]["code"] == "knowledge_unknown_model"
+
     def test_raw_unicode_model_id_cannot_offer_ascii_candidates(self):
         mid = "Qwen Image 2.1K"
         b = knowledge._index({"models": {mid: {}}}, None, source="env", stale=False, path="fixture", mtime=0)
         assert knowledge.resolve_id(b, mid) == mid
         assert knowledge.model_candidates(b, "Qwen 2.1") == []
+
+    @pytest.mark.parametrize("separator", ["\u00a0", "–", "—", "“", "™", "®"])
+    def test_unicode_separators_and_symbols_remain_suggestible(self, separator):
+        b = knowledge._index(
+            {"models": {"qwen-image-2-1": {"aliases": [f"Qwen Image 2.1 {separator} Master"]}}},
+            None,
+            source="env",
+            stale=False,
+            path="fixture",
+            mtime=0,
+        )
+        assert knowledge.model_candidates(b, f"Qwen{separator} 2.1") == ["qwen-image-2-1"]
 
     def test_future_image_vl_and_text_models_remain_an_explicit_choice(self, monkeypatch, capsys):
         # Synthetic future catalog: no preference for Image, VL, or text.
@@ -1877,15 +2086,12 @@ class TestNamedModelDisambiguation:
         assert knowledge.resolve_id(b, "Qwen 2.1") is None
         assert knowledge.model_candidates(b, "Qwen VL 2.1") == ["qwen-vl-2-1"]
 
-    def test_candidates_exclude_ids_that_do_not_resolve_to_themselves(self):
-        # Ids that differ only by case share one lowercase lookup key, so the
-        # second id is unreachable by `resolve <id>`; suggesting it would send
-        # the caller to retry an id that resolves to a different model.
+    def test_candidate_aliases_follow_trimmed_final_resolution(self):
         b = knowledge._index(
             {
                 "models": {
-                    "Acme-2-1": {"id": "Acme-2-1"},
-                    "acme-2-1": {"id": "acme-2-1", "aliases": ["Acme Turbo 2.1"]},
+                    "acme-pro-2-1": {},
+                    "acme-lite-2-1": {"aliases": [" acme-pro-2-1"]},
                 }
             },
             None,
@@ -1894,8 +2100,100 @@ class TestNamedModelDisambiguation:
             path="fixture",
             mtime=0.0,
         )
-        assert knowledge.resolve_id(b, "acme-2-1") == "Acme-2-1"
-        assert knowledge.model_candidates(b, "Acme 2.1") == ["Acme-2-1"]
+        assert knowledge.resolve_id(b, " acme-pro-2-1") == "acme-pro-2-1"
+        assert knowledge.model_candidates(b, "Acme Pro 2.1") == ["acme-pro-2-1"]
+
+    @pytest.mark.parametrize("padded_id", [" acme-pro-2-1", "acme-pro-2-1 "])
+    @pytest.mark.parametrize("with_trimmed_twin", [False, True])
+    def test_loaded_candidates_resolve_back_to_their_own_rows(
+        self, tmp_path, monkeypatch, capsys, padded_id, with_trimmed_twin
+    ):
+        canonical_id = "acme-pro-2-1"
+        case_ids = ["ACME-CASE-2-1", "acme-case-2-1"]
+        models = {
+            padded_id: {"owner": "padded", "aliases": ["Acme Special 2.1"]},
+            case_ids[0]: {"owner": "upper"},
+            case_ids[1]: {"owner": "lower", "aliases": ["Acme Normal 2.1", "Acme—Symbol 2.1"]},
+        }
+        if with_trimmed_twin:
+            models[canonical_id] = {"owner": "canonical"}
+        data = {
+            "models": models,
+            "aliases": {
+                "Acme Featured 2.1": padded_id,
+                "Acme Missing 2.1": "missing-row",
+                "CJK 文本 9.9": canonical_id,
+            },
+        }
+        path = tmp_path / "candidate-knowledge.json"
+        path.write_text(json.dumps(data))
+        monkeypatch.setenv(knowledge.ENV_FILE, str(path))
+
+        bundle = knowledge.load_bundle()
+        assert bundle is not None
+        expected_ids = {padded_id, *case_ids}
+        expected_candidates = sorted(case_ids)
+        if with_trimmed_twin:
+            expected_ids.add(canonical_id)
+            expected_candidates.append(canonical_id)
+            expected_candidates.sort()
+        assert set(bundle.models) == expected_ids
+        resolved_padded_id = canonical_id if with_trimmed_twin else padded_id
+        assert knowledge.resolve_id(bundle, padded_id) == resolved_padded_id
+        assert knowledge.resolve(bundle, padded_id) is bundle.models[resolved_padded_id]
+        assert knowledge.resolve_id(bundle, "  Acme Normal 2.1 ") == case_ids[1]
+        assert knowledge.resolve_id(bundle, "Acme Missing 2.1") is None
+        assert knowledge.resolve_id(bundle, "AcMe-CaSe-2-1") is None
+        assert knowledge.model_candidates(bundle, "CJK 文本 9.9") == []
+
+        candidates = knowledge.model_candidates(bundle, "Acme 2.1")
+        assert knowledge.model_candidates(bundle, "Acme—2.1") == candidates
+        assert candidates == expected_candidates
+
+        rc, unknown = _run(["resolve", "Acme 2.1"], capsys)
+        assert rc == 1
+        assert unknown["error"]["details"]["candidate_ids"] == expected_candidates
+        for model_id in candidates:
+            assert knowledge.resolve_id(bundle, model_id) == model_id
+            assert knowledge.resolve(bundle, model_id) is bundle.models[model_id]
+            rc, resolved = _run(["resolve", model_id], capsys)
+            assert rc == 0
+            assert resolved["data"]["id"] == model_id
+
+    @pytest.mark.parametrize("control", ["\x00", "\t", "\n", "\x7f"])
+    def test_ascii_controls_cannot_influence_query_or_alias_suggestions(self, tmp_path, monkeypatch, capsys, control):
+        safe_id = "acme-safe-2-1"
+        control_id = "opaque-control-target"
+        control_alias = f"Acme{control}Control 2.1"
+        path = tmp_path / "control-candidate-knowledge.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "models": {
+                        safe_id: {"aliases": ["Acme Safe 2.1"]},
+                        control_id: {"aliases": [control_alias]},
+                    }
+                }
+            )
+        )
+        monkeypatch.setenv(knowledge.ENV_FILE, str(path))
+
+        bundle = knowledge.load_bundle()
+        assert bundle is not None
+        assert set(bundle.models) == {safe_id, control_id}
+        assert knowledge.resolve_id(bundle, control_alias) == control_id
+        assert knowledge.model_candidates(bundle, "Acme 2.1") == [safe_id]
+        assert knowledge.model_candidates(bundle, f"Acme{control} 2.1") == []
+
+        rc, unknown = _run(["resolve", "Acme 2.1"], capsys)
+        assert rc == 1
+        assert unknown["error"]["details"]["candidate_ids"] == [safe_id]
+        rc, control_unknown = _run(["resolve", f"Acme{control} 2.1"], capsys)
+        assert rc == 1
+        assert control_unknown["error"]["details"].get("candidate_ids", []) == []
+        rc, resolved = _run(["resolve", control_alias], capsys)
+        assert rc == 0
+        assert resolved["data"]["id"] == control_id
 
     def test_candidates_skip_aliases_that_target_a_missing_row(self):
         b = knowledge._index(
@@ -1913,10 +2211,11 @@ class TestNamedModelDisambiguation:
 
     def test_candidates_are_general_sorted_bounded_and_deduplicated(self):
         ids = [f"acme-variant{letter}-2-1" for letter in "hgfedcba"]
+        missing_id = "aaa-missing-row"
         b = knowledge._index(
             {
                 "models": {mid: {"id": mid, "aliases": [mid.upper(), mid.replace("-", " ") + " turbo"]} for mid in ids},
-                "aliases": {"Acme Missing 2.1": "missing-row"},
+                "aliases": {"Acme Missing 2.1": missing_id},
             },
             None,
             source="env",
@@ -1924,6 +2223,9 @@ class TestNamedModelDisambiguation:
             path="fixture",
             mtime=0.0,
         )
+        # If the missing-row guard regresses, this id sorts into (not beyond)
+        # the returned window, making the equality below fail decisively.
+        assert missing_id < sorted(ids)[4]
         assert knowledge.model_candidates(b, "Acme 2.1") == sorted(ids)[:5]
         boundary_query = "Acme 2.1".ljust(knowledge.MAX_QUERY_CHARS)
         assert len(boundary_query) == 200

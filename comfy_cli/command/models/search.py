@@ -40,6 +40,7 @@ import typer
 from comfy_cli import knowledge, tracking
 from comfy_cli.deprecation import add_deprecated_alias
 from comfy_cli.http import ResponseTooLarge
+from comfy_cli.local_hints import local_http_error_hint, local_unreachable_hint
 from comfy_cli.output import get_renderer, rprint
 from comfy_cli.output.sanitize import sanitize_markup
 
@@ -324,7 +325,7 @@ def list_folders_cmd(
             message=f"HTTP {e.code} from {url}",
             hint="run `comfy cloud whoami` to verify auth"
             if target.is_cloud
-            else "run `comfy launch` to start a local server",
+            else local_http_error_hint(target.base_url),
         )
     except (urllib.error.URLError, OSError, json.JSONDecodeError, ResponseTooLarge) as e:
         renderer.error(
@@ -423,7 +424,7 @@ def list_folder_cmd(
             renderer.error(
                 code="server_not_running",
                 message=f"HTTP {e.code} fetching {url}",
-                hint="run `comfy launch` to start a local server",
+                hint=local_http_error_hint(target.base_url),
                 details={"status": e.code, "folder": folder},
             )
         raise typer.Exit(code=1) from e
@@ -806,6 +807,23 @@ def _local_search(
     return all_matches[:limit], len(all_matches)
 
 
+def _local_search_failure_hint(e: BaseException, target) -> str:
+    """Hint for a failed local models search. No auth is involved locally.
+
+    Only a refused connection on this machine means "start a server here"; a
+    refused remote host, a timeout or a non-model-list answer each need a
+    different fix, and none of them is `comfy launch`.
+    """
+    if isinstance(e, (json.JSONDecodeError, ResponseTooLarge)):
+        return f"{target.base_url} answered, but not with a model list; check `--host`/`--port` or COMFY_LOCAL_URL points at ComfyUI"
+    return local_unreachable_hint(
+        e,
+        target.base_url,
+        launch="run `comfy launch` to start a local server, or search Comfy Cloud with "
+        "`--where cloud` (drop `--host`/`--port`)",
+    )
+
+
 @app.command(
     "search",
     help=(
@@ -874,13 +892,16 @@ def search_cmd(
             renderer=renderer,
             target=target,
             message=f"HTTP {e.code} during models search",
-            hint="check auth (`comfy cloud whoami`) or network",
+            hint="check auth (`comfy cloud whoami`) or network"
+            if target.is_cloud
+            else "the local server answered with an error; check `--type` names a folder from `comfy models list-folders`",
         )
     except (urllib.error.URLError, OSError, json.JSONDecodeError, ResponseTooLarge) as e:
+        hint = "check connectivity / auth" if target.is_cloud else _local_search_failure_hint(e, target)
         renderer.error(
             code="cloud_http_error" if target.is_cloud else "server_not_running",
             message=f"models search failed: {e}",
-            hint="check connectivity / auth",
+            hint=hint,
         )
         raise typer.Exit(code=1) from e
 

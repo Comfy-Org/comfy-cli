@@ -281,8 +281,10 @@ def find_uses(workflow: Mapping[str, Any], object_info: Mapping[str, Any]) -> di
         marker = f"\x00saved-at-{n}\x00"
         markers[marker] = (path, value)
         _at(probe, path[:-1])[path[-1]] = marker
+    # Leave the named register intact. A matching filename alone cannot prove
+    # which positional slot owns it or make a positional-only remap safe.
     try:
-        probed = convert_ui_to_api(probe, catalog)
+        probed = convert_ui_to_api(probe, catalog, report_widget_disagreements=False)
     except WorkflowConversionError:
         probed = {}
     walked = list(_ui_nodes(workflow))

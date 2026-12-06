@@ -290,14 +290,22 @@ that a missing target may not be an output node:
 
 ### `partial_execution_targets_ignored` warning
 
-On a `--output-node-ids` cloud `--wait` run, a node outside the targets and
-the nodes they depend on that still produced outputs means the server ran
-more than was asked for, most likely because it does not support
+On a `--output-node-ids` cloud `--wait` run, an **output node** outside the
+targets and the nodes they depend on that still produced outputs means the
+server ran more than was asked for, most likely because it does not support
 `partial_execution_targets` and ran the whole graph:
 
 ```json
 {"code": "partial_execution_targets_ignored", "message": "ran with --output-node-ids but node(s) outside the targets also produced outputs: 9; the server likely ignored partial_execution_targets and ran the whole graph", "untargeted_output_node_ids": ["9"]}
 ```
+
+Only output-class nodes count. At the end of a run ComfyUI can replay the
+cached previews of intermediate-output nodes (Crop Image, Painter, ...), so a
+run that did exactly what was asked can show outputs outside the targets
+without the targets having been ignored. The submitted graph's output-node ids
+are needed to tell the two apart, and they come from the node catalog: when it
+was not available, the warning falls back to counting every producing node
+outside the targets.
 
 A local run has no `data.warnings`; compare `data.executed_node_ids` with the
 targets to check the same thing.
@@ -306,11 +314,13 @@ A cloud `--output-node-ids` run without `--wait` cannot check anything at
 submit time. Its `queued` envelope carries a `data.note` naming the
 `comfy jobs watch <prompt_id> --where cloud` command, and the job's state file
 records the targets (`output_node_ids`, `run_graph_node_ids`,
-`output_node_ids_checked`). Once the job completes, `comfy jobs watch --where
-cloud` and `comfy jobs status --where cloud` run the same check and carry the
-same entries in `data.warnings`; `comfy jobs wait` copies them onto the job's
-row. That key is present only for a targeted job. If the cloud has not
-returned the job's outputs yet, the one entry is `output_node_ids_unchecked`:
+`output_node_ids_checked`) and the submitted graph's output nodes
+(`graph_output_node_ids`, null when the catalog was unavailable). Once the job
+completes, `comfy jobs watch --where cloud` and `comfy jobs status --where
+cloud` run the same check and carry the same entries in `data.warnings`;
+`comfy jobs wait` copies them onto the job's row. That key is present only for
+a targeted job. If the cloud has not returned the job's outputs yet, the one
+entry is `output_node_ids_unchecked`:
 run `comfy jobs status <prompt_id> --where cloud` again.
 
 ## Event reference
@@ -526,9 +536,10 @@ time. If the callback never arrives, the terminal envelope is an
 ### `upload_plan`, `upload_progress`, `upload_complete`, `upload_storing`
 
 Emitted by `comfy build push` while it uploads model files and packaged custom
-nodes, and by `comfy model upload` and `comfy assets library upload` while they
-upload one model file. They are part of the upload, not the `run` stream, and
-validate against `build_push_event.json`.
+nodes, by `comfy model upload` and `comfy assets library upload` while they
+upload one model file, and by `comfy deploy models add` while it sends one.
+They are part of the upload, not the `run` stream, and validate against
+`build_push_event.json`.
 
 Where they go depends on the mode. Under `--json-stream` they are on stdout,
 ahead of the envelope, like every other event. Under plain `--json` (which is
@@ -973,6 +984,7 @@ removed. Read a code inside `data.warnings[]` as a warning either way.
 | Where | Field | Meaning |
 | ----- | ----- | ------- |
 | `unknown_enum_value` finding (the `set-widget` error's `details`, `validate` findings) | `best_match` (str, optional) | The ONE option sharing the rejected value's leading token (`'16:9 (Landscape)'` → `'16:9 (Widescreen)'`). It is also first in `did_you_mean`. It is never auto-applied, and is absent for filenames and ambiguous tokens |
+| `unknown_enum_value` / `no_options_available` (the `set-widget --where cloud` error's `details`) | `library` (str, optional) | What the workspace's Comfy Cloud model library said about a refused model file value: no upload by that name, the upload's name when it sits under another folder, several uploads that fit, or that the library could not be read. Also leads the hint. A value the library holds is not refused at all, since Cloud's dropdowns never list a workspace's uploads |
 | `unknown_dynamic_sub_input` warning (`set-slot`) | `revealed_by` (array of str, optional) | The options of the dynamic combo that reveal the requested sub-widget (`model.prompt_expansion_mode` → `["MiniMax H3 Max", "MiniMax H3 Max Turbo"]`). Set the selector to one of them first |
 | `workflow ls-nodes` rows | `ui_only` (true, optional) | A frontend-only node (Reroute, Note, MarkdownNote, PrimitiveNode, GetNode, SetNode). It is readable on the canvas but cannot be added with `add-node` or shown with `nodes show` |
 | `workflow ls-nodes` rows | `subgraph` (true, optional) | A subgraph instance: its `type` is the definition uuid, not a node class |
@@ -1041,9 +1053,14 @@ with exit code 1. When catalog ids or aliases contain the same family word and
 numeric components, in order, `error.details.candidate_ids` lists up to five
 sorted, distinct canonical ids. Omitted words are allowed for suggestions;
 substituted family words and different versions are not.
-Suggestions conservatively skip queries and catalog aliases containing non-ASCII
-letters or numbers rather than discard or normalize those qualifiers. Declared
-id and alias resolution still uses its existing rules.
+Suggestions conservatively skip queries and catalog aliases containing
+non-ASCII letters, numbers, combining marks, or controls rather than discard or
+normalize those qualifiers. Unicode punctuation, symbols, and separators remain
+valid token boundaries. Exact canonical ids resolve before case-folded aliases.
+If two canonical ids differ only by case, each remains reachable by its exact
+spelling and other casing variants remain ambiguous. The ambiguous folded key
+has no single owner, so it is absent from alias-based `close_matches` and from
+the alias count reported by `comfy knowledge status`.
 
 These are suggestions, even when there is only one. Ask which model is intended,
 then retry `comfy knowledge resolve <exact-id>`. They grant no permission to

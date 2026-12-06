@@ -17,6 +17,18 @@ def _neutralize_forced_color(monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _no_cloud_model_asset_lookup():
+    """Keep the suite offline and deterministic: a model value the catalog
+    lacks is NOT looked up in a Cloud asset library unless a test installs a
+    lookup itself (``comfy_cli.cql.model_assets.set_lookup``)."""
+    from comfy_cli.cql import model_assets
+
+    model_assets.set_lookup(None)
+    yield
+    model_assets.reset()
+
+
 #: Env vars ``comfy_cli.caller.detect_caller`` reads to decide the caller is an
 #: agent rather than a person (``caller.py`` branches 1-3).
 _AGENT_ATTRIBUTION_ENV_VARS = ("COMFY_USER_AGENT", "AI_AGENT", "CLAUDECODE")
