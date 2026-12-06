@@ -385,7 +385,8 @@ def _clear_down(rects: list[tuple], obstacles: list[tuple]) -> float:
 
 
 def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
-    """Start beside the most recent row, or wrap under that row if it is full.
+    """Start beside the most recent row, or wrap under it, at the left edge of the
+    rows stacked above it, if the block would pass the wrap width.
 
     The caller clears collisions with nodes outside the active row. Return None
     for an empty workflow.
@@ -404,31 +405,38 @@ def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
         box = _bbox(dicts)
         return (box[2] + COL_GAP, box[1] + TITLE_H) if box else None
 
-    lx, ly, _, _ = rects[-1]
+    _, ly, _, _ = rects[-1]
     row_left, row_top, row_right, row_bottom = _row_span(rects, rects[-1])
 
     # The wrap width bounds the whole stack of rows, not just the anchor's row. Loose
     # columns beside a flow wrap into rows that start right of the flow, so the last
     # row's own left edge sat mid-graph and a wide next block ran past _WRAP_W (#1244).
-    # Walk up through the rows stacked directly above and take the leftmost edge.
-    # A vertical gap up to this still counts as the next row up: rows sit ROW_GAP apart
-    # in occupied space, and a short node in a level row leaves a larger gap below it.
-    row_reach = 2 * ROW_GAP + TITLE_H
+    # Walk up through the rows stacked directly above and take the leftmost edge. A row
+    # counts as directly above when it overlaps horizontally (with the same two-column
+    # slack `_row_span` allows) and its tallest node ends within two row gaps: levelled
+    # rows sit ROW_GAP apart below their tallest node, whatever their short nodes do.
+    slack = 2 * COL_GAP
     wrap_left = row_left
     probe_left, probe_top, probe_right = row_left, row_top, row_right
-    for _ in range(len(rects)):
+    # 32 rows bounds the cost on a tall imported graph; a planner-built stack needs fewer.
+    for _ in range(32):
         above = [
             r
             for r in rects
-            if r[1] + r[3] <= probe_top
-            and probe_top - (r[1] + r[3]) <= row_reach
-            and r[0] < probe_right
-            and probe_left < r[0] + r[2]
+            if r[1] + r[3] <= probe_top and r[0] < probe_right + slack and probe_left - slack < r[0] + r[2]
         ]
         if not above:
             break
-        probe_left, probe_top, probe_right, _ = _row_span(rects, max(above, key=lambda r: r[1] + r[3]))
-        wrap_left = min(wrap_left, probe_left)
+        left, top, right, bottom = _row_span(rects, max(above, key=lambda r: r[1] + r[3]))
+        if probe_top - bottom > 2 * ROW_GAP:
+            break
+        probe_left, probe_top, probe_right = left, top, right
+        wrap_left = min(wrap_left, left)
+    # A stack already wider than _WRAP_W was not laid out by this wrap (an imported or
+    # hand-built graph). Measuring from its far-left edge would push even a small node
+    # off the anchor's row, so keep the anchor row's own edge there.
+    if row_right - wrap_left > _WRAP_W:
+        wrap_left = row_left
 
     x = row_right + COL_GAP
     if x + block_width - wrap_left <= _WRAP_W:

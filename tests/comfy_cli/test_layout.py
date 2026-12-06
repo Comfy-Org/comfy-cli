@@ -1000,3 +1000,34 @@ def test_free_spot_wraps_to_the_left_edge_of_the_rows_stacked_above():
     assert x == 0
     # A small block still goes beside the last node.
     assert layout.free_spot(seed, 210)[0] == 350 + 270 + layout.COL_GAP
+
+
+def test_free_spot_walks_up_past_a_short_node_in_a_level_row():
+    # #1261 review: row 1 is a 300px-tall flow node, a 58px node and a 300px node, tops
+    # level. The anchor sits under the short node, 282px below its bottom but one row gap
+    # below the row's tallest node, so row 1 still counts and the wrap starts at x=0.
+    seed = [
+        _node(1, (0, 0), (270, 300)),
+        _node(2, (350, 0), (270, 58)),
+        _node(3, (700, 0), (270, 300)),
+        _node(4, (350, 370), (270, 58)),
+    ]
+    assert layout.free_spot(seed, 2020)[0] == 0
+
+
+def test_free_spot_counts_a_row_above_that_ends_just_left_of_the_anchor_row():
+    # #1261 review: the row above ends one column gap left of the anchor row; it is
+    # still the row above, so a 2020px block wraps to its left edge.
+    seed = [_node(1, (0, 0), (270, 138)), _node(2, (350, 208), (270, 138))]
+    assert layout.free_spot(seed, 2020)[0] == 0
+
+
+def test_free_spot_keeps_the_anchor_row_edge_under_a_stack_already_past_the_wrap():
+    # #1261 review: a hand-built stack wider than _WRAP_W must not pull a small node off
+    # the anchor's row toward its far-left edge.
+    seed = [
+        _node(1, (-3000, 0), (270, 138)),
+        *[_node(i + 2, (-3000 + 350 * (i + 1), 0), (270, 138)) for i in range(9)],
+        _node(20, (500, 208), (270, 138)),
+    ]
+    assert layout.free_spot(seed, 210) == (500 + 270 + layout.COL_GAP, 208)
