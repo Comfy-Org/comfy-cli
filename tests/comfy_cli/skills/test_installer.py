@@ -1955,6 +1955,10 @@ def test_codex_hint_follows_codex_home(tmp_path: Path, monkeypatch: pytest.Monke
     assert _destination_hint(str(tmp_path / "profile" / "AGENTS.md")) == "codex"
     assert _destination_hint("~/.codex/AGENTS.md") != "codex"
     assert _destination_hint(str(tmp_path / "home" / ".codex" / "AGENTS.md")) != "codex"
+    # The same segments written relative name a file under the working
+    # directory, not the codex destination.
+    relative = str(tmp_path / "profile" / "AGENTS.md").lstrip("/")
+    assert _destination_hint(relative) != "codex"
 
 
 def test_setup_label_names_the_configured_codex_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -2381,7 +2385,7 @@ def test_install_notice_does_not_promise_codex_reads_a_user_scope_agents_md(
     assert "Codex when run from this directory" not in flattened, flattened
 
 
-def test_an_agents_md_this_command_does_not_write_is_not_hinted_at_agents_md():
+def test_an_agents_md_this_command_does_not_write_is_not_hinted_at_agents_md(monkeypatch: pytest.MonkeyPatch):
     """`--target ~/.codex/AGENTS.md` was answered with "pass --target agents-md".
 
     That command writes `~/AGENTS.md` at the default scope, not the Codex file,
@@ -2393,6 +2397,10 @@ def test_an_agents_md_this_command_does_not_write_is_not_hinted_at_agents_md():
     import typer
 
     from comfy_cli.skills.command import _kinds
+
+    # An exported CODEX_HOME moves the codex destination; this test is about
+    # the default one.
+    monkeypatch.delenv("CODEX_HOME", raising=False)
 
     # ~/.codex/AGENTS.md is the `codex` target's own file and is
     # hinted at that target, never at agents-md.

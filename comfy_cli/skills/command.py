@@ -152,14 +152,23 @@ def _path_parts(token: str) -> list[str]:
     return [part for part in token.lower().replace(os.sep, "/").split("/") if part]
 
 
-def _is_codex_home_agents_md(parts: list[str]) -> bool:
-    """True when *parts* names the ``codex`` target's own user-scope file.
+def _is_rooted(token: str) -> bool:
+    """True when *token* is absolute or ``~``-prefixed, so it names one file
+    regardless of the working directory."""
+    return token.startswith(("/", "~")) or os.path.isabs(token)
+
+
+def _is_codex_home_agents_md(token: str) -> bool:
+    """True when *token* names the ``codex`` target's own user-scope file.
 
     That is ``~/.codex/AGENTS.md`` or ``$CODEX_HOME/AGENTS.md`` exactly, not any
     ``.codex/AGENTS.md``: ``./.codex/AGENTS.md`` or ``/repo/.codex/AGENTS.md`` is
-    a file the codex target never writes.
+    a file the codex target never writes. A relative token never matches: with
+    ``CODEX_HOME=/work/profile``, ``work/profile/AGENTS.md`` names a file under
+    the working directory, not the one the codex target writes.
     """
-    if len(parts) < 2 or parts[-1] != "agents.md":
+    parts = _path_parts(token)
+    if len(parts) < 2 or parts[-1] != "agents.md" or not _is_rooted(token):
         return False
     configured = codex_home() / "AGENTS.md"
     candidates = {tuple(_path_parts(str(configured)))}
@@ -170,7 +179,7 @@ def _is_codex_home_agents_md(parts: list[str]) -> bool:
     return tuple(parts) in candidates
 
 
-def _is_foreign_agents_md(parts: list[str]) -> bool:
+def _is_foreign_agents_md(token: str) -> bool:
     """True when *parts* names an AGENTS.md that no scope of this command writes.
 
     ``--target agents-md`` writes exactly ``~/AGENTS.md`` at ``--scope user``
@@ -183,9 +192,10 @@ def _is_foreign_agents_md(parts: list[str]) -> bool:
     Identified by the parent segment being a dot-directory. ``.`` and ``..`` are
     not: ``./AGENTS.md`` and ``../AGENTS.md`` are ordinary project paths.
     """
+    parts = _path_parts(token)
     if len(parts) < 2 or parts[-1] != "agents.md":
         return False
-    if _is_codex_home_agents_md(parts):
+    if _is_codex_home_agents_md(token):
         # The ``codex`` target's own destination.
         return False
     parent = parts[-2]
@@ -219,10 +229,10 @@ def _destination_hint(token: str) -> TargetKind | None:
     while reporting success.
     """
     parts = _path_parts(token)
-    if not parts or _is_skill_path(parts) or _is_foreign_agents_md(parts):
+    if not parts or _is_skill_path(parts) or _is_foreign_agents_md(token):
         return None
     if parts[-1] == "agents.md":
-        return "codex" if _is_codex_home_agents_md(parts) else "agents-md"
+        return "codex" if _is_codex_home_agents_md(token) else "agents-md"
     for part in parts:
         kind = _DESTINATION_PARTS.get(part)
         if kind is not None:
@@ -262,7 +272,7 @@ def _unknown_target(token: str) -> typer.BadParameter:
                 f"--target got {token!r}, which looks like a path. --target takes a target name, "
                 f"and that destination is the {hint} target; pass `--target {hint}`"
             )
-        if _is_foreign_agents_md(_path_parts(normalized)):
+        if _is_foreign_agents_md(normalized):
             return typer.BadParameter(
                 f"--target got {token!r}, which is an AGENTS.md this command does not write. "
                 "`--target agents-md` writes ~/AGENTS.md at --scope user and "
