@@ -404,9 +404,46 @@ def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
         box = _bbox(dicts)
         return (box[2] + COL_GAP, box[1] + TITLE_H) if box else None
 
-    lx, ly, _, lh = rects[-1]
-    # Merge horizontal runs at the anchor's height. Allow up to two column
-    # gaps between pieces so a loosely spaced row still wraps as a unit.
+    lx, ly, _, _ = rects[-1]
+    row_left, row_top, row_right, row_bottom = _row_span(rects, rects[-1])
+
+    # The wrap width bounds the whole stack of rows, not just the anchor's row. Loose
+    # columns beside a flow wrap into rows that start right of the flow, so the last
+    # row's own left edge sat mid-graph and a wide next block ran past _WRAP_W (#1244).
+    # Walk up through the rows stacked directly above and take the leftmost edge.
+    wrap_left = row_left
+    probe_left, probe_top, probe_right = row_left, row_top, row_right
+    for _ in range(len(rects)):
+        above = [
+            r
+            for r in rects
+            if r[1] + r[3] <= probe_top
+            and probe_top - (r[1] + r[3]) <= _ROW_REACH
+            and r[0] < probe_right
+            and probe_left < r[0] + r[2]
+        ]
+        if not above:
+            break
+        probe_left, probe_top, probe_right, _ = _row_span(rects, max(above, key=lambda r: r[1] + r[3]))
+        wrap_left = min(wrap_left, probe_left)
+
+    x = row_right + COL_GAP
+    if x + block_width - wrap_left <= _WRAP_W:
+        return x, ly + TITLE_H
+    return wrap_left, row_bottom + ROW_GAP + TITLE_H
+
+
+# Vertical gap that still counts as the next row up: rows sit ROW_GAP apart in occupied
+# space, and a short node in a level row leaves a larger gap below it.
+_ROW_REACH = 2 * ROW_GAP + TITLE_H
+
+
+def _row_span(rects: list, anchor: tuple) -> tuple[float, float, float, float]:
+    """(left, top, right, bottom) of the horizontal run at `anchor`'s height.
+
+    Allow up to two column gaps between pieces so a loosely spaced row still reads as
+    one row; a far piece only joins when it lies left of the anchor."""
+    lx, ly, _, lh = anchor
     band = sorted(r for r in rects if r[1] < ly + lh and ly < r[1] + r[3])
     reach = 2 * COL_GAP
     row_left, row_top, width, height = band[0]
@@ -415,15 +452,12 @@ def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
         if x > row_right + reach:
             if x > lx:
                 break
-            row_left, row_right, row_bottom = x, x + w, y + h
+            row_left, row_top, row_right, row_bottom = x, y, x + w, y + h
         else:
             row_right = max(row_right, x + w)
+            row_top = min(row_top, y)
             row_bottom = max(row_bottom, y + h)
-
-    x = row_right + COL_GAP
-    if x + block_width - row_left <= _WRAP_W:
-        return x, ly + TITLE_H
-    return row_left, row_bottom + ROW_GAP + TITLE_H
+    return row_left, row_top, row_right, row_bottom
 
 
 def cascade_pos(workflow: dict, size: list[float]) -> list[float]:

@@ -957,3 +957,46 @@ def test_planner_sizes_a_dynamic_combo_node_like_add_node_persists_it():
     upper, lower = sorted((a, b), key=lambda p: p[1])
     gap = (lower[1] - layout.TITLE_H) - (upper[1] + persisted[1])
     assert gap >= layout.ROW_GAP, f"stacked partner nodes must clear ROW_GAP at their saved size; got {gap}px"
+
+
+@pytest.mark.parametrize("flow,loose", [(3, 6), (3, 9), (4, 4), (4, 16)])
+def test_wide_block_after_loose_rows_beside_a_flow_stays_inside_wrap_width(flow, loose):
+    # #1244: loose columns beside a flow wrap into rows that start right of the flow. The
+    # last loose row was the whole anchor row, so its left edge sat mid-graph and a wide
+    # next block went beside it (or wrapped to it) and ended past _WRAP_W, even with
+    # uniform heights. The wrap now measures from the leftmost row stacked above.
+    sizes = {"S": [270, 138], "W": [2020, 138]}
+
+    class _NoCatalog:
+        def node(self, _ct):
+            return None
+
+        def widget_order(self, _ct):
+            return []
+
+    specs = [{"op": "add_node", "class_type": "S", "as": f"c{i}"} for i in range(flow)]
+    specs += [{"op": "add_node", "class_type": "S", "as": f"l{i}"} for i in range(loose)]
+    specs += [{"op": "connect", "from": f"c{i}.o0", "to": f"c{i + 1}.i0"} for i in range(flow - 1)]
+    wf: dict = {"nodes": []}
+    for batch in (specs, [{"op": "add_node", "class_type": "W", "as": "w"}]):
+        out = layout.assign_positions(wf, _NoCatalog(), batch, unknown_size_resolver=sizes.get)
+        for s in out:
+            if s.get("op") == "add_node":
+                wf["nodes"].append({"id": len(wf["nodes"]) + 1, "pos": s["at"], "size": sizes[s["class_type"]]})
+    left = min(n["pos"][0] for n in wf["nodes"])
+    right = max(n["pos"][0] + n["size"][0] for n in wf["nodes"])
+    assert right - left <= layout._WRAP_W
+    assert wf["nodes"][-1]["pos"][0] == left  # the wide block starts a new row at the left edge
+    rects = [layout.occupied(n["pos"], n["size"]) for n in wf["nodes"]]
+    assert not any(layout._overlaps(a, b, 0) for i, a in enumerate(rects) for b in rects[i + 1 :])
+
+
+def test_free_spot_wraps_to_the_left_edge_of_the_rows_stacked_above():
+    # Row 1: a flow node at x=0 and a loose node one column gap right of it. Row 2: one
+    # loose node under the loose one. A 2020px block cannot fit beside it, so it wraps to
+    # x=0, not to the loose column at x=350.
+    seed = [_node(1, (0, 0), (270, 138)), _node(2, (350, 0), (270, 138)), _node(3, (350, 208), (270, 138))]
+    x, _ = layout.free_spot(seed, 2020)
+    assert x == 0
+    # A small block still goes beside the last node.
+    assert layout.free_spot(seed, 210)[0] == 350 + 270 + layout.COL_GAP
