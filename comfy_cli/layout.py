@@ -411,6 +411,9 @@ def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
     # columns beside a flow wrap into rows that start right of the flow, so the last
     # row's own left edge sat mid-graph and a wide next block ran past _WRAP_W (#1244).
     # Walk up through the rows stacked directly above and take the leftmost edge.
+    # A vertical gap up to this still counts as the next row up: rows sit ROW_GAP apart
+    # in occupied space, and a short node in a level row leaves a larger gap below it.
+    row_reach = 2 * ROW_GAP + TITLE_H
     wrap_left = row_left
     probe_left, probe_top, probe_right = row_left, row_top, row_right
     for _ in range(len(rects)):
@@ -418,7 +421,7 @@ def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
             r
             for r in rects
             if r[1] + r[3] <= probe_top
-            and probe_top - (r[1] + r[3]) <= _ROW_REACH
+            and probe_top - (r[1] + r[3]) <= row_reach
             and r[0] < probe_right
             and probe_left < r[0] + r[2]
         ]
@@ -431,11 +434,6 @@ def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
     if x + block_width - wrap_left <= _WRAP_W:
         return x, ly + TITLE_H
     return wrap_left, row_bottom + ROW_GAP + TITLE_H
-
-
-# Vertical gap that still counts as the next row up: rows sit ROW_GAP apart in occupied
-# space, and a short node in a level row leaves a larger gap below it.
-_ROW_REACH = 2 * ROW_GAP + TITLE_H
 
 
 def _row_span(rects: list, anchor: tuple) -> tuple[float, float, float, float]:
