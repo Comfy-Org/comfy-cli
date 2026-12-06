@@ -282,6 +282,66 @@ class TestListFolders:
         assert env["error"]["details"]["body"] == "boom"
 
 
+class TestSearchUnreachableLocalHint:
+    """A refused local connection is a stopped server, not an auth problem."""
+
+    def test_local_refused_points_at_launch_or_cloud(self, local_target, monkeypatch, capsys):
+        err = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        _patch_urlopen(monkeypatch, {"127.0.0.1:8188": err})
+        env = _run(["search", "--text", "flux", "--where", "local"], capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "server_not_running"
+        assert "comfy launch" in env["error"]["hint"]
+        assert "--where cloud" in env["error"]["hint"]
+        assert "auth" not in env["error"]["hint"]
+
+    def test_local_timeout_is_not_a_stopped_server(self, local_target, monkeypatch, capsys):
+        err = urllib.error.URLError(TimeoutError("timed out"))
+        _patch_urlopen(monkeypatch, {"127.0.0.1:8188": err})
+        env = _run(["search", "--text", "flux", "--where", "local"], capsys)
+        hint = env["error"]["hint"]
+        assert "comfy launch" not in hint
+        assert "auth" not in hint
+        assert "did not respond" in hint
+
+    def test_remote_local_host_refused_does_not_say_launch(self, monkeypatch, capsys):
+        from comfy_cli.target import Target
+
+        lan = Target(
+            kind="local",
+            base_url="http://192.168.1.50:8188",
+            path_prefix="",
+            history_path="history",
+            host="192.168.1.50",
+            port=8188,
+        )
+        monkeypatch.setattr("comfy_cli.target.resolve_target", lambda **kw: lan)
+        monkeypatch.setattr("comfy_cli.command.models.search.resolve_target", lambda **kw: lan, raising=False)
+        err = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        _patch_urlopen(monkeypatch, {"192.168.1.50:8188": err})
+        env = _run(["search", "--text", "flux", "--where", "local"], capsys)
+        hint = env["error"]["hint"]
+        assert "comfy launch" not in hint
+        assert "192.168.1.50" in hint
+        assert "auth" not in hint
+
+    def test_local_http_error_hint_has_no_auth(self, local_target, monkeypatch, capsys):
+        err = urllib.error.HTTPError("http://127.0.0.1:8188/models/nope", 404, "Not Found", {}, None)
+        _patch_urlopen(monkeypatch, {"127.0.0.1:8188": err})
+        env = _run(["search", "--text", "flux", "--type", "nope", "--where", "local"], capsys)
+        assert env["ok"] is False
+        assert "auth" not in env["error"]["hint"]
+        assert "list-folders" in env["error"]["hint"]
+
+    def test_cloud_unreachable_keeps_auth_hint(self, cloud_target, monkeypatch, capsys):
+        err = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        _patch_urlopen(monkeypatch, {"/api/": err})
+        env = _run(["search", "--text", "flux", "--where", "cloud"], capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "cloud_http_error"
+        assert "comfy launch" not in env["error"]["hint"]
+
+
 class TestMalformedResponseEnvelopes:
     """Regression: an oversize or undecodable body must be an envelope, not a traceback.
 
