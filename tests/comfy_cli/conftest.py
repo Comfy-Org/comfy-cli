@@ -55,12 +55,10 @@ def _isolate_ambient_api_keys(monkeypatch):
 def _assume_comfyui_installed(monkeypatch):
     """Treat the workspace as holding a ComfyUI install.
 
-    ``local_not_running_hint`` says ``comfy install`` when the resolved workspace
-    has no ``main.py``. CI machines have none, so without this every test that
-    pins the plain launch hint would depend on the runner's disk. Tests of the
-    install probe restore the real function themselves.
+    Tests that assert the plain launch hint should be independent of the
+    runner's files. Tests of workspace-specific hints restore the real probe.
     """
-    monkeypatch.setattr("comfy_cli.local_hints._missing_install_path", lambda: None)
+    monkeypatch.setattr("comfy_cli.local_hints._install_hint", lambda _launch: None)
 
 
 @pytest.fixture(autouse=True)

@@ -10,7 +10,7 @@ from comfy_cli.local_hints import (
     local_not_running_hint,
     local_unreachable_hint,
 )
-from comfy_cli.local_hints import _missing_install_path as _REAL_MISSING_INSTALL_PATH
+from comfy_cli.local_hints import _install_hint as _REAL_INSTALL_HINT
 
 REFUSED = urllib.error.URLError(ConnectionRefusedError(111, "refused"))
 
@@ -83,42 +83,91 @@ def test_unparseable_address_does_not_raise():
     assert "comfy launch" not in hint
 
 
-def _real_probe(monkeypatch):
-    # conftest stubs the probe to "installed"; these tests exercise the real one
-    monkeypatch.setattr("comfy_cli.local_hints._missing_install_path", _REAL_MISSING_INSTALL_PATH)
-
-
-def _workspace(monkeypatch, path):
+@pytest.fixture
+def install_probe(monkeypatch):
     from comfy_cli.workspace_manager import WorkspaceManager
 
-    _real_probe(monkeypatch)
-    monkeypatch.setattr(WorkspaceManager(), "workspace_path", path)
+    manager = WorkspaceManager()
+    monkeypatch.setattr("comfy_cli.local_hints._install_hint", _REAL_INSTALL_HINT)
+    monkeypatch.setattr(manager, "_resolved", None)
+    monkeypatch.setattr(manager, "_flags_set", True)
+    monkeypatch.setattr(manager, "specified_workspace", None)
+    monkeypatch.setattr(manager, "use_here", None)
+    monkeypatch.setattr(manager, "use_recent", None)
+    return manager
 
 
-def test_loopback_with_no_install_says_install(monkeypatch, tmp_path):
-    _workspace(monkeypatch, str(tmp_path))
+def test_loopback_with_explicit_missing_workspace_says_install(install_probe, tmp_path):
+    path = tmp_path / "custom workspace"
+    install_probe.specified_workspace = str(path)
     hint = local_not_running_hint("127.0.0.1:8188", launch="run: comfy launch")
-    assert "comfy install" in hint and str(tmp_path) in hint and hint.endswith("run: comfy launch")
+    assert "comfy --workspace <path> install" in hint
+    assert str(path) in hint
+    assert "keep `--workspace` for local commands" in hint
+    assert hint.endswith("run: comfy launch")
 
 
-def test_loopback_with_install_says_launch(monkeypatch, tmp_path):
-    (tmp_path / "main.py").write_text("")
-    _workspace(monkeypatch, str(tmp_path))
-    assert local_not_running_hint("127.0.0.1:8188", launch="run: comfy launch") == "run: comfy launch"
+def test_loopback_with_here_preserves_selector(install_probe, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    install_probe.use_here = True
+    hint = local_not_running_hint("127.0.0.1:8188")
+    assert "comfy --here install" in hint and str(tmp_path / "ComfyUI") in hint
 
 
-def test_remote_never_says_install(monkeypatch, tmp_path):
-    _workspace(monkeypatch, str(tmp_path))
+def test_loopback_with_untracked_install_uses_conditional_advice(install_probe, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("comfy_cli.utils.get_not_user_set_default_workspace", lambda: str(tmp_path / "ComfyUI"))
+    hint = local_not_running_hint("127.0.0.1:8188")
+    assert hint == f"{LAUNCH_HINT}; if you have not installed ComfyUI yet, run `comfy install` first"
+
+
+def test_loopback_with_partial_workspace_preserves_directory(install_probe, tmp_path):
+    (tmp_path / "main.py").touch()
+    install_probe.specified_workspace = str(tmp_path)
+    hint = local_not_running_hint("127.0.0.1:8188")
+    assert "not a complete ComfyUI installation" in hint
+    assert "comfy install" not in hint
+
+
+def test_loopback_with_install_says_launch(install_probe, tmp_path):
+    for name in ("main.py", "nodes.py", "comfy", "comfy_extras"):
+        (tmp_path / name).touch()
+    install_probe.specified_workspace = str(tmp_path)
+    assert local_not_running_hint("127.0.0.1:8188") == LAUNCH_HINT
+
+
+def test_remote_never_probes_workspace(install_probe, monkeypatch):
+    def fail_if_called():
+        pytest.fail("a remote address must not trigger a local workspace lookup")
+
+    monkeypatch.setattr(install_probe, "workspace_for_hint", fail_if_called)
     hint = local_not_running_hint("10.0.0.5:8188")
     assert "comfy install" not in hint and "10.0.0.5" in hint
 
 
-def test_workspace_resolution_failure_falls_back_to_launch(monkeypatch):
-    from comfy_cli.workspace_manager import WorkspaceManager
+@pytest.mark.parametrize("requested_recent", [True, None])
+def test_hint_does_not_warn_or_clear_recent_workspace(install_probe, monkeypatch, tmp_path, capsys, requested_recent):
+    from comfy_cli import constants
 
-    def boom(self):
+    monkeypatch.chdir(tmp_path)
+    stale = str(tmp_path / "stale") if requested_recent is None else ""
+    monkeypatch.setattr(
+        install_probe.config_manager, "get", lambda key: stale if key == constants.CONFIG_KEY_RECENT_WORKSPACE else None
+    )
+
+    def fail_if_called(*args):
+        pytest.fail("generating a hint must not write config")
+
+    monkeypatch.setattr(install_probe.config_manager, "set", fail_if_called)
+    install_probe.use_recent = requested_recent
+    assert LAUNCH_HINT in local_not_running_hint("localhost:8188")
+    assert capsys.readouterr().out == ""
+    assert install_probe._resolved is None
+
+
+def test_workspace_resolution_failure_falls_back_to_launch(install_probe, monkeypatch):
+    def boom():
         raise RuntimeError("no workspace")
 
-    _real_probe(monkeypatch)
-    monkeypatch.setattr(type(WorkspaceManager()), "_resolve", boom)
+    monkeypatch.setattr(install_probe, "workspace_for_hint", boom)
     assert local_not_running_hint("localhost:8188") == LAUNCH_HINT
