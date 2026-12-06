@@ -379,20 +379,22 @@ def test_every_level2_heading_is_a_numbered_section():
 def test_top_level_sections_are_numbered_once_and_in_order():
     sections = _top_sections()
     numbers = [n for _, n, _ in sections]
+    expected = list(range(1, len(numbers) + 1))
     dupes = sorted({n for n in numbers if numbers.count(n) > 1})
     assert not dupes, (
         "section number claimed more than once: "
         + ", ".join(f"§{n} at lines {[ln for ln, m, _ in sections if m == n]}" for n in dupes)
         + ". "
-        + _renumber_hint(max(numbers) + 1)
+        + _renumber_hint(next(slot for slot in expected if slot not in numbers))
     )
-    expected = list(range(1, len(numbers) + 1))
     mismatch = next((i for i, (got, want) in enumerate(zip(numbers, expected)) if got != want), None)
-    assert mismatch is None, (
-        f"sections must run 1..{len(numbers)} in file order with no gap; got {numbers}. "
-        f"Line {sections[mismatch][0]} is §{numbers[mismatch]} where §{expected[mismatch]} belongs. "
-        + _renumber_hint(expected[mismatch])
-    )
+    if mismatch is not None:
+        slot = expected[mismatch]
+        hint = "Move the existing section into file order." if slot in numbers else _renumber_hint(slot)
+        raise AssertionError(
+            f"sections must run 1..{len(numbers)} in file order with no gap; got {numbers}. "
+            f"Line {sections[mismatch][0]} is §{numbers[mismatch]} where §{slot} belongs. {hint}"
+        )
 
 
 def test_every_amendment_section_carries_its_matching_version():
@@ -444,6 +446,30 @@ def test_numbering_check_catches_a_gap_and_names_the_free_slot(tmp_path, monkeyp
         extra,
         test_top_level_sections_are_numbered_once_and_in_order,
         rf"§{n + 2} where §{n + 1} belongs.*`## {n + 1}\. Amendment",
+    )
+
+
+def test_duplicate_after_a_gap_names_the_first_free_slot(tmp_path, monkeypatch):
+    slot = _top_sections()[-1][1] + 1
+    duplicate = f"\n## {slot + 1}. Amendment v1.{slot + 1 - _AMENDMENT_OFFSET} — 2026-12-05 (duplicate)\n"
+    _check_fails_on(
+        tmp_path,
+        monkeypatch,
+        duplicate * 2,
+        test_top_level_sections_are_numbered_once_and_in_order,
+        rf"§{slot + 1} at lines .*free slot: `## {slot}\. Amendment",
+    )
+
+
+def test_out_of_order_sections_ask_to_move_the_existing_section(tmp_path, monkeypatch):
+    slot = _top_sections()[-1][1] + 1
+    extra = f"\n## {slot + 1}. Later section\n\n## {slot}. Earlier section\n"
+    _check_fails_on(
+        tmp_path,
+        monkeypatch,
+        extra,
+        test_top_level_sections_are_numbered_once_and_in_order,
+        rf"where §{slot} belongs\. Move the existing section into file order",
     )
 
 
