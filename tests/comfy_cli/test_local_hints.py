@@ -1,0 +1,58 @@
+import json
+import urllib.error
+
+import pytest
+
+from comfy_cli.http import ResponseTooLarge
+from comfy_cli.local_hints import (
+    LAUNCH_HINT,
+    local_http_error_hint,
+    local_not_running_hint,
+    local_unreachable_hint,
+)
+
+REFUSED = urllib.error.URLError(ConnectionRefusedError(111, "refused"))
+
+
+@pytest.mark.parametrize("addr", ["127.0.0.1:8188", "localhost:8188", "http://127.0.0.1:8188", "http://[::1]:8188"])
+def test_loopback_not_running_says_launch(addr):
+    assert local_not_running_hint(addr) == LAUNCH_HINT
+    assert local_not_running_hint(addr, launch="run: comfy launch") == "run: comfy launch"
+
+
+@pytest.mark.parametrize("addr", ["192.168.1.20:8188", "http://gpu-box.lan:8188"])
+def test_remote_not_running_names_address_not_launch(addr):
+    hint = local_not_running_hint(addr)
+    assert "comfy launch" not in hint
+    assert addr in hint
+    assert "COMFY_LOCAL_URL" in hint
+
+
+def test_refused_loopback_launches():
+    assert local_unreachable_hint(REFUSED, "http://127.0.0.1:8188") == LAUNCH_HINT
+
+
+def test_refused_remote_names_address():
+    hint = local_unreachable_hint(REFUSED, "http://10.0.0.5:8188")
+    assert "comfy launch" not in hint and "10.0.0.5" in hint
+
+
+def test_bare_connection_refused_counts_as_refused():
+    assert local_unreachable_hint(ConnectionRefusedError(), "http://localhost:8188") == LAUNCH_HINT
+
+
+@pytest.mark.parametrize("err", [urllib.error.URLError(TimeoutError("timed out")), TimeoutError("timed out")])
+def test_hung_server_is_did_not_respond_even_on_loopback(err):
+    hint = local_unreachable_hint(err, "http://127.0.0.1:8188")
+    assert "comfy launch" not in hint and "did not respond" in hint
+
+
+@pytest.mark.parametrize("err", [json.JSONDecodeError("x", "<html>", 0), ResponseTooLarge("too big")])
+def test_non_comfy_answer(err):
+    hint = local_unreachable_hint(err, "http://127.0.0.1:8188")
+    assert "comfy launch" not in hint and "not as ComfyUI" in hint
+
+
+def test_http_error_never_says_launch():
+    hint = local_http_error_hint("http://127.0.0.1:8188")
+    assert "comfy launch" not in hint and "running" in hint
