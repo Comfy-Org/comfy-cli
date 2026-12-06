@@ -338,6 +338,27 @@ def test_402_without_a_typed_body_is_still_cloud_payment_required(body: str):
     assert "HTTP 402" in call["message"]
 
 
+def test_403_free_tier_api_key_names_the_credential_not_the_workflow():
+    """Cloud refuses API-key runs on a FREE account with a typed 403 (not 402)."""
+    server_message = "API key authentication is not available for free tier accounts"
+    call = _emit_submit(f'{{"error":{{"message":"{server_message}","type":"FREE_TIER_NOT_ALLOWED"}}}}', status=403)
+
+    assert call["code"] == "cloud_payment_required"
+    assert server_message in call["message"]
+    assert call["details"]["status"] == 403
+    assert call["details"]["reason"] == "FREE_TIER_NOT_ALLOWED"
+    hint = call["hint"]
+    assert "COMFY_CLOUD_API_KEY" in hint and "comfy cloud login" in hint
+    assert "workflow is valid" not in hint
+
+
+@pytest.mark.parametrize("body", ["", '{"error":{"type":"FORBIDDEN","message":"no"}}', "not json"])
+def test_other_403_bodies_keep_the_callers_envelope(body: str):
+    call = _emit_submit(body, status=403)
+    assert call["code"] == "cloud_http_error"
+    assert call["hint"] == "check the workflow is valid"
+
+
 def test_registry_lists_cloud_payment_required():
     from comfy_cli import error_codes
 

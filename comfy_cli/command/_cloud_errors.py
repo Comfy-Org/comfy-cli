@@ -282,6 +282,24 @@ def payment_required_error(
     }
 
 
+def free_tier_api_key_error(operation: str, server_message: str | None, details: dict) -> dict:
+    """The envelope for a 403 ``FREE_TIER_NOT_ALLOWED``: a FREE-tier account sent an API key.
+
+    Cloud refuses API-key runs on the free tier before its free-allowance gate,
+    while a signed-in run on the same account can still use the allowance. The
+    caller's generic hint ("check the workflow is valid") would send an agent to
+    rewrite a workflow that is fine, so this names the credential instead. An
+    env ``COMFY_CLOUD_API_KEY`` outranks a stored sign-in, hence the unset step.
+    """
+    envelope = payment_required_error(operation, 403, "FREE_TIER_NOT_ALLOWED", server_message, details)
+    envelope["hint"] = (
+        "free-tier accounts cannot run workflows with an API key, so retrying will not help and nothing was "
+        "queued: unset COMFY_CLOUD_API_KEY and run `comfy cloud login` to use the free allowance, or move the "
+        "workspace to a paid plan"
+    )
+    return envelope
+
+
 def emit_status_error(
     renderer,
     *,
@@ -325,6 +343,11 @@ def emit_status_error(
     if status == 402:
         renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details))
         return
+    if status == 403:
+        reason, server_message = _typed_error(details)
+        if reason == "FREE_TIER_NOT_ALLOWED":
+            renderer.error(**free_tier_api_key_error(operation, server_message, details))
+            return
     if status != 429:
         renderer.error(code="cloud_http_error", message=message, hint=hint, details=details)
         return
