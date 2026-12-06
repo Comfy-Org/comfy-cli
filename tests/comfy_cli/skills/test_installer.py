@@ -1850,6 +1850,7 @@ def test_codex_is_its_own_target_writing_the_file_codex_reads(tmp_path: Path, mo
 
     assert _kinds(["CODEX"]) == ["codex"]
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     name = default_skill_names()[0]
     results = install(scope="user", targets=["codex"], skills=[name])
     assert [(r.kind, r.action) for r in results] == [("codex", "wrote")]
@@ -1868,6 +1869,81 @@ def test_codex_is_not_in_the_default_install(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setenv("HOME", str(tmp_path))
     plans = plan_install(scope="user", project_root=tmp_path)
     assert "codex" not in {p.kind for p in plans}
+
+
+def test_codex_target_honours_codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Codex reads $CODEX_HOME/AGENTS.md when CODEX_HOME is set; write there, not ~/.codex."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "profile"))
+    name = default_skill_names()[0]
+    results = install(scope="user", targets=["codex"], skills=[name])
+    assert results[0].path == tmp_path / "profile" / "AGENTS.md"
+    assert f"<!-- {name}:start -->" in (tmp_path / "profile" / "AGENTS.md").read_text()
+    assert not (tmp_path / "home" / ".codex").exists()
+
+
+def test_bare_prune_does_not_touch_the_codex_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """codex is opt-in, so a bare prune never reads or rewrites the user's Codex file."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    codex_md = tmp_path / ".codex" / "AGENTS.md"
+    codex_md.parent.mkdir()
+    codex_md.write_bytes(b"\xff\xfe not utf-8")
+    results = prune_retired(scope="user")
+    assert "codex" not in {r.kind for r in results}
+    assert codex_md.read_bytes() == b"\xff\xfe not utf-8"
+
+
+def test_fenced_write_follows_a_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A symlinked ~/.codex/AGENTS.md stays a link; the block lands in its target."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    real = tmp_path / "dotfiles" / "AGENTS.md"
+    real.parent.mkdir()
+    real.write_text("# mine\n")
+    link = tmp_path / ".codex" / "AGENTS.md"
+    link.parent.mkdir()
+    link.symlink_to(real)
+    name = default_skill_names()[0]
+    install(scope="user", targets=["codex"], skills=[name])
+    assert link.is_symlink()
+    assert f"<!-- {name}:start -->" in real.read_text()
+    uninstall(scope="user", targets=["codex"], skills=[name])
+    assert link.is_symlink()
+    assert real.read_text().startswith("# mine")
+
+
+def test_uninstall_dry_run_reports_absent_when_the_block_is_not_there(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A hand-written Codex file without our block is not a would_remove."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    codex_md = tmp_path / ".codex" / "AGENTS.md"
+    codex_md.parent.mkdir()
+    codex_md.write_text("# my own instructions\n")
+    name = default_skill_names()[0]
+    results = uninstall(scope="user", targets=["codex"], skills=[name], dry_run=True)
+    assert [(r.kind, r.action) for r in results] == [("codex", "absent")]
+
+
+def test_fenced_write_refuses_a_body_carrying_its_own_end_marker(tmp_path: Path):
+    """A body with a literal end marker would end the block early and survive uninstall."""
+    from comfy_cli.skills import _upsert_agents_md_block
+
+    path = tmp_path / "AGENTS.md"
+    with pytest.raises(OSError):
+        _upsert_agents_md_block(path, "x\n<!-- s:end -->\nleft behind", skill_name="s")
+    assert not path.exists()
+
+
+def test_codex_hint_only_for_the_codex_home_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Only ~/.codex/AGENTS.md hints --target codex; a repo's .codex/AGENTS.md does not."""
+    from comfy_cli.skills.command import _destination_hint
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    assert _destination_hint("~/.codex/AGENTS.md") == "codex"
+    assert _destination_hint("./.codex/AGENTS.md") is None
+    assert _destination_hint("/repo/.codex/AGENTS.md") is None
 
 
 def test_codex_and_agents_md_at_project_scope_write_one_block(tmp_path: Path):
