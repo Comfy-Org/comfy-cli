@@ -84,10 +84,12 @@ def test_unparseable_address_does_not_raise():
 
 
 @pytest.fixture
-def install_probe(monkeypatch):
+def install_probe(_isolate_config_path, monkeypatch):
+    from comfy_cli.config_manager import ConfigManager
     from comfy_cli.workspace_manager import WorkspaceManager
 
     manager = WorkspaceManager()
+    monkeypatch.setattr(manager, "config_manager", ConfigManager())
     monkeypatch.setattr("comfy_cli.local_hints._install_hint", _REAL_INSTALL_HINT)
     monkeypatch.setattr(manager, "_resolved", None)
     monkeypatch.setattr(manager, "_flags_set", True)
