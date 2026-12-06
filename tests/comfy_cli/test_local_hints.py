@@ -123,6 +123,15 @@ def test_loopback_with_untracked_install_uses_conditional_advice(install_probe, 
     assert hint == f"{LAUNCH_HINT}; if you have not installed ComfyUI yet, run `comfy install` first"
 
 
+def test_loopback_with_implicit_empty_workspace_says_install(install_probe, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    workspace = tmp_path / "ComfyUI"
+    workspace.mkdir()
+    monkeypatch.setattr("comfy_cli.utils.get_not_user_set_default_workspace", lambda: str(workspace))
+    hint = local_not_running_hint("127.0.0.1:8188", launch="run: comfy launch")
+    assert hint == f"no ComfyUI installation at {workspace}; run `comfy install` first, then run: comfy launch"
+
+
 def test_loopback_with_partial_workspace_preserves_directory(install_probe, tmp_path):
     (tmp_path / "main.py").touch()
     install_probe.specified_workspace = str(tmp_path)

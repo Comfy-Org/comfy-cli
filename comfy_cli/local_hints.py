@@ -53,6 +53,8 @@ def _install_hint(launch: str) -> str | None:
         if os.path.lexists(path):
             if explicit and not (os.path.isfile(os.path.join(path, "main.py")) and _has_comfyui_markers(path)):
                 return f"{path} is not a complete ComfyUI installation; select an installed workspace with `--workspace`, then {launch}"
+            if not explicit and not os.path.isfile(os.path.join(path, "main.py")):
+                return f"no ComfyUI installation at {path}; run `comfy install` first, then {launch}"
             return None
         if workspace_type == WorkspaceType.SPECIFIED:
             return f"no ComfyUI workspace exists at {path}; run `comfy --workspace <path> install` with that path and keep `--workspace` for local commands, then {launch}"
