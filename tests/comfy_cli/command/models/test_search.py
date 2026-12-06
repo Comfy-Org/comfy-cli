@@ -295,6 +295,16 @@ class TestSearchUnreachableLocalHint:
         assert "--where cloud" in env["error"]["hint"]
         assert "auth" not in env["error"]["hint"]
 
+    def test_env_pinned_local_omits_the_cloud_clause(self, local_target, monkeypatch, capsys):
+        # comfy-mcp sets COMFY_WHERE=local and its tools cannot pass --where.
+        monkeypatch.setenv("COMFY_WHERE", "local")
+        err = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        _patch_urlopen(monkeypatch, {"127.0.0.1:8188": err})
+        env = _run(["search", "--text", "flux"], capsys)
+        assert env["error"]["code"] == "server_not_running"
+        assert "comfy launch" in env["error"]["hint"]
+        assert "--where cloud" not in env["error"]["hint"]
+
     def test_local_timeout_is_not_a_stopped_server(self, local_target, monkeypatch, capsys):
         err = urllib.error.URLError(TimeoutError("timed out"))
         _patch_urlopen(monkeypatch, {"127.0.0.1:8188": err})

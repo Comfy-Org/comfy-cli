@@ -30,6 +30,7 @@ Local-mode caveats:
 from __future__ import annotations
 
 import json
+import os
 import re
 import urllib.error
 import urllib.parse
@@ -40,7 +41,7 @@ import typer
 from comfy_cli import knowledge, tracking
 from comfy_cli.deprecation import add_deprecated_alias
 from comfy_cli.http import ResponseTooLarge
-from comfy_cli.local_hints import local_http_error_hint, local_unreachable_hint
+from comfy_cli.local_hints import LAUNCH_HINT, local_http_error_hint, local_unreachable_hint
 from comfy_cli.output import get_renderer, rprint
 from comfy_cli.output.sanitize import sanitize_markup
 
@@ -816,12 +817,17 @@ def _local_search_failure_hint(e: BaseException, target) -> str:
     """
     if isinstance(e, (json.JSONDecodeError, ResponseTooLarge)):
         return f"{target.base_url} answered, but not with a model list; check `--host`/`--port` or COMFY_LOCAL_URL points at ComfyUI"
-    return local_unreachable_hint(
-        e,
-        target.base_url,
-        launch="run `comfy launch` to start a local server, or search Comfy Cloud with "
-        "`--where cloud` (drop `--host`/`--port`)",
-    )
+    # COMFY_WHERE=local is how an agent host (comfy-mcp) pins every call to
+    # local. Its tools cannot pass `--where`, so the cloud clause would be
+    # advice the caller cannot act on.
+    if os.environ.get("COMFY_WHERE", "").strip().lower() == "local":
+        launch = LAUNCH_HINT
+    else:
+        launch = (
+            "run `comfy launch` to start a local server, or search Comfy Cloud with "
+            "`--where cloud` (drop `--host`/`--port`)"
+        )
+    return local_unreachable_hint(e, target.base_url, launch=launch)
 
 
 @app.command(
