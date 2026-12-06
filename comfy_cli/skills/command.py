@@ -452,11 +452,13 @@ def install_cmd(
                 # no directory to run it from and the answer is a project-scope
                 # install instead.
                 codex_note = (
-                    "Codex when run from this directory (globally it reads only ~/.codex/AGENTS.md)"
+                    "Codex when run from this directory (globally it reads $CODEX_HOME/AGENTS.md, "
+                    "default ~/.codex/AGENTS.md)"
                     if s == "project"
-                    else "Codex reads the ~/.codex/AGENTS.md also written"
+                    else "Codex reads the $CODEX_HOME/AGENTS.md also written"
                     if wrote_codex
-                    else "Codex not at all at --scope user — it reads ~/.codex/AGENTS.md, never "
+                    else "Codex not at all at --scope user — it reads $CODEX_HOME/AGENTS.md "
+                    "(default ~/.codex/AGENTS.md), never "
                     "~/AGENTS.md, so run `comfy skill install --target codex` for the file it does read"
                 )
                 body = Group(

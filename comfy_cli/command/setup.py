@@ -519,8 +519,11 @@ def _do_skills(console) -> None:
     if (home / ".cursor").is_dir():
         detected.append("cursor")
         labels.append("Cursor")
-    if (home / ".codex").is_dir():
-        # Codex reads its global instructions only from ~/.codex/AGENTS.md.
+    from comfy_cli.skills import codex_home
+
+    if codex_home().is_dir():
+        # Codex reads its global instructions from $CODEX_HOME/AGENTS.md
+        # (default ~/.codex/AGENTS.md).
         detected.append("codex")
         labels.append("Codex")
 
