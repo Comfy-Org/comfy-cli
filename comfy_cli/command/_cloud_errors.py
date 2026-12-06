@@ -293,9 +293,9 @@ def free_tier_api_key_error(operation: str, server_message: str | None, details:
     """
     envelope = payment_required_error(operation, 403, "FREE_TIER_NOT_ALLOWED", server_message, details)
     envelope["hint"] = (
-        "free-tier accounts cannot run workflows with an API key, so retrying will not help and nothing was "
-        "queued: unset COMFY_CLOUD_API_KEY and run `comfy cloud login` to use the free allowance, or move the "
-        "workspace to a paid plan"
+        f"Comfy Cloud refused this {operation} because free-tier accounts cannot use an API key, so retrying "
+        "will not help: sign in with `comfy cloud login` instead of the key (unset COMFY_CLOUD_API_KEY if it is "
+        "set, since it outranks a sign-in) to use the free allowance, or move the workspace to a paid plan"
     )
     return envelope
 
@@ -344,7 +344,9 @@ def emit_status_error(
         renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details))
         return
     if status == 403:
-        reason, server_message = _typed_error(details)
+        # Same body source as the scope check: ``run``'s poll puts the body only
+        # in ``scope_body``, and its submit truncates ``details.body``.
+        reason, server_message = _typed_error({"body": scope_body if scope_body is not None else details.get("body")})
         if reason == "FREE_TIER_NOT_ALLOWED":
             renderer.error(**free_tier_api_key_error(operation, server_message, details))
             return

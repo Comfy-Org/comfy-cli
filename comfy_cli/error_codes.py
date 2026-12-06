@@ -439,7 +439,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ErrorCode(
         "cloud_payment_required",
         "Comfy Cloud only: the cloud refused the request because the account's plan does not allow it "
-        "(HTTP 402, or a legacy HTTP 429 with a plan-refusal type: free generations used up, subscription "
+        "(HTTP 402, a legacy HTTP 429 with a plan-refusal type, or an HTTP 403 `FREE_TIER_NOT_ALLOWED` when a "
+        "free-tier account sends an API key: free generations used up, subscription "
         "required, a partner node or model that needs a paid plan). Not throttling and not a problem with "
         "the workflow; nothing was queued. `details.status` is the HTTP status, `details.reason` the "
         "server's refusal type when it sent one, and `details.body` its message.",

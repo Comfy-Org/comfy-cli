@@ -352,6 +352,33 @@ def test_403_free_tier_api_key_names_the_credential_not_the_workflow():
     assert "workflow is valid" not in hint
 
 
+def test_403_free_tier_detected_from_scope_body_when_details_omit_or_cut_the_body():
+    """``run``'s poll passes the body only as ``scope_body``; its submit truncates ``details.body``."""
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    full = (
+        '{"error":{"message":"API key authentication is not available","type":"FREE_TIER_NOT_ALLOWED"}'
+        + " " * 3000
+        + "}"
+    )
+    for details in ({"status": 403}, {"status": 403, "body": full[:2000]}):
+        renderer = _FakeRenderer()
+        emit_status_error(
+            renderer,
+            status=403,
+            retry_after=None,
+            operation="poll",
+            message="Cloud server rejected the request (HTTP 403)",
+            hint="check the workflow is valid",
+            details=details,
+            scope_body=full,
+        )
+        call = renderer.calls[0]
+        assert call["code"] == "cloud_payment_required", details
+        assert call["details"]["reason"] == "FREE_TIER_NOT_ALLOWED"
+        assert "poll" in call["hint"] and "queued" not in call["hint"]
+
+
 @pytest.mark.parametrize("body", ["", '{"error":{"type":"FORBIDDEN","message":"no"}}', "not json"])
 def test_other_403_bodies_keep_the_callers_envelope(body: str):
     call = _emit_submit(body, status=403)
