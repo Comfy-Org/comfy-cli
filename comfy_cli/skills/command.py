@@ -43,12 +43,15 @@ from comfy_cli import knowledge, tracking
 from comfy_cli.output import get_renderer, rprint
 from comfy_cli.skills import (
     BUNDLED_SKILLS,
+    DEFAULT_TARGETS,
     REFERENCE_SKILLS,
     SHIPPED_NAME_HINT,
     ShippedSkillNameError,
     TargetKind,
+    _agents_block_present,
     _compute_skill_state,
     _looks_like_path,
+    codex_home,
     default_skill_names,
     frontmatter_description,
     load_skill_source,
@@ -149,6 +152,23 @@ def _path_parts(token: str) -> list[str]:
     return [part for part in token.lower().replace(os.sep, "/").split("/") if part]
 
 
+def _is_codex_home_agents_md(parts: list[str]) -> bool:
+    """True when *parts* names the ``codex`` target's own user-scope file.
+
+    That is ``~/.codex/AGENTS.md`` or ``$CODEX_HOME/AGENTS.md`` exactly, not any
+    ``.codex/AGENTS.md``: ``./.codex/AGENTS.md`` or ``/repo/.codex/AGENTS.md`` is
+    a file the codex target never writes.
+    """
+    if len(parts) < 2 or parts[-1] != "agents.md":
+        return False
+    candidates = {
+        tuple(_path_parts(str(Path.home() / ".codex" / "AGENTS.md"))),
+        tuple(_path_parts(str(codex_home() / "AGENTS.md"))),
+        ("~", ".codex", "agents.md"),
+    }
+    return tuple(parts) in candidates
+
+
 def _is_foreign_agents_md(parts: list[str]) -> bool:
     """True when *parts* names an AGENTS.md that no scope of this command writes.
 
@@ -164,9 +184,11 @@ def _is_foreign_agents_md(parts: list[str]) -> bool:
     """
     if len(parts) < 2 or parts[-1] != "agents.md":
         return False
+    if _is_codex_home_agents_md(parts):
+        # The ``codex`` target's own destination.
+        return False
     parent = parts[-2]
-    # ``.codex/AGENTS.md`` is the ``codex`` target's own destination.
-    return parent.startswith(".") and parent not in (".", "..", ".codex")
+    return parent.startswith(".") and parent not in (".", "..")
 
 
 def _is_skill_path(parts: list[str]) -> bool:
@@ -199,7 +221,7 @@ def _destination_hint(token: str) -> TargetKind | None:
     if not parts or _is_skill_path(parts) or _is_foreign_agents_md(parts):
         return None
     if parts[-1] == "agents.md":
-        return "codex" if len(parts) >= 2 and parts[-2] == ".codex" else "agents-md"
+        return "codex" if _is_codex_home_agents_md(parts) else "agents-md"
     for part in parts:
         kind = _DESTINATION_PARTS.get(part)
         if kind is not None:
@@ -228,6 +250,12 @@ def _unknown_target(token: str) -> typer.BadParameter:
         )
     if _shaped_like_path(normalized):
         hint = _destination_hint(normalized)
+        if hint == "codex":
+            return typer.BadParameter(
+                f"--target got {token!r}, which looks like a path. --target takes a target name, "
+                "and that destination is the codex target at --scope user; pass `--target codex` "
+                "(at --scope project the codex target writes <project root>/AGENTS.md instead)"
+            )
         if hint is not None:
             return typer.BadParameter(
                 f"--target got {token!r}, which looks like a path. --target takes a target name, "
@@ -238,7 +266,7 @@ def _unknown_target(token: str) -> typer.BadParameter:
                 f"--target got {token!r}, which is an AGENTS.md this command does not write. "
                 "`--target agents-md` writes ~/AGENTS.md at --scope user and "
                 "<project root>/AGENTS.md at --scope project, and `--target codex` writes "
-                "~/.codex/AGENTS.md; nothing else"
+                "$CODEX_HOME/AGENTS.md (default ~/.codex/AGENTS.md) at --scope user; nothing else"
             )
         return typer.BadParameter(
             f"--target got {token!r}, which looks like a path. --target picks where skills are "
@@ -626,18 +654,27 @@ def status_cmd(
 ):
     renderer = get_renderer()
     s = _scope(scope)
-    plans = plan_install(scope=s, project_root=Path.cwd())
+    # List the opt-in ``codex`` file too, so blocks an explicit ``--target codex``
+    # install wrote stay visible (uninstall covers it the same way).
+    plans = plan_install(scope=s, targets=(*DEFAULT_TARGETS, "codex"), project_root=Path.cwd())
     manifest = read_manifest()
     rows = []
     for p in plans:
         state = _compute_skill_state(p.path, p.skill, manifest)
+        if p.kind == "codex":
+            try:
+                block = _agents_block_present(p.path, p.skill)
+            except (OSError, UnicodeDecodeError):
+                block = False
+            if not block:
+                state = "missing"
         rows.append(
             {
                 "skill": p.skill,
                 "kind": p.kind,
                 "scope": p.scope,
                 "path": str(p.path),
-                "installed": p.exists,
+                "installed": p.exists if p.kind != "codex" else state != "missing",
                 "state": state,
             }
         )

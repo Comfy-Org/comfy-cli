@@ -545,7 +545,11 @@ def uninstall(
     chosen = targets if targets else (*DEFAULT_TARGETS, "codex")
     for plan in plan_install(scope=scope, targets=chosen, skills=skills, project_root=project_root):
         if dry_run:
-            action: Literal["would_remove", "absent"] = "would_remove" if plan.exists else "absent"
+            try:
+                present = _agents_block_present(plan.path, plan.skill) if plan.kind in _FENCED_KINDS else plan.exists
+            except (OSError, UnicodeDecodeError):
+                present = plan.exists
+            action: Literal["would_remove", "absent"] = "would_remove" if present else "absent"
             results.append(
                 TargetResult(skill=plan.skill, kind=plan.kind, scope=plan.scope, path=plan.path, action=action)
             )
@@ -608,7 +612,10 @@ def _agents_block_present(path: Path, skill_name: str) -> bool:
 
 
 def _prune_one(name: str, kind: TargetKind, scope: Scope, path: Path, dry_run: bool) -> TargetResult:
-    present = _agents_block_present(path, name) if kind in _FENCED_KINDS else path.exists()
+    try:
+        present = _agents_block_present(path, name) if kind in _FENCED_KINDS else path.exists()
+    except (OSError, UnicodeDecodeError) as e:
+        return TargetResult(skill=name, kind=kind, scope=scope, path=path, action="skipped", reason=str(e))
     if not present:
         return TargetResult(skill=name, kind=kind, scope=scope, path=path, action="absent")
 
@@ -663,7 +670,9 @@ def prune_retired(
     results: list[TargetResult] = []
     for name in RETIRED_SKILLS:
         all_paths = _resolve_paths(skill_name=name, scope=scope, project_root=root)
-        kinds = _select_kinds(targets, all_paths, defaults=list(all_paths))
+        # ``codex`` is opt-in: no retired skill was ever written there, so a
+        # bare prune leaves the user's Codex instructions file untouched.
+        kinds = _select_kinds(targets, all_paths, defaults=DEFAULT_TARGETS)
         for kind in kinds:
             results.append(_prune_one(name, kind, scope, all_paths[kind], dry_run))
     return results
@@ -764,6 +773,13 @@ def _write_cursor_rule(path: Path, content: str, *, skill_name: str) -> None:
 
 def _upsert_agents_md_block(path: Path, content: str, *, skill_name: str) -> None:
     start, end = _agents_fence(skill_name)
+    if start in content or end in content:
+        # A body carrying its own fence marker would end the block early, and
+        # whatever followed would survive uninstall and prune.
+        raise OSError(f"skill body contains its own fence marker {end!r}; refusing to write it")
+    # Write through a symlink (e.g. a dotfiles-managed AGENTS.md) rather than
+    # replacing the link with a regular file.
+    path = path.resolve()
     block = f"\n{start}\n{content}\n{end}\n"
     if not path.exists():
         atomic_write_text(path, block.lstrip("\n"))
@@ -788,7 +804,7 @@ def _remove_agents_md_block(path: Path, *, skill_name: str) -> bool:
     before, _, rest = text.partition(start)
     _, _, after = rest.partition(end)
     new = before.rstrip() + ("\n" + after.lstrip("\n") if after.strip() else "\n")
-    path.write_text(new, encoding="utf-8")
+    atomic_write_text(path.resolve(), new)
     return True
 
 
