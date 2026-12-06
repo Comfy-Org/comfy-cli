@@ -56,3 +56,27 @@ def test_non_comfy_answer(err):
 def test_http_error_never_says_launch():
     hint = local_http_error_hint("http://127.0.0.1:8188")
     assert "comfy launch" not in hint and "running" in hint
+
+
+@pytest.mark.parametrize("addr", ["0.0.0.0:8188", "http://0.0.0.0:8188", "http://[::]:8188"])
+def test_wildcard_target_is_this_machine(addr):
+    assert local_not_running_hint(addr) == LAUNCH_HINT
+
+
+def test_http_error_means_running_not_unresponsive():
+    err = urllib.error.HTTPError("http://10.0.0.5:8188/models/checkpoints", 500, "boom", None, None)
+    assert local_unreachable_hint(err, "http://10.0.0.5:8188") == local_http_error_hint("http://10.0.0.5:8188")
+
+
+def test_dns_failure_says_resolve_not_running():
+    import socket
+
+    err = urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+    hint = local_unreachable_hint(err, "http://gpu-bxo.lan:8188")
+    assert "resolved" in hint and "did not respond" not in hint and "comfy launch" not in hint
+
+
+def test_unparseable_address_does_not_raise():
+    # an unmatched bracket makes urlsplit raise ValueError; the hint must still render
+    hint = local_not_running_hint("http://[::1:8188")
+    assert "comfy launch" not in hint

@@ -2061,11 +2061,7 @@ def _batch_check_rows(
             renderer.error(
                 code="server_not_running",
                 message=f"local ComfyUI server is unreachable, cannot check installed models: {e}",
-                hint=local_unreachable_hint(
-                    e,
-                    target.base_url,
-                    launch="run `comfy launch` to start a local server, or use --local-only for an index-only filter",
-                ),
+                hint=local_unreachable_hint(e, target.base_url) + ", or use --local-only for an index-only filter",
             )
             raise typer.Exit(code=1) from e
 

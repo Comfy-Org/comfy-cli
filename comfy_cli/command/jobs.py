@@ -1461,7 +1461,8 @@ def status_cmd(
                 f"was last seen (submitted {st.submitted_at}, last update {st.updated_at}). The server "
                 f"may have died while executing it (e.g. killed by the OS on an out-of-memory allocation)."
             ),
-            hint="run: comfy launch — then check `comfy jobs ls` for the job's last recorded state",
+            hint=local_not_running_hint(f"{h}:{p}", launch="run: comfy launch")
+            + " — then check `comfy jobs ls` for the job's last recorded state",
             details={
                 "host": h,
                 "port": p,
