@@ -337,7 +337,8 @@ def _level2_headings() -> list[tuple[int, str]]:
         m = _FENCE.match(line)
         if m:
             if fence is None:
-                fence = m.group(1)
+                if m[1][0] != "`" or "`" not in m[2]:
+                    fence = m[1]
             elif m[1][0] == fence[0] and len(m[1]) >= len(fence) and not m[2].strip():
                 fence = None
             continue
@@ -482,3 +483,11 @@ def test_headings_inside_code_fences_are_ignored(tmp_path, monkeypatch, opening,
     monkeypatch.setattr(sys.modules[__name__], "DOC", fake)
     assert [line for _, line in _level2_headings() if line == "## visible after the fence"]
     test_top_level_sections_are_numbered_once_and_in_order()
+
+
+def test_invalid_backtick_fence_cannot_hide_a_duplicate_amendment(tmp_path, monkeypatch):
+    n = _top_sections()[-1][1]
+    extra = f"\n```invalid`info\n\n## {n}. Amendment v1.{n - _AMENDMENT_OFFSET} — 2026-12-05 (duplicate)\n"
+    _check_fails_on(
+        tmp_path, monkeypatch, extra, test_top_level_sections_are_numbered_once_and_in_order, rf"§{n} at lines"
+    )
