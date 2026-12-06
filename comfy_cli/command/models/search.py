@@ -808,7 +808,7 @@ def _local_search(
     return all_matches[:limit], len(all_matches)
 
 
-def _local_search_failure_hint(e: BaseException, target) -> str:
+def _local_search_failure_hint(e: BaseException, target, *, env_pinned_local: bool) -> str:
     """Hint for a failed local models search. No auth is involved locally.
 
     Only a refused connection on this machine means "start a server here"; a
@@ -817,10 +817,7 @@ def _local_search_failure_hint(e: BaseException, target) -> str:
     """
     if isinstance(e, (json.JSONDecodeError, ResponseTooLarge)):
         return f"{target.base_url} answered, but not with a model list; check `--host`/`--port` or COMFY_LOCAL_URL points at ComfyUI"
-    # COMFY_WHERE=local is how an agent host (comfy-mcp) pins every call to
-    # local. Its tools cannot pass `--where`, so the cloud clause would be
-    # advice the caller cannot act on.
-    if os.environ.get("COMFY_WHERE", "").strip().lower() == "local":
+    if env_pinned_local:
         launch = LAUNCH_HINT
     else:
         launch = (
@@ -878,6 +875,7 @@ def search_cmd(
         int | None,
         typer.Option(help="Server port (defaults to COMFY_LOCAL_URL or 8188). Local targets only."),
     ] = None,
+    ctx: typer.Context = None,
 ):
     renderer = get_renderer()
     if type_ is not None:
@@ -903,7 +901,15 @@ def search_cmd(
             else "the local server answered with an error; check `--type` names a folder from `comfy models list-folders`",
         )
     except (urllib.error.URLError, OSError, json.JSONDecodeError, ResponseTooLarge) as e:
-        hint = "check connectivity / auth" if target.is_cloud else _local_search_failure_hint(e, target)
+        hint = "check connectivity / auth"
+        if not target.is_cloud:
+            # The root callback also writes COMFY_WHERE for the global flag.
+            # Keep the Cloud option when either CLI flag selected the route.
+            global_where = ctx.find_root().params.get("where") if ctx is not None else None
+            env_pinned_local = (
+                not (where or global_where) and os.environ.get("COMFY_WHERE", "").strip().lower() == "local"
+            )
+            hint = _local_search_failure_hint(e, target, env_pinned_local=env_pinned_local)
         renderer.error(
             code="cloud_http_error" if target.is_cloud else "server_not_running",
             message=f"models search failed: {e}",
