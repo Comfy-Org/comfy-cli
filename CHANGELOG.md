@@ -49,6 +49,8 @@ history.
 
 ### Fixed
 
+- Model path matching in `comfy workflow set-widget` and suggestions in
+  `comfy workflow validate` now handle both Windows and POSIX separators.
 - `comfy models search` against a local server that is not running now hints
   `comfy launch` or `--where cloud` instead of "check connectivity / auth"; no
   auth is involved locally. A refused non-loopback host, a timeout or a non-model
