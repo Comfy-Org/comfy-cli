@@ -1031,3 +1031,16 @@ def test_free_spot_keeps_the_anchor_row_edge_under_a_stack_already_past_the_wrap
         _node(20, (500, 208), (270, 138)),
     ]
     assert layout.free_spot(seed, 210) == (500 + 270 + layout.COL_GAP, 208)
+
+
+def test_free_spot_accounts_for_rows_beyond_the_first_32():
+    seed = [
+        _node(1, (0, 0), (270, 138)),
+        *[_node(i + 2, (350, 208 * i), (270, 138)) for i in range(34)],
+    ]
+    assert layout.free_spot(seed, 2020) == (0, 208 * 34)
+
+
+def test_free_spot_keeps_anchor_row_when_upper_row_extends_past_both_edges():
+    seed = [_node(1, (-1000, 0), (4000, 138)), _node(2, (1000, 208), (270, 138))]
+    assert layout.free_spot(seed, 210) == (1000 + 270 + layout.COL_GAP, 208)

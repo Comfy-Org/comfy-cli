@@ -405,58 +405,63 @@ def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
         box = _bbox(dicts)
         return (box[2] + COL_GAP, box[1] + TITLE_H) if box else None
 
-    _, ly, _, _ = rects[-1]
-    row_left, row_top, row_right, row_bottom = _row_span(rects, rects[-1])
-
-    # The wrap width bounds the whole stack of rows, not just the anchor's row. Loose
-    # columns beside a flow wrap into rows that start right of the flow, so the last
-    # row's own left edge sat mid-graph and a wide next block ran past _WRAP_W (#1244).
-    # Walk up through the rows stacked directly above and take the leftmost edge. A row
-    # counts as directly above when it overlaps horizontally (with the same two-column
-    # slack `_row_span` allows) and its tallest node ends within two row gaps: levelled
-    # rows sit ROW_GAP apart below their tallest node, whatever their short nodes do.
-    slack = 2 * COL_GAP
-    wrap_left = row_left
-    probe_left, probe_top, probe_right = row_left, row_top, row_right
-    # 32 rows bounds the cost on a tall imported graph; a planner-built stack needs fewer.
-    for _ in range(32):
-        above = [
-            r
-            for r in rects
-            if r[1] + r[3] <= probe_top and r[0] < probe_right + slack and probe_left - slack < r[0] + r[2]
-        ]
-        if not above:
-            break
-        left, top, right, bottom = _row_span(rects, max(above, key=lambda r: r[1] + r[3]))
-        if probe_top - bottom > 2 * ROW_GAP:
-            break
-        probe_left, probe_top, probe_right = left, top, right
-        wrap_left = min(wrap_left, left)
-    # A stack already wider than _WRAP_W was not laid out by this wrap (an imported or
-    # hand-built graph). Measuring from its far-left edge would push even a small node
-    # off the anchor's row, so keep the anchor row's own edge there.
-    if row_right - wrap_left > _WRAP_W:
-        wrap_left = row_left
+    anchor_x, anchor_top, _, anchor_height = rects[-1]
+    band = [r for r in rects if r[1] < anchor_top + anchor_height and anchor_top < r[1] + r[3]]
+    row = _row_span(band, anchor_x)
+    _, _, row_right, row_bottom = row
+    wrap_left = _stack_wrap_left(rects, row)
 
     x = row_right + COL_GAP
     if x + block_width - wrap_left <= _WRAP_W:
-        return x, ly + TITLE_H
+        return x, anchor_top + TITLE_H
     return wrap_left, row_bottom + ROW_GAP + TITLE_H
 
 
-def _row_span(rects: list, anchor: tuple) -> tuple[float, float, float, float]:
-    """(left, top, right, bottom) of the horizontal run at `anchor`'s height.
+def _stack_wrap_left(rects: list[tuple], anchor_row: tuple) -> float:
+    """Measure the rows directly above the anchor to find the wrap origin."""
+    probe_left, probe_top, probe_right, _ = anchor_row
+    stack_left, stack_right = probe_left, probe_right
+    slack = 2 * COL_GAP
+    # Pick the closest node above each successive row. Its occupied top and
+    # bottom move upwards at every step, so reuse the vertical band as we go.
+    # This traverses the full stack without rescanning all rectangles per row.
+    by_bottom = sorted(((r[1] + r[3], r) for r in rects), key=lambda entry: entry[0], reverse=True)
+    band: list[tuple] = []
+    band_end = 0
+    for bottom, (x, y, width, _) in by_bottom:
+        if bottom > probe_top or x >= probe_right + slack or x + width <= probe_left - slack:
+            continue
+        band = [r for r in band if r[1] < bottom]
+        while band_end < len(by_bottom) and by_bottom[band_end][0] > y:
+            _, rect = by_bottom[band_end]
+            band_end += 1
+            if rect[1] < bottom:
+                band.append(rect)
+        left, top, right, row_bottom = _row_span(band, x)
+        if probe_top - row_bottom > 2 * ROW_GAP:
+            break
+        probe_left, probe_top, probe_right = left, top, right
+        stack_left = min(stack_left, left)
+        stack_right = max(stack_right, right)
+        # An already oversized stack keeps the anchor's edge. Otherwise a
+        # distant edge in an imported graph could force even small nodes to wrap.
+        if stack_right - stack_left > _WRAP_W:
+            return anchor_row[0]
+    return stack_left
+
+
+def _row_span(band: list[tuple], anchor_x: float) -> tuple[float, float, float, float]:
+    """Bounds of the horizontal run in the occupied band containing the anchor.
 
     Allow up to two column gaps between pieces so a loosely spaced row still reads as
     one row; a far piece only joins when it lies left of the anchor."""
-    lx, ly, _, lh = anchor
-    band = sorted(r for r in rects if r[1] < ly + lh and ly < r[1] + r[3])
+    band = sorted(band)
     reach = 2 * COL_GAP
     row_left, row_top, width, height = band[0]
     row_right, row_bottom = row_left + width, row_top + height
     for x, y, w, h in band[1:]:
         if x > row_right + reach:
-            if x > lx:
+            if x > anchor_x:
                 break
             row_left, row_top, row_right, row_bottom = x, y, x + w, y + h
         else:
