@@ -10,6 +10,7 @@ from comfy_cli.local_hints import (
     local_not_running_hint,
     local_unreachable_hint,
 )
+from comfy_cli.local_hints import _missing_install_path as _REAL_MISSING_INSTALL_PATH
 
 REFUSED = urllib.error.URLError(ConnectionRefusedError(111, "refused"))
 
@@ -82,9 +83,15 @@ def test_unparseable_address_does_not_raise():
     assert "comfy launch" not in hint
 
 
+def _real_probe(monkeypatch):
+    # conftest stubs the probe to "installed"; these tests exercise the real one
+    monkeypatch.setattr("comfy_cli.local_hints._missing_install_path", _REAL_MISSING_INSTALL_PATH)
+
+
 def _workspace(monkeypatch, path):
     from comfy_cli.workspace_manager import WorkspaceManager
 
+    _real_probe(monkeypatch)
     monkeypatch.setattr(WorkspaceManager(), "workspace_path", path)
 
 
@@ -112,5 +119,6 @@ def test_workspace_resolution_failure_falls_back_to_launch(monkeypatch):
     def boom(self):
         raise RuntimeError("no workspace")
 
+    _real_probe(monkeypatch)
     monkeypatch.setattr(type(WorkspaceManager()), "_resolve", boom)
     assert local_not_running_hint("localhost:8188") == LAUNCH_HINT
