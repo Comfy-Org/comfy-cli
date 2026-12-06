@@ -1961,6 +1961,19 @@ def test_codex_hint_follows_codex_home(tmp_path: Path, monkeypatch: pytest.Monke
     assert _destination_hint(relative) != "codex"
 
 
+def test_codex_hint_with_relative_codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A relative CODEX_HOME resolves against the cwd; its relative spelling is the codex file."""
+    from comfy_cli.skills.command import _destination_hint
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CODEX_HOME", "work/profile")
+    monkeypatch.chdir(tmp_path)
+    assert _destination_hint("work/profile/AGENTS.md") == "codex"
+    assert _destination_hint("./work/profile/AGENTS.md") == "codex"
+    assert _destination_hint(str(tmp_path / "work" / "profile" / "AGENTS.md")) == "codex"
+    assert _destination_hint("other/profile/AGENTS.md") != "codex"
+
+
 def test_setup_label_names_the_configured_codex_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from comfy_cli.command.setup import _pretty_target
 

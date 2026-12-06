@@ -152,31 +152,22 @@ def _path_parts(token: str) -> list[str]:
     return [part for part in token.lower().replace(os.sep, "/").split("/") if part]
 
 
-def _is_rooted(token: str) -> bool:
-    """True when *token* is absolute or ``~``-prefixed, so it names one file
-    regardless of the working directory."""
-    return token.startswith(("/", "~")) or os.path.isabs(token)
-
-
 def _is_codex_home_agents_md(token: str) -> bool:
     """True when *token* names the ``codex`` target's own user-scope file.
 
     That is ``~/.codex/AGENTS.md`` or ``$CODEX_HOME/AGENTS.md`` exactly, not any
     ``.codex/AGENTS.md``: ``./.codex/AGENTS.md`` or ``/repo/.codex/AGENTS.md`` is
-    a file the codex target never writes. A relative token never matches: with
-    ``CODEX_HOME=/work/profile``, ``work/profile/AGENTS.md`` names a file under
-    the working directory, not the one the codex target writes.
+    a file the codex target never writes. The token and the configured
+    destination are both made absolute against the same working directory, so a
+    relative ``CODEX_HOME`` matches its relative spelling, and with
+    ``CODEX_HOME=/work/profile`` a relative ``work/profile/AGENTS.md`` (a file
+    under the working directory) does not. Lexical only, no filesystem access.
     """
     parts = _path_parts(token)
-    if len(parts) < 2 or parts[-1] != "agents.md" or not _is_rooted(token):
+    if len(parts) < 2 or parts[-1] != "agents.md":
         return False
-    configured = codex_home() / "AGENTS.md"
-    candidates = {tuple(_path_parts(str(configured)))}
-    # The default-home spellings name the destination only when CODEX_HOME
-    # does not move it elsewhere.
-    if configured == Path.home() / ".codex" / "AGENTS.md":
-        candidates.add(("~", ".codex", "agents.md"))
-    return tuple(parts) in candidates
+    configured = os.path.abspath(codex_home() / "AGENTS.md")
+    return _path_parts(os.path.abspath(os.path.expanduser(token))) == _path_parts(configured)
 
 
 def _is_foreign_agents_md(token: str) -> bool:
