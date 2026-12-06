@@ -49,6 +49,9 @@ history.
 
 ### Fixed
 
+- `comfy models search` against a local server that is not running now hints
+  `comfy launch` or `--where cloud` instead of "check connectivity / auth"; no
+  auth is involved locally.
 - A local agent run with partner nodes no longer fails with "Unauthorized:
   Please login first to use this node" when the agent's handed-in token
   expires mid-run. On a loopback ComfyUI, the stored sign-in's renewable
