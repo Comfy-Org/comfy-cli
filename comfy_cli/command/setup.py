@@ -559,6 +559,11 @@ def _do_skills(console) -> None:
 
 
 def _pretty_target(kind: str) -> str:
+    if kind == "codex":
+        from comfy_cli.skills import codex_home
+
+        dest = codex_home() / "AGENTS.md"
+        return "~/.codex/AGENTS.md" if dest == Path.home() / ".codex" / "AGENTS.md" else str(dest)
     return {
         "claude-code": ".claude/skills/",
         "cursor": ".cursor/rules/",

@@ -326,7 +326,7 @@ def _compute_skill_state(path: Path, skill_name: str, manifest: dict) -> SkillSt
 
     try:
         file_content = path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return "missing"
 
     file_sha = _sha256(file_content)
@@ -520,7 +520,7 @@ def install(
                 elif kind in _FENCED_KINDS:
                     _upsert_agents_md_block(path, content, skill_name=resolved.name)
                 results.append(TargetResult(skill=resolved.name, kind=kind, scope=scope, path=path, action="wrote"))
-            except OSError as e:
+            except (OSError, UnicodeDecodeError) as e:
                 results.append(
                     TargetResult(
                         skill=resolved.name, kind=kind, scope=scope, path=path, action="skipped", reason=str(e)
@@ -589,7 +589,7 @@ def uninstall(
                             action="absent",
                         )
                     )
-        except OSError as e:
+        except (OSError, UnicodeDecodeError) as e:
             results.append(
                 TargetResult(
                     skill=plan.skill,

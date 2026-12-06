@@ -1946,6 +1946,44 @@ def test_codex_hint_only_for_the_codex_home_file(tmp_path: Path, monkeypatch: py
     assert _destination_hint("/repo/.codex/AGENTS.md") is None
 
 
+def test_codex_hint_follows_codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """With CODEX_HOME set, ~/.codex/AGENTS.md is not where --target codex writes."""
+    from comfy_cli.skills.command import _destination_hint
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "profile"))
+    assert _destination_hint(str(tmp_path / "profile" / "AGENTS.md")) == "codex"
+    assert _destination_hint("~/.codex/AGENTS.md") != "codex"
+    assert _destination_hint(str(tmp_path / "home" / ".codex" / "AGENTS.md")) != "codex"
+
+
+def test_setup_label_names_the_configured_codex_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli.command.setup import _pretty_target
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    assert _pretty_target("codex") == "~/.codex/AGENTS.md"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "profile"))
+    assert _pretty_target("codex") == str(tmp_path / "profile" / "AGENTS.md")
+
+
+def test_undecodable_codex_file_is_skipped_not_raised(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Invalid UTF-8 in the Codex file skips that target and leaves the file alone."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    codex_md = tmp_path / ".codex" / "AGENTS.md"
+    codex_md.parent.mkdir()
+    codex_md.write_bytes(b"\xff\xfe not utf-8")
+    name = default_skill_names()[0]
+    installed = install(scope="user", targets=["codex"], skills=[name])
+    assert [(r.kind, r.action) for r in installed] == [("codex", "skipped")]
+    removed = uninstall(scope="user", targets=["codex"], skills=[name])
+    assert [(r.kind, r.action) for r in removed] == [("codex", "skipped")]
+    assert codex_md.read_bytes() == b"\xff\xfe not utf-8"
+    result = CliRunner().invoke(app, ["status"])
+    assert result.exit_code == 0, result.output
+
+
 def test_codex_and_agents_md_at_project_scope_write_one_block(tmp_path: Path):
     """At project scope Codex reads <root>/AGENTS.md, the agents-md file, so
     naming both targets must not write or report the same block twice."""

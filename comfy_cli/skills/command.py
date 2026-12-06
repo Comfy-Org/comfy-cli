@@ -161,11 +161,12 @@ def _is_codex_home_agents_md(parts: list[str]) -> bool:
     """
     if len(parts) < 2 or parts[-1] != "agents.md":
         return False
-    candidates = {
-        tuple(_path_parts(str(Path.home() / ".codex" / "AGENTS.md"))),
-        tuple(_path_parts(str(codex_home() / "AGENTS.md"))),
-        ("~", ".codex", "agents.md"),
-    }
+    configured = codex_home() / "AGENTS.md"
+    candidates = {tuple(_path_parts(str(configured)))}
+    # The default-home spellings name the destination only when CODEX_HOME
+    # does not move it elsewhere.
+    if configured == Path.home() / ".codex" / "AGENTS.md":
+        candidates.add(("~", ".codex", "agents.md"))
     return tuple(parts) in candidates
 
 
