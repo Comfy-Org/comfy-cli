@@ -80,3 +80,37 @@ def test_unparseable_address_does_not_raise():
     # an unmatched bracket makes urlsplit raise ValueError; the hint must still render
     hint = local_not_running_hint("http://[::1:8188")
     assert "comfy launch" not in hint
+
+
+def _workspace(monkeypatch, path):
+    from comfy_cli.workspace_manager import WorkspaceManager
+
+    monkeypatch.setattr(WorkspaceManager(), "workspace_path", path)
+
+
+def test_loopback_with_no_install_says_install(monkeypatch, tmp_path):
+    _workspace(monkeypatch, str(tmp_path))
+    hint = local_not_running_hint("127.0.0.1:8188", launch="run: comfy launch")
+    assert "comfy install" in hint and str(tmp_path) in hint and hint.endswith("run: comfy launch")
+
+
+def test_loopback_with_install_says_launch(monkeypatch, tmp_path):
+    (tmp_path / "main.py").write_text("")
+    _workspace(monkeypatch, str(tmp_path))
+    assert local_not_running_hint("127.0.0.1:8188", launch="run: comfy launch") == "run: comfy launch"
+
+
+def test_remote_never_says_install(monkeypatch, tmp_path):
+    _workspace(monkeypatch, str(tmp_path))
+    hint = local_not_running_hint("10.0.0.5:8188")
+    assert "comfy install" not in hint and "10.0.0.5" in hint
+
+
+def test_workspace_resolution_failure_falls_back_to_launch(monkeypatch):
+    from comfy_cli.workspace_manager import WorkspaceManager
+
+    def boom(self):
+        raise RuntimeError("no workspace")
+
+    monkeypatch.setattr(type(WorkspaceManager()), "_resolve", boom)
+    assert local_not_running_hint("localhost:8188") == LAUNCH_HINT

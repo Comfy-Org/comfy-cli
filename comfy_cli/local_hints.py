@@ -9,6 +9,7 @@ respond", and a server that answered with an HTTP error is already running.
 from __future__ import annotations
 
 import json
+import os
 import socket
 import urllib.error
 import urllib.parse
@@ -39,9 +40,31 @@ def _is_this_machine(hostname: str) -> bool:
     return hostname in _THIS_MACHINE_WILDCARDS or is_loopback_host(hostname)
 
 
+def _missing_install_path() -> str | None:
+    """The resolved workspace path when it holds no ComfyUI (no main.py), else None.
+
+    Never raises: this runs on error paths, so any failure to resolve the
+    workspace falls back to the plain launch hint.
+    """
+    try:
+        from comfy_cli.workspace_manager import WorkspaceManager
+
+        path = WorkspaceManager().workspace_path
+    except Exception:
+        return None
+    if not path or os.path.isfile(os.path.join(path, "main.py")):
+        return None
+    return path
+
+
 def local_not_running_hint(address: str, *, launch: str = LAUNCH_HINT) -> str:
     """Nothing answered at *address* (``host:port`` or a base URL)."""
     if _is_this_machine(_hostname(address)):
+        missing = _missing_install_path()
+        if missing:
+            # `comfy launch` alone would fail too: there is nothing to launch.
+            # Keep the caller's hint (it may offer an alternative such as Cloud).
+            return f"no ComfyUI is installed at {missing}; run `comfy install` first, then {launch}"
         return launch
     return f"nothing is answering at {address}; start ComfyUI on that machine or check `--host`/`--port` or COMFY_LOCAL_URL"
 
