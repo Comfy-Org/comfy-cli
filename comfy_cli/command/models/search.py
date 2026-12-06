@@ -877,10 +877,16 @@ def search_cmd(
             hint="check auth (`comfy cloud whoami`) or network",
         )
     except (urllib.error.URLError, OSError, json.JSONDecodeError, ResponseTooLarge) as e:
+        if not target.is_cloud and isinstance(e, (urllib.error.URLError, ConnectionError)):
+            # Nothing answered locally: no auth is involved, so say how to start
+            # a server or where else the same search runs.
+            hint = "run `comfy launch` to start a local server, or search Comfy Cloud with `--where cloud`"
+        else:
+            hint = "check connectivity / auth"
         renderer.error(
             code="cloud_http_error" if target.is_cloud else "server_not_running",
             message=f"models search failed: {e}",
-            hint="check connectivity / auth",
+            hint=hint,
         )
         raise typer.Exit(code=1) from e
 
