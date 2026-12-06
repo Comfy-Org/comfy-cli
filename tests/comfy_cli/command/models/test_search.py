@@ -309,7 +309,8 @@ class TestSearchUnreachableLocalHint:
     def test_global_where_flag_keeps_the_cloud_clause(self, local_target, monkeypatch):
         from comfy_cli.cmdline import app
 
-        monkeypatch.delenv("COMFY_WHERE", raising=False)
+        # The root callback writes os.environ directly, so register the key for teardown.
+        monkeypatch.setenv("COMFY_WHERE", "local")
         err = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
         _patch_urlopen(monkeypatch, {"127.0.0.1:8188": err})
 
