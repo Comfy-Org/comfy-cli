@@ -291,13 +291,23 @@ def free_tier_api_key_error(operation: str, server_message: str | None, details:
     rewrite a workflow that is fine, so this names the credential instead. An
     env ``COMFY_CLOUD_API_KEY`` outranks a stored sign-in, hence the unset step.
     """
-    envelope = payment_required_error(operation, 403, "FREE_TIER_NOT_ALLOWED", server_message, details)
-    envelope["hint"] = (
-        f"Comfy Cloud refused this {operation} because free-tier accounts cannot use an API key, so retrying "
-        "will not help: sign in with `comfy cloud login` instead of the key (unset COMFY_CLOUD_API_KEY if it is "
-        "set, since it outranks a sign-in) to use the free allowance, or move the workspace to a paid plan"
-    )
-    return envelope
+    out_details = {**details, "status": 403, "reason": "FREE_TIER_NOT_ALLOWED"}
+    return {
+        # Its own code, not ``cloud_payment_required``: that code promises
+        # nothing was queued, which a poll-time refusal cannot (ADR-AUTOMATION-0003
+        # forbids widening a registered code's meaning).
+        "code": "cloud_api_key_not_allowed",
+        "message": (
+            f"Comfy Cloud refused the {operation} (HTTP 403, FREE_TIER_NOT_ALLOWED): "
+            f"{server_message or 'free-tier accounts cannot use an API key'}"
+        ),
+        "hint": (
+            f"Comfy Cloud refused this {operation} because free-tier accounts cannot use an API key, so retrying "
+            "will not help: sign in with `comfy cloud login` instead of the key (unset COMFY_CLOUD_API_KEY if it is "
+            "set, since it outranks a sign-in) to use the free allowance, or move the workspace to a paid plan"
+        ),
+        "details": out_details,
+    }
 
 
 def free_tier_refusal(operation: str, status: int, body: str | None, details: dict) -> dict | None:

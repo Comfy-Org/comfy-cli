@@ -343,7 +343,7 @@ def test_403_free_tier_api_key_names_the_credential_not_the_workflow():
     server_message = "API key authentication is not available for free tier accounts"
     call = _emit_submit(f'{{"error":{{"message":"{server_message}","type":"FREE_TIER_NOT_ALLOWED"}}}}', status=403)
 
-    assert call["code"] == "cloud_payment_required"
+    assert call["code"] == "cloud_api_key_not_allowed"
     assert server_message in call["message"]
     assert call["details"]["status"] == 403
     assert call["details"]["reason"] == "FREE_TIER_NOT_ALLOWED"
@@ -374,7 +374,7 @@ def test_403_free_tier_detected_from_scope_body_when_details_omit_or_cut_the_bod
             scope_body=full,
         )
         call = renderer.calls[0]
-        assert call["code"] == "cloud_payment_required", details
+        assert call["code"] == "cloud_api_key_not_allowed", details
         assert call["details"]["reason"] == "FREE_TIER_NOT_ALLOWED"
         assert "poll" in call["hint"] and "queued" not in call["hint"]
 
@@ -393,6 +393,18 @@ def test_registry_lists_cloud_payment_required():
     entry = by_code["cloud_payment_required"]
     assert "429" in entry.meaning
     assert "retry" in entry.hint.lower()
+
+
+def test_free_tier_api_key_refusal_has_its_own_code_and_payment_required_keeps_its_meaning():
+    """ADR-AUTOMATION-0003: codes are never repurposed, so the 403 gets a new code."""
+    from comfy_cli import error_codes
+
+    by_code = {c.code: c for c in error_codes.REGISTRY}
+    assert "403" not in by_code["cloud_payment_required"].meaning
+    assert "nothing was queued" in by_code["cloud_payment_required"].meaning
+    entry = by_code["cloud_api_key_not_allowed"]
+    assert "FREE_TIER_NOT_ALLOWED" in entry.meaning
+    assert "comfy cloud login" in entry.hint
 
 
 # --- 403 insufficient_scope → re-login guidance ------------------------------

@@ -2990,7 +2990,7 @@ class TestPollRateLimitedIsNotTerminal:
         [
             (
                 '{"error":{"message":"API key auth unavailable","type":"FREE_TIER_NOT_ALLOWED"}}',
-                "cloud_payment_required",
+                "cloud_api_key_not_allowed",
             ),
             ('{"error":{"message":"nope","type":"SOMETHING_ELSE"}}', "cloud_http_error"),
         ],
