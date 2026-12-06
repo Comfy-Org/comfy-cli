@@ -10,9 +10,8 @@ options were added to it. This test walks the real command tree, so a new
 added to one of the two lists with a reason.
 
 Known leaks are keyed on (option name, command), so a new command that takes
-an existing leaky name such as ``path`` still fails. The list is meant to only
-shrink: growing it means writing a new leak site into this file, where review
-sees it. When a name gets redacted, the stale-entry test fails and asks for it
+an existing leaky name such as ``path`` still fails. The test permits
+explicit additions to the list, which require a reason and review. When a name gets redacted, the stale-entry test fails and asks for it
 to be removed, so the list keeps matching what actually ships.
 """
 
@@ -35,9 +34,13 @@ from comfy_cli.cmdline import app
 _PATH_WORD = re.compile(r"(^|_)(dirs?|director(y|ies)|folders?|dest|paths?|files?|filenames?|lib|deps|out|output)(_|$)")
 
 # str-typed path options that ship verbatim today. Each one is a real leak of a
-# local path; this table records each (name, command) site so the test can stop
-# the table growing. Shrink it by adding the name to `tracking._SENSITIVE_EXACT`.
+# local path. Each (name, command) site needs explicit review. Redact the name
+# in `tracking._SENSITIVE_EXACT` to remove its entries.
 KNOWN_UNREDACTED_PATHS: dict[str, frozenset[str]] = {
+    "args": frozenset({"comfy deploy rename"}),
+    "fragment": frozenset({"comfy workflow fragment show", "comfy workflow fragment validate"}),
+    "python": frozenset({"comfy build init", "comfy build update", "comfy build status"}),
+    "template": frozenset({"comfy workflow insert-workflow"}),
     "changelog_file": frozenset(
         {
             "comfy node publish",
@@ -227,11 +230,28 @@ KNOWN_UNREDACTED_PATHS: dict[str, frozenset[str]] = {
     ),
 }
 
-# Names the pattern matches that do not carry a path.
+# These command sites accept paths under names the heuristic cannot identify.
+_PATHS_WITH_GENERIC_NAMES = frozenset(
+    {
+        ("args", "comfy deploy rename"),
+        ("fragment", "comfy workflow fragment show"),
+        ("fragment", "comfy workflow fragment validate"),
+        ("python", "comfy build init"),
+        ("python", "comfy build update"),
+        ("python", "comfy build status"),
+        ("template", "comfy workflow insert-workflow"),
+    }
+)
+
+# Command sites where a path-like name carries an identifier.
 NOT_A_PATH = frozenset(
     {
-        "output_node_ids",  # `comfy run --output-node-ids`: graph node ids
-        "folder",  # model folder name such as `checkpoints`, not a filesystem path
+        ("output_node_ids", "comfy run"),  # graph node IDs
+        ("folder", "comfy assets library upload"),  # model folder IDs
+        ("folder", "comfy model upload"),
+        ("folder", "comfy model list-folder"),
+        ("folder", "comfy models list-folder"),
+        ("folder", "comfy deploy models add"),
     }
 )
 
@@ -292,9 +312,10 @@ def _unredacted_path_sites() -> set[tuple[str, str]]:
     return {
         (name, where)
         for name, sites in _str_param_sites().items()
-        if name not in NOT_A_PATH and not tracking._is_sensitive(name)
+        if not tracking._is_sensitive(name)
         for where, opts in sites
-        if _looks_like_path(name, opts)
+        if (name, where) not in NOT_A_PATH
+        and (_looks_like_path(name, opts) or (name, where) in _PATHS_WITH_GENERIC_NAMES)
     }
 
 
@@ -322,10 +343,11 @@ def test_no_new_unredacted_path_option():
 def test_known_lists_have_no_stale_entries():
     live = _unredacted_path_sites()
     stale = sorted(_known_sites() - live)
-    stale_not_a_path = sorted(n for n in NOT_A_PATH if n not in _str_param_sites())
-    assert not stale and not stale_not_a_path, (
-        f"no longer an unredacted str option (redacted, retyped or removed): {stale + stale_not_a_path}. "
-        "Remove it from KNOWN_UNREDACTED_PATHS / NOT_A_PATH so the list keeps matching what ships."
+    live_sites = {(name, where) for name, sites in _str_param_sites().items() for where, _ in sites}
+    stale_command_sites = sorted((NOT_A_PATH | _PATHS_WITH_GENERIC_NAMES) - live_sites)
+    assert not stale and not stale_command_sites, (
+        f"no longer an unredacted str option (redacted, retyped or removed): {stale + stale_command_sites}. "
+        "Remove it from the command-site tables so the list keeps matching what ships."
     )
 
 
@@ -356,8 +378,16 @@ def test_check_fails_on_a_new_path_option(monkeypatch):
 
 
 def test_check_fails_on_a_known_name_at_a_new_command(monkeypatch):
-    _with_synthetic_site(monkeypatch, "path", "comfy synthetic", ["path"])
-    _assert_flags("path (comfy synthetic)")
+    name = "synthetic_path"
+    _with_synthetic_site(monkeypatch, name, "comfy existing", ["--synthetic-path"])
+    _with_synthetic_site(monkeypatch, name, "comfy synthetic", ["--synthetic-path"])
+    monkeypatch.setitem(KNOWN_UNREDACTED_PATHS, name, frozenset({"comfy existing"}))
+    assert _unredacted_path_sites() - _known_sites() == {(name, "comfy synthetic")}
+
+
+def test_check_limits_nonpath_exceptions_to_known_commands(monkeypatch):
+    _with_synthetic_site(monkeypatch, "folder", "comfy synthetic", ["--output-file"])
+    _assert_flags("folder (comfy synthetic)")
 
 
 def test_check_reads_the_option_string_not_only_the_name(monkeypatch):
