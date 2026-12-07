@@ -519,6 +519,13 @@ def _do_skills(console) -> None:
     if (home / ".cursor").is_dir():
         detected.append("cursor")
         labels.append("Cursor")
+    from comfy_cli.skills import codex_home
+
+    if codex_home().is_dir():
+        # Codex reads its global instructions from $CODEX_HOME/AGENTS.md
+        # (default ~/.codex/AGENTS.md).
+        detected.append("codex")
+        labels.append("Codex")
 
     # AGENTS.md is always an option
     detected.append("agents-md")
@@ -552,10 +559,16 @@ def _do_skills(console) -> None:
 
 
 def _pretty_target(kind: str) -> str:
+    if kind == "codex":
+        from comfy_cli.skills import codex_home
+
+        dest = codex_home() / "AGENTS.md"
+        return "~/.codex/AGENTS.md" if dest == Path.home() / ".codex" / "AGENTS.md" else str(dest)
     return {
         "claude-code": ".claude/skills/",
         "cursor": ".cursor/rules/",
         "agents-md": "AGENTS.md",
+        "codex": "~/.codex/AGENTS.md",
     }.get(kind, kind)
 
 
