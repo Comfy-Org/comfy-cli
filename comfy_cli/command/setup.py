@@ -474,14 +474,30 @@ def _do_consent(console, *, non_interactive: bool = False) -> None:
         pprint("  [bold green]✓[/bold green] Telemetry disabled via environment (DO_NOT_TRACK)")
         return
 
-    existing = ConfigManager().get_bool(constants.CONFIG_KEY_ENABLE_TRACKING)
+    config = ConfigManager()
+    existing = config.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING)
     if existing is not None:
+        if existing and tracking.workspace_disclosure_pending(config):
+            pprint("  [bold green]✓[/bold green] Telemetry already enabled")
+            pprint(f"  [dim]  {tracking.WORKSPACE_ANALYTICS_CLAUSE}[/dim]")
+            if non_interactive:
+                pprint("  [dim]  Workspace id stays off until you accept that: comfy tracking enable[/dim]")
+                return
+            import questionary
+
+            agree = bool(questionary.confirm(f"  {tracking.WORKSPACE_DISCLOSURE_PROMPT}", default=False).ask())
+            tracking.record_workspace_disclosure(agree, config)
+            if agree:
+                pprint("  [bold green]✓[/bold green] Workspace id will be included on build and deploy events")
+            else:
+                pprint("  [dim]Workspace id stays off. Include it later: comfy tracking enable[/dim]")
+            return
         state = "enabled" if existing else "disabled"
         pprint(f"  [bold green]✓[/bold green] Telemetry already {state}")
         pprint("  [dim]  Change anytime: comfy tracking enable | disable[/dim]")
         return
 
-    pprint("  [dim]Anonymous usage data helps improve Comfy CLI.[/dim]")
+    pprint(f"  [dim]Usage data helps improve Comfy CLI. {tracking.WORKSPACE_ANALYTICS_CLAUSE}[/dim]")
     pprint()
 
     if non_interactive:
@@ -492,8 +508,16 @@ def _do_consent(console, *, non_interactive: bool = False) -> None:
 
     import questionary
 
-    agree = bool(questionary.confirm("  Share anonymous usage data to help improve Comfy CLI?", default=True).ask())
-    tracking.init_tracking(agree)
+    agree = bool(
+        questionary.confirm(
+            f"  Share usage data to help improve Comfy CLI? {tracking.WORKSPACE_ANALYTICS_CLAUSE}",
+            default=True,
+        ).ask()
+    )
+    # The question includes the workspace clause, so the answer is both choices.
+    # A later handler in this invocation must see the refusal rather than infer
+    # it from tracking being turned on.
+    tracking.apply_consent(tracking.ConsentResult(tracking=agree, workspace=agree), config)
     if agree:
         pprint("  [bold green]✓[/bold green] Thanks! Enabled — disable anytime: comfy tracking disable")
     else:
