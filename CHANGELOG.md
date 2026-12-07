@@ -24,8 +24,9 @@ history.
   as before, whatever `COMFY_WHERE` says. Local-only options with `--where
   cloud`, or `--type` without it, are refused with
   `model_download_option_conflict`; Comfy Cloud's refusals are
-  `model_import_refused` (a plan without model imports, full model storage, or a
-  url it cannot download), and a failed download task is `model_import_failed`.
+  `model_import_refused` (a workspace without model imports, which needs an
+  active Creator, Pro, Team or Enterprise plan; full model storage; or a url it
+  cannot download), and a failed download task is `model_import_failed`.
 - `comfy skills install --target codex` writes the skills into
   `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`), Codex's default
   global instructions file (at `--scope project` it is the project

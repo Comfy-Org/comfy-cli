@@ -1248,10 +1248,12 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ErrorCode(
         "model_import_refused",
         "Comfy Cloud refused to import the model; nothing was imported. `details.server_code` is its code: "
-        "PRIVATE_MODELS_DISABLED (importing models needs a Creator, Pro or Team plan), "
+        "PRIVATE_MODELS_DISABLED (the workspace is not eligible: model imports need an active Creator, Pro, Team or "
+        "Enterprise plan on the workspace, and an operator can also disable them), "
         "MODEL_STORAGE_LIMIT_REACHED (the workspace's model storage is full; every plan has the same cap), or "
         "a 400 for a url Comfy Cloud cannot download (the message is the server's).",
-        "for PRIVATE_MODELS_DISABLED upgrade in Settings > Plan & Credits; for MODEL_STORAGE_LIMIT_REACHED "
+        "for PRIVATE_MODELS_DISABLED ask whoever manages the workspace's plan (Settings > Plan & Credits); "
+        "for MODEL_STORAGE_LIMIT_REACHED "
         "delete unused models in the Model Library; otherwise act on the message, do not retry unchanged",
     ),
     ErrorCode(

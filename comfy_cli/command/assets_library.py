@@ -1627,8 +1627,18 @@ def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, fol
     server_message = hide(server_message)
     message, hint = server_message, "act on the server's message; a retry of the same import gets the same answer"
     if e.code == 403 and server_code == "PRIVATE_MODELS_DISABLED":
-        message = "Importing models into Comfy Cloud needs a Creator, Pro or Team plan."
-        hint = "upgrade in Settings > Plan & Credits on Comfy Cloud, then import again"
+        # The entitlement is the workspace's, needs an ACTIVE paid plan, and
+        # includes Enterprise (cloud featuregates FlagPrivateModelsEnabled). The
+        # same code also answers an operator's explicit disable, so the server's
+        # own sentence stays in the message and the hint does not promise that
+        # the caller can fix it themselves: a workspace member cannot change the plan.
+        message = f"Comfy Cloud refused the import: {server_message}"
+        hint = (
+            "model imports need an active Creator, Pro, Team or Enterprise plan on the workspace; whoever manages "
+            "its plan can upgrade or reactivate it in Settings > Plan & Credits on Comfy Cloud. If the workspace "
+            "already has an active eligible plan, Comfy Cloud has disabled imports for it: contact Comfy support. "
+            "A retry of the same import gets the same answer"
+        )
     elif e.code == 403 and server_code == "MODEL_STORAGE_LIMIT_REACHED":
         message = f"Your Comfy Cloud model storage is full. {server_message}"
         hint = "delete models you no longer use in the Model Library, then import again"
