@@ -96,6 +96,16 @@ def read_fragments(directory: Path) -> list[tuple[Path, str, str]]:
     return found
 
 
+def _heading(line: str) -> str:
+    """`line` stripped if it is a Markdown ATX heading (at most 3 leading spaces), else ''.
+
+    Every lookup and every boundary scan in `fold` goes through this, so a heading one
+    of them recognises is never invisible to the other.
+    """
+    stripped = line.lstrip(" ")
+    return line.strip() if len(line) - len(stripped) <= 3 and stripped.startswith("#") else ""
+
+
 def fold(changelog: str, fragments: list[tuple[Path, str, str]]) -> str:
     """Return `changelog` with each fragment body appended under its Unreleased section."""
     # split("\n"), not splitlines(): the latter also breaks on U+2028 and friends.
@@ -103,23 +113,23 @@ def fold(changelog: str, fragments: list[tuple[Path, str, str]]) -> str:
     trailing = changelog.endswith(newline)
     lines = (changelog[: -len(newline)] if trailing else changelog).split(newline)
     try:
-        start = next(i for i, line in enumerate(lines) if line.strip() == "## [Unreleased]")
+        start = next(i for i, line in enumerate(lines) if _heading(line) == "## [Unreleased]")
     except StopIteration:
         raise FragmentError("CHANGELOG.md has no '## [Unreleased]' heading") from None
     for _path, section, body in fragments:
         end = next(
-            (i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")),
+            (i for i in range(start + 1, len(lines)) if _heading(lines[i]).startswith("## ")),
             len(lines),
         )
         heading = next(
-            (i for i in range(start + 1, end) if lines[i].strip() == f"### {section}"),
+            (i for i in range(start + 1, end) if _heading(lines[i]) == f"### {section}"),
             None,
         )
         if heading is None:
             # Insert before the first existing section that comes later in Keep a Changelog order.
             later = SECTIONS[SECTIONS.index(section) + 1 :]
             at = next(
-                (i for i in range(start + 1, end) if lines[i].strip() in {f"### {s}" for s in later}),
+                (i for i in range(start + 1, end) if _heading(lines[i]) in {f"### {s}" for s in later}),
                 end,
             )
             block = [f"### {section}", "", *body.split("\n"), ""]
@@ -129,7 +139,7 @@ def fold(changelog: str, fragments: list[tuple[Path, str, str]]) -> str:
             continue
         # Append after the last non-blank line of this section.
         sec_end = next(
-            (i for i in range(heading + 1, end) if lines[i].startswith("### ")),
+            (i for i in range(heading + 1, end) if _heading(lines[i]).startswith("### ")),
             end,
         )
         last = sec_end - 1

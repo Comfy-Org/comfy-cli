@@ -198,3 +198,19 @@ def test_undecodable_changelog_leaves_fragments_available(tmp_path, capsys):
     assert "Could not fold changelog fragments" in capsys.readouterr().err
     assert changelog.read_bytes() == b"\xff"
     assert (root / "changelog.d" / "x.added.md").exists()
+
+
+@pytest.mark.parametrize(
+    "fixed_heading, release_heading",
+    [("  ### Fixed", "## [1.0.0] - 2026-01-01"), ("### Fixed", "  ## [1.0.0] - 2026-01-01")],
+)
+def test_indented_heading_is_a_boundary_as_well_as_a_match(fixed_heading, release_heading):
+    """Lookup and boundary scans agree on an indented heading (comfy-cli#1251 review)."""
+    changelog = BASE.replace("### Fixed", fixed_heading, 1).replace("## [1.0.0] - 2026-01-01", release_heading)
+    out = fold_mod.fold(changelog, [(Path("a.md"), "Added", "- new added entry.")])
+    lines = out.split("\n")
+    added = lines.index("- new added entry.")
+    assert lines.index("- existing added entry.") < added < lines.index(fixed_heading)
+    out = fold_mod.fold(changelog, [(Path("b.md"), "Fixed", "- new fix.")])
+    lines = out.split("\n")
+    assert lines.index(fixed_heading) < lines.index("- new fix.") < lines.index(release_heading)
