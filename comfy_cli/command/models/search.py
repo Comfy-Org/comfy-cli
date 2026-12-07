@@ -40,7 +40,7 @@ import typer
 from comfy_cli import knowledge, tracking
 from comfy_cli.deprecation import add_deprecated_alias
 from comfy_cli.http import ResponseTooLarge
-from comfy_cli.local_hints import local_http_error_hint, local_unreachable_hint
+from comfy_cli.local_hints import LAUNCH_HINT, local_http_error_hint, local_unreachable_hint
 from comfy_cli.output import get_renderer, rprint
 from comfy_cli.output.sanitize import sanitize_markup
 
@@ -807,7 +807,7 @@ def _local_search(
     return all_matches[:limit], len(all_matches)
 
 
-def _local_search_failure_hint(e: BaseException, target) -> str:
+def _local_search_failure_hint(e: BaseException, target, *, mcp_caller: bool) -> str:
     """Hint for a failed local models search. No auth is involved locally.
 
     Only a refused connection on this machine means "start a server here"; a
@@ -816,12 +816,14 @@ def _local_search_failure_hint(e: BaseException, target) -> str:
     """
     if isinstance(e, (json.JSONDecodeError, ResponseTooLarge)):
         return f"{target.base_url} answered, but not with a model list; check `--host`/`--port` or COMFY_LOCAL_URL points at ComfyUI"
-    return local_unreachable_hint(
-        e,
-        target.base_url,
-        launch="run `comfy launch` to start a local server, or search Comfy Cloud with "
-        "`--where cloud` (drop `--host`/`--port`)",
-    )
+    if mcp_caller:
+        launch = LAUNCH_HINT
+    else:
+        launch = (
+            "run `comfy launch` to start a local server, or search Comfy Cloud with "
+            "`--where cloud` (drop `--host`/`--port`)"
+        )
+    return local_unreachable_hint(e, target.base_url, launch=launch)
 
 
 @app.command(
@@ -872,6 +874,7 @@ def search_cmd(
         int | None,
         typer.Option(help="Server port (defaults to COMFY_LOCAL_URL or 8188). Local targets only."),
     ] = None,
+    ctx: typer.Context = None,
 ):
     renderer = get_renderer()
     if type_ is not None:
@@ -897,7 +900,14 @@ def search_cmd(
             else "the local server answered with an error; check `--type` names a folder from `comfy models list-folders`",
         )
     except (urllib.error.URLError, OSError, json.JSONDecodeError, ResponseTooLarge) as e:
-        hint = "check connectivity / auth" if target.is_cloud else _local_search_failure_hint(e, target)
+        hint = "check connectivity / auth"
+        if not target.is_cloud:
+            # comfy-mcp's search tool cannot pass --where, so the Cloud clause is
+            # noise there. Key on the caller comfy-mcp declares, not on
+            # COMFY_WHERE: a shell user may pin local too and can still switch.
+            from comfy_cli.caller import detect_caller
+
+            hint = _local_search_failure_hint(e, target, mcp_caller=detect_caller().kind == "comfy-mcp")
         renderer.error(
             code="cloud_http_error" if target.is_cloud else "server_not_running",
             message=f"models search failed: {e}",
