@@ -68,6 +68,13 @@ history.
 
 ### Fixed
 
+- `comfy jobs ls` no longer shows a local job as `queued` forever after its
+  background watcher died. `comfy jobs status` and `comfy jobs wait` now write
+  the finished state they read from the server into the job record, so `jobs
+  ls` agrees with them. A failed node's input values (which can carry API keys)
+  are not written into the record. A record already marked finished is never
+  overwritten.
+
 - A Comfy Cloud request made with an API key on a free-tier account (HTTP 403
   `FREE_TIER_NOT_ALLOWED`) now fails with its own error code,
   `cloud_api_key_not_allowed`, instead of a generic error. The message names
