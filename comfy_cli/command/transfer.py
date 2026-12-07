@@ -29,12 +29,12 @@ import typer
 from comfy_cli import jobs_state
 from comfy_cli.comfy_client import Client, Unauthenticated, extract_output_entries, extract_text_outputs
 from comfy_cli.credentials import DataPlaneToken
-from comfy_cli.host_port import report_usage_error, validate_host
+from comfy_cli.host_port import report_usage_error, validate_host, validate_port
 from comfy_cli.http import NoRedirectHandler, build_http_only_opener
 from comfy_cli.http import target_auth_headers as _auth_headers
 from comfy_cli.output import get_renderer
 from comfy_cli.output import rprint as pprint
-from comfy_cli.target import resolve_target
+from comfy_cli.target import local_target, resolve_target
 
 
 def _default_out_dir() -> str:
@@ -934,6 +934,20 @@ def execute_download(
             # Fall back to querying the API. Download is an observer command —
             # often running in concurrent retry loops — so it must never clear
             # the shared OAuth session on a fatal refresh error.
+            if (
+                not target.is_cloud
+                and state is not None
+                and state.where == "local"
+                and isinstance(state.host, str)
+                and type(state.port) is int
+            ):
+                # Async jobs can have a recorded address before their watcher
+                # saves output URLs. Use both parts, or neither, to avoid
+                # looking up the prompt on another local ComfyUI instance.
+                try:
+                    target = local_target(validate_host(state.host), validate_port(state.port))
+                except typer.BadParameter:
+                    pass  # Keep the configured route for invalid old state.
             try:
                 client = Client(target, clear_session_on_auth_failure=False)
                 record = client.get_history(prompt_id)
