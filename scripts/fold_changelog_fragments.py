@@ -99,8 +99,9 @@ def read_fragments(directory: Path) -> list[tuple[Path, str, str]]:
 def fold(changelog: str, fragments: list[tuple[Path, str, str]]) -> str:
     """Return `changelog` with each fragment body appended under its Unreleased section."""
     # split("\n"), not splitlines(): the latter also breaks on U+2028 and friends.
-    trailing = changelog.endswith("\n")
-    lines = (changelog[:-1] if trailing else changelog).split("\n")
+    newline = "\r\n" if changelog.count("\n") == changelog.count("\r\n") and "\r\n" in changelog else "\n"
+    trailing = changelog.endswith(newline)
+    lines = (changelog[: -len(newline)] if trailing else changelog).split(newline)
     try:
         start = next(i for i, line in enumerate(lines) if line.strip() == "## [Unreleased]")
     except StopIteration:
@@ -137,8 +138,10 @@ def fold(changelog: str, fragments: list[tuple[Path, str, str]]) -> str:
         new = body.split("\n")
         if last == heading:
             new.insert(0, "")  # empty heading: keep the blank line under it
+        if last + 1 == sec_end and sec_end < len(lines):
+            new.append("")
         lines[last + 1 : last + 1] = new
-    return "\n".join(lines) + ("\n" if trailing else "")
+    return newline.join(lines) + (newline if trailing else "")
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -183,8 +186,8 @@ def main(argv: list[str] | None = None) -> int:
     except FragmentError as exc:
         print(exc, file=sys.stderr)
         return 1
-    except OSError as exc:
-        print(f"CHANGELOG.md not changed: {exc}", file=sys.stderr)
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"Could not fold changelog fragments: {exc}", file=sys.stderr)
         return 1
     left = []
     for path, _section, _body in fragments:

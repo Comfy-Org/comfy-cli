@@ -179,3 +179,22 @@ def test_empty_heading_keeps_a_blank_line_and_new_block_is_separated(tmp_path):
     text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "### Fixed\n\n- f.\n" in text
     assert "- existing added entry.\n\n### Changed\n\n- c.\n\n### Fixed" in text
+
+
+def test_crlf_changelog_keeps_its_line_endings(tmp_path):
+    root = _repo(tmp_path, {"x.added.md": "- new.\n"})
+    changelog = root / "CHANGELOG.md"
+    changelog.write_bytes(BASE.replace("\n", "\r\n").encode())
+    assert fold_mod.main(["--root", str(root)]) == 0
+    expected = BASE.replace("- existing added entry.", "- existing added entry.\n- new.")
+    assert changelog.read_bytes() == expected.replace("\n", "\r\n").encode()
+
+
+def test_undecodable_changelog_leaves_fragments_available(tmp_path, capsys):
+    root = _repo(tmp_path, {"x.added.md": "- new.\n"})
+    changelog = root / "CHANGELOG.md"
+    changelog.write_bytes(b"\xff")
+    assert fold_mod.main(["--root", str(root)]) == 1
+    assert "Could not fold changelog fragments" in capsys.readouterr().err
+    assert changelog.read_bytes() == b"\xff"
+    assert (root / "changelog.d" / "x.added.md").exists()
