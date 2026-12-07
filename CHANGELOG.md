@@ -51,6 +51,13 @@ history.
 
 - Model path matching in `comfy workflow set-widget` and suggestions in
   `comfy workflow validate` now handle both Windows and POSIX separators.
+- A Comfy Cloud request made with an API key on a free-tier account (HTTP 403
+  `FREE_TIER_NOT_ALLOWED`) now fails with its own error code,
+  `cloud_api_key_not_allowed`, instead of a generic error. The message names
+  the credential and says to sign in with `comfy cloud login` (and unset
+  `COMFY_CLOUD_API_KEY`) or move to a paid plan. `--json` carries `status` and
+  `reason`; see `docs/json-output.md`.
+
 - `comfy models search` against a local server that is not running now hints
   `comfy launch` or `--where cloud` instead of "check connectivity / auth"; no
   auth is involved locally. A refused non-loopback host, a timeout or a non-model
@@ -67,6 +74,10 @@ history.
   `FileNotFoundError` reported as `internal_error` ("a comfy-cli bug"). The
   default workspace path resolves even when nothing is installed there.
 
+- UI-to-API conversion fills a required dynamic-combo sub-widget the workflow
+  was saved without, such as `should_texture.texture_resolution` on Meshy
+  nodes, with its `widgets_values_named` entry or schema default. The server
+  rejects a prompt that omits it.
 - UI-to-API conversion no longer drops a dynamic combo's sub-widgets when the
   save marks only some of them and carries an extra trailing value. When the
   catalog order reads more widgets, `widgets_values_named` agrees with each

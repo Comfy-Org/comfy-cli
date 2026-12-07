@@ -305,6 +305,7 @@ class PortOptions:
     # ``widgetType`` set is a widget slot even though its own type reads as a
     # link. None when the schema does not set it.
     widget_type: str | None = None
+    tooltip: str | None = None
 
 
 @dataclass
@@ -1503,6 +1504,7 @@ def _is_input_file_listing(values: list[Any]) -> bool:
 
 def _parse_port_options(opts_raw: dict) -> PortOptions:
     template_raw = opts_raw.get("template")
+    tooltip = opts_raw.get("tooltip")
     return PortOptions(
         min=opts_raw.get("min"),
         max=opts_raw.get("max"),
@@ -1513,6 +1515,7 @@ def _parse_port_options(opts_raw: dict) -> PortOptions:
         force_input=bool(opts_raw.get("forceInput", False)),
         socketless=bool(opts_raw.get("socketless", False)),
         template=template_raw if isinstance(template_raw, dict) else None,
+        tooltip=tooltip if isinstance(tooltip, str) and tooltip.strip() else None,
         upload=_upload_marked(opts_raw),
         upload_declared=_upload_declared(opts_raw),
         upload_flags=tuple(
@@ -3239,6 +3242,8 @@ def _input_payload(p: Port, depth: int) -> dict[str, Any]:
             "default": p.options.default,
         },
     }
+    if p.options.tooltip is not None:
+        entry["options"]["tooltip"] = p.options.tooltip
     if p.is_dynamic_group:
         entry["dynamic_group"] = {
             "template": p.options.template,
