@@ -37,6 +37,7 @@ from comfy_cli import knowledge, tracking, workflow_ops
 from comfy_cli.caller import stream_is_tty
 from comfy_cli.file_utils import atomic_write_bytes, cache_dir
 from comfy_cli.http import ResponseTooLarge, plain_urlopen, read_capped
+from comfy_cli.local_hints import local_not_running_hint, local_unreachable_hint
 from comfy_cli.output import get_renderer, rprint
 
 app = typer.Typer(no_args_is_help=True, help="Browse the Comfy workflow-template gallery.")
@@ -1732,7 +1733,7 @@ def _match_local_models(
         raise TemplateCheckError(
             "server_not_running",
             f"local ComfyUI server is unreachable, cannot check installed models: {e}",
-            hint="run `comfy launch` to start a local server",
+            hint=local_unreachable_hint(e, target.base_url),
         ) from e
 
     for req in required:
@@ -2060,7 +2061,7 @@ def _batch_check_rows(
             renderer.error(
                 code="server_not_running",
                 message=f"local ComfyUI server is unreachable, cannot check installed models: {e}",
-                hint="run `comfy launch` to start a local server, or use --local-only for an index-only filter",
+                hint=local_unreachable_hint(e, target.base_url) + ", or use --local-only for an index-only filter",
             )
             raise typer.Exit(code=1) from e
 
@@ -2589,7 +2590,7 @@ def run_template_cmd(
         renderer.error(
             code="server_not_running",
             message=f"ComfyUI not running on specified address ({host}:{port})",
-            hint="run: comfy launch",
+            hint=local_not_running_hint(f"{host}:{port}", launch="run: comfy launch"),
             details={"host": host, "port": port},
         )
         raise typer.Exit(code=1)

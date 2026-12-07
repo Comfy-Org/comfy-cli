@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any
@@ -541,12 +542,24 @@ def _error_text(e) -> str:
         return ""
 
 
-def _http_failure(renderer, e: Exception, operation: str, sign_in=None, body: str | None = None) -> typer.Exit:
+def _shown_as_is(text: str) -> str:
+    return text
+
+
+def _http_failure(
+    renderer,
+    e: Exception,
+    operation: str,
+    sign_in=None,
+    body: str | None = None,
+    redact: Callable[[str], str] = _shown_as_is,
+) -> typer.Exit:
     """Emit the envelope for a failed cloud API call; return the Exit to raise.
 
     A 400/403/404 carrying Comfy Cloud's ``{"code", "message"}`` body is a
     refusal: its message is shown as it is, under ``asset_upload_refused``.
-    ``body`` is the error body when the caller has already read it.
+    ``body`` is the error body when the caller has already read it. Server
+    text passes through ``redact`` before it is shown.
     """
     import json
     import urllib.error
@@ -556,19 +569,20 @@ def _http_failure(renderer, e: Exception, operation: str, sign_in=None, body: st
     if not isinstance(e, urllib.error.HTTPError):
         renderer.error(
             code="cloud_http_error",
-            message=f"{operation} failed: {e}",
+            message=redact(f"{operation} failed: {e}"),
             hint="check network / `comfy cloud whoami`",
             details={"operation": operation},
         )
         return typer.Exit(code=1)
-    if body is None:
-        body = _error_text(e)
+    body = redact(_error_text(e) if body is None else body)
     try:
         parsed = json.loads(body)
     except (ValueError, RecursionError):
         parsed = None
     server_code = parsed.get("code") if isinstance(parsed, dict) else None
     server_message = parsed.get("message") if isinstance(parsed, dict) else None
+    if isinstance(server_message, str):
+        server_message = redact(server_message)
     if (
         e.code in (400, 403, 404)
         and isinstance(server_code, str)
@@ -909,7 +923,9 @@ def _report_stopped(target, sign_in, start: dict, report: dict, *, canceling: bo
         pass
 
 
-def _wait_for_task(renderer, target, task_id: str, sign_in=None, *, reporter) -> dict:
+def _wait_for_task(
+    renderer, target, task_id: str, sign_in=None, *, reporter, redact: Callable[[str], str] = _shown_as_is
+) -> dict:
     """Read the task until it ends, riding out a brief 5xx, 429 or dropped connection."""
     import http.client
     import urllib.error
@@ -932,7 +948,7 @@ def _wait_for_task(renderer, target, task_id: str, sign_in=None, *, reporter) ->
             code = e.code if isinstance(e, urllib.error.HTTPError) else None
             refused = code is not None and code < 500 and code != 429
             if refused or now - unanswered_since >= _UNANSWERED_WINDOW_SECONDS:
-                raise _http_failure(renderer, e, "task", sign_in) from e
+                raise _http_failure(renderer, e, "task", sign_in, redact=redact) from e
             retry_after = retry_after_from_headers(getattr(e, "headers", None)) if code == 429 else None
             if retry_after is not None:
                 # Never past the end of the unanswered window.
@@ -1489,3 +1505,261 @@ def run_upload(
         renderer.success(f"Added {name} to {folder}")
         renderer.info(f"asset id: {asset_id}\nsha256: {sha256}\nhash: {local_hash} (matches the stored file)")
     renderer.emit(payload, command=command, where="cloud", changed=True)
+
+
+# The hosts ingest's URL import downloads from (a subdomain counts).
+_IMPORT_HOSTS = ("huggingface.co", "civitai.com", "civitai.red")
+# Ingest's model folders (cloud common/modelupload.Folders), used when GET
+# /api/features does not list `model_upload_folders`.
+_IMPORT_FOLDERS = (
+    "checkpoints",
+    "loras",
+    "vae",
+    "vae_approx",
+    "controlnet",
+    "t2i_adapter",
+    "clip",
+    "clip_vision",
+    "text_encoders",
+    "diffusion_models",
+    "unet",
+    "upscale_models",
+    "latent_upscale_models",
+    "embeddings",
+    "hypernetworks",
+    "style_models",
+    "gligen",
+    "photomaker",
+    "model_patches",
+    "audio_encoders",
+    "background_removal",
+    "frame_interpolation",
+    "geometry_estimation",
+    "optical_flow",
+    "detection",
+)
+# The import POST reads the file's remote metadata before it answers.
+_IMPORT_START_TIMEOUT = 60.0
+
+
+class _ImportReporter:
+    def __init__(self, renderer) -> None:
+        self._renderer = renderer
+
+    def waiting(self, seconds: int) -> None:
+        self._renderer.info(f"Comfy Cloud is still downloading the model ({seconds}s so far).")
+
+
+def _import_source_problem(url: str) -> tuple[str, str] | None:
+    """``(reason, message)`` when ingest's URL import would refuse ``url``, else ``None``."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return "unsupported_source", "the url is not a valid URL"
+    if parts.scheme.lower() != "https":
+        return "insecure_url", "Comfy Cloud imports models only from https URLs"
+    if not any(host == h or host.endswith("." + h) for h in _IMPORT_HOSTS):
+        return (
+            "unsupported_source",
+            f"Comfy Cloud can only import models from {', '.join(_IMPORT_HOSTS)} (got {host or 'no host'!r})",
+        )
+    return None
+
+
+_SOURCE_TOKEN_VALUE = re.compile(r"(?i)((?:[?&]|\\u0026)token=)[^&#\s\"'<>\\]+")
+
+
+def _source_credential_hider(url: str, shown_url: str) -> Callable[[str], str]:
+    """Redaction for Comfy Cloud's text about importing ``url``.
+
+    Ingest's error text quotes the url it fetched, and a CivitAI link carries
+    the API token as ``?token=``. The url is shown as ``shown_url``; the
+    token and any userinfo password are hidden in whatever encoding the
+    server quoted them, as is any other ``token=`` value.
+    """
+    import html
+    from urllib.parse import parse_qsl, quote, quote_plus, urlsplit
+
+    try:
+        parts = urlsplit(url)
+        secrets = [v for k, v in parse_qsl(parts.query, keep_blank_values=True) if k.lower() == "token"]
+        secrets.append(parts.password or "")
+    except ValueError:
+        secrets = []
+    forms = {
+        form
+        for secret in secrets
+        if secret
+        for form in (secret, quote(secret, safe=""), quote_plus(secret), html.escape(secret))
+    }
+    ordered = sorted(forms, key=len, reverse=True)
+
+    def hide(text: str) -> str:
+        text = text.replace(url, shown_url)
+        for form in ordered:
+            text = text.replace(form, "REDACTED")
+        return _SOURCE_TOKEN_VALUE.sub(r"\1REDACTED", text)
+
+    return hide
+
+
+def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, folder: str, sign_in) -> typer.Exit:
+    """Map ingest's refusal of a URL import; anything else goes to ``_http_failure``."""
+    import json
+    import urllib.error
+
+    if not isinstance(e, urllib.error.HTTPError):
+        return _http_failure(renderer, e, "import", sign_in, redact=hide)
+    body = hide(_error_text(e))
+    if e.code not in (400, 403, 422):
+        return _http_failure(renderer, e, "import", sign_in, body=body, redact=hide)
+    try:
+        parsed = json.loads(body)
+    except (ValueError, RecursionError):
+        parsed = None
+    server_code = parsed.get("code") if isinstance(parsed, dict) else None
+    server_message = parsed.get("message") if isinstance(parsed, dict) else None
+    if not isinstance(server_message, str) or not server_message:
+        return _http_failure(renderer, e, "import", sign_in, body=body, redact=hide)
+    server_message = hide(server_message)
+    message, hint = server_message, "act on the server's message; a retry of the same import gets the same answer"
+    if e.code == 403 and server_code == "PRIVATE_MODELS_DISABLED":
+        message = "Importing models into Comfy Cloud needs a Creator, Pro or Team plan."
+        hint = "upgrade in Settings > Plan & Credits on Comfy Cloud, then import again"
+    elif e.code == 403 and server_code == "MODEL_STORAGE_LIMIT_REACHED":
+        message = f"Your Comfy Cloud model storage is full. {server_message}"
+        hint = "delete models you no longer use in the Model Library, then import again"
+    elif e.code == 400:
+        hint = "check that the url is the model file's own link on Hugging Face or CivitAI"
+    renderer.error(
+        code="model_import_refused",
+        message=message,
+        hint=hint,
+        details={"status": e.code, "server_code": server_code, "url": shown_url, "type": folder},
+    )
+    return typer.Exit(code=1)
+
+
+def run_import(url: str, folder: str, *, shown_url: str, command: str) -> None:
+    """Import the model at ``url`` into ``folder`` of the Comfy Cloud model library, server side.
+
+    POST /api/assets/download answers 200 with the asset when Comfy Cloud
+    already stores the file, else 202 with a task polled until it ends.
+    ``shown_url`` is ``url`` without credentials, for output.
+    """
+    import http.client
+    import urllib.error
+
+    from comfy_cli import where as where_module
+    from comfy_cli.credentials import DataPlaneToken
+
+    renderer = get_renderer()
+    renderer.command = command
+    folder = folder.strip().lower()
+    hide = _source_credential_hider(url, shown_url)
+
+    def invalid(reason: str, message: str, hint: str | None = None, **details: Any) -> typer.Exit:
+        renderer.error(
+            code="model_import_invalid",
+            message=message,
+            hint=hint,
+            details={"reason": reason, "url": shown_url, "type": folder, **details},
+        )
+        return typer.Exit(code=1)
+
+    problem = _import_source_problem(url)
+    if problem is not None:
+        raise invalid(
+            *problem,
+            hint="use the model file's https link on huggingface.co or civitai.com "
+            "(for Hugging Face the /resolve/ link to the file)",
+        )
+
+    where_module.cloud_preflight_or_exit()
+    target = cloud_target_or_local_error("cloud", renderer)
+    sign_in = (
+        DataPlaneToken.for_target_token(
+            target.auth_token, base_url=target.base_url, allow_clear=True, same_account=True
+        )
+        if target.auth_token
+        else None
+    )
+
+    folders = _call(renderer, target, "features", ("features",), sign_in=sign_in).get("model_upload_folders")
+    if not isinstance(folders, list) or not folders or not all(isinstance(f, str) for f in folders):
+        folders = list(_IMPORT_FOLDERS)
+    if folder not in folders:
+        raise invalid(
+            "unsupported_model_type",
+            f"{folder!r} is not a model folder Comfy Cloud imports into; pick one of: {', '.join(folders)}",
+            valid_types=folders,
+        )
+
+    body = {"source_url": url, "tags": ["models", folder]}
+    try:
+        status, started = _send(
+            target,
+            sign_in,
+            target.url("assets", "download"),
+            method="POST",
+            body=body,
+            strict_json=True,
+            timeout=_IMPORT_START_TIMEOUT,
+        )
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        raise _import_refusal(renderer, e, hide, shown_url, folder, sign_in) from e
+    except ResponseUnparseable as e:
+        raise _unexpected(renderer, "/api/assets/download", "body was not valid JSON") from e
+    if not isinstance(started, dict):
+        raise _unexpected(renderer, "/api/assets/download", "expected a JSON object")
+
+    task_id = None
+    if status == 200:
+        asset_id, name, asset = started.get("id"), started.get("name"), started
+    else:
+        task_id = started.get("task_id")
+        if not isinstance(task_id, str) or not task_id:
+            raise _unexpected(renderer, "/api/assets/download", "no task_id")
+        if renderer.is_pretty():
+            renderer.info(
+                f"Comfy Cloud is downloading the model. Task id: {task_id}\n"
+                "Ctrl-C stops waiting; the download goes on in Comfy Cloud."
+            )
+        task = _wait_for_task(renderer, target, task_id, sign_in, reporter=_ImportReporter(renderer), redact=hide)
+        result = task.get("result") if isinstance(task.get("result"), dict) else {}
+        if task["status"] != "completed" or result.get("success") is False:
+            reason = task.get("error_message") or result.get("error") or f"the task ended {task['status']}"
+            reason = hide(str(reason))
+            renderer.error(
+                code="model_import_failed",
+                message=f"Comfy Cloud did not import the model: {reason}",
+                hint="check that the url points at the model file, or try another copy of the model",
+                details={"task_id": task_id, "status": task["status"], "url": shown_url, "type": folder},
+            )
+            raise typer.Exit(code=1)
+        asset_id, name = result.get("asset_id"), result.get("filename")
+        asset = _stored_asset(target, sign_in, asset_id) if isinstance(asset_id, str) and asset_id else None
+    if not isinstance(asset_id, str) or not asset_id:
+        raise _unexpected(renderer, "/api/assets/download", "no asset id", task_id=task_id)
+    if not isinstance(name, str) or not name:
+        name = asset.get("name") if isinstance(asset, dict) and isinstance(asset.get("name"), str) else None
+
+    payload = {
+        "id": asset_id,
+        "name": name,
+        "folder": folder,
+        "loader_path": _loader_path(asset),
+        "url": shown_url,
+        "task_id": task_id,
+        "already_in_storage": task_id is None,
+    }
+    if renderer.is_pretty():
+        renderer.success(f"Imported {name or asset_id} into {folder} on Comfy Cloud")
+        renderer.info(
+            f"asset id: {asset_id}" + (f"\nloader path: {payload['loader_path']}" if payload["loader_path"] else "")
+        )
+    changed = task_id is not None or started.get("created_new") is not False
+    renderer.emit(payload, command=command, where="cloud", changed=changed)

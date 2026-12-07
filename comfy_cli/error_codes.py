@@ -446,6 +446,17 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "do not retry or edit the workflow: tell the user the server's message; running it needs a plan that allows it",
     ),
     ErrorCode(
+        "cloud_api_key_not_allowed",
+        "Comfy Cloud only: the cloud refused an API-key request because the account is on the free tier "
+        "(HTTP 403 `FREE_TIER_NOT_ALLOWED`). The workflow is not the problem and a signed-in session on the same "
+        "account can still use the free allowance. On submit nothing was queued; while polling the job was "
+        "already submitted and this refusal does not establish its outcome. `details.status` is 403, "
+        "`details.reason` is `FREE_TIER_NOT_ALLOWED`; on submit `details.body` is the server's message, "
+        "while polling read it from `message`.",
+        "do not retry or edit the workflow: sign in with `comfy cloud login` instead of the API key (unset "
+        "COMFY_CLOUD_API_KEY if it is set, since it outranks a sign-in), or move the workspace to a paid plan",
+    ),
+    ErrorCode(
         "cloud_billing_unavailable",
         "`comfy cloud status` could not read `/api/billing/status`, so there is no tier or "
         "subscription state to report. Distinct from `cloud_unauthorized` (a rejected "
@@ -1217,6 +1228,37 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "(gated or private repo).",
         "set the token via `comfy model download --set-hf-api-token <token>` or the `HF_API_TOKEN` "
         "environment variable",
+    ),
+    ErrorCode(
+        "model_download_option_conflict",
+        "`comfy model download` was given an option that does not apply to its `--where`: a local-only option "
+        "(`--relative-path`, `--filename`, `--downloader`, `--background`, `--set-civitai-api-token`, "
+        "`--set-hf-api-token`) with `--where cloud`, or `--type` without it. `details.options` names them. "
+        "Nothing was downloaded or imported.",
+        "drop the options named, or pick the other `--where`",
+    ),
+    ErrorCode(
+        "model_import_invalid",
+        "`comfy model download --where cloud` refused the import before asking Comfy Cloud to start it: "
+        "`details.reason` is missing_type (no `--type`), unsupported_model_type (`details.valid_types` lists "
+        "the folders), insecure_url (not https) or unsupported_source (not huggingface.co, civitai.com or "
+        "civitai.red). Nothing was imported.",
+        "fix the url or `--type` named in the message",
+    ),
+    ErrorCode(
+        "model_import_refused",
+        "Comfy Cloud refused to import the model; nothing was imported. `details.server_code` is its code: "
+        "PRIVATE_MODELS_DISABLED (importing models needs a Creator, Pro or Team plan), "
+        "MODEL_STORAGE_LIMIT_REACHED (the workspace's model storage is full; every plan has the same cap), or "
+        "a 400 for a url Comfy Cloud cannot download (the message is the server's).",
+        "for PRIVATE_MODELS_DISABLED upgrade in Settings > Plan & Credits; for MODEL_STORAGE_LIMIT_REACHED "
+        "delete unused models in the Model Library; otherwise act on the message, do not retry unchanged",
+    ),
+    ErrorCode(
+        "model_import_failed",
+        "Comfy Cloud accepted the import but its download task failed or was cancelled (`details.task_id`, "
+        "`details.status`); the message carries the task's error. Nothing was added to the library.",
+        "check that the url points at the model file, or try another copy of the model",
     ),
     ErrorCode(
         "download_no_outputs",

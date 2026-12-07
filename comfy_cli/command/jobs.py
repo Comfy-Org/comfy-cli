@@ -46,6 +46,7 @@ from comfy_cli.env_checker import check_comfy_server_running
 from comfy_cli.host_port import report_usage_error
 from comfy_cli.host_port import resolve_host_port as _resolve_host_port
 from comfy_cli.http import ResponseTooLarge, authed_urlopen, plain_urlopen, read_capped
+from comfy_cli.local_hints import local_not_running_hint
 from comfy_cli.output import get_renderer
 from comfy_cli.output.sanitize import sanitize, sanitize_markup
 from comfy_cli.utils import parse_rfc3339
@@ -144,7 +145,7 @@ def _server_or_error(host: str, port: int, *, raise_on_missing: bool = True) -> 
     renderer.error(
         code="server_not_running",
         message=f"ComfyUI not running on {host}:{port}",
-        hint="run: comfy launch",
+        hint=local_not_running_hint(f"{host}:{port}", launch="run: comfy launch"),
         details={"host": host, "port": port},
     )
     raise typer.Exit(code=1)
@@ -1435,7 +1436,7 @@ def status_cmd(
             renderer.error(
                 code="server_not_running",
                 message=f"ComfyUI not running on {h}:{p}",
-                hint=_hint_for_missing_local(prompt_id, "run: comfy launch"),
+                hint=_hint_for_missing_local(prompt_id, local_not_running_hint(f"{h}:{p}", launch="run: comfy launch")),
                 details={"host": h, "port": p},
             )
             raise typer.Exit(code=1)
@@ -1460,7 +1461,8 @@ def status_cmd(
                 f"was last seen (submitted {st.submitted_at}, last update {st.updated_at}). The server "
                 f"may have died while executing it (e.g. killed by the OS on an out-of-memory allocation)."
             ),
-            hint="run: comfy launch — then check `comfy jobs ls` for the job's last recorded state",
+            hint=local_not_running_hint(f"{h}:{p}", launch="run: comfy launch")
+            + " — then check `comfy jobs ls` for the job's last recorded state",
             details={
                 "host": h,
                 "port": p,
