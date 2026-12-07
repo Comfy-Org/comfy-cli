@@ -1845,23 +1845,25 @@ def test_a_tool_is_not_aliased_onto_a_file_it_does_not_read():
 
 def test_codex_is_its_own_target_writing_the_file_codex_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """`--target codex` writes ~/.codex/AGENTS.md at user scope, the
-    only global file Codex reads, and the project AGENTS.md at project scope."""
+    default global file Codex reads, and the project AGENTS.md at project scope."""
     from comfy_cli.skills.command import _kinds
 
     assert _kinds(["CODEX"]) == ["codex"]
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("CODEX_HOME", raising=False)
     name = default_skill_names()[0]
+    codex_md = tmp_path / ".codex" / "AGENTS.md"
+    codex_md.parent.mkdir()
+    codex_md.write_text("# Personal instructions\n")
     results = install(scope="user", targets=["codex"], skills=[name])
     assert [(r.kind, r.action) for r in results] == [("codex", "wrote")]
-    codex_md = tmp_path / ".codex" / "AGENTS.md"
     assert results[0].path == codex_md
     assert f"<!-- {name}:start -->" in codex_md.read_text()
     assert not (tmp_path / "AGENTS.md").exists()
-    # A bare uninstall removes the opt-in file too.
+    # A bare uninstall removes the installed block and keeps the user’s text.
     removed = uninstall(scope="user", skills=[name])
     assert ("codex", "removed") in [(r.kind, r.action) for r in removed]
-    assert f"<!-- {name}:start -->" not in codex_md.read_text()
+    assert codex_md.read_text() == "# Personal instructions\n"
 
 
 def test_codex_is_not_in_the_default_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

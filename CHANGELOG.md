@@ -29,7 +29,9 @@ history.
 - `comfy skills install --target codex` writes the skills into
   `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`), Codex's default
   global instructions file (at `--scope project` it is the project
-  `AGENTS.md`). It was refused before, because no existing target wrote a file
+  `AGENTS.md`). A non-empty `AGENTS.override.md` in the same directory takes
+  precedence, so Codex skips the installed block while that override is active.
+  This target was previously refused because no existing target wrote a file
   Codex loads. It is opt-in: an install with no `--target` neither creates nor
   prunes inside `~/.codex/`. `comfy setup` adds it when the Codex home already
   exists, `comfy skills status` lists it, and `comfy skills uninstall` removes
