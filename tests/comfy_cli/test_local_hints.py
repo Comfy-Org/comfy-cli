@@ -129,7 +129,10 @@ def test_loopback_with_implicit_empty_workspace_says_install(install_probe, monk
     workspace.mkdir()
     monkeypatch.setattr("comfy_cli.utils.get_not_user_set_default_workspace", lambda: str(workspace))
     hint = local_not_running_hint("127.0.0.1:8188", launch="run: comfy launch")
-    assert hint == f"no ComfyUI installation at {workspace}; run `comfy install` first, then run: comfy launch"
+    assert f"no ComfyUI installation at {workspace}" in hint
+    assert "choose a path that does not exist" in hint
+    assert "`comfy --workspace <new-path> install`" in hint
+    assert hint.endswith("then run: comfy launch")
 
 
 def test_loopback_with_partial_workspace_preserves_directory(install_probe, tmp_path):
