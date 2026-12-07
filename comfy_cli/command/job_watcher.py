@@ -62,6 +62,15 @@ _PROBE_UNRESPONSIVE = "unresponsive"
 _LOST_AFTER_RESTART_S = 60.0
 
 
+# Terminal codes written without the server's answer (the `jobs ls` reap of a
+# dead watcher). A watcher that starts on such a record keeps watching.
+_SYNTHETIC_TERMINAL_CODES = frozenset({"watcher_crashed"})
+
+
+def _is_synthetic_terminal(state: jobs_state.JobState) -> bool:
+    return isinstance(state.error, dict) and state.error.get("code") in _SYNTHETIC_TERMINAL_CODES
+
+
 @app.command("_watch-job")
 def watch_job(
     prompt_id: Annotated[str, typer.Argument()],
@@ -79,8 +88,20 @@ def watch_job(
 
     # Pid + create_time recorded together so the reaper can tell *this* watcher
     # from whatever inherits its pid later (see `_is_watcher_alive` in jobs.py).
-    jobs_state.stamp_watcher_identity(state)
-    jobs_state.write(state)
+    # Re-read and stamp under the record's lock: `jobs status` / `jobs wait` may
+    # have saved the server's terminal verdict since the read above (a watcher
+    # can start late), and writing our earlier copy would walk it back.
+    with jobs_state.locked(prompt_id) as fresh:
+        if fresh is not None:
+            state = fresh
+        already_final = state.is_terminal and not _is_synthetic_terminal(state)
+        if not already_final:
+            jobs_state.stamp_watcher_identity(state)
+            jobs_state.write(state)
+    if already_final:
+        if notify:
+            _notify(state)
+        return
 
     cloud_client = None
     if where == "cloud":

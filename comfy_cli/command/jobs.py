@@ -1398,7 +1398,12 @@ def _record_terminal_snapshot(prompt_id: str, snap: dict, *, host: str, port: in
                 # earlier read. Saving a verdict inside that gap could be
                 # walked back to `queued`, so leave a fresh record to its watcher.
                 return
-            if isinstance(fresh.watcher_pid, int) and fresh.watcher_pid > 0 and _is_watcher_alive(fresh):
+            if fresh.watcher_pid is not None and not _is_usable_pid(fresh.watcher_pid):
+                # A corrupt or hand-edited pid proves nothing about whether a
+                # watcher owns the record, so leave the record as it is. The
+                # command still reports the server's answer.
+                return
+            if fresh.watcher_pid is not None and _is_watcher_alive(fresh):
                 return
             if not apply_local_snapshot(fresh, snap):
                 return
@@ -1419,6 +1424,11 @@ _WATCHER_SPAWN_WINDOW_S = 30.0
 # Terminal codes that are a guess made without the server's answer (the `jobs
 # ls` reap of a dead watcher). A live server verdict may replace these.
 _SYNTHETIC_TERMINAL_CODES = frozenset({"watcher_crashed"})
+
+
+def _is_usable_pid(pid) -> bool:
+    """A positive int (not a bool), the only shape a watcher ever stamps."""
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
 
 
 def _record_may_take_server_verdict(st) -> bool:

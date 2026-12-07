@@ -5881,6 +5881,98 @@ def test_jobs_status_survives_a_corrupt_watcher_pid(monkeypatch: pytest.MonkeyPa
     result = _invoke_status("bad-pid", "--host", "127.0.0.1", "--port", "8188")
     assert result.exit_code == 0, result.output
     assert _last_json(result.stdout)["data"]["status"] == "completed"
+    # A pid of the wrong shape proves nothing about ownership: the saved record
+    # is left exactly as it was.
+    after = json.loads(path.read_text())
+    assert after["status"] == "queued"
+    assert after["watcher_pid"] == "123"
+
+
+@pytest.mark.parametrize("bad_pid", ["123", 0, -5, True, 1.5])
+def test_jobs_wait_reports_but_leaves_a_record_with_a_malformed_watcher_pid(monkeypatch: pytest.MonkeyPatch, bad_pid):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    _orphaned_record("bad-pid-wait", watcher_pid=None)
+    path = jobs_state.state_path("bad-pid-wait")
+    raw = json.loads(path.read_text())
+    raw["watcher_pid"] = bad_pid
+    path.write_text(json.dumps(raw))
+
+    snap = jobs_mod._wait_fetch_snapshot("bad-pid-wait", cloud=False, host="127.0.0.1", port=8188, server_up=True)
+    assert snap["status"] == "completed"
+    after = json.loads(path.read_text())
+    assert after["status"] == "queued"
+    assert after["watcher_pid"] == bad_pid
+
+
+def test_jobs_wait_records_completion_for_a_valid_dead_watcher_pid(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    monkeypatch.setattr(jobs_mod, "_is_watcher_alive", lambda st: False)
+    _orphaned_record("dead-pid-wait")
+
+    jobs_mod._wait_fetch_snapshot("dead-pid-wait", cloud=False, host="127.0.0.1", port=8188, server_up=True)
+    st = jobs_state.read("dead-pid-wait")
+    assert st.status == "completed"
+    assert st.watcher_pid is None
+
+
+def test_delayed_watcher_start_keeps_a_terminal_record_and_notifies(monkeypatch: pytest.MonkeyPatch):
+    """The watcher read a queued record, stalled past the spawn window, and
+    `jobs wait` saved the server's verdict meanwhile. Its startup write must not
+    walk the record back to `queued`, and the completion is still announced."""
+    from comfy_cli import jobs_state
+    from comfy_cli.command import job_watcher
+
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    _orphaned_record("late-watcher", watcher_pid=None)
+    stale = jobs_state.read("late-watcher")
+    assert stale.status == "queued"
+
+    jobs_mod._wait_fetch_snapshot("late-watcher", cloud=False, host="127.0.0.1", port=8188, server_up=True)
+    assert jobs_state.read("late-watcher").status == "completed"
+
+    real_read = jobs_state.read
+    calls = {"n": 0}
+
+    def paused_read(pid):
+        calls["n"] += 1
+        return stale if calls["n"] == 1 else real_read(pid)
+
+    monkeypatch.setattr(jobs_state, "read", paused_read)
+    notified = []
+    monkeypatch.setattr(job_watcher, "_notify", lambda st: notified.append(st.status))
+    monkeypatch.setattr(job_watcher, "_poll_local_once", lambda *a, **k: pytest.fail("watcher polled a finished job"))
+
+    job_watcher.watch_job("late-watcher", where="local")
+
+    after = real_read("late-watcher")
+    assert after.status == "completed"
+    assert after.outputs == _DONE_OUTPUTS
+    assert after.watcher_pid is None
+    assert notified == ["completed"]
+
+
+def test_watcher_start_on_a_queued_record_stamps_its_identity(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+    from comfy_cli.command import job_watcher
+
+    _orphaned_record("fresh-watcher", watcher_pid=None)
+    seen = {}
+
+    def stop(state, **kw):
+        seen["pid"] = jobs_state.read("fresh-watcher").watcher_pid
+        state.status = "completed"
+        return True, True
+
+    monkeypatch.setattr(job_watcher, "_probe_local_server", lambda h, p: job_watcher._PROBE_ALIVE)
+    monkeypatch.setattr(job_watcher, "_poll_local_once", stop)
+    monkeypatch.setattr(job_watcher, "_notify", lambda st: None)
+
+    job_watcher.watch_job("fresh-watcher", where="local")
+    assert seen["pid"] == os.getpid()
 
 
 def test_jobs_status_on_an_untracked_prompt_leaves_no_lock_file(monkeypatch: pytest.MonkeyPatch):
