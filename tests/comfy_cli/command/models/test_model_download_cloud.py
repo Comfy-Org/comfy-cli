@@ -374,3 +374,57 @@ def test_server_text_never_shows_the_civitai_token(monkeypatch, json_renderer, r
     assert "SECRET" not in json_renderer.machine_stream.getvalue()
     assert "SECRET" not in json_renderer.pretty_stream.getvalue()
     assert env["error"]["details"].get("url", _CIVITAI_SHOWN) == _CIVITAI_SHOWN
+
+
+_CIVITAI_URL_WITH_QUERY = "https://civitai.com/api/download/models/123?a=1&token=SECRET"
+
+
+@pytest.mark.parametrize(
+    "route, answer",
+    [
+        (
+            ("GET", f"/api/tasks/{_TASK}"),
+            {"id": _TASK, "status": "failed", "error_message": "GET https://civitai.com/x?a=1&amp;token=SECRET 401"},
+        ),
+        (
+            ("GET", f"/api/tasks/{_TASK}"),
+            {
+                "id": _TASK,
+                "status": "failed",
+                "error_message": "fetch https%3A%2F%2Fcivitai.com%2Fx%3Fa%3D1%26token%3DSECRET",
+            },
+        ),
+        (("GET", f"/api/tasks/{_TASK}"), _server_error(404, f"<html>upstream {_CIVITAI_URL_WITH_QUERY}</html>")),
+        (("POST", "/api/assets/download"), _server_error(502, "<a href='https://civitai.com/x?a=1&amp;token=SECRET'>")),
+        (
+            ("POST", "/api/assets/download"),
+            _server_error(400, '{"message": "bad url https:\\/\\/civitai.com\\/x?to\\u006ben=SECRET"}'),
+        ),
+    ],
+    ids=["html-escaped", "percent-encoded", "task-poll-refused", "status-502-html", "json-escaped-key"],
+)
+def test_the_token_is_hidden_however_the_server_encodes_it(monkeypatch, json_renderer, route, answer):
+    routes = {**_ROUTES, route: answer}
+    env, rc, _ = _import(
+        monkeypatch, json_renderer, ["--url", _CIVITAI_URL_WITH_QUERY, "--where", "cloud", "--type", "loras"], routes
+    )
+
+    assert rc == 1
+    assert "SECRET" not in json_renderer.machine_stream.getvalue() + json_renderer.pretty_stream.getvalue()
+
+
+def test_a_task_poll_that_keeps_failing_does_not_show_the_token(monkeypatch, json_renderer):
+    now = [0.0]
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(assets_library, "_clock", lambda: now[0])
+    monkeypatch.setattr(assets_library, "_sleep", sleep)
+    routes = {**_ROUTES, ("GET", f"/api/tasks/{_TASK}"): _server_error(502, f"<html>upstream {_CIVITAI_URL}</html>")}
+    env, rc, _ = _import(
+        monkeypatch, json_renderer, ["--url", _CIVITAI_URL, "--where", "cloud", "--type", "loras"], routes
+    )
+
+    assert rc == 1 and env["error"]["details"]["status"] == 502
+    assert "SECRET" not in json_renderer.machine_stream.getvalue() + json_renderer.pretty_stream.getvalue()

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any
@@ -541,12 +542,24 @@ def _error_text(e) -> str:
         return ""
 
 
-def _http_failure(renderer, e: Exception, operation: str, sign_in=None, body: str | None = None) -> typer.Exit:
+def _shown_as_is(text: str) -> str:
+    return text
+
+
+def _http_failure(
+    renderer,
+    e: Exception,
+    operation: str,
+    sign_in=None,
+    body: str | None = None,
+    redact: Callable[[str], str] = _shown_as_is,
+) -> typer.Exit:
     """Emit the envelope for a failed cloud API call; return the Exit to raise.
 
     A 400/403/404 carrying Comfy Cloud's ``{"code", "message"}`` body is a
     refusal: its message is shown as it is, under ``asset_upload_refused``.
-    ``body`` is the error body when the caller has already read it.
+    ``body`` is the error body when the caller has already read it. Server
+    text passes through ``redact`` before it is shown.
     """
     import json
     import urllib.error
@@ -556,19 +569,20 @@ def _http_failure(renderer, e: Exception, operation: str, sign_in=None, body: st
     if not isinstance(e, urllib.error.HTTPError):
         renderer.error(
             code="cloud_http_error",
-            message=f"{operation} failed: {e}",
+            message=redact(f"{operation} failed: {e}"),
             hint="check network / `comfy cloud whoami`",
             details={"operation": operation},
         )
         return typer.Exit(code=1)
-    if body is None:
-        body = _error_text(e)
+    body = redact(_error_text(e) if body is None else body)
     try:
         parsed = json.loads(body)
     except (ValueError, RecursionError):
         parsed = None
     server_code = parsed.get("code") if isinstance(parsed, dict) else None
     server_message = parsed.get("message") if isinstance(parsed, dict) else None
+    if isinstance(server_message, str):
+        server_message = redact(server_message)
     if (
         e.code in (400, 403, 404)
         and isinstance(server_code, str)
@@ -909,7 +923,9 @@ def _report_stopped(target, sign_in, start: dict, report: dict, *, canceling: bo
         pass
 
 
-def _wait_for_task(renderer, target, task_id: str, sign_in=None, *, reporter) -> dict:
+def _wait_for_task(
+    renderer, target, task_id: str, sign_in=None, *, reporter, redact: Callable[[str], str] = _shown_as_is
+) -> dict:
     """Read the task until it ends, riding out a brief 5xx, 429 or dropped connection."""
     import http.client
     import urllib.error
@@ -932,7 +948,7 @@ def _wait_for_task(renderer, target, task_id: str, sign_in=None, *, reporter) ->
             code = e.code if isinstance(e, urllib.error.HTTPError) else None
             refused = code is not None and code < 500 and code != 429
             if refused or now - unanswered_since >= _UNANSWERED_WINDOW_SECONDS:
-                raise _http_failure(renderer, e, "task", sign_in) from e
+                raise _http_failure(renderer, e, "task", sign_in, redact=redact) from e
             retry_after = retry_after_from_headers(getattr(e, "headers", None)) if code == 429 else None
             if retry_after is not None:
                 # Never past the end of the unanswered window.
@@ -1556,26 +1572,50 @@ def _import_source_problem(url: str) -> tuple[str, str] | None:
 _SOURCE_TOKEN_VALUE = re.compile(r"(?i)((?:[?&]|\\u0026)token=)[^&#\s\"'<>\\]+")
 
 
-def _without_source_credentials(text: str, url: str, shown_url: str) -> str:
-    """``text`` from Comfy Cloud with the import's ``url`` shown as ``shown_url``.
+def _source_credential_hider(url: str, shown_url: str) -> Callable[[str], str]:
+    """Redaction for Comfy Cloud's text about importing ``url``.
 
     Ingest's error text quotes the url it fetched, and a CivitAI link carries
-    the API token as ``?token=``; a ``token=`` value the server re-encoded is
-    hidden too.
+    the API token as ``?token=``. The url is shown as ``shown_url``; the
+    token and any userinfo password are hidden in whatever encoding the
+    server quoted them, as is any other ``token=`` value.
     """
-    return _SOURCE_TOKEN_VALUE.sub(r"\1REDACTED", text.replace(url, shown_url))
+    import html
+    from urllib.parse import parse_qsl, quote, quote_plus, urlsplit
+
+    try:
+        parts = urlsplit(url)
+        secrets = [v for k, v in parse_qsl(parts.query, keep_blank_values=True) if k.lower() == "token"]
+        secrets.append(parts.password or "")
+    except ValueError:
+        secrets = []
+    forms = {
+        form
+        for secret in secrets
+        if secret
+        for form in (secret, quote(secret, safe=""), quote_plus(secret), html.escape(secret))
+    }
+    ordered = sorted(forms, key=len, reverse=True)
+
+    def hide(text: str) -> str:
+        text = text.replace(url, shown_url)
+        for form in ordered:
+            text = text.replace(form, "REDACTED")
+        return _SOURCE_TOKEN_VALUE.sub(r"\1REDACTED", text)
+
+    return hide
 
 
-def _import_refusal(renderer, e, url: str, shown_url: str, folder: str, sign_in) -> typer.Exit:
+def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, folder: str, sign_in) -> typer.Exit:
     """Map ingest's refusal of a URL import; anything else goes to ``_http_failure``."""
     import json
     import urllib.error
 
     if not isinstance(e, urllib.error.HTTPError):
-        return _http_failure(renderer, e, "import", sign_in)
-    body = _without_source_credentials(_error_text(e), url, shown_url)
+        return _http_failure(renderer, e, "import", sign_in, redact=hide)
+    body = hide(_error_text(e))
     if e.code not in (400, 403, 422):
-        return _http_failure(renderer, e, "import", sign_in, body=body)
+        return _http_failure(renderer, e, "import", sign_in, body=body, redact=hide)
     try:
         parsed = json.loads(body)
     except (ValueError, RecursionError):
@@ -1583,7 +1623,8 @@ def _import_refusal(renderer, e, url: str, shown_url: str, folder: str, sign_in)
     server_code = parsed.get("code") if isinstance(parsed, dict) else None
     server_message = parsed.get("message") if isinstance(parsed, dict) else None
     if not isinstance(server_message, str) or not server_message:
-        return _http_failure(renderer, e, "import", sign_in, body=body)
+        return _http_failure(renderer, e, "import", sign_in, body=body, redact=hide)
+    server_message = hide(server_message)
     message, hint = server_message, "act on the server's message; a retry of the same import gets the same answer"
     if e.code == 403 and server_code == "PRIVATE_MODELS_DISABLED":
         message = "Importing models into Comfy Cloud needs a Creator, Pro or Team plan."
@@ -1618,6 +1659,7 @@ def run_import(url: str, folder: str, *, shown_url: str, command: str) -> None:
     renderer = get_renderer()
     renderer.command = command
     folder = folder.strip().lower()
+    hide = _source_credential_hider(url, shown_url)
 
     def invalid(reason: str, message: str, hint: str | None = None, **details: Any) -> typer.Exit:
         renderer.error(
@@ -1668,7 +1710,7 @@ def run_import(url: str, folder: str, *, shown_url: str, command: str) -> None:
             timeout=_IMPORT_START_TIMEOUT,
         )
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
-        raise _import_refusal(renderer, e, url, shown_url, folder, sign_in) from e
+        raise _import_refusal(renderer, e, hide, shown_url, folder, sign_in) from e
     except ResponseUnparseable as e:
         raise _unexpected(renderer, "/api/assets/download", "body was not valid JSON") from e
     if not isinstance(started, dict):
@@ -1686,11 +1728,11 @@ def run_import(url: str, folder: str, *, shown_url: str, command: str) -> None:
                 f"Comfy Cloud is downloading the model. Task id: {task_id}\n"
                 "Ctrl-C stops waiting; the download goes on in Comfy Cloud."
             )
-        task = _wait_for_task(renderer, target, task_id, sign_in, reporter=_ImportReporter(renderer))
+        task = _wait_for_task(renderer, target, task_id, sign_in, reporter=_ImportReporter(renderer), redact=hide)
         result = task.get("result") if isinstance(task.get("result"), dict) else {}
         if task["status"] != "completed" or result.get("success") is False:
             reason = task.get("error_message") or result.get("error") or f"the task ended {task['status']}"
-            reason = _without_source_credentials(str(reason), url, shown_url)
+            reason = hide(str(reason))
             renderer.error(
                 code="model_import_failed",
                 message=f"Comfy Cloud did not import the model: {reason}",
