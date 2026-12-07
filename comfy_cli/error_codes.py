@@ -446,6 +446,17 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "do not retry or edit the workflow: tell the user the server's message; running it needs a plan that allows it",
     ),
     ErrorCode(
+        "cloud_api_key_not_allowed",
+        "Comfy Cloud only: the cloud refused an API-key request because the account is on the free tier "
+        "(HTTP 403 `FREE_TIER_NOT_ALLOWED`). The workflow is not the problem and a signed-in session on the same "
+        "account can still use the free allowance. On submit nothing was queued; while polling the job was "
+        "already submitted and this refusal does not establish its outcome. `details.status` is 403, "
+        "`details.reason` is `FREE_TIER_NOT_ALLOWED`; on submit `details.body` is the server's message, "
+        "while polling read it from `message`.",
+        "do not retry or edit the workflow: sign in with `comfy cloud login` instead of the API key (unset "
+        "COMFY_CLOUD_API_KEY if it is set, since it outranks a sign-in), or move the workspace to a paid plan",
+    ),
+    ErrorCode(
         "cloud_billing_unavailable",
         "`comfy cloud status` could not read `/api/billing/status`, so there is no tier or "
         "subscription state to report. Distinct from `cloud_unauthorized` (a rejected "
