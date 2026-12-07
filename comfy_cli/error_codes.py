@@ -1230,6 +1230,37 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "environment variable",
     ),
     ErrorCode(
+        "model_download_option_conflict",
+        "`comfy model download` was given an option that does not apply to its `--where`: a local-only option "
+        "(`--relative-path`, `--filename`, `--downloader`, `--background`, `--set-civitai-api-token`, "
+        "`--set-hf-api-token`) with `--where cloud`, or `--type` without it. `details.options` names them. "
+        "Nothing was downloaded or imported.",
+        "drop the options named, or pick the other `--where`",
+    ),
+    ErrorCode(
+        "model_import_invalid",
+        "`comfy model download --where cloud` refused the import before asking Comfy Cloud to start it: "
+        "`details.reason` is missing_type (no `--type`), unsupported_model_type (`details.valid_types` lists "
+        "the folders), insecure_url (not https) or unsupported_source (not huggingface.co, civitai.com or "
+        "civitai.red). Nothing was imported.",
+        "fix the url or `--type` named in the message",
+    ),
+    ErrorCode(
+        "model_import_refused",
+        "Comfy Cloud refused to import the model; nothing was imported. `details.server_code` is its code: "
+        "PRIVATE_MODELS_DISABLED (importing models needs a Creator, Pro or Team plan), "
+        "MODEL_STORAGE_LIMIT_REACHED (the workspace's model storage is full; every plan has the same cap), or "
+        "a 400 for a url Comfy Cloud cannot download (the message is the server's).",
+        "for PRIVATE_MODELS_DISABLED upgrade in Settings > Plan & Credits; for MODEL_STORAGE_LIMIT_REACHED "
+        "delete unused models in the Model Library; otherwise act on the message, do not retry unchanged",
+    ),
+    ErrorCode(
+        "model_import_failed",
+        "Comfy Cloud accepted the import but its download task failed or was cancelled (`details.task_id`, "
+        "`details.status`); the message carries the task's error. Nothing was added to the library.",
+        "check that the url points at the model file, or try another copy of the model",
+    ),
+    ErrorCode(
         "download_no_outputs",
         "The job has no output files: still running, failed, text output only, or nothing new saved (details.job_status says which when known).",
         "running: wait for the job to complete; completed or failed: check `comfy jobs status <prompt_id>` — waiting will not help",

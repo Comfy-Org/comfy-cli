@@ -1,32 +1,63 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://comfy.org/schemas/download.json",
-  "title": "comfy model download --background --json data payload",
-  "description": "Submit receipt for a backgrounded model download. Resolution (metadata, tokens, filename, destination-exists) already succeeded synchronously; only the byte transfer is detached. Poll with `comfy model download-status <download_id>`.",
-  "type": "object",
-  "required": ["download_id", "pid", "dest", "total_bytes", "status"],
-  "additionalProperties": true,
-  "properties": {
-    "download_id": {
-      "type": "string",
-      "description": "Opaque id for this download; the key for download-status / download-cancel."
+  "title": "comfy model download --json data payload",
+  "description": "`comfy model download --background` returns a submit receipt; `comfy model download --where cloud` returns the model it imported into the Comfy Cloud model library. A local foreground download emits no data payload.",
+  "oneOf": [
+    {
+      "title": "background submit receipt",
+      "description": "Submit receipt for a backgrounded model download. Resolution (metadata, tokens, filename, destination-exists) already succeeded synchronously; only the byte transfer is detached. Poll with `comfy model download-status <download_id>`.",
+      "type": "object",
+      "required": ["download_id", "pid", "dest", "total_bytes", "status"],
+      "additionalProperties": true,
+      "properties": {
+        "download_id": {
+          "type": "string",
+          "description": "Opaque id for this download; the key for download-status / download-cancel."
+        },
+        "pid": {
+          "type": "integer",
+          "description": "PID of the detached worker process."
+        },
+        "dest": {
+          "type": "string",
+          "description": "Absolute path the model will be written to."
+        },
+        "total_bytes": {
+          "type": ["integer", "null"],
+          "description": "Total size in bytes. Null at submit time — the worker learns it from the response headers."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["starting", "downloading", "completed", "failed", "cancelled"],
+          "description": "Lifecycle status. Always 'starting' in a submit receipt."
+        }
+      }
     },
-    "pid": {
-      "type": "integer",
-      "description": "PID of the detached worker process."
-    },
-    "dest": {
-      "type": "string",
-      "description": "Absolute path the model will be written to."
-    },
-    "total_bytes": {
-      "type": ["integer", "null"],
-      "description": "Total size in bytes. Null at submit time — the worker learns it from the response headers."
-    },
-    "status": {
-      "type": "string",
-      "enum": ["starting", "downloading", "completed", "failed", "cancelled"],
-      "description": "Lifecycle status. Always 'starting' in a submit receipt."
+    {
+      "title": "Comfy Cloud import",
+      "description": "The model Comfy Cloud imported from the url into its model library (`--where cloud`).",
+      "type": "object",
+      "required": ["id", "name", "folder", "loader_path", "url", "task_id", "already_in_storage"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": "string", "description": "The asset id." },
+        "name": { "type": ["string", "null"], "description": "The stored file name; null when Comfy Cloud gives none." },
+        "folder": { "type": "string", "description": "The model folder, from --type." },
+        "loader_path": {
+          "type": ["string", "null"],
+          "description": "The value a loader widget takes for the model on Comfy Cloud; null when Comfy Cloud gives none."
+        },
+        "url": { "type": "string", "description": "The source url, without query string or credentials." },
+        "task_id": {
+          "type": ["string", "null"],
+          "description": "The server task that downloaded the file; null when Comfy Cloud already stored it."
+        },
+        "already_in_storage": {
+          "type": "boolean",
+          "description": "True when Comfy Cloud already stored the file and only added it to the library."
+        }
+      }
     }
-  }
+  ]
 }
