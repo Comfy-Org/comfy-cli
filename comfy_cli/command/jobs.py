@@ -1370,7 +1370,8 @@ def _record_terminal_snapshot(prompt_id: str, snap: dict, *, host: str, port: in
     the server while ``jobs ls`` keeps showing it ``queued`` forever. Record it
     here, under the record's lock, and only when no live watcher owns the record:
     a live watcher writes its own verdict, and a terminal record is never
-    overwritten. Best effort: a failed write must not change what the command
+    overwritten except a synthetic ``watcher_crashed`` reap, which was a guess
+    made without the server. ``jobs watch`` does not call this yet. Best effort: a failed write must not change what the command
     reports, because the server's answer is already in hand.
     """
     if snap.get("status") not in ("completed", "error", "cancelled"):
@@ -1378,20 +1379,63 @@ def _record_terminal_snapshot(prompt_id: str, snap: dict, *, host: str, port: in
     from comfy_cli.command.job_watcher import apply_local_snapshot
 
     try:
-        with jobs_state.locked(prompt_id) as fresh:
-            if fresh is None or fresh.is_terminal:
+        # Cheap unlocked look first: taking the lock creates `<id>.lock`, and a
+        # prompt this CLI never tracked (UI-submitted, another client) must not
+        # leave one behind on every `jobs status`.
+        peek = jobs_state.read(prompt_id)
+        if peek is None or not _record_may_take_server_verdict(peek):
+            return
+        # Short lock timeout: this is bookkeeping, and a stuck holder must not
+        # hang a read-only command whose answer is already in hand.
+        with jobs_state.locked(prompt_id, timeout=_RECORD_LOCK_TIMEOUT_S) as fresh:
+            if fresh is None or not _record_may_take_server_verdict(fresh):
                 return
             if not _record_answers_for_local_target(fresh, prompt_id, host=host, port=port):
                 return
-            if fresh.watcher_pid is not None and fresh.watcher_pid > 0 and _is_watcher_alive(fresh):
+            if fresh.watcher_pid is None and _within_spawn_window(fresh):
+                # Async `comfy run` writes the record before it spawns the
+                # watcher, which then stamps its pid with a write of its own
+                # earlier read. Saving a verdict inside that gap could be
+                # walked back to `queued`, so leave a fresh record to its watcher.
+                return
+            if isinstance(fresh.watcher_pid, int) and fresh.watcher_pid > 0 and _is_watcher_alive(fresh):
                 return
             if not apply_local_snapshot(fresh, snap):
                 return
             fresh.watcher_pid = None
             fresh.watcher_pid_create_time = None
             jobs_state.write(fresh)
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError, AttributeError):
+        # A corrupt or hand-edited record (wrong field types survive the
+        # tolerant reader) must not turn a server answer into a traceback.
         return
+
+
+# Bound on waiting for a job record's lock in `_record_terminal_snapshot`.
+_RECORD_LOCK_TIMEOUT_S = 2.0
+# How long after submit a record with no watcher pid is presumed to be awaiting
+# the watcher `comfy run` is about to spawn.
+_WATCHER_SPAWN_WINDOW_S = 30.0
+# Terminal codes that are a guess made without the server's answer (the `jobs
+# ls` reap of a dead watcher). A live server verdict may replace these.
+_SYNTHETIC_TERMINAL_CODES = frozenset({"watcher_crashed"})
+
+
+def _record_may_take_server_verdict(st) -> bool:
+    """Non-terminal, or terminal only by a synthetic dead-watcher verdict."""
+    if not st.is_terminal:
+        return True
+    return isinstance(st.error, dict) and st.error.get("code") in _SYNTHETIC_TERMINAL_CODES
+
+
+def _within_spawn_window(st) -> bool:
+    try:
+        submitted = datetime.fromisoformat(str(st.submitted_at).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if submitted.tzinfo is None:
+        submitted = submitted.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - submitted).total_seconds() < _WATCHER_SPAWN_WINDOW_S
 
 
 def _hint_for_missing_local(prompt_id: str, default: str) -> str:

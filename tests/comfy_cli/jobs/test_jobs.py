@@ -5745,13 +5745,18 @@ def _completed_snapshot(h, p, pid):
     return {"prompt_id": pid, "status": "completed", "outputs": list(_DONE_OUTPUTS), "host": h, "port": p}
 
 
-def _orphaned_record(prompt_id: str, *, watcher_pid: int | None = 2**22 + 12345):
+def _orphaned_record(
+    prompt_id: str, *, watcher_pid: int | None = 2**22 + 12345, submitted_at: str = "2026-05-19T00:00:00+00:00"
+):
     from comfy_cli import jobs_state
 
     st = jobs_state.new(
         prompt_id=prompt_id, client_id="c", workflow="/tmp/wf.json", where="local", host="127.0.0.1", port=8188
     )
     st.watcher_pid = watcher_pid
+    # Past the spawn window by default: a just-submitted record with no pid is
+    # presumed to be awaiting its watcher (see `_within_spawn_window`).
+    st.submitted_at = submitted_at
     jobs_state.write(st)
     return st
 
@@ -5828,6 +5833,88 @@ def test_jobs_status_ignores_a_record_for_another_port(monkeypatch: pytest.Monke
     result = _invoke_status("other-port", "--host", "127.0.0.1", "--port", "8189")
     assert result.exit_code == 0, result.output
     assert jobs_state.read("other-port").status == "queued"
+
+
+def test_jobs_wait_leaves_a_just_submitted_record_to_its_watcher(monkeypatch: pytest.MonkeyPatch):
+    """Async `comfy run` writes the record before spawning the watcher; a
+    verdict saved in that gap could be walked back by the watcher's first write."""
+    from datetime import datetime, timezone
+
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    _orphaned_record("just-sent", watcher_pid=None, submitted_at=datetime.now(timezone.utc).isoformat())
+
+    jobs_mod._wait_fetch_snapshot("just-sent", cloud=False, host="127.0.0.1", port=8188, server_up=True)
+    assert jobs_state.read("just-sent").status == "queued"
+
+
+def test_jobs_status_replaces_a_synthetic_watcher_crashed_verdict(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    st = _orphaned_record("reaped", watcher_pid=None)
+    st.status = "error"
+    st.error = {"code": "watcher_crashed", "message": "x", "details": {}}
+    jobs_state.write(st)
+
+    result = _invoke_status("reaped", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    after = jobs_state.read("reaped")
+    assert after.status == "completed"
+    assert after.error is None
+    assert after.outputs == _DONE_OUTPUTS
+
+
+def test_jobs_status_survives_a_corrupt_watcher_pid(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    _orphaned_record("bad-pid", watcher_pid=None)
+    path = jobs_state.state_path("bad-pid")
+    raw = json.loads(path.read_text())
+    raw["watcher_pid"] = "123"
+    path.write_text(json.dumps(raw))
+
+    result = _invoke_status("bad-pid", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    assert _last_json(result.stdout)["data"]["status"] == "completed"
+
+
+def test_jobs_status_on_an_untracked_prompt_leaves_no_lock_file(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+
+    result = _invoke_status("never-tracked", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    assert not jobs_state.state_path("never-tracked").with_suffix(".lock").exists()
+
+
+def test_jobs_status_redacts_current_inputs_from_a_recorded_error(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    def _error_snapshot(h, p, pid):
+        return {
+            "prompt_id": pid,
+            "status": "error",
+            "outputs": [],
+            "error": {"node_id": "3", "exception_message": "boom", "current_inputs": {"api_key": "sk-secret"}},
+        }
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _error_snapshot)
+    monkeypatch.setattr(jobs_mod, "_is_watcher_alive", lambda st: False)
+    _orphaned_record("failed-run")
+
+    _invoke_status("failed-run", "--host", "127.0.0.1", "--port", "8188")
+    after = jobs_state.read("failed-run")
+    assert after.status == "error"
+    assert "sk-secret" not in jobs_state.state_path("failed-run").read_text()
+    assert after.error["details"]["error"]["exception_message"] == "boom"
 
 
 def test_jobs_status_running_snapshot_writes_nothing(monkeypatch: pytest.MonkeyPatch):

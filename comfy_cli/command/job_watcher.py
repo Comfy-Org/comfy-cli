@@ -360,7 +360,11 @@ def apply_local_snapshot(state: jobs_state.JobState, snap: dict) -> bool:
         state.error = {
             "code": "execution_error",
             "message": "ComfyUI reported an execution error.",
-            "details": snap,
+            # `snap["error"]` is the raw `execution_error` record, whose
+            # `current_inputs` routinely carry API keys; never persist them.
+            "details": {**snap, "error": execution_errors.redact_record(snap.get("error"))}
+            if "error" in snap
+            else snap,
         }
         return True
     if snap_status == "cancelled":
