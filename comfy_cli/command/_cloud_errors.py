@@ -282,6 +282,48 @@ def payment_required_error(
     }
 
 
+def free_tier_api_key_error(operation: str, server_message: str | None, details: dict) -> dict:
+    """The envelope for a 403 ``FREE_TIER_NOT_ALLOWED``: a FREE-tier account sent an API key.
+
+    Cloud refuses API-key runs on the free tier before its free-allowance gate,
+    while a signed-in run on the same account can still use the allowance. The
+    caller's generic hint ("check the workflow is valid") would send an agent to
+    rewrite a workflow that is fine, so this names the credential instead. An
+    env ``COMFY_CLOUD_API_KEY`` outranks a stored sign-in, hence the unset step.
+    """
+    out_details = {**details, "status": 403, "reason": "FREE_TIER_NOT_ALLOWED"}
+    return {
+        # Its own code, not ``cloud_payment_required``: that code promises
+        # nothing was queued, which a poll-time refusal cannot (ADR-AUTOMATION-0003
+        # forbids widening a registered code's meaning).
+        "code": "cloud_api_key_not_allowed",
+        "message": (
+            f"Comfy Cloud refused the {operation} (HTTP 403, FREE_TIER_NOT_ALLOWED): "
+            f"{server_message or 'free-tier accounts cannot use an API key'}"
+        ),
+        "hint": (
+            f"Comfy Cloud refused this {operation} because free-tier accounts cannot use an API key, so retrying "
+            "will not help: sign in with `comfy cloud login` instead of the key (unset COMFY_CLOUD_API_KEY if it is "
+            "set, since it outranks a sign-in) to use the free allowance, or move the workspace to a paid plan"
+        ),
+        "details": out_details,
+    }
+
+
+def free_tier_refusal(operation: str, status: int, body: str | None, details: dict) -> dict | None:
+    """The ``FREE_TIER_NOT_ALLOWED`` envelope for a typed 403, else ``None``.
+
+    One classification for every caller, so ``run``'s poll persists the same
+    code in the job record that it renders. Any other 403 stays generic.
+    """
+    if status != 403:
+        return None
+    reason, server_message = _typed_error({"body": body})
+    if reason != "FREE_TIER_NOT_ALLOWED":
+        return None
+    return free_tier_api_key_error(operation, server_message, details)
+
+
 def emit_status_error(
     renderer,
     *,
@@ -325,6 +367,15 @@ def emit_status_error(
     if status == 402:
         renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details))
         return
+    if status == 403:
+        # Same body source as the scope check: ``run``'s poll puts the body only
+        # in ``scope_body``, and its submit truncates ``details.body``.
+        free_tier = free_tier_refusal(
+            operation, status, scope_body if scope_body is not None else details.get("body"), details
+        )
+        if free_tier is not None:
+            renderer.error(**free_tier)
+            return
     if status != 429:
         renderer.error(code="cloud_http_error", message=message, hint=hint, details=details)
         return

@@ -17,6 +17,26 @@ history.
 
 ### Added
 
+- `comfy model download --url <url> --where cloud --type <folder>` imports a
+  Hugging Face or CivitAI model into your Comfy Cloud model library, server
+  side, and waits until Comfy Cloud has it. Only `--where cloud` on this command
+  routes it there: without it (or with `--where local`) the download stays local
+  as before, whatever `COMFY_WHERE` says. Local-only options with `--where
+  cloud`, or `--type` without it, are refused with
+  `model_download_option_conflict`; Comfy Cloud's refusals are
+  `model_import_refused` (a workspace without model imports, which needs an
+  active Creator, Pro, Team or Enterprise plan; full model storage; or a url it
+  cannot download), and a failed download task is `model_import_failed`.
+- `comfy skills install --target codex` writes the skills into
+  `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`), Codex's default
+  global instructions file (at `--scope project` it is the project
+  `AGENTS.md`). A non-empty `AGENTS.override.md` in the same directory takes
+  precedence, so Codex skips the installed block while that override is active.
+  This target was previously refused because no existing target wrote a file
+  Codex loads. It is opt-in: an install with no `--target` neither creates nor
+  prunes inside `~/.codex/`. `comfy setup` adds it when the Codex home already
+  exists, `comfy skills status` lists it, and `comfy skills uninstall` removes
+  its blocks.
 - `comfy node validate` warns when an agent pack (or any pack with
   `--agent-pack`) redefines a node class that is already installed and moves
   its inputs. It loads the pack's classes with the workspace's Python and asks
@@ -42,6 +62,11 @@ history.
   to persist the op locally. New frozen op kind, documented as amendment v1.17
   of `docs/op-vocabulary-v1.md`.
 
+- UI-to-API conversion now reports when a node's `widgets_values_named` value
+  disagrees with its positional `widgets_values` slot. The diagnostic identifies
+  the node, widget, and representation used without printing either value.
+  Dynamic selectors and row counts still use their positional values ([#1212](https://github.com/Comfy-Org/comfy-cli/issues/1212)).
+
 ### Fixed
 
 - On Windows, a detached background worker survives a parent that runs inside
@@ -60,6 +85,79 @@ history.
   or a proxy that refuses the tunnel. It said `deploy_job_submit_unknown` and
   warned that a job might exist. No job was created, so submitting again is
   safe. A timeout or a reset stays `deploy_job_submit_unknown`.
+- `comfy jobs status` and `comfy jobs wait` can now update a tracked local job
+  with its finished state from the server when its background watcher has died.
+  The update can replace a `watcher_crashed` entry from `comfy jobs ls` and
+  preserves any finished state already recorded from the server. If a watcher
+  may still be starting or the update fails, `jobs ls` can continue to show
+  the previous state even when the server reports a finished job. For a failed
+  job, the update removes the failed node's `current_inputs` field. Exception
+  messages and tracebacks can still contain input values.
+
+- A Comfy Cloud request made with an API key on a free-tier account (HTTP 403
+  `FREE_TIER_NOT_ALLOWED`) now fails with its own error code,
+  `cloud_api_key_not_allowed`, instead of a generic error. The message names
+  the credential and says to sign in with `comfy cloud login` (and unset
+  `COMFY_CLOUD_API_KEY`) or move to a paid plan. `--json` carries `status` and
+  `reason`; see `docs/json-output.md`.
+
+- `comfy models search` against a local server that is not running now hints
+  `comfy launch` or `--where cloud` instead of "check connectivity / auth"; no
+  auth is involved locally. A refused non-loopback host, a timeout or a non-model
+  answer each get their own hint instead of `comfy launch`.
+- A local agent run with partner nodes no longer fails with "Unauthorized:
+  Please login first to use this node" when the agent's handed-in token
+  expires mid-run. On a loopback ComfyUI, the stored sign-in's renewable
+  partner-node token now outranks a `COMFY_CLOUD_AUTH_TOKEN` that names the
+  same user and workspace. A token for another account is still sent as is.
+
+- `comfy launch` on a machine with no `main.py` in the workspace (not
+  installed, or an interrupted install) now fails with
+  `not_in_workspace` and a hint to run `comfy install`, instead of crashing with
+  `FileNotFoundError` reported as `internal_error` ("a comfy-cli bug"). The
+  default workspace path resolves even when nothing is installed there.
+
+- UI-to-API conversion fills a required dynamic-combo sub-widget the workflow
+  was saved without, such as `should_texture.texture_resolution` on Meshy
+  nodes, with its `widgets_values_named` entry or schema default. The server
+  rejects a prompt that omits it.
+- UI-to-API conversion no longer drops a dynamic combo's sub-widgets when the
+  save marks only some of them and carries an extra trailing value. When the
+  catalog order reads more widgets, `widgets_values_named` agrees with each
+  value read that way, and only control keywords are left over, the catalog
+  order wins and conversion reports that it did.
+  The Seedream 5.5 image edit template now keeps `size_preset`, `background`,
+  `seed` and `watermark` instead of failing validation with four missing
+  inputs (#1152).
+
+- Placement sizes a node with a dynamic combo (most partner nodes, such as
+  Seedream, Flux 2 and Claude) from the widgets the fresh node shows, the same
+  size `add-node` saves on it. The planner used to count only the combo's
+  selector, so it under-measured those nodes by 48-72px and placed the next
+  node over their lower rows.
+
+- Auto-layout keeps the rows of unconnected nodes in a wired batch level when
+  node heights differ.
+- Nodes added with `comfy workflow add-node` or `apply` that are unwired to
+  existing nodes land beside the last added piece and wrap below the active
+  row. Parked nodes outside that row do not set the wrap origin or width.
+  Template and subgraph insertion continue to place whole blocks beside the
+  existing graph. `layout_quality.score_placement` measures one addition's
+  gap, overlap with existing nodes, and resulting aspect ratio.
+
+- Several unconnected nodes added in one edit sit side by side instead of in a
+  column. The next edit anchored on the column's lowest node, so repeated
+  edits stepped down and to the right; they now wrap into rows (#1225). In a
+  batch that wires some of its nodes, the unconnected ones now sit in their own
+  columns right of the wired block instead of under its first column, unless
+  the block feeds a node already on the canvas. A batch wired only through
+  pinned nodes wraps its other nodes into rows the same way. When the wired
+  block is too deep to leave room beside it, they wrap into rows below it.
+
+
+- UI-to-API conversion now sends a `PrimitiveNode`'s value to a widget it is
+  directly linked to. It previously sent the target node's own saved copy, so a save where
+  the two differed ran with the stale value.
 - An INT widget set to a digit string is written as the number instead of
   being refused. `comfy workflow set-widget`, `apply` and slot overrides
   refused `"424242"` for a seed with `expected INT, got str`. A string of
@@ -99,6 +197,17 @@ history.
   `widgets_values_named` when the positional `widgets_values` array ends after
   at least one corroborating slot. A complete `inputs[]` widget inventory
   remains authoritative about which widgets the save actually carried.
+
+- `comfy model download --background` no longer drops the Hugging Face token
+  when the URL names the host in its fully-qualified, trailing-dot form
+  (`https://huggingface.co./org/repo/resolve/main/model.safetensors`). The
+  foreground resolved the file, decided the token was required and recorded
+  that; the background worker then re-checked the URL against a second,
+  separately written list of HF hosts that did not strip the trailing dot, sent
+  no `Authorization` header, and failed unauthorized against a repo the token
+  could read — while the same URL downloaded fine without `--background`. The
+  recognizer's host set and the token gate's are now derived from one tuple, so
+  adding a host to one and not the other fails a test instead of a download.
 
 - Telemetry no longer loses the last event of a run when `posthog` resolves to
   7.38.1 or newer. The CLI drops PostHog's own exit hook so its own 5-second,

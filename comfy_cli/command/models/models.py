@@ -372,23 +372,20 @@ def _resolve_civitai_source(fetch, url: str):
     return resolved
 
 
-# Hugging Face's own hosts. `hf.co` is HF's documented short domain and redirects
-# to `huggingface.co`; `huggingface.com` was already accepted here. Matched on
-# `hostname` rather than `netloc` on purpose: `netloc` keeps the port and any
-# userinfo and is not lowercased, so `huggingface.co:443`, `HuggingFace.co` and
+# Hugging Face's own hosts, each registrable domain plus its `www.` spelling.
+# `hf.co` is HF's documented short domain and redirects to `huggingface.co`;
+# `huggingface.com` was already accepted here. Matched on `hostname` rather than
+# `netloc` on purpose: `netloc` keeps the port and any userinfo and is not
+# lowercased, so `huggingface.co:443`, `HuggingFace.co` and
 # `user@huggingface.co` all compare unequal to the literal while naming the same
 # host. One set, read by both recognizers, so "on Hugging Face" cannot mean two
 # different things two lines apart.
-HUGGINGFACE_HOSTS = frozenset(
-    {
-        "huggingface.co",
-        "www.huggingface.co",
-        "huggingface.com",
-        "www.huggingface.com",
-        "hf.co",
-        "www.hf.co",
-    }
-)
+#
+# DERIVED from `constants.HF_BASE_HOSTS`, not restated: that is the same tuple
+# the bearer-token gate reads, and writing it out twice is what let the
+# recognizer and the token gate disagree about a trailing-dot FQDN. See the
+# comment on `HF_BASE_HOSTS` and `test_hf_host_sets_agree`.
+HUGGINGFACE_HOSTS = frozenset(host for base in constants.HF_BASE_HOSTS for host in (base, f"www.{base}"))
 
 # The path segments after which Hugging Face serves file BYTES rather than a web
 # page: `/<marker>/<branch>/<path>`. `resolve` and `blob` are what
@@ -682,7 +679,50 @@ def request_civitai_model_api(model_id: int, version_id: int = None, headers: di
     raise ValueError(f"Version ID {version_id} not found for model ID {model_id}")
 
 
-@app.command(help="Download model file from url")
+def _download_routes_to_cloud(where: str | None) -> bool:
+    """Whether `model download --where` names cloud. Omitted means local, whatever COMFY_WHERE says."""
+    from comfy_cli import where as where_module
+
+    if where is None:
+        return False
+    try:
+        return where_module._parse(where) is where_module.WhereTarget.CLOUD
+    except ValueError as e:
+        raise _download_failure(
+            code="where_invalid", message=str(e), hint="use --where local or --where cloud", details={"where": where}
+        ) from None
+
+
+def _import_to_cloud(url: str, folder: str | None, *, local_only: dict[str, Any]) -> None:
+    """`model download --where cloud`: import ``url`` into the Comfy Cloud model library."""
+    from comfy_cli.command.assets_library import run_import
+
+    renderer = get_renderer()
+    renderer.where = "cloud"
+    given = [name for name, value in local_only.items() if value is not None]
+    if given:
+        raise _download_failure(
+            code="model_download_option_conflict",
+            message=f"{', '.join(given)} {'applies' if len(given) == 1 else 'apply'} only to a local download; "
+            "Comfy Cloud names and stores the file itself.",
+            hint="drop " + ", ".join(given) + ", or pass --where local",
+            details={"options": given, "where": "cloud"},
+        )
+    if not folder or not folder.strip():
+        raise _download_failure(
+            code="model_import_invalid",
+            message="--where cloud needs --type, the model folder to import into (e.g. loras, checkpoints).",
+            hint="`comfy model list-folders --where cloud` lists the folders",
+            details={"reason": "missing_type", "url": _scrub_url(url)},
+        )
+    url = _huggingface_blob_to_resolve(url.strip())
+    run_import(url, folder, shown_url=_scrub_url(url), command="model download")
+
+
+@app.command(
+    help="Download model file from url. With --where cloud, import a Hugging Face or CivitAI model into your "
+    "Comfy Cloud model library instead (needs --type)."
+)
 @tracking.track_command("model")
 def download(
     _ctx: typer.Context,
@@ -690,6 +730,25 @@ def download(
         str,
         typer.Option(help="The URL from which to download the model.", show_default=False),
     ],
+    where: Annotated[
+        str | None,
+        typer.Option(
+            "--where",
+            show_default=False,
+            help="'local' (default) downloads into the local ComfyUI models folder; 'cloud' imports the model "
+            "into your Comfy Cloud model library, server side. Only this flag selects cloud: COMFY_WHERE and "
+            "the saved default do not.",
+        ),
+    ] = None,
+    folder: Annotated[
+        str | None,
+        typer.Option(
+            "--type",
+            show_default=False,
+            help="With --where cloud: the model folder to import into (e.g. loras, checkpoints, vae); "
+            "`comfy model list-folders --where cloud` lists them.",
+        ),
+    ] = None,
     relative_path: Annotated[
         str | None,
         typer.Option(
@@ -749,6 +808,28 @@ def download(
     in-flight scan, the destination claim, foreground vs `--background`) is
     keyed on the resolved destination, so it is settled first.
     """
+    if _download_routes_to_cloud(where):
+        _import_to_cloud(
+            url,
+            folder,
+            local_only={
+                "--relative-path": relative_path,
+                "--filename": filename,
+                "--set-civitai-api-token": set_civitai_api_token,
+                "--set-hf-api-token": set_hf_api_token,
+                "--downloader": downloader,
+                "--background": background or None,
+            },
+        )
+        return
+    if folder is not None:
+        raise _download_failure(
+            code="model_download_option_conflict",
+            message="--type applies only to --where cloud; a local download picks its folder with --relative-path.",
+            hint="drop --type, or pass --where cloud to import the model into Comfy Cloud",
+            details={"options": ["--type"], "where": "local"},
+        )
+
     if relative_path is not None:
         relative_path = os.path.expanduser(relative_path)
 
@@ -1180,9 +1261,23 @@ def _hf_headers() -> dict | None:
 
 
 def _host_allowed(url: str, hosts: tuple[str, ...]) -> bool:
-    """True when ``url``'s host is one of ``hosts`` or a subdomain of one."""
+    """True when ``url``'s host is one of ``hosts`` or a subdomain of one.
+
+    The trailing dot is stripped, exactly as :func:`is_huggingface_host` strips
+    it: ``huggingface.co.`` is the fully-qualified spelling of
+    ``huggingface.co`` and resolves to it, so leaving it in made the two
+    predicates disagree about one real URL. The consequence was not a refusal a
+    user could read -- it was a ``--background`` transfer that dropped the
+    ``Authorization`` header the foreground had already established was
+    required, and then failed unauthorized against a repo the token could read.
+
+    Stripping it cannot widen the match to a lookalike domain: the dot is
+    removed from the END of the host, and both tests below it are anchored
+    there (equality, or a ``.<host>`` suffix), so ``huggingface.co.evil.example``
+    is refused before and after.
+    """
     try:
-        host = (urlparse(url).hostname or "").lower()
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
     except ValueError:
         return False
     if not host:

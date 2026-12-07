@@ -117,6 +117,21 @@ def test_needs_check_when_models_are_not_proven(cloud, tmp_path, capsys):
     assert data["out"] is None and data["remaps_applied"] == 0
 
 
+def test_check_reports_only_the_saved_widget_disagreement(cloud, tmp_path, capsys, caplog):
+    workflow = _ui((1, "CheckpointLoaderSimple", ["sd15.safetensors"]))
+    workflow["nodes"][0]["widgets_values_named"] = {"ckpt_name": "synthetic-private.safetensors"}
+    wf = _write(tmp_path, workflow)
+
+    _ok(_run([str(wf), "--where", "cloud"], capsys))
+
+    [message] = [r.getMessage() for r in caplog.records if "widgets_values_named" in r.getMessage()]
+    assert "Node 1 (CheckpointLoaderSimple) widget 'ckpt_name'" in message
+    assert "uses the named value" in message
+    assert "synthetic-private.safetensors" not in message
+    assert "sd15.safetensors" not in message
+    assert "saved-at-" not in message
+
+
 def test_covered_when_a_local_copy_hashes_the_same(cloud, tmp_path, capsys):
     from comfy_cli.hashing import blake3_file
 

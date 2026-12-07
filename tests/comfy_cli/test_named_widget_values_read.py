@@ -206,6 +206,39 @@ def test_an_extra_name_in_the_map_is_ignored(object_info):
     assert "unrelated_name" not in inputs
 
 
+def test_keyed_widget_values_take_precedence_over_the_named_map(object_info):
+    node = _node(
+        {"width": 1024, "height": 768, "batch_size": 4},
+        {"width": 2048, "height": 1536, "batch_size": 8},
+    )
+    assert _convert(node, object_info) == {"width": 1024, "height": 768, "batch_size": 4}
+
+
+def test_fallback_widget_names_read_positional_values_without_a_schema(object_info):
+    node = _node([1024, 768, 4], {"width": 2048, "height": 1536, "batch_size": 8})
+    node["inputs"] = [{"name": name, "widget": {"name": name}} for name in ("width", "height", "batch_size")]
+
+    # The schema walk validates the named map against the saved widget layout.
+    # Without a schema the fallback pairs saved widget sockets with array slots.
+    assert _convert(copy.deepcopy(node), object_info) == {"width": 2048, "height": 1536, "batch_size": 8}
+    assert _convert(node, {}) == {"width": 1024, "height": 768, "batch_size": 4}
+
+
+def test_linked_input_takes_precedence_over_the_named_map(object_info, caplog):
+    node = _node([1024, 768, 4], {"width": 2048, "height": 1536, "batch_size": 4})
+    node["inputs"] = [{"name": "width", "type": "INT", "link": 10, "widget": {"name": "width"}}]
+    source = {"id": 2, "type": "WidthSource", "outputs": [{"links": [10]}]}
+    workflow = {"nodes": [source, node], "links": [[10, 2, 0, 1, 0, "INT"]]}
+
+    assert convert_ui_to_api(workflow, object_info)["1"]["inputs"] == {
+        "width": ["2", 0],
+        "height": 1536,
+        "batch_size": 4,
+    }
+    [record] = _disagreement_records(caplog)
+    assert "widget 'height'" in record.getMessage()
+
+
 # --------------------------------------------------------------------------- #
 # A-2, structural widgets: a dynamic group's row COUNT and a dynamic combo's
 # SELECTOR decide how many further slots the walk consumes, so they are read
@@ -229,7 +262,7 @@ def _group_case(dynamic_group_fixture: dict) -> tuple[dict, dict]:
     )
 
 
-def test_a_disagreeing_group_count_does_not_shift_the_widgets_after_it(dynamic_group_fixture):
+def test_a_disagreeing_group_count_does_not_shift_the_widgets_after_it(dynamic_group_fixture, caplog):
     """The corruption a map-sourced row count causes, and the reason the count
     is excluded from the named read.
 
@@ -257,6 +290,9 @@ def test_a_disagreeing_group_count_does_not_shift_the_widgets_after_it(dynamic_g
     # Both rows the ARRAY holds are still there.
     assert inputs["loras.1.lora_name"] == "C.safetensors"
     assert inputs["loras.1.strength"] == 0.5
+    [record] = _disagreement_records(caplog)
+    assert "widget 'loras'" in record.getMessage()
+    assert "uses the positional value" in record.getMessage()
 
 
 def test_a_group_count_only_the_map_could_satisfy_does_not_fail_the_conversion(dynamic_group_fixture):
@@ -435,3 +471,190 @@ def test_the_mirror_respects_a23s_gates():
 
         assert node.get("widgets_values_named") == register, register
         assert convert_ui_to_api(workflow, object_info)["9"]["inputs"] == {"inputcount": 3}, register
+
+
+# --------------------------------------------------------------------------- #
+# Disagreement warning (comfy-cli#1212): the map still wins, but not silently.
+# --------------------------------------------------------------------------- #
+
+
+def _disagreement_records(caplog):
+    return [r for r in caplog.records if "widgets_values_named" in r.getMessage()]
+
+
+def test_a_disagreeing_map_value_is_reported_and_still_used(object_info, caplog):
+    node = _node([1024, 512, 1], {"width": 2048, "height": 512, "batch_size": 1})
+    with caplog.at_level("ERROR", logger="comfy_cli.workflow_to_api"):
+        inputs = _convert(node, object_info)
+    assert inputs["width"] == 2048
+    records = _disagreement_records(caplog)
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert "Node 1 (EmptyLatentImage) widget 'width'" in message
+    assert "uses the named value" in message
+    assert "Check both entries" in message
+    assert "2048" not in message and "1024" not in message
+
+
+def test_an_agreeing_map_reports_nothing(object_info, caplog):
+    node = _node([1024, 768, 4], {"width": 1024, "height": 768, "batch_size": 4})
+    with caplog.at_level("ERROR", logger="comfy_cli.workflow_to_api"):
+        _convert(node, object_info)
+    assert _disagreement_records(caplog) == []
+
+
+def test_a_map_filling_a_none_slot_reports_nothing(object_info, caplog):
+    node = _node([1024, None, 4], {"width": 1024, "height": 640, "batch_size": 4})
+    with caplog.at_level("ERROR", logger="comfy_cli.workflow_to_api"):
+        _convert(node, object_info)
+    assert _disagreement_records(caplog) == []
+
+
+def test_bool_against_int_counts_as_a_disagreement():
+    from comfy_cli.workflow_to_api import _values_disagree
+
+    assert _values_disagree(True, 1)
+    assert _values_disagree(1, True)
+    assert not _values_disagree(1, 1)
+    assert _values_disagree(True, "cuda")
+
+    assert _values_disagree({"enabled": [True]}, {"enabled": [1]})
+    assert not _values_disagree([{"value": float("nan")}], [{"value": float("nan")}])
+
+
+# --------------------------------------------------------------------------- #
+# A partial saved sub-order with a map that names the whole option (#1152).
+# --------------------------------------------------------------------------- #
+
+
+def _seedream_like_object_info() -> dict:
+    option_inputs = {
+        "required": {
+            "size_preset": ["COMBO", {"default": "(2K) Auto", "options": ["(2K) Auto", "Custom"]}],
+            "width": ["INT", {"default": 2048}],
+            "height": ["INT", {"default": 2048}],
+            "background": ["COMBO", {"default": "auto", "options": ["auto", "opaque"]}],
+            "images": [
+                "COMFY_AUTOGROW_V3",
+                {"template": {"input": {"required": {"image": ["IMAGE", {}]}}, "names": ["image_1"], "min": 0}},
+            ],
+            "seed": ["INT", {"default": 42, "control_after_generate": True}],
+            "watermark": ["BOOLEAN", {"default": False}],
+        }
+    }
+    return {
+        "PrimitiveInt": {
+            "input": {"required": {"value": ["INT", {"default": 0}]}},
+            "input_order": {"required": ["value"]},
+            "output": ["INT"],
+            "output_node": False,
+        },
+        "SeedreamLike": {
+            "input": {
+                "required": {
+                    "prompt": ["STRING", {"default": "", "multiline": True}],
+                    "model": ["COMFY_DYNAMICCOMBO_V3", {"options": [{"key": "seedream 5.5", "inputs": option_inputs}]}],
+                }
+            },
+            "input_order": {"required": ["prompt", "model"]},
+            "output": ["IMAGE"],
+            "output_node": True,
+        },
+    }
+
+
+# The Seedream 5.5 image edit template's save: only the two promoted subs carry
+# a ``widget`` marker, and a second trailing control value follows watermark.
+_SEEDREAM_VALUES = ["a prompt", "seedream 5.5", "Custom", 1024, 768, "opaque", 7, "fixed", True, "fixed"]
+_SEEDREAM_NAMED = {
+    "prompt": "a prompt",
+    "model": "seedream 5.5",
+    "model.size_preset": "Custom",
+    "model.width": 1024,
+    "model.height": 768,
+    "model.background": "opaque",
+    "model.seed": 7,
+    "control_after_generate#1": "fixed",
+    "model.watermark": True,
+    "control_after_generate": "fixed",
+}
+
+
+def _seedream_like_workflow(named) -> dict:
+    node = {
+        "id": 40,
+        "type": "SeedreamLike",
+        "inputs": [
+            {"name": "model.width", "type": "INT", "link": None, "widget": {"name": "model.width"}},
+            {"name": "model.height", "type": "INT", "link": None, "widget": {"name": "model.height"}},
+            {"name": "model.images.image_1", "type": "IMAGE", "link": None},
+        ],
+        "outputs": [],
+        "mode": 0,
+        "widgets_values": list(_SEEDREAM_VALUES),
+    }
+    if named is not None:
+        node["widgets_values_named"] = dict(named)
+    return {"nodes": [node], "links": []}
+
+
+def test_a_map_naming_the_whole_option_overrides_a_partial_saved_sub_order():
+    inputs = convert_ui_to_api(_seedream_like_workflow(_SEEDREAM_NAMED), _seedream_like_object_info())["40"]["inputs"]
+
+    assert inputs == {
+        "prompt": "a prompt",
+        "model": "seedream 5.5",
+        "model.size_preset": "Custom",
+        "model.width": 1024,
+        "model.height": 768,
+        "model.background": "opaque",
+        "model.seed": 7,
+        "model.watermark": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "markers",
+    [("model.size_preset", "model.width"), ("model.size_preset",)],
+)
+def test_a_map_backed_catalog_walk_restores_a_tail_dropped_by_prefix_markers(markers):
+    workflow = _seedream_like_workflow(_SEEDREAM_NAMED)
+    workflow["nodes"][0]["inputs"] = [
+        {"name": name, "type": "INT", "link": None, "widget": {"name": name}} for name in markers
+    ]
+    inputs = convert_ui_to_api(workflow, _seedream_like_object_info())["40"]["inputs"]
+
+    assert inputs["model.background"] == "opaque"
+    assert inputs["model.seed"] == 7
+    assert inputs["model.watermark"] is True
+
+
+def test_a_non_control_leftover_keeps_the_saved_sub_order():
+    workflow = _seedream_like_workflow(_SEEDREAM_NAMED)
+    workflow["nodes"][0]["widgets_values"].append("unexplained")
+    inputs = convert_ui_to_api(workflow, _seedream_like_object_info())["40"]["inputs"]
+
+    assert "model.size_preset" not in inputs
+
+
+def test_the_catalog_override_is_reported(caplog):
+    with caplog.at_level("ERROR", logger="comfy_cli.workflow_to_api"):
+        convert_ui_to_api(_seedream_like_workflow(_SEEDREAM_NAMED), _seedream_like_object_info())
+
+    assert "catalog order, which widgets_values_named confirms" in caplog.text
+
+
+def test_a_map_that_disagrees_with_the_catalog_walk_keeps_the_saved_sub_order():
+    # Known limitation, not desired output: required subs stay dropped when the
+    # map cannot confirm the catalog reading.
+    named = {**_SEEDREAM_NAMED, "model.background": "auto"}
+    inputs = convert_ui_to_api(_seedream_like_workflow(named), _seedream_like_object_info())["40"]["inputs"]
+
+    assert "model.size_preset" not in inputs
+
+
+def test_without_a_map_the_partial_saved_sub_order_is_unchanged():
+    # Known limitation, not desired output: with no map there is no tie breaker.
+    inputs = convert_ui_to_api(_seedream_like_workflow(None), _seedream_like_object_info())["40"]["inputs"]
+
+    assert "model.size_preset" not in inputs

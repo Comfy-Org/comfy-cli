@@ -131,9 +131,6 @@ _ALIASES: dict[str, str] = {
     # xAI / Grok
     "grok": "xai/v1/images/generations",
     "grok-edit": "xai/v1/images/edits",
-    # Reve
-    "reve": "reve/v1/image/create",
-    "reve-edit": "reve/v1/image/edit",
     # Runway
     "runway": "runway/text_to_image",
     # Video — Kling
@@ -197,8 +194,6 @@ _ROUTER_IDS: dict[str, tuple[str, str | None] | None] = {
     "dalle-edit": ("openai/{model}", "gpt-image-2.5-sunburst"),  # same id; Router selects edits when `image` is present
     "grok": ("xai/grok-imagine-image", None),
     "grok-edit": ("xai/grok-imagine-image", None),  # same id; `image`/`images` selects the edit
-    "reve": None,
-    "reve-edit": None,
     "runway": ("runway/gen4_image", None),
     "runway-i2v": ("runway/gen4_turbo", None),
     "kling": ("kling/{model}", "kling-v2-5-turbo"),
@@ -317,9 +312,6 @@ _ENDPOINT_ALLOWLIST: list[tuple[str, str, str | None]] = [
     # xAI
     ("xai/v1/images/generations", "text-to-image", None),
     ("xai/v1/images/edits", "image-edit", None),
-    # Reve
-    ("reve/v1/image/create", "text-to-image", None),
-    ("reve/v1/image/edit", "image-edit", None),
     # Runway - image
     ("runway/text_to_image", "text-to-image", None),
     # Video — Kling

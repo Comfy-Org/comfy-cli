@@ -743,6 +743,25 @@ def test_build_skills_name_the_pins_the_builder_installs():
         assert ".whl" in text, f"{name} should name the wheel exception"
 
 
+def test_build_failures_skill_discloses_what_a_dropped_pack_takes_with_it():
+    """Dropping the pack that failed can turn the release green while the
+    workflow loses its nodes, so the freeze row points at the rule that says so."""
+    text = " ".join(skill_content("comfy-build-failures").split())
+    assert "### Before dropping or replacing a pack" in skill_content("comfy-build-failures")
+    assert "or a drop, for the user to approve (**Before dropping or replacing a pack**)" in text
+    assert "Propose a real tag for the user to approve" in text
+    # Every path that drops or swaps a pack points at the rule.
+    assert text.count("(**Before dropping or replacing a pack**)") == 5
+    # The pin-injection guard stays with the table it governs, not under the drop rule.
+    assert text.index("A pin's name comes from the failing import") < text.index(
+        "### Before dropping or replacing a pack"
+    )
+    assert "If the workflow uses none of them, say that instead" in text
+    assert "name the workflow node classes that come from the pack" in text
+    assert "Do not drop a pack until the user approves it" in text
+    assert "A different repository, pack or version is a change you name and the user approves" in text
+
+
 def test_build_pins_skill_keeps_a_needed_nvidia_vfx_pin():
     """The builder installs an exact `nvidia-vfx` pin, so the delete rule for
     `nvidia-*` exempts one a pack needs, as the keep rule says."""
@@ -1800,18 +1819,16 @@ def test_target_does_not_write_one_target_twice_for_two_spellings_of_it():
 
 
 def test_a_tool_is_not_aliased_onto_a_file_it_does_not_read():
-    """`codex` and `aider` are the names people type most after `claude`, and
-    neither reads what `agents-md` writes at the default scope: Codex takes its
-    global instructions from ~/.codex/AGENTS.md, and Aider loads a conventions
-    file only when one is passed to it. Resolving them to `agents-md` would
-    report `wrote` and `Done` for an install the named agent never sees, so they
-    are refused with the reason and the thing to do instead."""
+    """`aider` does not read what `agents-md` writes: it loads a conventions
+    file only when one is passed to it. Resolving it to `agents-md` would report
+    `wrote` and `Done` for an install the named agent never sees, so it is
+    refused with the reason and the thing to do instead. (`codex` was refused
+    the same way until it got a target of its own.)"""
     import typer
 
     from comfy_cli.skills.command import _kinds
 
     for name, expected in (
-        ("codex", "~/.codex/AGENTS.md"),
         ("aider", "--read"),
         ("agents", "ambiguous"),
     ):
@@ -1823,7 +1840,178 @@ def test_a_tool_is_not_aliased_onto_a_file_it_does_not_read():
     # And the alias table does not quietly contain them.
     from comfy_cli.skills.command import _TARGET_ALIASES
 
-    assert not {"codex", "aider", "agents"} & set(_TARGET_ALIASES)
+    assert not {"aider", "agents"} & set(_TARGET_ALIASES)
+
+
+def test_codex_is_its_own_target_writing_the_file_codex_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """`--target codex` writes ~/.codex/AGENTS.md at user scope, the
+    default global file Codex reads, and the project AGENTS.md at project scope."""
+    from comfy_cli.skills.command import _kinds
+
+    assert _kinds(["CODEX"]) == ["codex"]
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    name = default_skill_names()[0]
+    codex_md = tmp_path / ".codex" / "AGENTS.md"
+    codex_md.parent.mkdir()
+    codex_md.write_text("# Personal instructions\n")
+    results = install(scope="user", targets=["codex"], skills=[name])
+    assert [(r.kind, r.action) for r in results] == [("codex", "wrote")]
+    assert results[0].path == codex_md
+    assert f"<!-- {name}:start -->" in codex_md.read_text()
+    assert not (tmp_path / "AGENTS.md").exists()
+    # A bare uninstall removes the installed block and keeps the user’s text.
+    removed = uninstall(scope="user", skills=[name])
+    assert ("codex", "removed") in [(r.kind, r.action) for r in removed]
+    assert codex_md.read_text() == "# Personal instructions\n"
+
+
+def test_codex_is_not_in_the_default_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """An argument-free install must not create ~/.codex for someone who does not use Codex."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    plans = plan_install(scope="user", project_root=tmp_path)
+    assert "codex" not in {p.kind for p in plans}
+
+
+def test_codex_target_honours_codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Codex reads $CODEX_HOME/AGENTS.md when CODEX_HOME is set; write there, not ~/.codex."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "profile"))
+    name = default_skill_names()[0]
+    results = install(scope="user", targets=["codex"], skills=[name])
+    assert results[0].path == tmp_path / "profile" / "AGENTS.md"
+    assert f"<!-- {name}:start -->" in (tmp_path / "profile" / "AGENTS.md").read_text()
+    assert not (tmp_path / "home" / ".codex").exists()
+
+
+def test_bare_prune_does_not_touch_the_codex_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """codex is opt-in, so a bare prune never reads or rewrites the user's Codex file."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    codex_md = tmp_path / ".codex" / "AGENTS.md"
+    codex_md.parent.mkdir()
+    codex_md.write_bytes(b"\xff\xfe not utf-8")
+    results = prune_retired(scope="user")
+    assert "codex" not in {r.kind for r in results}
+    assert codex_md.read_bytes() == b"\xff\xfe not utf-8"
+
+
+def test_fenced_write_follows_a_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A symlinked ~/.codex/AGENTS.md stays a link; the block lands in its target."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    real = tmp_path / "dotfiles" / "AGENTS.md"
+    real.parent.mkdir()
+    real.write_text("# mine\n")
+    link = tmp_path / ".codex" / "AGENTS.md"
+    link.parent.mkdir()
+    link.symlink_to(real)
+    name = default_skill_names()[0]
+    install(scope="user", targets=["codex"], skills=[name])
+    assert link.is_symlink()
+    assert f"<!-- {name}:start -->" in real.read_text()
+    uninstall(scope="user", targets=["codex"], skills=[name])
+    assert link.is_symlink()
+    assert real.read_text().startswith("# mine")
+
+
+def test_uninstall_dry_run_reports_absent_when_the_block_is_not_there(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A hand-written Codex file without our block is not a would_remove."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    codex_md = tmp_path / ".codex" / "AGENTS.md"
+    codex_md.parent.mkdir()
+    codex_md.write_text("# my own instructions\n")
+    name = default_skill_names()[0]
+    results = uninstall(scope="user", targets=["codex"], skills=[name], dry_run=True)
+    assert [(r.kind, r.action) for r in results] == [("codex", "absent")]
+
+
+def test_fenced_write_refuses_a_body_carrying_its_own_end_marker(tmp_path: Path):
+    """A body with a literal end marker would end the block early and survive uninstall."""
+    from comfy_cli.skills import _upsert_agents_md_block
+
+    path = tmp_path / "AGENTS.md"
+    with pytest.raises(OSError):
+        _upsert_agents_md_block(path, "x\n<!-- s:end -->\nleft behind", skill_name="s")
+    assert not path.exists()
+
+
+def test_codex_hint_only_for_the_codex_home_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Only ~/.codex/AGENTS.md hints --target codex; a repo's .codex/AGENTS.md does not."""
+    from comfy_cli.skills.command import _destination_hint
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    assert _destination_hint("~/.codex/AGENTS.md") == "codex"
+    assert _destination_hint("./.codex/AGENTS.md") is None
+    assert _destination_hint("/repo/.codex/AGENTS.md") is None
+
+
+def test_codex_hint_follows_codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """With CODEX_HOME set, ~/.codex/AGENTS.md is not where --target codex writes."""
+    from comfy_cli.skills.command import _destination_hint
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "profile"))
+    assert _destination_hint(str(tmp_path / "profile" / "AGENTS.md")) == "codex"
+    assert _destination_hint("~/.codex/AGENTS.md") != "codex"
+    assert _destination_hint(str(tmp_path / "home" / ".codex" / "AGENTS.md")) != "codex"
+    # The same segments written relative name a file under the working
+    # directory, not the codex destination.
+    relative = str(tmp_path / "profile" / "AGENTS.md").lstrip("/")
+    assert _destination_hint(relative) != "codex"
+
+
+def test_codex_hint_with_relative_codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A relative CODEX_HOME resolves against the cwd; its relative spelling is the codex file."""
+    from comfy_cli.skills.command import _destination_hint
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CODEX_HOME", "work/profile")
+    monkeypatch.chdir(tmp_path)
+    assert _destination_hint("work/profile/AGENTS.md") == "codex"
+    assert _destination_hint("./work/profile/AGENTS.md") == "codex"
+    assert _destination_hint(str(tmp_path / "work" / "profile" / "AGENTS.md")) == "codex"
+    assert _destination_hint("other/profile/AGENTS.md") != "codex"
+
+
+def test_setup_label_names_the_configured_codex_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli.command.setup import _pretty_target
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    assert _pretty_target("codex") == "~/.codex/AGENTS.md"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "profile"))
+    assert _pretty_target("codex") == str(tmp_path / "profile" / "AGENTS.md")
+
+
+def test_undecodable_codex_file_is_skipped_not_raised(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Invalid UTF-8 in the Codex file skips that target and leaves the file alone."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    codex_md = tmp_path / ".codex" / "AGENTS.md"
+    codex_md.parent.mkdir()
+    codex_md.write_bytes(b"\xff\xfe not utf-8")
+    name = default_skill_names()[0]
+    installed = install(scope="user", targets=["codex"], skills=[name])
+    assert [(r.kind, r.action) for r in installed] == [("codex", "skipped")]
+    removed = uninstall(scope="user", targets=["codex"], skills=[name])
+    assert [(r.kind, r.action) for r in removed] == [("codex", "skipped")]
+    assert codex_md.read_bytes() == b"\xff\xfe not utf-8"
+    result = CliRunner().invoke(app, ["status"])
+    assert result.exit_code == 0, result.output
+
+
+def test_codex_and_agents_md_at_project_scope_write_one_block(tmp_path: Path):
+    """At project scope Codex reads <root>/AGENTS.md, the agents-md file, so
+    naming both targets must not write or report the same block twice."""
+    name = default_skill_names()[0]
+    results = install(scope="project", project_root=tmp_path, targets=["agents-md", "codex"], skills=[name])
+    assert [(r.kind, r.path) for r in results] == [("agents-md", tmp_path / "AGENTS.md")]
+    assert (tmp_path / "AGENTS.md").read_text().count(f"<!-- {name}:start -->") == 1
+    only_codex = install(scope="project", project_root=tmp_path, targets=["codex"], skills=[name])
+    assert [r.path for r in only_codex] == [tmp_path / "AGENTS.md"]
 
 
 def test_unknown_target_says_which_mistake_it_looks_like():
@@ -2206,13 +2394,13 @@ def test_install_notice_does_not_promise_codex_reads_a_user_scope_agents_md(
     """
     flattened = _install_notice(tmp_path, monkeypatch, "user")
     assert "Codex not at all at --scope user" in flattened, flattened
-    assert "--scope project" in flattened, flattened
+    assert "--target codex" in flattened, flattened
     # The claim that cannot hold at user scope must be gone, not merely
     # qualified further down.
     assert "Codex when run from this directory" not in flattened, flattened
 
 
-def test_an_agents_md_this_command_does_not_write_is_not_hinted_at_agents_md():
+def test_an_agents_md_this_command_does_not_write_is_not_hinted_at_agents_md(monkeypatch: pytest.MonkeyPatch):
     """`--target ~/.codex/AGENTS.md` was answered with "pass --target agents-md".
 
     That command writes `~/AGENTS.md` at the default scope, not the Codex file,
@@ -2225,7 +2413,17 @@ def test_an_agents_md_this_command_does_not_write_is_not_hinted_at_agents_md():
 
     from comfy_cli.skills.command import _kinds
 
-    for token in ("~/.codex/AGENTS.md", "~/.config/AGENTS.md"):
+    # An exported CODEX_HOME moves the codex destination; this test is about
+    # the default one.
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    # ~/.codex/AGENTS.md is the `codex` target's own file and is
+    # hinted at that target, never at agents-md.
+    with pytest.raises(typer.BadParameter) as codex_path:
+        _kinds(["~/.codex/AGENTS.md"])
+    assert "pass `--target codex`" in str(codex_path.value), str(codex_path.value)
+
+    for token in ("~/.config/AGENTS.md",):
         with pytest.raises(typer.BadParameter) as refused:
             _kinds([token])
         message = str(refused.value)
