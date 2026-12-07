@@ -338,6 +338,54 @@ def test_402_without_a_typed_body_is_still_cloud_payment_required(body: str):
     assert "HTTP 402" in call["message"]
 
 
+def test_403_free_tier_api_key_names_the_credential_not_the_workflow():
+    """Cloud refuses API-key runs on a FREE account with a typed 403 (not 402)."""
+    server_message = "API key authentication is not available for free tier accounts"
+    call = _emit_submit(f'{{"error":{{"message":"{server_message}","type":"FREE_TIER_NOT_ALLOWED"}}}}', status=403)
+
+    assert call["code"] == "cloud_api_key_not_allowed"
+    assert server_message in call["message"]
+    assert call["details"]["status"] == 403
+    assert call["details"]["reason"] == "FREE_TIER_NOT_ALLOWED"
+    hint = call["hint"]
+    assert "COMFY_CLOUD_API_KEY" in hint and "comfy cloud login" in hint
+    assert "workflow is valid" not in hint
+
+
+def test_403_free_tier_detected_from_scope_body_when_details_omit_or_cut_the_body():
+    """``run``'s poll passes the body only as ``scope_body``; its submit truncates ``details.body``."""
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    full = (
+        '{"error":{"message":"API key authentication is not available","type":"FREE_TIER_NOT_ALLOWED"}'
+        + " " * 3000
+        + "}"
+    )
+    for details in ({"status": 403}, {"status": 403, "body": full[:2000]}):
+        renderer = _FakeRenderer()
+        emit_status_error(
+            renderer,
+            status=403,
+            retry_after=None,
+            operation="poll",
+            message="Cloud server rejected the request (HTTP 403)",
+            hint="check the workflow is valid",
+            details=details,
+            scope_body=full,
+        )
+        call = renderer.calls[0]
+        assert call["code"] == "cloud_api_key_not_allowed", details
+        assert call["details"]["reason"] == "FREE_TIER_NOT_ALLOWED"
+        assert "poll" in call["hint"] and "queued" not in call["hint"]
+
+
+@pytest.mark.parametrize("body", ["", '{"error":{"type":"FORBIDDEN","message":"no"}}', "not json"])
+def test_other_403_bodies_keep_the_callers_envelope(body: str):
+    call = _emit_submit(body, status=403)
+    assert call["code"] == "cloud_http_error"
+    assert call["hint"] == "check the workflow is valid"
+
+
 def test_registry_lists_cloud_payment_required():
     from comfy_cli import error_codes
 
@@ -345,6 +393,18 @@ def test_registry_lists_cloud_payment_required():
     entry = by_code["cloud_payment_required"]
     assert "429" in entry.meaning
     assert "retry" in entry.hint.lower()
+
+
+def test_free_tier_api_key_refusal_has_its_own_code_and_payment_required_keeps_its_meaning():
+    """ADR-AUTOMATION-0003: codes are never repurposed, so the 403 gets a new code."""
+    from comfy_cli import error_codes
+
+    by_code = {c.code: c for c in error_codes.REGISTRY}
+    assert "403" not in by_code["cloud_payment_required"].meaning
+    assert "nothing was queued" in by_code["cloud_payment_required"].meaning
+    entry = by_code["cloud_api_key_not_allowed"]
+    assert "FREE_TIER_NOT_ALLOWED" in entry.meaning
+    assert "comfy cloud login" in entry.hint
 
 
 # --- 403 insufficient_scope → re-login guidance ------------------------------

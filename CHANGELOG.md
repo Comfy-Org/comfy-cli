@@ -49,6 +49,13 @@ history.
 
 ### Fixed
 
+- A Comfy Cloud request made with an API key on a free-tier account (HTTP 403
+  `FREE_TIER_NOT_ALLOWED`) now fails with its own error code,
+  `cloud_api_key_not_allowed`, instead of a generic error. The message names
+  the credential and says to sign in with `comfy cloud login` (and unset
+  `COMFY_CLOUD_API_KEY`) or move to a paid plan. `--json` carries `status` and
+  `reason`; see `docs/json-output.md`.
+
 - `comfy models search` against a local server that is not running now hints
   `comfy launch` or `--where cloud` instead of "check connectivity / auth"; no
   auth is involved locally. A refused non-loopback host, a timeout or a non-model
