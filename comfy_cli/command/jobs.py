@@ -1336,24 +1336,116 @@ def _state_file_for_local_target(prompt_id: str, *, host: str, port: int) -> Job
         # traceback here would replace a clean envelope, so treat it as absent
         # — the same guard `_gather_waitable_ids` puts on this call.
         return None
-    if st is None:
+    if st is None or not _record_answers_for_local_target(st, prompt_id, host=host, port=port):
         return None
+    return st
+
+
+def _record_answers_for_local_target(st: JobState, prompt_id: str, *, host: str, port: int) -> bool:
+    """True when the state record ``st`` is about ``prompt_id`` on the local ``host:port``."""
     # `state_path` maps "/" and "\" to "_" *before* validating, so read("a/b")
     # resolves to the file for the distinct prompt "a_b". Require the record to
     # name the id we actually asked about.
     if st.prompt_id != prompt_id:
-        return None
+        return False
     if st.where != "local":
-        return None
+        return False
     # host/port are None on files written before they were recorded, so only a
     # positive mismatch disqualifies a record. Compare canonicalized spellings:
     # a literal `!=` rejects `localhost` against `127.0.0.1` (see
     # `_canonical_local_host`), which would silently break this whole fallback.
     if st.host is not None and _canonical_local_host(st.host) != _canonical_local_host(host):
-        return None
+        return False
     if st.port is not None and str(st.port) != str(port):
-        return None
-    return st
+        return False
+    return True
+
+
+def _record_terminal_snapshot(prompt_id: str, snap: dict, *, host: str, port: int) -> None:
+    """Write a terminal verdict the live server just gave into the job's state record.
+
+    ``comfy jobs ls`` reads the state record, and only the background watcher
+    writes a verdict into it. When that watcher is gone (killed, crashed, or
+    never started), ``jobs status`` / ``jobs wait`` can see the job finish on
+    the server while ``jobs ls`` keeps showing it ``queued`` forever. Record it
+    here, under the record's lock, and only when no live watcher owns the record:
+    a live watcher writes its own verdict, and a terminal record is never
+    overwritten except a synthetic ``watcher_crashed`` reap, which was a guess
+    made without the server. ``jobs watch`` does not call this yet. Best effort: a failed write must not change what the command
+    reports, because the server's answer is already in hand.
+    """
+    if snap.get("status") not in ("completed", "error", "cancelled"):
+        return
+    from comfy_cli.command.job_watcher import apply_local_snapshot
+
+    try:
+        # Cheap unlocked look first: taking the lock creates `<id>.lock`, and a
+        # prompt this CLI never tracked (UI-submitted, another client) must not
+        # leave one behind on every `jobs status`.
+        peek = jobs_state.read(prompt_id)
+        if peek is None or not _record_may_take_server_verdict(peek):
+            return
+        # Short lock timeout: this is bookkeeping, and a stuck holder must not
+        # hang a read-only command whose answer is already in hand.
+        with jobs_state.locked(prompt_id, timeout=_RECORD_LOCK_TIMEOUT_S) as fresh:
+            if fresh is None or not _record_may_take_server_verdict(fresh):
+                return
+            if not _record_answers_for_local_target(fresh, prompt_id, host=host, port=port):
+                return
+            if fresh.watcher_pid is None and _within_spawn_window(fresh):
+                # Async `comfy run` writes the record before it spawns the
+                # watcher, which then stamps its pid with a write of its own
+                # earlier read. Saving a verdict inside that gap could be
+                # walked back to `queued`, so leave a fresh record to its watcher.
+                return
+            if fresh.watcher_pid is not None and not _is_usable_pid(fresh.watcher_pid):
+                # A corrupt or hand-edited pid proves nothing about whether a
+                # watcher owns the record, so leave the record as it is. The
+                # command still reports the server's answer.
+                return
+            if fresh.watcher_pid is not None and _is_watcher_alive(fresh):
+                return
+            if not apply_local_snapshot(fresh, snap):
+                return
+            fresh.watcher_pid = None
+            fresh.watcher_pid_create_time = None
+            jobs_state.write(fresh)
+    except (OSError, ValueError, TypeError, AttributeError):
+        # A corrupt or hand-edited record (wrong field types survive the
+        # tolerant reader) must not turn a server answer into a traceback.
+        return
+
+
+# Bound on waiting for a job record's lock in `_record_terminal_snapshot`.
+_RECORD_LOCK_TIMEOUT_S = 2.0
+# How long after submit a record with no watcher pid is presumed to be awaiting
+# the watcher `comfy run` is about to spawn.
+_WATCHER_SPAWN_WINDOW_S = 30.0
+# Terminal codes that are a guess made without the server's answer (the `jobs
+# ls` reap of a dead watcher). A live server verdict may replace these.
+_SYNTHETIC_TERMINAL_CODES = frozenset({"watcher_crashed"})
+
+
+def _is_usable_pid(pid) -> bool:
+    """A positive int (not a bool), the only shape a watcher ever stamps."""
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+
+
+def _record_may_take_server_verdict(st) -> bool:
+    """Non-terminal, or terminal only by a synthetic dead-watcher verdict."""
+    if not st.is_terminal:
+        return True
+    return isinstance(st.error, dict) and st.error.get("code") in _SYNTHETIC_TERMINAL_CODES
+
+
+def _within_spawn_window(st) -> bool:
+    try:
+        submitted = datetime.fromisoformat(str(st.submitted_at).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if submitted.tzinfo is None:
+        submitted = submitted.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - submitted).total_seconds() < _WATCHER_SPAWN_WINDOW_S
 
 
 def _hint_for_missing_local(prompt_id: str, default: str) -> str:
@@ -1553,6 +1645,7 @@ def status_cmd(
         )
         raise typer.Exit(code=1)
 
+    _record_terminal_snapshot(prompt_id, snapshot, host=h, port=p)
     if renderer.is_pretty():
         _render_status_pretty(snapshot, host=h, port=p)
     renderer.emit(snapshot, command="jobs status")
@@ -1772,6 +1865,7 @@ def _wait_fetch_snapshot(
     if server_up and host is not None and port is not None:
         snap = _snapshot(host, port, prompt_id)
         if snap is not None:
+            _record_terminal_snapshot(prompt_id, snap, host=host, port=port)
             return snap
     from comfy_cli import jobs_state
 
