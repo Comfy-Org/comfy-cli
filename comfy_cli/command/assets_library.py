@@ -1635,8 +1635,9 @@ def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, fol
         message = f"Comfy Cloud refused the import: {server_message}"
         hint = (
             "model imports need an active Creator, Pro, Team or Enterprise plan on the workspace; whoever manages "
-            "its plan can upgrade or reactivate it in Settings > Plan & Credits on Comfy Cloud. A retry of the same "
-            "import gets the same answer"
+            "its plan can upgrade or reactivate it in Settings > Plan & Credits on Comfy Cloud. If the workspace "
+            "already has an active eligible plan, Comfy Cloud has disabled imports for it: contact Comfy support. "
+            "A retry of the same import gets the same answer"
         )
     elif e.code == 403 and server_code == "MODEL_STORAGE_LIMIT_REACHED":
         message = f"Your Comfy Cloud model storage is full. {server_message}"

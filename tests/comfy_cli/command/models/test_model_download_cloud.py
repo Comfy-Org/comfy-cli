@@ -307,6 +307,8 @@ def test_a_workspace_without_model_imports_keeps_the_servers_reason_and_names_ev
     assert "active" in hint
     assert "whoever manages" in hint
     assert "Settings > Plan & Credits" in hint
+    # The same code answers an operator's explicit disable on an eligible plan.
+    assert "disabled imports" in hint
     assert env["error"]["details"]["server_code"] == "PRIVATE_MODELS_DISABLED"
 
 
