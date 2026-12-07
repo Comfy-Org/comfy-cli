@@ -68,13 +68,14 @@ history.
 
 ### Fixed
 
-- `comfy jobs ls` no longer shows a local job as `queued` forever after its
-  background watcher died. `comfy jobs status` and `comfy jobs wait` now write
-  the finished state they read from the server into the job record, so `jobs
-  ls` agrees with them. A failed node's input values (which can carry API keys)
-  are not written into the record. A finished state the server reported is
-  never overwritten; a `watcher_crashed` guess left by `jobs ls` is replaced by
-  the server's real result.
+- `comfy jobs status` and `comfy jobs wait` can now update a tracked local job
+  with its finished state from the server when its background watcher has died.
+  The update can replace a `watcher_crashed` entry from `comfy jobs ls` and
+  preserves any finished state already recorded from the server. If a watcher
+  may still be starting or the update fails, `jobs ls` can continue to show
+  the previous state even when the server reports a finished job. For a failed
+  job, the update removes the failed node's `current_inputs` field. Exception
+  messages and tracebacks can still contain input values.
 
 - A Comfy Cloud request made with an API key on a free-tier account (HTTP 403
   `FREE_TIER_NOT_ALLOWED`) now fails with its own error code,
