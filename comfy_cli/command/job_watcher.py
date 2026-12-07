@@ -339,28 +339,38 @@ def _poll_local_once(state: jobs_state.JobState, *, host: str | None, port: int 
         # No record yet — keep polling.
         return False, False
 
+    return apply_local_snapshot(state, snap), True
+
+
+def apply_local_snapshot(state: jobs_state.JobState, snap: dict) -> bool:
+    """Copy a local ``/queue``+``/history`` snapshot onto ``state``. Return True if terminal.
+
+    The one place a local snapshot becomes a recorded verdict, shared by the
+    watcher's poll and by ``comfy jobs status`` / ``comfy jobs wait`` when they
+    learn a job finished and no live watcher is left to record it.
+    """
     # Clear any transient poll error from a previous cycle.
     state.error = None
     snap_status = str(snap.get("status") or "queued")
     state.status = snap_status
     if snap_status == "completed":
         state.outputs = list(snap.get("outputs") or [])
-        return True, True
+        return True
     if snap_status == "error":
         state.error = {
             "code": "execution_error",
             "message": "ComfyUI reported an execution error.",
             "details": snap,
         }
-        return True, True
+        return True
     if snap_status == "cancelled":
         state.error = {
             "code": "cancelled",
             "message": "Job was interrupted/cancelled.",
             "details": {},
         }
-        return True, True
-    return False, True
+        return True
+    return False
 
 
 # Cloud's /api/jobs status enum → the CLI's published vocabulary. Aliased to

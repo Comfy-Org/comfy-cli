@@ -5731,3 +5731,114 @@ class TestALiveFailureWithoutATracebackIsRedacted:
     def test_an_error_dict_does_not_carry_current_inputs(self, capsys):
         payload = {"prompt_id": "p", "status": "error", "error": {**self.EVENT, "message": "boom"}}
         assert "sk-redact-me" not in self._envelope(capsys, payload)
+
+
+# ---------------------------------------------------------------------------
+# `jobs status` / `jobs wait` record a finished job when no watcher will
+# (https://github.com/Comfy-Org/comfy-cli/issues/1258)
+# ---------------------------------------------------------------------------
+
+_DONE_OUTPUTS = [{"filename": "out.png", "url": "http://127.0.0.1:8188/view?filename=out.png"}]
+
+
+def _completed_snapshot(h, p, pid):
+    return {"prompt_id": pid, "status": "completed", "outputs": list(_DONE_OUTPUTS), "host": h, "port": p}
+
+
+def _orphaned_record(prompt_id: str, *, watcher_pid: int | None = 2**22 + 12345):
+    from comfy_cli import jobs_state
+
+    st = jobs_state.new(
+        prompt_id=prompt_id, client_id="c", workflow="/tmp/wf.json", where="local", host="127.0.0.1", port=8188
+    )
+    st.watcher_pid = watcher_pid
+    jobs_state.write(st)
+    return st
+
+
+def test_jobs_status_records_completion_when_watcher_is_dead(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    monkeypatch.setattr(jobs_mod, "_is_watcher_alive", lambda st: False)
+    _orphaned_record("orphan-status")
+
+    result = _invoke_status("orphan-status", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    assert _last_json(result.stdout)["data"]["status"] == "completed"
+
+    st = jobs_state.read("orphan-status")
+    assert st.status == "completed"
+    assert st.outputs == _DONE_OUTPUTS
+    assert st.completed_at is not None
+    assert st.watcher_pid is None
+
+
+def test_jobs_wait_snapshot_records_completion_when_no_watcher(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    _orphaned_record("orphan-wait", watcher_pid=None)
+
+    snap = jobs_mod._wait_fetch_snapshot("orphan-wait", cloud=False, host="127.0.0.1", port=8188, server_up=True)
+    assert snap["status"] == "completed"
+    st = jobs_state.read("orphan-wait")
+    assert st.status == "completed"
+    assert st.outputs == _DONE_OUTPUTS
+
+
+def test_jobs_status_leaves_record_to_a_live_watcher(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    monkeypatch.setattr(jobs_mod, "_is_watcher_alive", lambda st: True)
+    _orphaned_record("watched")
+
+    result = _invoke_status("watched", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    assert jobs_state.read("watched").status == "queued"
+
+
+def test_jobs_status_never_overwrites_a_terminal_record(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    st = _orphaned_record("already-final", watcher_pid=None)
+    st.status = "error"
+    st.error = {"code": "server_died", "message": "x", "details": {}}
+    jobs_state.write(st)
+
+    result = _invoke_status("already-final", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    after = jobs_state.read("already-final")
+    assert after.status == "error"
+    assert after.error["code"] == "server_died"
+
+
+def test_jobs_status_ignores_a_record_for_another_port(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    _orphaned_record("other-port", watcher_pid=None)
+
+    result = _invoke_status("other-port", "--host", "127.0.0.1", "--port", "8189")
+    assert result.exit_code == 0, result.output
+    assert jobs_state.read("other-port").status == "queued"
+
+
+def test_jobs_status_running_snapshot_writes_nothing(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", lambda h, p, pid: {"prompt_id": pid, "status": "running", "outputs": []})
+    before = _orphaned_record("still-running", watcher_pid=None)
+
+    result = _invoke_status("still-running", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    after = jobs_state.read("still-running")
+    assert after.status == "queued"
+    assert after.updated_at == before.updated_at
