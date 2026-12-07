@@ -331,3 +331,46 @@ def test_a_failed_task_fails_the_import(monkeypatch, json_renderer):
     assert "remote file not found" in env["error"]["message"]
     assert env["error"]["details"]["task_id"] == _TASK
     assert f"/api/assets/{_ASSET}" not in cloud.paths()
+
+
+_CIVITAI_URL = "https://civitai.com/api/download/models/123?token=SECRET"
+_CIVITAI_SHOWN = "https://civitai.com/api/download/models/123"
+
+
+def _server_error(status: int, text: str) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        "https://cloud.example.com/api/assets/download", status, "err", {}, io.BytesIO(text.encode())
+    )
+
+
+@pytest.mark.parametrize(
+    "route, answer",
+    [
+        (
+            ("GET", f"/api/tasks/{_TASK}"),
+            {"id": _TASK, "status": "failed", "error_message": f"GET {_CIVITAI_URL}: 401"},
+        ),
+        (
+            ("GET", f"/api/tasks/{_TASK}"),
+            {"id": _TASK, "status": "failed", "result": {"error": f"fetch {_CIVITAI_URL}"}},
+        ),
+        (("POST", "/api/assets/download"), _refusal(400, "INVALID_URL", f"bad url {_CIVITAI_URL}")),
+        (("POST", "/api/assets/download"), _refusal(422, "", f"bad url {_CIVITAI_URL}")),
+        (("POST", "/api/assets/download"), _server_error(500, f"upstream failed for {_CIVITAI_URL}")),
+        (
+            ("POST", "/api/assets/download"),
+            _server_error(400, '{"message": "bad url https:\\/\\/civitai.com\\/x?a=1\\u0026token=SECRET\\u0026b=2"}'),
+        ),
+    ],
+    ids=["task-error-message", "task-result-error", "refusal-400", "refusal-422-no-code", "status-500", "json-escaped"],
+)
+def test_server_text_never_shows_the_civitai_token(monkeypatch, json_renderer, route, answer):
+    routes = {**_ROUTES, route: answer}
+    env, rc, _ = _import(
+        monkeypatch, json_renderer, ["--url", _CIVITAI_URL, "--where", "cloud", "--type", "loras"], routes
+    )
+
+    assert rc == 1
+    assert "SECRET" not in json_renderer.machine_stream.getvalue()
+    assert "SECRET" not in json_renderer.pretty_stream.getvalue()
+    assert env["error"]["details"].get("url", _CIVITAI_SHOWN) == _CIVITAI_SHOWN

@@ -1553,14 +1553,29 @@ def _import_source_problem(url: str) -> tuple[str, str] | None:
     return None
 
 
-def _import_refusal(renderer, e, source_url: str, folder: str, sign_in) -> typer.Exit:
+_SOURCE_TOKEN_VALUE = re.compile(r"(?i)((?:[?&]|\\u0026)token=)[^&#\s\"'<>\\]+")
+
+
+def _without_source_credentials(text: str, url: str, shown_url: str) -> str:
+    """``text`` from Comfy Cloud with the import's ``url`` shown as ``shown_url``.
+
+    Ingest's error text quotes the url it fetched, and a CivitAI link carries
+    the API token as ``?token=``; a ``token=`` value the server re-encoded is
+    hidden too.
+    """
+    return _SOURCE_TOKEN_VALUE.sub(r"\1REDACTED", text.replace(url, shown_url))
+
+
+def _import_refusal(renderer, e, url: str, shown_url: str, folder: str, sign_in) -> typer.Exit:
     """Map ingest's refusal of a URL import; anything else goes to ``_http_failure``."""
     import json
     import urllib.error
 
-    if not isinstance(e, urllib.error.HTTPError) or e.code not in (400, 403, 422):
+    if not isinstance(e, urllib.error.HTTPError):
         return _http_failure(renderer, e, "import", sign_in)
-    body = _error_text(e)
+    body = _without_source_credentials(_error_text(e), url, shown_url)
+    if e.code not in (400, 403, 422):
+        return _http_failure(renderer, e, "import", sign_in, body=body)
     try:
         parsed = json.loads(body)
     except (ValueError, RecursionError):
@@ -1582,7 +1597,7 @@ def _import_refusal(renderer, e, source_url: str, folder: str, sign_in) -> typer
         code="model_import_refused",
         message=message,
         hint=hint,
-        details={"status": e.code, "server_code": server_code, "url": source_url, "type": folder},
+        details={"status": e.code, "server_code": server_code, "url": shown_url, "type": folder},
     )
     return typer.Exit(code=1)
 
@@ -1653,7 +1668,7 @@ def run_import(url: str, folder: str, *, shown_url: str, command: str) -> None:
             timeout=_IMPORT_START_TIMEOUT,
         )
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
-        raise _import_refusal(renderer, e, shown_url, folder, sign_in) from e
+        raise _import_refusal(renderer, e, url, shown_url, folder, sign_in) from e
     except ResponseUnparseable as e:
         raise _unexpected(renderer, "/api/assets/download", "body was not valid JSON") from e
     if not isinstance(started, dict):
@@ -1675,6 +1690,7 @@ def run_import(url: str, folder: str, *, shown_url: str, command: str) -> None:
         result = task.get("result") if isinstance(task.get("result"), dict) else {}
         if task["status"] != "completed" or result.get("success") is False:
             reason = task.get("error_message") or result.get("error") or f"the task ended {task['status']}"
+            reason = _without_source_credentials(str(reason), url, shown_url)
             renderer.error(
                 code="model_import_failed",
                 message=f"Comfy Cloud did not import the model: {reason}",
