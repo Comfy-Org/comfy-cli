@@ -17,6 +17,33 @@ history.
 
 ### Added
 
+- `comfy workflow save --where cloud --folder <name>` writes the workflow into
+  one shared Comfy Cloud Workflows-sidebar folder instead of a new folder per
+  save, so repeated saves such as the Agent's pre-delete backups collect in
+  one folder. A taken file name becomes `<name> (2)`; nothing is replaced.
+  `workflow_name_unavailable` reports every candidate name taken, and a save
+  that falls back to a workflow record warns `folder_ignored`.
+
+- `comfy model download --url <url> --where cloud --type <folder>` imports a
+  Hugging Face or CivitAI model into your Comfy Cloud model library, server
+  side, and waits until Comfy Cloud has it. Only `--where cloud` on this command
+  routes it there: without it (or with `--where local`) the download stays local
+  as before, whatever `COMFY_WHERE` says. Local-only options with `--where
+  cloud`, or `--type` without it, are refused with
+  `model_download_option_conflict`; Comfy Cloud's refusals are
+  `model_import_refused` (a workspace without model imports, which needs an
+  active Creator, Pro, Team or Enterprise plan; full model storage; or a url it
+  cannot download), and a failed download task is `model_import_failed`.
+- `comfy skills install --target codex` writes the skills into
+  `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`), Codex's default
+  global instructions file (at `--scope project` it is the project
+  `AGENTS.md`). A non-empty `AGENTS.override.md` in the same directory takes
+  precedence, so Codex skips the installed block while that override is active.
+  This target was previously refused because no existing target wrote a file
+  Codex loads. It is opt-in: an install with no `--target` neither creates nor
+  prunes inside `~/.codex/`. `comfy setup` adds it when the Codex home already
+  exists, `comfy skills status` lists it, and `comfy skills uninstall` removes
+  its blocks.
 - `comfy node validate` warns when an agent pack (or any pack with
   `--agent-pack`) redefines a node class that is already installed and moves
   its inputs. It loads the pack's classes with the workspace's Python and asks
@@ -49,8 +76,18 @@ history.
 
 ### Fixed
 
+- `comfy jobs status` and `comfy jobs wait` can now update a tracked local job
+  with its finished state from the server when its background watcher has died.
+  The update can replace a `watcher_crashed` entry from `comfy jobs ls` and
+  preserves any finished state already recorded from the server. If a watcher
+  may still be starting or the update fails, `jobs ls` can continue to show
+  the previous state even when the server reports a finished job. For a failed
+  job, the update removes the failed node's `current_inputs` field. Exception
+  messages and tracebacks can still contain input values.
+
 - Model path matching in `comfy workflow set-widget` and suggestions in
   `comfy workflow validate` now handle both Windows and POSIX separators.
+
 - A Comfy Cloud request made with an API key on a free-tier account (HTTP 403
   `FREE_TIER_NOT_ALLOWED`) now fails with its own error code,
   `cloud_api_key_not_allowed`, instead of a generic error. The message names

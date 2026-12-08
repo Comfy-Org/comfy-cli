@@ -249,6 +249,7 @@ NOT_A_PATH = frozenset(
         ("output_node_ids", "comfy run"),  # graph node IDs
         ("folder", "comfy assets library upload"),  # model folder IDs
         ("folder", "comfy model upload"),
+        ("folder", "comfy model download"),
         ("folder", "comfy model list-folder"),
         ("folder", "comfy models list-folder"),
         ("folder", "comfy deploy models add"),

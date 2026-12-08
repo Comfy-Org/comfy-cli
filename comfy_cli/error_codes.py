@@ -139,6 +139,16 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "pass a different `--name`",
     ),
     ErrorCode(
+        "workflow_name_unavailable",
+        "`comfy workflow save --folder <folder>` on Comfy Cloud writes `<name>.json` into that one "
+        "Workflows-sidebar folder, then `<name> (2).json` and so on. Every candidate was already a file there or "
+        "matched the name of an existing workflow record the file would have been merged into, so nothing was "
+        "saved and nothing was replaced. `details` carries `folder`, `name` and `tries`; "
+        "`details.inconclusive_lookups`, when present, counts names skipped because Cloud's workflow search gave no "
+        "answer, and then a retry is the fix rather than a new name.",
+        "pass a different `--name`",
+    ),
+    ErrorCode(
         "workflow_replace_missing",
         "`comfy workflow save --replace <filename>` on Comfy Cloud read the Workflows-sidebar file it names "
         "and Cloud has no such file, so nothing was written (`--replace` only overwrites a file that exists; "
@@ -1228,6 +1238,39 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "(gated or private repo).",
         "set the token via `comfy model download --set-hf-api-token <token>` or the `HF_API_TOKEN` "
         "environment variable",
+    ),
+    ErrorCode(
+        "model_download_option_conflict",
+        "`comfy model download` was given an option that does not apply to its `--where`: a local-only option "
+        "(`--relative-path`, `--filename`, `--downloader`, `--background`, `--set-civitai-api-token`, "
+        "`--set-hf-api-token`) with `--where cloud`, or `--type` without it. `details.options` names them. "
+        "Nothing was downloaded or imported.",
+        "drop the options named, or pick the other `--where`",
+    ),
+    ErrorCode(
+        "model_import_invalid",
+        "`comfy model download --where cloud` refused the import before asking Comfy Cloud to start it: "
+        "`details.reason` is missing_type (no `--type`), unsupported_model_type (`details.valid_types` lists "
+        "the folders), insecure_url (not https) or unsupported_source (not huggingface.co, civitai.com or "
+        "civitai.red). Nothing was imported.",
+        "fix the url or `--type` named in the message",
+    ),
+    ErrorCode(
+        "model_import_refused",
+        "Comfy Cloud refused to import the model; nothing was imported. `details.server_code` is its code: "
+        "PRIVATE_MODELS_DISABLED (the workspace is not eligible: model imports need an active Creator, Pro, Team or "
+        "Enterprise plan on the workspace, and an operator can also disable them), "
+        "MODEL_STORAGE_LIMIT_REACHED (the workspace's model storage is full; every plan has the same cap), or "
+        "a 400 for a url Comfy Cloud cannot download (the message is the server's).",
+        "for PRIVATE_MODELS_DISABLED ask whoever manages the workspace's plan (Settings > Plan & Credits); "
+        "for MODEL_STORAGE_LIMIT_REACHED "
+        "delete unused models in the Model Library; otherwise act on the message, do not retry unchanged",
+    ),
+    ErrorCode(
+        "model_import_failed",
+        "Comfy Cloud accepted the import but its download task failed or was cancelled (`details.task_id`, "
+        "`details.status`); the message carries the task's error. Nothing was added to the library.",
+        "check that the url points at the model file, or try another copy of the model",
     ),
     ErrorCode(
         "download_no_outputs",

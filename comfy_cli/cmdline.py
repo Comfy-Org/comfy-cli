@@ -1215,7 +1215,7 @@ def entry(
         typer.Option(
             show_default=False,
             hidden=True,
-            help="Enable tracking",
+            help="Enable tracking. Build and deploy events may include a workspace id.",
         ),
     ] = False,
     version: bool = typer.Option(
