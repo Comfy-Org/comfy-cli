@@ -139,6 +139,16 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "pass a different `--name`",
     ),
     ErrorCode(
+        "workflow_name_unavailable",
+        "`comfy workflow save --folder <folder>` on Comfy Cloud writes `<name>.json` into that one "
+        "Workflows-sidebar folder, then `<name> (2).json` and so on. Every candidate was already a file there or "
+        "matched the name of an existing workflow record the file would have been merged into, so nothing was "
+        "saved and nothing was replaced. `details` carries `folder`, `name` and `tries`; "
+        "`details.inconclusive_lookups`, when present, counts names skipped because Cloud's workflow search gave no "
+        "answer, and then a retry is the fix rather than a new name.",
+        "pass a different `--name`",
+    ),
+    ErrorCode(
         "workflow_replace_missing",
         "`comfy workflow save --replace <filename>` on Comfy Cloud read the Workflows-sidebar file it names "
         "and Cloud has no such file, so nothing was written (`--replace` only overwrites a file that exists; "
