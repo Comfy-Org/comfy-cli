@@ -1232,7 +1232,7 @@ class TestSaveToSidebarFolder:
 
 
 class TestSaveIntoASharedFolder:
-    """`--folder` writes into one existing folder instead of a new folder per save (BE-28601).
+    """`--folder` writes into one existing folder instead of a new folder per save.
 
     The Agent's pre-delete recovery copy saved as `--name "<tab> (before agent
     edit <stamp>)"` made a one-file folder per copy in the Cloud Workflows
@@ -1302,11 +1302,39 @@ class TestSaveIntoASharedFolder:
         env = self._save(wf_path, capsys, folder="../team/backups")
         assert env["data"]["filename"] == "workflows/-team-backups/flux.json"
 
+    def test_a_long_name_keeps_its_timestamp(self, cloud_target, wf_path, monkeypatch, capsys):
+        _patch_cloud(monkeypatch, _sidebar())
+        tab = "A" * 90
+        first = self._save(wf_path, capsys, name=f"{tab} (before agent edit 2026-12-08 010000)")
+        second = self._save(wf_path, capsys, name=f"{tab} (before agent edit 2026-12-08 020000)")
+        a, b = first["data"]["filename"], second["data"]["filename"]
+        assert a.endswith("2026-12-08 010000).json") and b.endswith("2026-12-08 020000).json")
+        assert len(a[len("workflows/Agent backups/") : -len(".json")]) <= 100
+
+    def test_the_folder_keeps_a_json_suffix(self, cloud_target, wf_path, monkeypatch, capsys):
+        _patch_cloud(monkeypatch, _sidebar())
+        env = self._save(wf_path, capsys, folder="Backups.json")
+        assert env["data"]["filename"] == "workflows/Backups.json/flux.json"
+
+    def test_an_unanswered_search_is_not_reported_as_a_taken_name(self, cloud_target, wf_path, monkeypatch, capsys):
+        calls = _patch_cloud(monkeypatch, _sidebar())
+        monkeypatch.setattr(workflow_cmd, "_cloud_records_named", lambda target, name: None)
+        env = self._save(wf_path, capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "workflow_name_unavailable"
+        assert env["error"]["details"]["inconclusive_lookups"] == 20
+        assert "retry" in env["error"]["hint"]
+        assert _posts(calls) == []
+
     @pytest.mark.parametrize(
         "args",
         [
             pytest.param(["--folder", "x", "--replace", "workflows/a/b.json"], id="with-replace"),
             pytest.param(["--name", "flux", "--folder", " / "], id="empty-folder"),
+            pytest.param(["--name", "flux", "--folder", "\t"], id="tab-folder"),
+            pytest.param(["--name", "flux", "--folder", "\x1b"], id="control-folder"),
+            pytest.param(["--name", "flux", "--folder", "\u00a0"], id="nbsp-folder"),
+            pytest.param(["--name", "flux", "--folder", "x" * 101], id="long-folder"),
         ],
     )
     def test_bad_option_combinations_are_refused_before_any_request(

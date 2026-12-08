@@ -82,7 +82,7 @@ Decision above stands as written.
 
 ### Save into one shared folder (`--folder`)
 
-Amended 2026-12-08 for BE-28601. The Agent saves a recovery copy before a
+Amended 2026-12-08. The Agent saves a recovery copy before a
 large delete, and a new folder per save left the sidebar full of one-file
 folders. The amendment is accepted on merge of the pull request that makes it,
 after its review; until then the Decision above stands as written.
@@ -94,7 +94,21 @@ after its review; until then the Decision above stands as written.
 - Nothing is replaced. The write is `overwrite=false`, and a file name is used
   only when no live record is named `<folder>/<name>`. A taken name, or a 409,
   moves on to `<name> (2).json`, up to 20. If all are taken the save fails with
-  `workflow_name_unavailable` and writes nothing.
+  `workflow_name_unavailable` and writes nothing. When Cloud's record search
+  gives no answer for a name, that name is skipped too, and the error then
+  carries `details.inconclusive_lookups` and says to retry rather than rename.
+- The folder name is never clipped or invented: a `--folder` that is empty once
+  made one safe segment, or longer than 100 characters, is refused. A file name
+  longer than 100 characters is clipped from the middle, so the timestamp at
+  the end of a recovery copy's name survives.
+- Known limit: the record check and the write are two requests, and
+  `overwrite=false` guards only the file. A record named `<folder>/<name>` made
+  by another client between them would gain this file as a new version. The
+  window is one round trip; closing it needs a server-side guard on the record
+  name. A shared folder with many writers makes it easier to hit than a new
+  folder per save.
+- `--folder` is redacted from telemetry: unlike the model-folder IDs other
+  commands take, it is free text that can name a customer or project.
 - `--folder` is refused with `--replace` and on a local save. When the save
   falls back to a record (flag off, or an API-format workflow) it adds the
   `folder_ignored` warning.

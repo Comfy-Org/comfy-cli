@@ -1521,14 +1521,53 @@ def _cloud_folder_name(name: str) -> str:
     of dots become one, and edge dots and spaces go: ``team/flux.json`` →
     ``team-flux``.
     """
+    stem = _cloud_segment(name, strip_json=True)[:_MAX_FOLDER_NAME].strip(" .")
+    return stem or "workflow"
+
+
+def _cloud_segment(name: str, *, strip_json: bool) -> str:
+    """``name`` made one safe path segment, unclipped; empty when nothing is left.
+
+    The rules ``_cloud_folder_name`` documents, without its length cap or its
+    ``workflow`` fallback, so a caller can clip or refuse on its own terms.
+    """
     stem = name.strip()
-    if stem.lower().endswith(".json"):
+    if strip_json and stem.lower().endswith(".json"):
         stem = stem[: -len(".json")]
     stem = _strip_terminal_controls(stem)
     stem = re.sub(r"\s+", " ", stem)
     stem = re.sub(r"[\\/,]", "-", stem)
     stem = re.sub(r"\.{2,}", ".", stem)
-    stem = stem.strip(" .")[:_MAX_FOLDER_NAME].strip(" .")
+    return stem.strip(" .")
+
+
+def _cloud_shared_folder_name(folder: str) -> str | None:
+    """The ``--folder`` value made one safe segment, or None when it cannot be used as given.
+
+    Unlike ``_cloud_folder_name`` this never invents or clips a name: a value
+    that sanitizes to nothing (``$'\\t'``, ``..``, ``/``) or runs past
+    ``_MAX_FOLDER_NAME`` is refused, so two long names cannot silently share a
+    folder and nothing lands in a ``workflow`` folder the caller never named.
+    A ``.json`` suffix is kept: it is part of the folder's name.
+    """
+    segment = _cloud_segment(folder, strip_json=False)
+    # Separators become ``-``, so ``" / "`` would otherwise name a folder ``-``.
+    if not segment.strip("- ") or len(segment) > _MAX_FOLDER_NAME:
+        return None
+    return segment
+
+
+def _cloud_shared_file_stem(name: str) -> str:
+    """The file name (no ``.json``) for ``name`` in a shared folder.
+
+    Clipped like ``_cloud_folder_name``, but from the middle: a recovery copy is
+    named ``<tab> (before agent edit <timestamp>)``, and clipping the end would
+    drop the timestamp that tells one copy from the next.
+    """
+    stem = _cloud_segment(name, strip_json=True)
+    if len(stem) > _MAX_FOLDER_NAME:
+        keep = (_MAX_FOLDER_NAME - 1) // 2
+        stem = stem[:keep].rstrip(" .") + "\u2026" + stem[-keep:].lstrip(" .")
     return stem or "workflow"
 
 
@@ -1729,7 +1768,7 @@ def _cloud_folder_save(
             path=path,
             text=text,
             name=name,
-            folder=_cloud_folder_name(shared_folder),
+            folder=shared_folder,
             description=description,
             deployment=deployment,
             workflow_links=workflow_links,
@@ -1808,22 +1847,28 @@ def _cloud_shared_folder_save(
     """Write the workflow as ``workflows/<folder>/<name>.json`` into one shared folder.
 
     The folder may already exist and hold other files; that is what
-    ``--folder`` is for (BE-28601: one folder of agent backups, not one
-    folder per backup). Nothing is ever replaced: the write is
+    ``--folder`` is for (one folder of agent backups, not one folder per
+    backup). Nothing is ever replaced: the write is
     ``overwrite=false`` and a name is used only when no live record is named
     ``<folder>/<name>``, so a taken name moves on to ``<name> (2)``, up to
     ``_MAX_FOLDER_TRIES``.
     """
     import urllib.error
 
-    base = _cloud_folder_name(name)
+    base = _cloud_shared_file_stem(name)
     data = text.encode("utf-8")
     saved = None
+    inconclusive = 0
     for attempt in range(1, _MAX_FOLDER_TRIES + 1):
         stem = base if attempt == 1 else f"{base} ({attempt})"
         key = f"{folder}/{stem}.json"
         try:
-            if _cloud_records_named(target, f"{folder}/{stem}") != []:
+            records = _cloud_records_named(target, f"{folder}/{stem}")
+            if records is None:
+                # Cloud's search gave no answer; skipping is the safe choice.
+                inconclusive += 1
+                continue
+            if records:
                 continue
             _, raw = _userdata_request(
                 _userdata_file_url(target, key, query={"overwrite": "false"}),
@@ -1842,12 +1887,24 @@ def _cloud_shared_folder_save(
         saved = (key, raw)
         break
     if saved is None:
+        details = {"folder": folder, "name": base, "tries": _MAX_FOLDER_TRIES}
+        if inconclusive:
+            details["inconclusive_lookups"] = inconclusive
+            renderer.error(
+                code="workflow_name_unavailable",
+                message=f"Cloud's workflow search gave no answer for {inconclusive} of the {_MAX_FOLDER_TRIES} "
+                f"names tried for {base!r} in the Cloud Workflows-sidebar folder {folder!r}, and the rest were "
+                "taken; nothing was saved",
+                hint="retry later: a different `--name` meets the same search",
+                details=details,
+            )
+            raise typer.Exit(code=1)
         renderer.error(
             code="workflow_name_unavailable",
             message=f"the Cloud Workflows-sidebar folder {folder!r} already has files or workflows named {base!r} "
             f"and every {base!r} (n) up to ({_MAX_FOLDER_TRIES}); nothing was saved",
             hint="pass a different `--name`",
-            details={"folder": folder, "name": base, "tries": _MAX_FOLDER_TRIES},
+            details=details,
         )
         raise typer.Exit(code=1)
 
@@ -2463,7 +2520,7 @@ def save_cmd(
             "workflow or folder on. Default `standard`, Comfy Cloud itself.",
         ),
     ] = None,
-    folder: Annotated[
+    sidebar_folder: Annotated[
         str | None,
         typer.Option(
             "--folder",
@@ -2478,20 +2535,24 @@ def save_cmd(
     import urllib.error
 
     renderer = get_renderer()
-    if folder is not None and replace is not None:
+    if sidebar_folder is not None and replace is not None:
         renderer.error(
             code="invalid_argument",
             message="--folder and --replace cannot be used together",
             hint="drop `--folder`: `--replace` keeps the file's own folder",
         )
         raise typer.Exit(code=1)
-    if folder is not None and not folder.strip(" ./\\"):
-        renderer.error(
-            code="invalid_argument",
-            message=f"--folder {folder!r} names no folder",
-            hint='pass a folder name such as `--folder "Agent backups"`',
-        )
-        raise typer.Exit(code=1)
+    safe_folder = None
+    if sidebar_folder is not None:
+        safe_folder = _cloud_shared_folder_name(sidebar_folder)
+        if safe_folder is None:
+            renderer.error(
+                code="invalid_argument",
+                message=f"--folder {sidebar_folder!r} names no usable folder: it is empty once made one safe "
+                f"path segment, or longer than {_MAX_FOLDER_NAME} characters",
+                hint='pass a folder name such as `--folder "Agent backups"`',
+            )
+            raise typer.Exit(code=1)
     if name is None and replace is None:
         renderer.error(
             code="invalid_argument",
@@ -2524,7 +2585,7 @@ def save_cmd(
                 hint="drop `--replace`: a local save with the same `--name` already overwrites that file",
             )
             raise typer.Exit(code=1)
-        if folder is not None:
+        if sidebar_folder is not None:
             renderer.error(
                 code="invalid_argument",
                 message="--folder works only with --where cloud",
@@ -2626,7 +2687,7 @@ def save_cmd(
             deployment=deployment,
             workflow_links=workflow_links,
             headers=headers,
-            shared_folder=folder,
+            shared_folder=safe_folder,
         )
 
     body: dict[str, Any] = {"name": name, "workflow_json": workflow_json}
@@ -2661,11 +2722,11 @@ def save_cmd(
                 "(`File > Save` in ComfyUI) to get one",
             }
         )
-    if folder is not None:
+    if sidebar_folder is not None:
         warnings.append(
             {
                 "code": "folder_ignored",
-                "message": f"--folder {folder!r} is ignored: this save made a workflow record, which has no "
+                "message": f"--folder {sidebar_folder!r} is ignored: this save made a workflow record, which has no "
                 "Workflows-sidebar folder",
             }
         )

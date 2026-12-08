@@ -138,6 +138,10 @@ _SENSITIVE_EXACT = frozenset(
         # `--out` are local paths, typed `str` like `--workflow`.
         "models_dir",
         "out",
+        # `workflow save --folder` names a Workflows-sidebar folder in the
+        # user's own words, which can name a customer or project. The kwarg is
+        # `sidebar_folder` so the model-folder IDs under `folder` stay measurable.
+        "sidebar_folder",
     }
 )
 
