@@ -253,6 +253,7 @@ NOT_A_PATH = frozenset(
         ("folder", "comfy model list-folder"),
         ("folder", "comfy models list-folder"),
         ("folder", "comfy deploy models add"),
+        ("folder", "comfy workflow save"),  # Cloud Workflows-sidebar folder name, not a local path
     }
 )
 

@@ -1708,6 +1708,7 @@ def _cloud_folder_save(
     deployment: str | None,
     workflow_links: bool,
     headers: dict[str, str] | None,
+    shared_folder: str | None = None,
 ) -> None:
     """Write the workflow as ``workflows/<new folder>/<name>.json`` and print its link.
 
@@ -1716,7 +1717,25 @@ def _cloud_folder_save(
     (``<folder>/<name>``): Cloud adds a version to a record of that name, so
     writing there would change a workflow that already exists.
     ``workflow_links``: docs/adr/SIDEBAR-0013-link-a-cloud-save-to-the-workflow-it-made.md.
+
+    With ``shared_folder`` (``--folder``) the file goes into that one folder,
+    which may already exist and hold other files; a name already taken there
+    moves on to ``<name> (2).json`` and so on instead of a new folder.
     """
+    if shared_folder is not None:
+        return _cloud_shared_folder_save(
+            renderer,
+            target,
+            path=path,
+            text=text,
+            name=name,
+            folder=_cloud_folder_name(shared_folder),
+            description=description,
+            deployment=deployment,
+            workflow_links=workflow_links,
+            headers=headers,
+        )
+
     import urllib.error
 
     base = _cloud_folder_name(name)
@@ -1758,6 +1777,81 @@ def _cloud_folder_save(
         raise typer.Exit(code=1)
 
     folder, key, raw = saved
+    _emit_cloud_sidebar_save(
+        renderer,
+        target,
+        path=path,
+        folder=folder,
+        key=key,
+        raw=raw,
+        data=data,
+        replaced=False,
+        description=description,
+        deployment=deployment,
+        workflow_links=workflow_links,
+    )
+
+
+def _cloud_shared_folder_save(
+    renderer,
+    target,
+    *,
+    path: Path,
+    text: str,
+    name: str,
+    folder: str,
+    description: str | None,
+    deployment: str | None,
+    workflow_links: bool,
+    headers: dict[str, str] | None,
+) -> None:
+    """Write the workflow as ``workflows/<folder>/<name>.json`` into one shared folder.
+
+    The folder may already exist and hold other files; that is what
+    ``--folder`` is for (BE-28601: one folder of agent backups, not one
+    folder per backup). Nothing is ever replaced: the write is
+    ``overwrite=false`` and a name is used only when no live record is named
+    ``<folder>/<name>``, so a taken name moves on to ``<name> (2)``, up to
+    ``_MAX_FOLDER_TRIES``.
+    """
+    import urllib.error
+
+    base = _cloud_folder_name(name)
+    data = text.encode("utf-8")
+    saved = None
+    for attempt in range(1, _MAX_FOLDER_TRIES + 1):
+        stem = base if attempt == 1 else f"{base} ({attempt})"
+        key = f"{folder}/{stem}.json"
+        try:
+            if _cloud_records_named(target, f"{folder}/{stem}") != []:
+                continue
+            _, raw = _userdata_request(
+                _userdata_file_url(target, key, query={"overwrite": "false"}),
+                target,
+                method="POST",
+                data=data,
+                content_type="application/json",
+                headers=headers,
+            )
+        except urllib.error.HTTPError as e:
+            if e.code == 409:
+                continue
+            raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        except _request_errors() as e:
+            raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        saved = (key, raw)
+        break
+    if saved is None:
+        renderer.error(
+            code="workflow_name_unavailable",
+            message=f"the Cloud Workflows-sidebar folder {folder!r} already has files or workflows named {base!r} "
+            f"and every {base!r} (n) up to ({_MAX_FOLDER_TRIES}); nothing was saved",
+            hint="pass a different `--name`",
+            details={"folder": folder, "name": base, "tries": _MAX_FOLDER_TRIES},
+        )
+        raise typer.Exit(code=1)
+
+    key, raw = saved
     _emit_cloud_sidebar_save(
         renderer,
         target,
@@ -2369,11 +2463,35 @@ def save_cmd(
             "workflow or folder on. Default `standard`, Comfy Cloud itself.",
         ),
     ] = None,
+    folder: Annotated[
+        str | None,
+        typer.Option(
+            "--folder",
+            show_default=False,
+            help="Cloud sidebar save only: write the file into this Workflows-sidebar folder, which may already "
+            "exist and hold other files, instead of making a new folder per save. A name already taken there "
+            "becomes `<name> (2)` and so on; nothing is replaced.",
+        ),
+    ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
+    if folder is not None and replace is not None:
+        renderer.error(
+            code="invalid_argument",
+            message="--folder and --replace cannot be used together",
+            hint="drop `--folder`: `--replace` keeps the file's own folder",
+        )
+        raise typer.Exit(code=1)
+    if folder is not None and not folder.strip(" ./\\"):
+        renderer.error(
+            code="invalid_argument",
+            message=f"--folder {folder!r} names no folder",
+            hint='pass a folder name such as `--folder "Agent backups"`',
+        )
+        raise typer.Exit(code=1)
     if name is None and replace is None:
         renderer.error(
             code="invalid_argument",
@@ -2404,6 +2522,13 @@ def save_cmd(
                 code="invalid_argument",
                 message="--replace works only with --where cloud",
                 hint="drop `--replace`: a local save with the same `--name` already overwrites that file",
+            )
+            raise typer.Exit(code=1)
+        if folder is not None:
+            renderer.error(
+                code="invalid_argument",
+                message="--folder works only with --where cloud",
+                hint="drop `--folder`: a local save writes `workflows/<--name>.json`",
             )
             raise typer.Exit(code=1)
         assert name is not None  # neither --name nor --replace was refused above
@@ -2501,6 +2626,7 @@ def save_cmd(
             deployment=deployment,
             workflow_links=workflow_links,
             headers=headers,
+            shared_folder=folder,
         )
 
     body: dict[str, Any] = {"name": name, "workflow_json": workflow_json}
@@ -2525,15 +2651,26 @@ def save_cmd(
         "latest_version": (resp or {}).get("latest_version") if isinstance(resp, dict) else None,
         "source": str(path),
     }
+    warnings: list[dict[str, str]] = []
     if sidebar:
-        payload["warnings"] = [
+        warnings.append(
             {
                 "code": "api_format_saved_as_record",
                 "message": "this is an API-format workflow, which the Cloud Workflows sidebar cannot open, so it "
                 "was saved as a workflow record with no sidebar folder or link; save the editor format "
                 "(`File > Save` in ComfyUI) to get one",
             }
-        ]
+        )
+    if folder is not None:
+        warnings.append(
+            {
+                "code": "folder_ignored",
+                "message": f"--folder {folder!r} is ignored: this save made a workflow record, which has no "
+                "Workflows-sidebar folder",
+            }
+        )
+    if warnings:
+        payload["warnings"] = warnings
     if renderer.is_pretty():
         rprint(f"[green]✓[/green] saved {name!r} → [dim]{workflow_id}[/dim]")
         for w in payload.get("warnings", []):

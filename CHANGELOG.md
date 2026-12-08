@@ -17,6 +17,13 @@ history.
 
 ### Added
 
+- `comfy workflow save --where cloud --folder <name>` writes the workflow into
+  one shared Comfy Cloud Workflows-sidebar folder instead of a new folder per
+  save, so repeated saves such as the Agent's pre-delete backups collect in
+  one folder. A taken file name becomes `<name> (2)`; nothing is replaced.
+  `workflow_name_unavailable` reports every candidate name taken, and a save
+  that falls back to a workflow record warns `folder_ignored`.
+
 - `comfy model download --url <url> --where cloud --type <folder>` imports a
   Hugging Face or CivitAI model into your Comfy Cloud model library, server
   side, and waits until Comfy Cloud has it. Only `--where cloud` on this command
