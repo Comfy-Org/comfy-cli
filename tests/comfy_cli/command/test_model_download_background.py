@@ -762,6 +762,84 @@ class TestWorkerThrottle:
         assert seen["headers"] == {"Authorization": "Bearer from-config"}
 
 
+class TestWorkerResultTelemetry:
+    """The background worker records how its transfer ended (``model:download_finished``).
+
+    Without it, an agent's `download --background` reads as ``ok`` the moment the
+    worker spawns, and whether the model ever arrived is invisible to telemetry.
+    """
+
+    @pytest.fixture
+    def events(self, monkeypatch):
+        sent: list[tuple[str, dict]] = []
+        monkeypatch.setattr(models.tracking, "track_event", lambda name, props=None, **kw: sent.append((name, props)))
+        return sent
+
+    def test_completed_transfer_reports_status_source_and_size(self, workspace, monkeypatch, tmp_path, events):
+        dest = tmp_path / "m.safetensors"
+        state = _state(url="https://huggingface.co/o/r/resolve/main/m.safetensors?token=secret", dest=str(dest))
+        path = download_state.write(workspace, state)
+
+        def fake_download_file(url, filepath, headers, downloader, progress_callback, part_tag=None):
+            filepath.write_bytes(b"x" * 7)
+
+        monkeypatch.setattr(models, "download_file", fake_download_file)
+        models._download_worker(state_file=str(path))
+
+        assert [name for name, _ in events] == ["model:download_finished"]
+        props = events[0][1]
+        assert props["status"] == "completed"
+        assert props["source"] == "huggingface"
+        assert props["completed_bytes"] == 7
+        assert "error_type" not in props
+        # Never the URL, its token, or the destination path.
+        assert "secret" not in repr(props)
+        assert str(dest) not in repr(props)
+
+    def test_failed_transfer_reports_the_exception_class_not_the_message(
+        self, workspace, monkeypatch, tmp_path, events
+    ):
+        state = _state(url="https://civitai.com/api/download/models/1", dest=str(tmp_path / "m.safetensors"))
+        path = download_state.write(workspace, state)
+
+        def boom(*args, **kwargs):
+            raise DownloadException("File not found on server (404) at /home/someone/models")
+
+        monkeypatch.setattr(models, "download_file", boom)
+        with pytest.raises(typer.Exit):
+            models._download_worker(state_file=str(path))
+
+        assert len(events) == 1
+        props = events[0][1]
+        assert (props["status"], props["source"], props["error_type"]) == ("failed", "civitai", "DownloadException")
+        assert "/home/someone" not in repr(props)
+
+    def test_cancel_before_start_is_reported(self, workspace, tmp_path, events):
+        state = _state(dest=str(tmp_path / "m.safetensors"))
+        path = download_state.write(workspace, state)
+        download_state.cancel_marker_for(path).touch()
+
+        with pytest.raises(typer.Exit):
+            models._download_worker(state_file=str(path))
+
+        assert len(events) == 1
+        props = events[0][1]
+        assert (props["status"], props["source"], props["reason"]) == ("cancelled", "other", "cancelled_before_start")
+
+    def test_a_telemetry_failure_never_changes_the_result(self, workspace, monkeypatch, tmp_path):
+        def explode(*args, **kwargs):
+            raise RuntimeError("telemetry down")
+
+        monkeypatch.setattr(models.tracking, "track_event", explode)
+        state = _state(dest=str(tmp_path / "m.safetensors"))
+        path = download_state.write(workspace, state)
+        monkeypatch.setattr(models, "download_file", lambda url, filepath, *a, **kw: filepath.write_bytes(b"ok"))
+
+        models._download_worker(state_file=str(path))
+
+        assert download_state.read(workspace, state.id).status == "completed"
+
+
 class TestWorkerCredentialScoping:
     """A state file is data on disk; `needs_*_auth` and `url` can disagree.
 

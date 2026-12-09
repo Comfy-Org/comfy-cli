@@ -1472,6 +1472,52 @@ def _submit_background_download(
     )
 
 
+def _source_kind(url: str) -> str:
+    """Which host family a download came from, for telemetry: never the URL itself."""
+    try:
+        if _host_allowed(url, constants.HF_ALLOWED_HOSTS):
+            return "huggingface"
+        if _host_allowed(url, constants.CIVITAI_ALLOWED_HOSTS):
+            return "civitai"
+    except Exception:  # noqa: BLE001 — a malformed URL is just "other"
+        pass
+    return "other"
+
+
+def _track_worker_result(
+    state: download_state.DownloadState,
+    started: float,
+    *,
+    reason: str | None = None,
+    error_type: str | None = None,
+) -> None:
+    """Send ``model:download_finished`` once a background transfer reaches a terminal status.
+
+    `model download --background` returns as soon as the worker is spawned, so its
+    ``command_finished`` row says only that the submit worked; and
+    ``download-status`` reports the status without telemetry seeing it. This event
+    is the one place the transfer's result is recorded. Only the status, the host
+    family, the downloader, sizes, duration and an exception class name go out:
+    never the URL, the destination or the error message (either can carry a path
+    or a token). Telemetry must never change how the worker ends, so any failure
+    here is swallowed.
+    """
+    props: dict[str, Any] = {
+        "status": state.status,
+        "source": _source_kind(state.url),
+        "downloader": state.downloader,
+        "seconds": round(time.monotonic() - started, 3),
+        "completed_bytes": state.completed_bytes,
+        "total_bytes": state.total_bytes,
+    }
+    if reason is not None:
+        props["reason"] = reason
+    if error_type is not None:
+        props["error_type"] = error_type
+    with contextlib.suppress(Exception):
+        tracking.track_event("model:download_finished", props)
+
+
 @app.command("_download-worker", hidden=True)
 def _download_worker(
     state_file: Annotated[str, typer.Option("--state", help="Path to the download state file.")],
@@ -1481,6 +1527,7 @@ def _download_worker(
     Hidden: agents address downloads through `comfy model download-status` /
     `downloads` / `download-cancel`, never by invoking this directly.
     """
+    started = time.monotonic()
     path = pathlib.Path(state_file)
     state = download_state.read_path(path)
     if state is None:
@@ -1576,6 +1623,7 @@ def _download_worker(
             state.error = None
             with contextlib.suppress(OSError):
                 download_state.write_path(path, state)
+            _track_worker_result(state, started, reason="cancelled_before_start")
         # This is the `download-cancel`-before-the-worker-starts path: cancel
         # itself never touches the claim, the worker boots, sees the sentinel and
         # releases it here on the way out.
@@ -1593,6 +1641,7 @@ def _download_worker(
         state.error = "another download claimed this destination first"
         with contextlib.suppress(OSError):
             download_state.write_path(path, state)
+        _track_worker_result(state, started, reason="claim_lost")
         raise typer.Exit(code=1)
 
     try:
@@ -1648,12 +1697,14 @@ def _download_worker(
             state.completed_bytes = 0
             with contextlib.suppress(OSError):
                 download_state.write_path(path, state)
+            _track_worker_result(state, started)
             raise typer.Exit(code=0) from None
         except BaseException as e:  # noqa: BLE001 — any failure must reach the state file
             state.status = "failed"
             state.error = _friendly_network_error(e) if isinstance(e, Exception) else f"{type(e).__name__}"
             with contextlib.suppress(OSError):
                 download_state.write_path(path, state)
+            _track_worker_result(state, started, error_type=type(e).__name__)
             raise typer.Exit(code=1) from None
 
         # A transfer that beat the cancel to the finish line stays `completed` and
@@ -1671,6 +1722,7 @@ def _download_worker(
             state.total_bytes = state.completed_bytes
         with contextlib.suppress(OSError):
             download_state.write_path(path, state)
+        _track_worker_result(state, started)
     finally:
         release()
 
