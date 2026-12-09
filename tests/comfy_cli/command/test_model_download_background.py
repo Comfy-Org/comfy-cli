@@ -826,6 +826,26 @@ class TestWorkerResultTelemetry:
         props = events[0][1]
         assert (props["status"], props["source"], props["reason"]) == ("cancelled", "other", "cancelled_before_start")
 
+    def test_a_record_cancel_already_persisted_is_reported(self, workspace, tmp_path, events):
+        state = _state(dest=str(tmp_path / "m.safetensors"), status="cancelled")
+        path = download_state.write(workspace, state)
+
+        with pytest.raises(typer.Exit):
+            models._download_worker(state_file=str(path))
+
+        assert [(n, p["status"], p["reason"]) for n, p in events] == [
+            ("model:download_finished", "cancelled", "cancelled_before_start")
+        ]
+
+    def test_an_already_finished_record_sends_nothing(self, workspace, tmp_path, events):
+        state = _state(dest=str(tmp_path / "m.safetensors"), status="completed")
+        path = download_state.write(workspace, state)
+
+        with pytest.raises(typer.Exit):
+            models._download_worker(state_file=str(path))
+
+        assert events == []
+
     def test_a_telemetry_failure_never_changes_the_result(self, workspace, monkeypatch, tmp_path):
         def explode(*args, **kwargs):
             raise RuntimeError("telemetry down")

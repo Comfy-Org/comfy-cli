@@ -1623,6 +1623,12 @@ def _download_worker(
             state.error = None
             with contextlib.suppress(OSError):
                 download_state.write_path(path, state)
+        if state.status == "cancelled":
+            # Either we just wrote it from the sentinel, or `download-cancel`
+            # finished first and persisted `cancelled` itself. A worker is spawned
+            # once per record, so this reports each such download exactly once.
+            # A record already `completed`/`failed` here was reported by whoever
+            # finished it, so it sends nothing.
             _track_worker_result(state, started, reason="cancelled_before_start")
         # This is the `download-cancel`-before-the-worker-starts path: cancel
         # itself never touches the claim, the worker boots, sees the sentinel and
