@@ -1073,7 +1073,7 @@ class _RootGroup(LazyTyperGroup):
     def invoke(self, ctx: click.Context):
         # Subcommand options parse inside this call; drop any earlier invocation's
         # `--cloud-project` so a command without the option cannot inherit it.
-        cloud_project_mod._flag_value = None
+        cloud_project_mod._forget_flag()
         # `ctx` turns on the crash envelope too: every command body runs inside
         # this call, so an exception no command caught ends `--json` with an
         # `internal_error` envelope instead of an empty stdout.

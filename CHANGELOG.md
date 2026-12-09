@@ -70,12 +70,13 @@ history.
   `comfy cloud project clear` forgets the saved default and
   `comfy cloud whoami` reports the project in effect. The project is sent as
   the `X-Comfy-Project-ID` header only to the Comfy Cloud origin, like the
-  credential, and never survives a followed redirect; it never goes to a local
-  ComfyUI or to `comfy generate`. A project Cloud refuses is reported as the
+  credential, and a followed redirect keeps it only on that origin; it never
+  goes to a local ComfyUI or to `comfy generate`. A project Cloud refuses is reported as the
   new `cloud_project_refused` error code, with the server's reason
   (`not_found`, `permission_denied`, `project_frozen`, `project_id_invalid`
   or `projects_not_available`) in `details.reason`; `comfy workflow check`
-  reports it too instead of a load error or a cached catalog. After a job was
+  and `comfy run` report it too instead of a load error or another project's
+  cached catalog (the catalog cache is per project). After a job was
   submitted, `run --wait` and the background watcher keep the job
   non-terminal and the hint says to check it with the same
   `--cloud-project`; a watcher for a run that named no project stays on the
@@ -117,8 +118,8 @@ history.
 - `comfy download` sends the Comfy Cloud credential only to output links on
   the Cloud origin (same scheme, host and port as the base URL). A link on
   another host, such as one in an envelope piped in on stdin, is fetched
-  without it. Cloud API calls that follow a redirect no longer carry the
-  credential to the redirect target.
+  without it. Cloud API calls that follow a redirect keep the credential only
+  while the redirect stays on the Cloud origin.
 - On Windows, a detached background worker survives a parent that runs inside
   a kill-on-close Job Object. `comfy model download --background`, the
   `comfy run` job watcher and the templates cache refresher now ask to break

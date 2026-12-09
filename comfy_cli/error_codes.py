@@ -448,8 +448,10 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "had no effect, but a refusal while following a submitted job leaves that job's outcome unknown: restore "
         "access to the project, then check the job with `comfy jobs status <prompt_id> --where cloud "
         "--cloud-project <id>` instead of submitting again.",
-        "check the project id and your access; to use the workspace's default project, drop `--cloud-project`, "
-        "unset `COMFY_CLOUD_PROJECT_ID` or run `comfy cloud project clear`",
+        "check the project id and your access. If a job was already submitted, keep the project: restore access, "
+        "then check it with `comfy jobs status <prompt_id> --where cloud --cloud-project <id>`. Otherwise, to use "
+        "the workspace's default project, drop `--cloud-project`, unset `COMFY_CLOUD_PROJECT_ID` or run "
+        "`comfy cloud project clear`",
     ),
     ErrorCode(
         "cloud_rate_limited",

@@ -39,13 +39,13 @@ same word would make flags, config keys and errors ambiguous.
   recover (`comfy cloud project clear`, or unset `COMFY_CLOUD_PROJECT_ID`).
   `cloud status` reads workspace billing and does not resolve the project.
   `comfy_cli/cloud_project.py` owns the resolution; the flag is cleared when
-  its command's context closes, and the root command clears it before each
-  invocation.
+  its command's context or the root context closes (so also after a parse
+  failure), and the root command clears it before each invocation.
 - The header is sent only to the Comfy Cloud origin (scheme, host and port of
   the base URL), like the credential: `comfy download` attaches neither to an
-  output link on another origin, including links piped in on stdin, and
-  neither survives a followed redirect from `cloud_http.http_request` or a
-  download. `resolve_target` puts the
+  output link on another origin, including links piped in on stdin.
+  `cloud_http.http_request` keeps both on a redirect only while it stays on
+  the same origin; a download redirect never keeps them. `resolve_target` puts the
   project on the cloud `Target`, and `target_auth_headers` adds the header
   behind the same `is_cloud` gate as the credential. Local targets, `Target`s built by hand
   (deploy and build APIs) and the Router path (`comfy generate`, which uses
@@ -56,7 +56,8 @@ same word would make flags, config keys and errors ambiguous.
   answer (an empty folder, a lost upload session), and a refusal raised by the
   `Client` that no command handles is mapped where the CLI catches uncaught
   errors. The `/object_info` catalog fetch raises it rather than a load error,
-  so no cached catalog answers for a refused project. A local target's errors
+  and the catalog cache is keyed by base URL and project, so no cached
+  catalog answers for a refused project; `run` maps it before submitting. A local target's errors
   are never read as project refusals: the shared handlers take `is_cloud` as a
   required argument. The reasons are `not_found`, `permission_denied`,
   `project_frozen`, `project_id_invalid` and `projects_not_available`. A
@@ -98,7 +99,8 @@ same word would make flags, config keys and errors ambiguous.
 ### Negative
 
 - The flag is module state set by the option callback and cleared when the
-  command's context closes.
+  command's or the root context closes. A single-command Typer app invoked
+  in-process whose own parse fails has no outer context to close.
 - A saved default applies to every cloud command, so a stale id fails every
   call until it is cleared; the error hint says how.
 
@@ -116,9 +118,6 @@ same word would make flags, config keys and errors ambiguous.
 - A job submitted with `--cloud-project` is not recorded with its project, so
   later `comfy jobs` calls need the same selection.
 - Listing, creating and managing projects and their members is not covered.
-- `cloud_http.http_request` drops the credential and the project header on
-  every followed redirect, same origin included, so a redirect within Cloud
-  arrives unauthenticated.
 
 ## Validation
 

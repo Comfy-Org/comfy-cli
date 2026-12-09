@@ -937,3 +937,169 @@ def test_a_rate_limited_answer_is_not_peeked_for_a_project_refusal(monkeypatch):
     assert refused is None
     assert returned is e
     assert e.fp.tell() == 0  # the body stream was not read
+
+
+# --- review round three ------------------------------------------------------
+
+
+def test_a_fresh_catalog_cache_from_another_project_does_not_answer(monkeypatch):
+    from comfy_cli.comfy_client import CloudProjectRefused
+    from comfy_cli.cql import engine, loader
+    from comfy_cli.target import Target
+
+    base = dict(kind="cloud", base_url="https://cloud.comfy.org", path_prefix="/api", api_key="k")
+    current: dict = {"target": Target(**base)}
+    monkeypatch.setattr("comfy_cli.target.resolve_target", lambda **kw: current["target"])
+    monkeypatch.delenv("COMFY_OBJECT_INFO_FILE", raising=False)
+    monkeypatch.setenv("COMFY_OBJECT_INFO_TTL", "600")
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(engine._opener, "open", lambda req, timeout=None: _Resp(b'{"KSampler": {}}'))
+    assert loader.resilient_load_object_info(mode="cloud") == {"KSampler": {}}  # cached for the default project
+
+    current["target"] = Target(**base, project_id="p-refused")
+
+    def _refuse(req, timeout=None):
+        raise _http_error(404, {"code": "not_found", "message": "Not found"})
+
+    monkeypatch.setattr(engine._opener, "open", _refuse)
+    with pytest.raises(CloudProjectRefused):
+        loader.resilient_load_object_info(mode="cloud")
+
+
+@pytest.mark.parametrize("ui_format", [True, False])
+def test_run_reports_a_refused_catalog_fetch_as_a_project_refusal(monkeypatch, tmp_path, capsys, signed_in, ui_format):
+    import typer
+
+    from comfy_cli.comfy_client import CloudProjectRefused
+    from comfy_cli.command import run as run_mod
+    from comfy_cli.output.renderer import OutputMode, Renderer, reset_renderer_for_testing, set_renderer
+
+    refused = CloudProjectRefused(404, "Not Found", project_id="p-x", reason="not_found", server_message="Not found")
+
+    def _raise(**kw):
+        raise refused
+
+    monkeypatch.setattr("comfy_cli.cql.loader.resilient_load_object_info", _raise)
+    monkeypatch.setattr("comfy_cli.cql.engine._load_from_target", _raise)
+    graph = (
+        {"nodes": [{"id": 1, "type": "KSampler", "mode": 0, "widgets_values": []}], "links": []}
+        if ui_format
+        else {"1": {"class_type": "KSampler", "inputs": {}}}
+    )
+    wf = tmp_path / "wf.json"
+    wf.write_text(json.dumps(graph))
+    reset_renderer_for_testing()
+    set_renderer(Renderer(mode=OutputMode.JSON, command="run"))
+    try:
+        with pytest.raises(typer.Exit):
+            run_mod.execute_cloud(str(wf))
+    finally:
+        reset_renderer_for_testing()
+    error = _last_envelope(capsys.readouterr().out)["error"]
+    assert error["code"] == "cloud_project_refused", error
+    assert error["details"] == {
+        "status": 404,
+        "operation": "object_info",
+        "cloud_project": "p-x",
+        "reason": "not_found",
+    }
+
+
+def test_a_parse_failure_after_the_flag_does_not_leave_it_set(monkeypatch, signed_in):
+    from comfy_cli.command import jobs as jobs_mod
+
+    # The job id is missing, so parsing fails after `--cloud-project` was read.
+    result = CliRunner().invoke(jobs_mod.app, ["cancel", "--where", "cloud", "--cloud-project", "p-flag"])
+    assert result.exit_code == 2, result.output
+    assert cloud_project._flag_value is None
+    assert cloud_project.resolve() == (None, None)
+
+
+def test_a_parse_failure_after_the_no_project_marker_does_not_leave_it_set(monkeypatch):
+    from comfy_cli.cmdline import app
+
+    monkeypatch.setenv(cloud_project.ENV_VAR, "p-env")
+    # `--where` is required, so parsing fails after the marker was read.
+    result = CliRunner().invoke(app, ["_watch", "_watch-job", "job-1", "--cloud-project-none"])
+    assert result.exit_code == 2, result.output
+    assert cloud_project._force_default is False
+    assert cloud_project.resolve() == ("p-env", "env")
+
+
+def _redirect_servers(first_hop_status: int, same_origin: bool):
+    """A Cloud server that redirects /api/x once, and where the redirect lands; both record the auth headers."""
+    import http.server
+    import threading
+
+    seen: list[tuple] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("X-API-Key"), self.headers.get("X-Comfy-Project-ID")))
+            if self.path == "/api/x":
+                self.send_response(first_hop_status)
+                self.send_header("Location", f"http://127.0.0.1:{landing.server_port}/api/x/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    cloud = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    landing = cloud if same_origin else http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    servers = {cloud, landing}
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    return cloud, servers, seen
+
+
+@pytest.mark.parametrize(("same_origin", "expected"), [(True, ("k", "p-x")), (False, (None, None))])
+def test_http_request_keeps_auth_only_on_a_same_origin_redirect(same_origin, expected):
+    from comfy_cli.command import cloud_http
+    from comfy_cli.target import Target
+
+    cloud, servers, seen = _redirect_servers(307, same_origin)
+    try:
+        target = Target(
+            kind="cloud",
+            base_url=f"http://127.0.0.1:{cloud.server_port}",
+            path_prefix="/api",
+            api_key="k",
+            project_id="p-x",
+        )
+        assert cloud_http.http_request(target.url("x"), target) == (200, {})
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+    assert seen[0] == ("/api/x", "k", "p-x")
+    assert seen[1] == ("/api/x/", *expected)
+
+
+def test_the_post_submit_hint_quotes_the_prompt_id():
+    from comfy_cli.command._cloud_errors import cloud_project_refused_error
+
+    error = cloud_project_refused_error("p-x", "not_found", "", {}, submitted_prompt_id="id; rm -rf ~")
+    assert "comfy jobs status 'id; rm -rf ~' --where cloud --cloud-project p-x" in error["hint"]
+
+
+def test_the_discover_hint_is_safe_after_a_submit():
+    from comfy_cli import error_codes
+
+    hint = error_codes.get("cloud_project_refused").hint
+    assert "If a job was already submitted, keep the project" in hint
+    assert "comfy jobs status <prompt_id> --where cloud --cloud-project <id>" in hint
+    assert hint.index("keep the project") < hint.index("drop `--cloud-project`")

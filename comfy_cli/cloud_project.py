@@ -62,10 +62,19 @@ def _forget_flag() -> None:
     _force_default = False
 
 
+def _forget_on_close(ctx: typer.Context) -> None:
+    # The command's own context closes only after a full parse; the root's also
+    # closes when a later parameter fails, so a half-parsed value never outlives it.
+    ctx.call_on_close(_forget_flag)
+    root = ctx.find_root()
+    if root is not ctx:
+        root.call_on_close(_forget_flag)
+
+
 def _remember_force_default(ctx: typer.Context, value: bool) -> bool:
     global _force_default
     _force_default = bool(value)
-    ctx.call_on_close(_forget_flag)
+    _forget_on_close(ctx)
     return _force_default
 
 
@@ -73,7 +82,7 @@ def _remember_flag(ctx: typer.Context, value: str | None) -> str | None:
     global _flag_value
     _flag_value = validate(value) if value and value.strip() else None
     # An in-process caller that runs after this command must not inherit its project.
-    ctx.call_on_close(_forget_flag)
+    _forget_on_close(ctx)
     return _flag_value
 
 

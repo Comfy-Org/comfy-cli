@@ -376,8 +376,8 @@ def cloud_project_refused_error(
 
         second = (
             f"job {submitted_prompt_id} was already submitted in this project, so do not drop the project or re-run; "
-            f"restore your access to the project, then check the job with `comfy jobs status {submitted_prompt_id} "
-            f"--where cloud --cloud-project {shlex.quote(project_id)}`"
+            "restore your access to the project, then check the job with "
+            f"`comfy jobs status {shlex.quote(submitted_prompt_id)} --where cloud --cloud-project {shlex.quote(project_id)}`"
         )
     else:
         second = (
