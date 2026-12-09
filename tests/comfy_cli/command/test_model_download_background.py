@@ -885,6 +885,39 @@ class TestWorkerResultTelemetry:
         assert props["seconds"] is not None
         assert str(dest) not in repr(props)
 
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            pytest.param({"status": "downloading", "kind": "foreground"}, id="dead-foreground"),
+            pytest.param({"status": "failed"}, id="worker-failed-in-the-race"),
+        ],
+    )
+    def test_download_cancel_does_not_report_a_download_it_did_not_end(
+        self, workspace, json_renderer, tmp_path, events, overrides
+    ):
+        state = _state(dest=str(tmp_path / "m.safetensors"), pid=5150, pid_create_time=1.0, total_bytes=100)
+        download_state.write(workspace, state)
+
+        # The first read still sees a live background download; the re-reads after
+        # stopping the worker see the overrides.
+        real_read = download_state.read
+        reads = {"n": 0}
+
+        def read(ws, download_id):
+            reads["n"] += 1
+            record = real_read(ws, download_id)
+            if reads["n"] > 1 and record is not None:
+                for key, value in overrides.items():
+                    setattr(record, key, value)
+            return record
+
+        with patch.object(download_state, "read", side_effect=read):
+            with patch.object(download_state, "is_worker_process", return_value=False):
+                with patch.object(download_state, "kill_worker", return_value=True):
+                    models.download_cancel(None, download_id=state.id)
+
+        assert events == []
+
     def test_an_unknown_downloader_value_is_not_sent_verbatim(self, workspace, monkeypatch, tmp_path, events):
         state = _state(dest=str(tmp_path / "m.safetensors"), downloader="/home/someone/bin/curl")
         path = download_state.write(workspace, state)

@@ -2785,6 +2785,10 @@ def download_cancel(
     # from the response headers — and that total is the only thing that tells a
     # finished file from a partial one.
     state = download_state.read(workspace, download_id) or state
+    # Whether this cancel is the one that ends the download: a worker that
+    # failed in the race already reported `failed`, and a foreground record has
+    # no worker telemetry contract at all.
+    report_cancel = not state.is_foreground and not state.is_terminal
 
     removed = False
     partial = pathlib.Path(state.dest)
@@ -2836,7 +2840,7 @@ def download_cancel(
     with contextlib.suppress(OSError, ValueError):
         download_state.write(workspace, state)
 
-    if not finished:
+    if report_cancel and not finished:
         started_at = download_state._parse_iso(state.started_at)
         _track_download_result(
             state,
