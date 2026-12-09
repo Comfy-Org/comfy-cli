@@ -131,6 +131,7 @@ def _spawn_watcher(
     host: str | None = None,
     port: int | None = None,
     notify: bool = False,
+    project_id: str | None = None,
 ) -> bool:
     """Detach a watcher subprocess that polls + updates the state file.
 
@@ -155,12 +156,9 @@ def _spawn_watcher(
     if port:
         argv += ["--port", str(port)]
     argv += ["--notify"] if notify else ["--no-notify"]
-    if where == "cloud":
-        from comfy_cli.cloud_project import get_project_id
-
+    if project_id:
         # The watcher must poll the project the job was submitted to.
-        if project_id := get_project_id():
-            argv += ["--cloud-project", project_id]
+        argv += ["--cloud-project", project_id]
 
     try:
         popen_detached(

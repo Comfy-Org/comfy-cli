@@ -158,9 +158,9 @@ def test_watcher_is_started_with_the_runs_project(monkeypatch):
     monkeypatch.setenv(cloud_project.ENV_VAR, "p-env")
     argvs: list[list[str]] = []
     monkeypatch.setattr(watcher.subprocess, "Popen", lambda argv, **kw: argvs.append(argv))
-    assert watcher._spawn_watcher("job-1", where="cloud")
+    assert watcher._spawn_watcher("job-1", where="cloud", project_id="p-submitted")
     assert watcher._spawn_watcher("job-2", where="local")
-    assert argvs[0][-2:] == ["--cloud-project", "p-env"]
+    assert argvs[0][-2:] == ["--cloud-project", "p-submitted"]
     assert "--cloud-project" not in argvs[1]
 
 
@@ -509,3 +509,65 @@ def test_an_empty_flag_falls_back_to_the_env_value(monkeypatch):
     assert cloud_project._remember_flag("") is None
     assert cloud_project._remember_flag("  ") is None
     assert cloud_project.resolve() == ("p-env", "env")
+
+
+@pytest.mark.parametrize("command", [["use", "p-new"], ["clear"]])
+def test_a_bad_env_value_fails_use_and_clear_before_the_write(monkeypatch, command):
+    from comfy_cli.cloud.command import app as cloud_app
+
+    ConfigManager().set(cloud_project.CONFIG_KEY, "p-old")
+    monkeypatch.setenv(cloud_project.ENV_VAR, "a%b")
+    result = CliRunner().invoke(cloud_app, ["project", *command])
+    assert result.exit_code == 2, result.output
+    assert cloud_project.saved_project_id() == "p-old"
+
+
+def test_an_unreadable_config_is_a_usage_error_not_the_default_project(monkeypatch):
+    import typer
+
+    import comfy_cli.config_manager as config_manager
+
+    def _broken():
+        raise RuntimeError("bad config")
+
+    monkeypatch.setattr(config_manager, "ConfigManager", _broken)
+    with pytest.raises(typer.BadParameter):
+        cloud_project.resolve()
+
+
+def test_the_refusal_message_is_redacted():
+    body = json.dumps({"code": "not_found", "message": "no project for Bearer secret-token"})
+    assert cloud_project.refusal(404, body) == ("not_found", "no project for Bearer ***")
+
+
+def test_the_watcher_keeps_a_refused_project_non_terminal():
+    from comfy_cli import jobs_state
+    from comfy_cli.comfy_client import CloudProjectRefused
+    from comfy_cli.command import job_watcher
+
+    class _Client:
+        def get_job_status(self, prompt_id):
+            raise CloudProjectRefused(
+                404, "Not Found", project_id="p-x", reason="not_found", server_message="Not found"
+            )
+
+    state = jobs_state.new(prompt_id="pid", client_id="c", workflow="w", where="cloud")
+    assert job_watcher._poll_cloud_once(state, client=_Client()) is False
+    assert state.status not in jobs_state.TERMINAL_STATUSES
+    assert state.error["code"] == "cloud_project_refused"
+    assert state.error["details"] == {"status": 404, "prompt_id": "pid", "cloud_project": "p-x", "reason": "not_found"}
+
+
+def test_a_model_import_refusal_names_the_project(monkeypatch):
+    from comfy_cli.command import assets_library
+
+    monkeypatch.setattr(cloud_project, "_flag_value", "p-x")
+    errors: list[dict] = []
+
+    class _Renderer:
+        def error(self, **kw):
+            errors.append(kw)
+
+    e = _http_error(403, {"code": "permission_denied", "message": "Forbidden"})
+    assets_library._import_refusal(_Renderer(), e, lambda s: s, "u", "checkpoints", None)
+    assert errors[0]["code"] == "cloud_project_refused"

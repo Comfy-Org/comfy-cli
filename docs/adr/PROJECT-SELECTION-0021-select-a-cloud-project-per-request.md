@@ -92,6 +92,11 @@ same word would make flags, config keys and errors ambiguous.
 - Where Projects is off for a workspace, Cloud ignores the header and serves
   the default project, so the CLI cannot report that case on job, workflow or
   asset routes.
+- A few callers with their own error handling do not map a refusal yet:
+  `cloud status` reports a project 403 as `cloud_unauthorized`, `system`
+  reports it as a generic HTTP error, `jobs ls --watch` keeps rendering after a
+  failed list, and `workflow check` treats a refused `/object_info` as a load
+  error and may use its cache.
 - A 404 `not_found` from the project check is told apart from a missing job or
   workflow only by the server's lowercase code; resource lookups answer
   `NOT_FOUND`.

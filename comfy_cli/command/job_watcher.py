@@ -430,10 +430,17 @@ def _cloud_poll_error(prompt_id: str, e: Exception) -> dict[str, Any]:
     A 429 the client already retried to exhaustion is throttling, not a broken
     poll: record the same ``cloud_rate_limited`` shape the foreground commands
     emit (with the prompt id and ``details.retry_after``) so a reader of the
-    state file knows to back off. Anything else stays ``watcher_poll_error``.
+    state file knows to back off. A refused cloud project keeps its
+    ``cloud_project_refused`` shape. Anything else stays ``watcher_poll_error``.
     """
-    from comfy_cli.comfy_client import HTTPError
+    from comfy_cli.comfy_client import CloudProjectRefused, HTTPError
 
+    if isinstance(e, CloudProjectRefused):
+        from comfy_cli.command._cloud_errors import cloud_project_refused_error
+
+        return cloud_project_refused_error(
+            e.project_id, e.reason, e.server_message, {"status": e.status, "prompt_id": prompt_id}
+        )
     if isinstance(e, HTTPError) and e.status == 429:
         from comfy_cli.command._cloud_errors import rate_limited_error
 

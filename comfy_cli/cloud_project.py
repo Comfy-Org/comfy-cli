@@ -67,12 +67,18 @@ CloudProjectOption = Annotated[
 
 def saved_project_id() -> str | None:
     """The ``cloud_project_id`` config value, read without interpolation."""
-    try:
-        from comfy_cli.config_manager import ConfigManager
+    from comfy_cli.config_manager import ConfigManager
 
+    try:
         return ConfigManager().config["DEFAULT"].get(CONFIG_KEY, None, raw=True) or None
-    except Exception:  # noqa: BLE001 — a bad config must not break target resolution
-        return None
+    except Exception as e:  # noqa: BLE001 — falling back to the default project would act in the wrong one
+        raise typer.BadParameter(f"could not read the config file: {e}", param_hint="the saved default") from e
+
+
+def env_project_id() -> str | None:
+    """The validated ``COMFY_CLOUD_PROJECT_ID``, or None when it is unset or blank."""
+    env = os.environ.get(ENV_VAR, "")
+    return validate(env, source=ENV_VAR) if env.strip() else None
 
 
 def resolve() -> tuple[str | None, str | None]:
@@ -83,9 +89,8 @@ def resolve() -> tuple[str | None, str | None]:
     """
     if _flag_value:
         return _flag_value, "flag"
-    env = os.environ.get(ENV_VAR, "")
-    if env.strip():
-        return validate(env, source=ENV_VAR), "env"
+    if env := env_project_id():
+        return env, "env"
     stored = saved_project_id()
     if stored and stored.strip():
         return validate(stored, source="the saved default (`comfy cloud project use`)"), "config"
@@ -109,4 +114,8 @@ def refusal(status: int, body: str | None) -> tuple[str, str] | None:
     if not isinstance(code, str) or code not in codes:
         return None
     message = parsed.get("message")
-    return code, message[:300] if isinstance(message, str) else ""
+    if not isinstance(message, str):
+        return code, ""
+    from comfy_cli.comfy_client import _redact
+
+    return code, _redact(message)[:300]

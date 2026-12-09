@@ -761,6 +761,7 @@ def project_use_cmd(
         typer.Argument(help="The cloud project id.", callback=lambda value: cloud_project.validate(value)),
     ],
 ):
+    cloud_project.env_project_id()  # a malformed override fails before the write, not after
     ConfigManager().set(cloud_project.CONFIG_KEY, project_id)
     _emit_project(get_renderer(), "cloud project use", changed=True)
 
@@ -768,6 +769,7 @@ def project_use_cmd(
 @project_app.command("clear", help="Forget the saved cloud project; cloud commands use the default project.")
 @tracking.track_command("cloud")
 def project_clear_cmd():
+    cloud_project.env_project_id()  # a malformed override fails before the write, not after
     config = ConfigManager()
     changed = bool(cloud_project.saved_project_id())
     config.set(cloud_project.CONFIG_KEY, "")

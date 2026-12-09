@@ -1640,6 +1640,12 @@ def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, fol
     if not isinstance(e, urllib.error.HTTPError):
         return _http_failure(renderer, e, "import", sign_in, redact=hide)
     body = hide(_error_text(e))
+    from comfy_cli.command._cloud_errors import project_refusal_error
+
+    project_error = project_refusal_error(e.code, body, {"status": e.code, "operation": "import"}, is_cloud=True)
+    if project_error is not None:
+        renderer.error(**project_error)
+        return typer.Exit(code=1)
     if e.code not in (400, 403, 422):
         return _http_failure(renderer, e, "import", sign_in, body=body, redact=hide)
     try:
