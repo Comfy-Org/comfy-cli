@@ -49,6 +49,7 @@ from rich import print as rprint
 from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 
 from comfy_cli import constants, knowledge, tracking, ui
+from comfy_cli.caller import stream_is_tty
 from comfy_cli.command.generate import adapters, client, emit, output, poll, schema, spec, upload
 from comfy_cli.config_manager import ConfigManager
 from comfy_cli.output.renderer import Renderer, get_renderer
@@ -426,11 +427,10 @@ def _spend_auto_confirmed() -> bool:
 
 
 def _stdin_is_tty() -> bool:
-    try:
-        return sys.stdin is not None and sys.stdin.isatty()
-    except ValueError:
-        # stdin already closed (e.g. daemonized caller) — no prompt possible.
-        return False
+    # Shared fail-safe probe: a None, closed or revoked stdin (ValueError,
+    # OSError, AttributeError, ...) reads as "no prompt possible", same as the
+    # `comfy run` and `run-template` spend gates.
+    return stream_is_tty(getattr(sys, "stdin", None))
 
 
 def _confirm_spend(*, model_name: str, assume_yes: bool, as_json: bool) -> None:

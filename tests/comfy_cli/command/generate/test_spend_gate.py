@@ -307,3 +307,14 @@ def test_pretty_interactive_prompt_stays_on_stdout(api_key, post_spy, interactiv
     assert post_spy == []
     assert "spends Comfy credits" in r.stdout
     assert "no credits were spent" in r.stdout
+
+
+def test_stdin_probe_treats_revoked_stdin_as_non_interactive(monkeypatch):
+    # A revoked descriptor raises OSError (EBADF), not ValueError. The probe
+    # used to catch ValueError only, so this escaped the money path.
+    class _Revoked:
+        def isatty(self):
+            raise OSError(9, "Bad file descriptor")
+
+    monkeypatch.setattr("sys.stdin", _Revoked(), raising=False)
+    assert gen_app._stdin_is_tty() is False

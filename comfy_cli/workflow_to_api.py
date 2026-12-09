@@ -1715,6 +1715,8 @@ def _build_api_node(
 
     link_inputs: dict[str, list] = {}
     primitive_inputs: dict[str, Any] = {}
+    primitive_overrides: dict[str, Any] = {}
+    dynamic_prompt_names = _dynamic_prompt_input_names(node_type, node, object_info)
     # A malformed node can carry a truthy non-list here (``"inputs": 1``). The
     # per-node guard in the caller would turn the TypeError into a dropped node;
     # treating it as "no inputs" converts the widgets instead.
@@ -1747,7 +1749,28 @@ def _build_api_node(
 
         actual_id_str = str(actual_id)
         if actual_id_str in primitive_values:
-            primitive_inputs[input_name] = _wrap_widget_value(primitive_values[actual_id_str])
+            value = primitive_values[actual_id_str]
+            primitive_inputs[input_name] = _wrap_widget_value(value)
+            # The frontend copies only to immediate target widgets. Legacy
+            # Reroute nodes can resolve a source without copying its value.
+            if str(ld["source_id"]) != actual_id_str:
+                continue
+            spec = _declared_input_spec(_schema_input_def(schema), input_name)
+            if _is_widget_input(spec)[1]:
+                # The saved selector determines the layout of its dependent widgets.
+                continue
+            properties = tracers.node_by_id[actual_id_str].get("properties")
+            if (
+                isinstance(properties, dict)
+                and properties.get("Run widget replace on values")
+                and isinstance(value, str)
+                and re.search(r"%[^%]+%", value)
+            ):
+                # Use the saved target copy when the frontend expands tokens.
+                continue
+            serialized = _serialize_widget_value(input_name, value, dynamic_prompt_names)
+            primitive_inputs[input_name] = serialized
+            primitive_overrides[input_name] = serialized
         elif actual_id_str in nodes_to_exclude:
             continue
         elif actual_id_str in bypassed:
@@ -1755,11 +1778,13 @@ def _build_api_node(
         else:
             link_inputs[input_name] = [actual_id_str, actual_slot]
 
-    widget_inputs = _collect_widget_inputs(
+    widget_inputs, layout_confirmed, trusted_named = _collect_widget_inputs(
         node,
         node_type,
         object_info,
         link_inputs,
+        primitive_overrides=primitive_overrides,
+        dynamic_prompt_names=dynamic_prompt_names,
         report_widget_disagreements=report_widget_disagreements,
     )
     # ``widget_inputs`` is the save's own positional fill, so it is what tells a
@@ -1767,7 +1792,12 @@ def _build_api_node(
     # ``_saved_widget_names``.
     saved_widget_names = _saved_widget_names(node, schema, widget_inputs)
     default_inputs = _collect_default_inputs(schema, widget_inputs, primitive_inputs, link_inputs, saved_widget_names)
-
+    if layout_confirmed:
+        default_inputs.update(
+            _collect_dynamic_sub_defaults(
+                schema, trusted_named, widget_inputs, {**default_inputs, **primitive_inputs}, link_inputs
+            )
+        )
     ordered = _get_ordered_input_names(node_type, node, object_info)
     if ordered:
         # First widget-like values in the declared order, then link inputs.
@@ -1908,7 +1938,18 @@ def _is_load_3d_spec(input_spec: Any) -> bool:
     return isinstance(input_spec, (list, tuple)) and bool(input_spec) and input_spec[0] == "LOAD_3D"
 
 
-def _dynamic_combo_selected_subs(input_name: str, input_spec: Any, selected: Any) -> list[tuple[str, Any]]:
+def _dynamic_combo_options(input_spec: Any) -> list[dict[str, Any]]:
+    if not isinstance(input_spec, (list, tuple)) or len(input_spec) < 2 or not isinstance(input_spec[1], dict):
+        return []
+    options = input_spec[1].get("options")
+    if not isinstance(options, list):
+        return []
+    return [option for option in options if isinstance(option, dict) and option.get("key") is not None]
+
+
+def _dynamic_combo_selected_subs(
+    input_name: str, input_spec: Any, selected: Any, sections: tuple[str, ...] = ("required", "optional")
+) -> list[tuple[str, Any]]:
     """``(dotted_name, spec)`` pairs for the selected option's sub-inputs.
 
     The dynamic combo's ``widgets_values`` selector value picks one option; that
@@ -1920,18 +1961,14 @@ def _dynamic_combo_selected_subs(input_name: str, input_spec: Any, selected: Any
     Returns ``[]`` for an unknown selection or a malformed option block (the
     latter would otherwise crash the per-node wrapper and drop the whole node).
     """
-    if not isinstance(input_spec, (list, tuple)) or len(input_spec) < 2:
-        return []
-    options_meta = input_spec[1] if isinstance(input_spec[1], dict) else {}
-    options = options_meta.get("options") or []
-    for option in options:
-        if not isinstance(option, dict) or not _dynamic_combo_server_key_matches(option.get("key"), selected):
+    for option in _dynamic_combo_options(input_spec):
+        if not _dynamic_combo_server_key_matches(option["key"], selected):
             continue
         sub_def = option.get("inputs")
         if not isinstance(sub_def, dict):
             return []
         subs: list[tuple[str, Any]] = []
-        for section in ("required", "optional"):
+        for section in sections:
             section_def = sub_def.get(section) or {}
             if isinstance(section_def, dict):
                 for sub_name, sub_spec in section_def.items():
@@ -1942,11 +1979,7 @@ def _dynamic_combo_selected_subs(input_name: str, input_spec: Any, selected: Any
 
 def _dynamic_combo_option_keys(input_spec: Any) -> list[Any]:
     """The ``key`` of every option a dynamic combo declares (order preserved)."""
-    if not isinstance(input_spec, (list, tuple)) or len(input_spec) < 2:
-        return []
-    options_meta = input_spec[1] if isinstance(input_spec[1], dict) else {}
-    options = options_meta.get("options") or []
-    return [option.get("key") for option in options if isinstance(option, dict)]
+    return [option["key"] for option in _dynamic_combo_options(input_spec)]
 
 
 def _values_disagree(positional: Any, named: Any) -> bool:
@@ -2003,6 +2036,26 @@ def _schema_widget_pairs(
     linked_widgets: Iterable[str] = (),
     report_widget_disagreements: bool = True,
 ) -> list[tuple[str, Any]]:
+    pairs, _, _ = _read_schema_widgets(
+        schema,
+        widget_values,
+        node_type=node_type,
+        node=node,
+        linked_widgets=linked_widgets,
+        report_widget_disagreements=report_widget_disagreements,
+    )
+    return pairs
+
+
+def _read_schema_widgets(
+    schema: Any,
+    widget_values: list[Any],
+    *,
+    node_type: str | None = None,
+    node: dict | None = None,
+    linked_widgets: Iterable[str] = (),
+    report_widget_disagreements: bool = True,
+) -> tuple[list[tuple[str, Any]], bool, dict[str, Any] | None]:
     """Pair a schema's widget inputs with their ``widgets_values`` slots.
 
     One ordered walk that unifies name-order and control-marker filtering so the
@@ -2087,7 +2140,7 @@ def _schema_widget_pairs(
 
     def walk(
         strict: bool, saved_node: dict | None = node, use_named: dict[str, Any] | None = None
-    ) -> tuple[list[tuple[str, Any]], bool, list[tuple[Any, ...]]]:
+    ) -> tuple[list[tuple[str, Any]], bool, list[tuple[Any, ...]], list[Any] | None, bool]:
         # ``saved_node`` is the node whose recorded widget order sub-inputs are
         # expanded in; ``None`` means "ignore the save, use the catalog order".
         # ``strict`` assumes the current frontend's slot layout: every exact
@@ -2107,7 +2160,7 @@ def _schema_widget_pairs(
         pairs: list[tuple[str, Any]] = []
         warnings: list[tuple[Any, ...]] = []
         vidx = 0
-        short = False
+        missing_slots: list[tuple[str, int]] = []
 
         def consume(name: str, spec: Any, depth: int = 0, next_spec: Any = None) -> None:
             # ``next_spec`` is the schema of the widget that follows this one at the
@@ -2115,7 +2168,7 @@ def _schema_widget_pairs(
             # `seed` (partner nodes call it variation_seed/image_seed/...), so it
             # needs the next widget's schema to avoid eating a value that the next
             # COMBO legitimately lists as one of its own options.
-            nonlocal vidx, short
+            nonlocal vidx
             is_widget, is_dynamic = _is_widget_input(spec)
             if not is_widget:
                 return
@@ -2153,7 +2206,7 @@ def _schema_widget_pairs(
                     # dropping a required input.
                     pairs.append((name, ""))
                     return
-                short = True
+                missing_slots.append((name, depth))
                 return
             # A positional slot, when present, is consumed either way, so the
             # named map changes only the VALUE in the pair.  With no slot, a
@@ -2239,7 +2292,19 @@ def _schema_widget_pairs(
 
         for i, (input_name, input_spec) in enumerate(ordered):
             consume(input_name, input_spec, 0, next_widget_spec(ordered, i + 1))
-        return pairs, not short and vidx == len(widget_values), warnings
+        leftover = None if missing_slots else widget_values[vidx:]
+        catalog_tail_only = False
+        if missing_slots and vidx == len(widget_values) and saved_node is not None and use_named is None:
+            read_names = {name for name, _ in pairs}
+            markers = _saved_widget_names(saved_node, schema, read_names)
+            if markers is not None:
+                coverage = _marker_coverage(markers)
+                catalog_tail_only = (
+                    read_names <= coverage
+                    and markers <= _marker_coverage(read_names | set(linked_widgets))
+                    and all(depth == 0 and name not in coverage for name, depth in missing_slots)
+                )
+        return pairs, leftover == [], warnings, leftover, catalog_tail_only
 
     # Two stream shapes exist. Current frontends save a companion slot after an
     # unflagged ``seed``/``noise_seed`` INT, and it may hold "randomize" even
@@ -2250,10 +2315,10 @@ def _schema_widget_pairs(
     # take a keyword the next COMBO lists.
     chosen_strict = True
     chosen_saved_node = node
-    pairs, exact, warnings = walk(strict=True)
+    pairs, exact, warnings, _leftover, catalog_tail_only = walk(strict=True)
     if not exact:
         chosen_strict = False
-        pairs, exact, warnings = walk(strict=False)
+        pairs, exact, warnings, _leftover, catalog_tail_only = walk(strict=False)
     if not exact and node is not None:
         # Neither stream shape accounts for the array under the SAVED sub-order.
         # One cause is a partial set of ``widget`` markers: a save that names
@@ -2274,7 +2339,7 @@ def _schema_widget_pairs(
         # partially-marked save the same way instead of disagreeing — the
         # failure this function's saved-order rule exists to prevent.
         for catalog_strict in (True, False):
-            catalog_pairs, catalog_exact, catalog_warnings = walk(strict=catalog_strict, saved_node=None)
+            catalog_pairs, catalog_exact, catalog_warnings, _leftover, _ = walk(strict=catalog_strict, saved_node=None)
             if catalog_exact:
                 pairs, exact, warnings = catalog_pairs, catalog_exact, catalog_warnings
                 chosen_strict, chosen_saved_node = catalog_strict, None
@@ -2302,10 +2367,61 @@ def _schema_widget_pairs(
     #   readings do not agree here; the map wins, consistent with preferring it
     #   everywhere else.
     named = _usable_named_values(node)
+    override_warnings: list[tuple[Any, ...]] = []
+    if named is not None and not exact and chosen_saved_node is not None:
+        # The saved sub-order was kept although no walk under it is exact, and
+        # the catalog walk was not exact either (an extra trailing value, e.g.
+        # a second ``control_after_generate`` the frontend saves for a dynamic
+        # combo's seed). The ``widgets_values_named`` map is then the tie
+        # breaker, the way the frontend's by-name restore (ComfyUI_frontend
+        # #23246) settles it. Take the catalog order only when all of these hold:
+        #
+        # * it reads every widget the saved walk read, and at least one more;
+        # * the map backs each of its real values (a ``None`` slot needs no
+        #   entry), and it loses none of the saved walk's real values;
+        # * it leaves nothing over but control keywords, and runs short nowhere.
+        #
+        # Seen on the Seedream 5.5 image edit template, whose save marks only
+        # the two promoted subs (``model.width``/``model.height``): the saved
+        # walk read ``"Custom"`` into ``model.width`` and dropped
+        # ``size_preset``, ``background``, ``seed`` and ``watermark``
+        # (comfy-cli #1152). Markers that are a catalog prefix drop the tail the
+        # same way without misreading anything, so no contradiction is required.
+        #
+        # Not covered: a nested dynamic combo whose misaligned saved walk
+        # selects another branch reads a name the catalog walk lacks, so the
+        # superset test keeps the saved order.
+        saved_real = {name for name, value in pairs if value is not None}
+        saved_names = {name for name, _ in pairs}
+        for catalog_strict in (True, False):
+            catalog_pairs, _exact, catalog_warnings, leftover, _ = walk(strict=catalog_strict, saved_node=None)
+            catalog_real = {name: value for name, value in catalog_pairs if value is not None}
+            if (
+                leftover is not None
+                and all(isinstance(v, str) and v in _CONTROL_AFTER_GENERATE_VALUES for v in leftover)
+                and saved_names < {name for name, _ in catalog_pairs}
+                and saved_real <= catalog_real.keys()
+                and all(
+                    named.get(name) is not None and not _values_disagree(value, named[name])
+                    for name, value in catalog_real.items()
+                )
+            ):
+                pairs, warnings = catalog_pairs, catalog_warnings
+                override_warnings.append(
+                    (
+                        "Node %s (%s): the saved widget markers do not fit widgets_values. "
+                        "Conversion uses the catalog order, which widgets_values_named confirms.",
+                        str(node.get("id")).replace(":", "/"),
+                        node_type,
+                    )
+                )
+                chosen_strict, chosen_saved_node = catalog_strict, None
+                break
+    trusted_named = None
     if named is not None:
         positional_names = {name for name, value in pairs if value is not None}
         if positional_names and all(name in named and named[name] is not None for name in positional_names):
-            named_pairs, named_exact, named_warnings = walk(
+            named_pairs, named_exact, named_warnings, _leftover, _ = walk(
                 strict=chosen_strict, saved_node=chosen_saved_node, use_named=named
             )
             # Adopt the named walk only when it preserves the positional
@@ -2344,6 +2460,10 @@ def _schema_widget_pairs(
                 ]
             if preserves_positional_structure and (not exact or named_exact):
                 pairs, warnings = named_pairs, named_warnings
+                trusted_named = named
+                # A named tail only confirms the layout when its entries
+                # survive the saved inventory filter.
+                exact = exact or (named_exact and len(named_pairs) == len(named_pair_names))
                 for name, structural in disagreements.items():
                     warnings.append(
                         (
@@ -2356,7 +2476,7 @@ def _schema_widget_pairs(
                         )
                     )
 
-    for warning in warnings:
+    for warning in override_warnings + warnings:
         # ERROR, not WARNING, for the same reason `tracking.py` gives for its
         # own: the CLI's default LOG_LEVEL is ERROR (see
         # `comfy_cli.logging.setup_logging`, which `cmdline` runs at import), so
@@ -2366,7 +2486,11 @@ def _schema_widget_pairs(
         # wrong-output condition rather than advice. The envelope has no
         # warnings field, so stderr is the only channel there is.
         logger.error(*warning)
-    return pairs
+    # A complete saved walk can fall short of today's catalog when the catalog
+    # added top-level widgets after the saved ones. It still explains every saved
+    # slot. The corroborated catalog walk likewise explains every widget slot,
+    # leaving only control markers.
+    return pairs, exact or catalog_tail_only or bool(override_warnings), trusted_named
 
 
 def _saved_sub_order(node: dict | None, parent: str, subs: list[tuple[str, Any]]) -> list[tuple[str, Any]]:
@@ -2387,7 +2511,18 @@ def _saved_sub_order(node: dict | None, parent: str, subs: list[tuple[str, Any]]
     if not subs:
         return subs
     try:
-        order = saved_sub_order(_saved_widget_order(node), parent, [name for name, _spec in subs])
+        saved_order = _saved_widget_order(node)
+        order = saved_sub_order(saved_order, parent, [name for name, _spec in subs])
+        # An explicit order can record a selector with no children.
+        if (
+            order is None
+            and node is not None
+            and isinstance(node.get("widgets_values_form"), dict)
+            and saved_order is not None
+            and parent in saved_order
+            and not any(name.startswith(f"{parent}.") for name in saved_order)
+        ):
+            order = []
     except SavedWidgetLayoutError as exc:
         raise WorkflowConversionError(str(exc)) from exc
     if order is None:
@@ -2647,21 +2782,28 @@ def _widget_rejects_control_value(input_spec: Any, value: str) -> bool:
     return False
 
 
+def _serialize_widget_value(name: str, value: Any, dynamic_prompt_names: set[str]) -> Any:
+    if name in dynamic_prompt_names and isinstance(value, str):
+        value = process_dynamic_prompt(value)
+    return _wrap_widget_value(value)
+
+
 def _collect_widget_inputs(
     node: dict,
     node_type: str,
     object_info: dict,
     link_inputs: dict[str, list],
     *,
+    primitive_overrides: dict[str, Any],
+    dynamic_prompt_names: set[str],
     report_widget_disagreements: bool,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], bool, dict[str, Any] | None]:
     widget_values = node.get("widgets_values")
-    dynamic_prompt_names = _dynamic_prompt_input_names(node_type, node, object_info)
 
     def emit(name: str, value: Any) -> Any:
-        if name in dynamic_prompt_names and isinstance(value, str):
-            value = process_dynamic_prompt(value)
-        return _wrap_widget_value(value)
+        if name in primitive_overrides:
+            return primitive_overrides[name]
+        return _serialize_widget_value(name, value, dynamic_prompt_names)
 
     out: dict[str, Any] = {}
     schema = _schema_for(node_type, node, object_info)
@@ -2695,7 +2837,7 @@ def _collect_widget_inputs(
             if e.owner in fields and e.name[len(e.owner) + 1 :].partition(".")[2] not in fields[e.owner]
         )
     if widget_values is None:
-        return {}
+        return {}, False, None
     if isinstance(widget_values, dict):
         # Already self-describing; drop UI-only keys and respect link overrides.
         for key, value in widget_values.items():
@@ -2711,9 +2853,9 @@ def _collect_widget_inputs(
             if key in link_inputs:
                 continue
             out[key] = emit(key, value)
-        return out
+        return out, True, None
     if not isinstance(widget_values, list):
-        return {}
+        return {}, False, None
 
     # The Lora-stack shortcut below is for nodes with NO declared widget slots
     # of their own (the dynamic Power Lora Loader row list). A node that DOES
@@ -2741,7 +2883,7 @@ def _collect_widget_inputs(
     )
     if not pre_absorb_schema_widgets and (any(_is_absorbable_dict(v) for v in widget_values) or only_empty_markers):
         _absorb_dict_widget_values(widget_values, out, link_inputs)
-        return out
+        return out, False, None
 
     # When a schema is available, a single walk pairs names with values while
     # expanding V3 dynamic combos and dropping control markers together — the
@@ -2750,17 +2892,17 @@ def _collect_widget_inputs(
     # ``model`` before ``seed``). It also skips connection-only sub-inputs
     # (e.g. ``COMFY_AUTOGROW_V3`` images) so they never consume a value slot.
     schema = _schema_for(node_type, node, object_info)
-    pairs = (
-        _schema_widget_pairs(
+    pairs, layout_confirmed, trusted_named = (
+        _read_schema_widgets(
             schema,
             widget_values,
             node_type=node_type,
             node=node,
-            linked_widgets=link_inputs,
+            linked_widgets={*link_inputs, *primitive_overrides},
             report_widget_disagreements=report_widget_disagreements,
         )
         if schema
-        else []
+        else ([], False, None)
     )
     schema_widgets = any(_is_widget_input(spec)[0] for spec in input_specs) if schema else False
     if pairs or schema_widgets:
@@ -2768,7 +2910,7 @@ def _collect_widget_inputs(
             if not name or name in link_inputs:
                 continue
             out[name] = emit(name, value)
-        return out
+        return out, layout_confirmed, trusted_named
 
     # No schema, or the schema declares no widget inputs: fall back to the
     # positional control-marker heuristic + node-input name inspection, which
@@ -2788,7 +2930,7 @@ def _collect_widget_inputs(
                 node_type,
                 node.get("id"),
             )
-        return out
+        return out, False, None
     for i, value in enumerate(filtered):
         if i >= len(names):
             break
@@ -2796,7 +2938,7 @@ def _collect_widget_inputs(
         if not name or name in link_inputs:
             continue
         out[name] = emit(name, value)
-    return out
+    return out, False, None
 
 
 def _is_absorbable_dict(value: Any) -> bool:
@@ -3047,6 +3189,78 @@ def _collect_default_inputs(
                 # declared default to offer instead.
                 defaults[input_name] = None
     return defaults
+
+
+def _collect_dynamic_sub_defaults(
+    schema: dict | None,
+    named: dict[str, Any] | None,
+    widget_inputs: dict[str, Any],
+    other_inputs: dict[str, Any],
+    link_inputs: dict[str, list],
+) -> dict[str, Any]:
+    """Values for required sub-widgets of a selected dynamic-combo option that conversion has none for.
+
+    A save made before an option gained a sub-input records no slot and no
+    marker for it, and the server rejects a prompt without a required input.
+    Same rule as ``@comfyorg/api-to-workflow``: the ``widgets_values_named``
+    entry when the map backs every value read from the save, else the schema
+    default, else a nested combo's first valid option. Widgets without a
+    usable default are left absent because their value cannot be inferred.
+    """
+    input_def = _schema_input_def(schema)
+    values = {**other_inputs, **widget_inputs}
+    filled: dict[str, Any] = {}
+
+    def visit(name: str, spec: Any, selected: Any, depth: int, branch_named: dict[str, Any]) -> None:
+        if depth >= _MAX_DYNAMIC_COMBO_DEPTH:
+            logger.error(
+                "Dynamic-combo nesting for input %r exceeded depth %d; stopping sub-input expansion",
+                name,
+                _MAX_DYNAMIC_COMBO_DEPTH,
+            )
+            return
+        if _values_disagree(selected, branch_named.get(name)):
+            branch_named = {}
+        required = {sub_name for sub_name, _ in _dynamic_combo_selected_subs(name, spec, selected, ("required",))}
+        for sub_name, sub_spec in _dynamic_combo_selected_subs(name, spec, selected):
+            is_widget, is_dynamic = _is_widget_input(sub_spec)
+            if not is_widget or sub_name in link_inputs:
+                continue
+            if sub_name in values:
+                value = values[sub_name]
+            elif sub_name in required:
+                value = branch_named.get(sub_name)
+                keys = _dynamic_combo_option_keys(sub_spec) if is_dynamic else []
+                if is_dynamic and not keys:
+                    continue
+                if is_dynamic:
+                    if not any(_dynamic_combo_server_key_matches(value, key) for key in keys):
+                        value = _extract_default(sub_spec)
+                    if not any(_dynamic_combo_server_key_matches(value, key) for key in keys):
+                        value = keys[0]
+                else:
+                    kind = sub_spec[0]
+                    options = kind if isinstance(kind, (list, tuple)) else None
+                    if kind == "COMBO" and len(sub_spec) > 1 and isinstance(sub_spec[1], dict):
+                        options = sub_spec[1].get("options")
+                    if value is None or (isinstance(options, (list, tuple)) and value not in options):
+                        value = _extract_default(sub_spec)
+                if value is _MISSING:
+                    continue
+                filled[sub_name] = _wrap_widget_value(value)
+            else:
+                continue
+            if is_dynamic:
+                visit(sub_name, sub_spec, value, depth + 1, branch_named)
+
+    for section in ("required", "optional"):
+        section_def = input_def.get(section) or {}
+        if not isinstance(section_def, dict):
+            continue
+        for name, spec in section_def.items():
+            if _is_widget_input(spec)[1] and name in values and name not in link_inputs:
+                visit(name, spec, values[name], 0, named or {})
+    return filled
 
 
 def _is_socketless_widget(input_spec: Any) -> bool:

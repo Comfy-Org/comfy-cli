@@ -778,6 +778,14 @@ class TestUnchangedCredentials:
         assert _local_run() == ("auth_token_comfy_org", "handed-in-token")
         assert server.calls == []
 
+    def test_a_handed_in_token_for_the_same_account_is_sent_from_a_deploy_run(self, server, monkeypatch):
+        _sign_in()
+        _cache(_partner())
+        handed_in = _access(client="comfy-desktop")
+        monkeypatch.setenv(credentials.CLOUD_BEARER_ENV_VAR, handed_in)
+        assert credentials.resolve_partner_credential() == ("auth_token_comfy_org", handed_in)
+        assert server.calls == []
+
     def test_deploy_run_still_sends_the_sign_in_token(self, server):
         access = _sign_in()
         _cache(_partner())
@@ -1390,3 +1398,47 @@ class TestUnsavedRefresh:
         stored = _sign_in(base_url="http://localhost:8080", left=45)
         assert _local_run() == ("auth_token_comfy_org", stored)
         assert len(unsaved) == 1
+
+
+class TestHandedInTokenForTheSameAccount:
+    """A local agent hands in the 15 minute Desktop token; the renewable token outlasts it."""
+
+    def _hand_in(self, monkeypatch, **claims) -> str:
+        token = _access(client="comfy-desktop", iat=int(time.time()) - 1000, **claims)
+        monkeypatch.setenv(credentials.CLOUD_BEARER_ENV_VAR, token)
+        return token
+
+    def test_the_partner_node_token_wins_over_an_expired_handed_in_token(self, server, monkeypatch):
+        _sign_in()
+        held = _partner()
+        _cache(held)
+        self._hand_in(monkeypatch)
+        assert _local_run() == ("auth_token_comfy_org", held)
+        assert server.calls == []
+
+    def test_a_partner_node_token_is_minted_for_the_same_account(self, server, refreshes, monkeypatch):
+        access = _sign_in()
+        self._hand_in(monkeypatch)
+        field, token = _local_run()
+        assert field == "auth_token_comfy_org"
+        assert token == auth_store.get_partner_node_token()["token"]
+        assert server.calls == [(f"{STAGING}/api/auth/token", access, {"resource": "partner-node"})]
+
+    def test_the_handed_in_token_is_sent_when_no_partner_node_token_can_be_had(self, server, monkeypatch):
+        _sign_in()
+        server.mint.append(_refusal(503, "partner_node_token_disabled"))
+        handed_in = self._hand_in(monkeypatch)
+        assert _local_run() == ("auth_token_comfy_org", handed_in)
+
+    def test_the_handed_in_token_is_sent_without_a_sign_in(self, server, monkeypatch):
+        handed_in = self._hand_in(monkeypatch)
+        assert _local_run() == ("auth_token_comfy_org", handed_in)
+        assert server.calls == []
+
+    @pytest.mark.parametrize("claims", [{"user": "user-2"}, {"workspace": "ws-2"}])
+    def test_a_sign_in_for_another_account_is_not_used(self, server, monkeypatch, claims):
+        _sign_in()
+        _cache(_partner())
+        handed_in = self._hand_in(monkeypatch, **claims)
+        assert _local_run() == ("auth_token_comfy_org", handed_in)
+        assert server.calls == []

@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Annotated, Any
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit, urlunsplit
 
@@ -21,6 +22,7 @@ from comfy_cli.command.models import search as models_search_command
 from comfy_cli.command.models import upload as models_upload_command
 from comfy_cli.config_manager import ConfigManager
 from comfy_cli.constants import DEFAULT_COMFY_MODEL_PATH
+from comfy_cli.detach import popen_detached
 from comfy_cli.file_utils import (
     DownloadCancelled,
     DownloadException,
@@ -678,7 +680,50 @@ def request_civitai_model_api(model_id: int, version_id: int = None, headers: di
     raise ValueError(f"Version ID {version_id} not found for model ID {model_id}")
 
 
-@app.command(help="Download model file from url")
+def _download_routes_to_cloud(where: str | None) -> bool:
+    """Whether `model download --where` names cloud. Omitted means local, whatever COMFY_WHERE says."""
+    from comfy_cli import where as where_module
+
+    if where is None:
+        return False
+    try:
+        return where_module._parse(where) is where_module.WhereTarget.CLOUD
+    except ValueError as e:
+        raise _download_failure(
+            code="where_invalid", message=str(e), hint="use --where local or --where cloud", details={"where": where}
+        ) from None
+
+
+def _import_to_cloud(url: str, folder: str | None, *, local_only: dict[str, Any]) -> None:
+    """`model download --where cloud`: import ``url`` into the Comfy Cloud model library."""
+    from comfy_cli.command.assets_library import run_import
+
+    renderer = get_renderer()
+    renderer.where = "cloud"
+    given = [name for name, value in local_only.items() if value is not None]
+    if given:
+        raise _download_failure(
+            code="model_download_option_conflict",
+            message=f"{', '.join(given)} {'applies' if len(given) == 1 else 'apply'} only to a local download; "
+            "Comfy Cloud names and stores the file itself.",
+            hint="drop " + ", ".join(given) + ", or pass --where local",
+            details={"options": given, "where": "cloud"},
+        )
+    if not folder or not folder.strip():
+        raise _download_failure(
+            code="model_import_invalid",
+            message="--where cloud needs --type, the model folder to import into (e.g. loras, checkpoints).",
+            hint="`comfy model list-folders --where cloud` lists the folders",
+            details={"reason": "missing_type", "url": _scrub_url(url)},
+        )
+    url = _huggingface_blob_to_resolve(url.strip())
+    run_import(url, folder, shown_url=_scrub_url(url), command="model download")
+
+
+@app.command(
+    help="Download model file from url. With --where cloud, import a Hugging Face or CivitAI model into your "
+    "Comfy Cloud model library instead (needs --type)."
+)
 @tracking.track_command("model")
 def download(
     _ctx: typer.Context,
@@ -686,6 +731,25 @@ def download(
         str,
         typer.Option(help="The URL from which to download the model.", show_default=False),
     ],
+    where: Annotated[
+        str | None,
+        typer.Option(
+            "--where",
+            show_default=False,
+            help="'local' (default) downloads into the local ComfyUI models folder; 'cloud' imports the model "
+            "into your Comfy Cloud model library, server side. Only this flag selects cloud: COMFY_WHERE and "
+            "the saved default do not.",
+        ),
+    ] = None,
+    folder: Annotated[
+        str | None,
+        typer.Option(
+            "--type",
+            show_default=False,
+            help="With --where cloud: the model folder to import into (e.g. loras, checkpoints, vae); "
+            "`comfy model list-folders --where cloud` lists them.",
+        ),
+    ] = None,
     relative_path: Annotated[
         str | None,
         typer.Option(
@@ -745,6 +809,28 @@ def download(
     in-flight scan, the destination claim, foreground vs `--background`) is
     keyed on the resolved destination, so it is settled first.
     """
+    if _download_routes_to_cloud(where):
+        _import_to_cloud(
+            url,
+            folder,
+            local_only={
+                "--relative-path": relative_path,
+                "--filename": filename,
+                "--set-civitai-api-token": set_civitai_api_token,
+                "--set-hf-api-token": set_hf_api_token,
+                "--downloader": downloader,
+                "--background": background or None,
+            },
+        )
+        return
+    if folder is not None:
+        raise _download_failure(
+            code="model_download_option_conflict",
+            message="--type applies only to --where cloud; a local download picks its folder with --relative-path.",
+            hint="drop --type, or pass --where cloud to import the model into Comfy Cloud",
+            details={"options": ["--type"], "where": "local"},
+        )
+
     if relative_path is not None:
         relative_path = os.path.expanduser(relative_path)
 
@@ -1232,28 +1318,20 @@ def _spawn_download_worker(state_file: pathlib.Path, log_file: pathlib.Path) -> 
     stdin is /dev/null and stdout/stderr are *appended* to the download's log so
     a crashed worker leaves a trace. POSIX gets its own session (so the worker
     outlives the terminal and `download-cancel` can signal one process group);
-    Windows gets DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP for the equivalent.
+    Windows gets DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP for the equivalent,
+    plus CREATE_BREAKAWAY_FROM_JOB so a parent Job Object closing doesn't take
+    the worker down with it (see :mod:`comfy_cli.detach`).
     """
     argv = [sys.executable, "-m", "comfy_cli", "model", "_download-worker", "--state", str(state_file)]
 
-    kwargs: dict = {}
-    if sys.platform == "win32":
-        # Not module-level attributes on POSIX, hence the getattr lookups.
-        detached = getattr(subprocess, "DETACHED_PROCESS", 0)
-        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        kwargs["creationflags"] = detached | new_group
-    else:
-        kwargs["start_new_session"] = True
-
     logfh = open(log_file, "ab")
     try:
-        proc = subprocess.Popen(
+        proc = popen_detached(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=logfh,
             stderr=subprocess.STDOUT,
             close_fds=True,
-            **kwargs,
         )
     finally:
         logfh.close()
@@ -1395,6 +1473,67 @@ def _submit_background_download(
     )
 
 
+def _source_kind(url: str) -> str:
+    """Which host family a download came from, for telemetry: never the URL itself."""
+    try:
+        if _host_allowed(url, constants.HF_ALLOWED_HOSTS):
+            return "huggingface"
+        if _host_allowed(url, constants.CIVITAI_ALLOWED_HOSTS):
+            return "civitai"
+    except Exception:  # noqa: BLE001 — a malformed URL is just "other"
+        pass
+    return "other"
+
+
+_KNOWN_DOWNLOADERS = frozenset({"httpx", "aria2"})
+
+
+def _track_download_result(
+    state: download_state.DownloadState,
+    *,
+    seconds: float | None,
+    completed_bytes: int | None = None,
+    reason: str | None = None,
+    error_type: str | None = None,
+) -> None:
+    """Send ``model:download_finished`` once a background transfer reaches a terminal status.
+
+    `model download --background` returns as soon as the worker is spawned, so its
+    ``command_finished`` row says only that the submit worked; and
+    ``download-status`` reports the status without telemetry seeing it. This event
+    is where the transfer's result is recorded. Who sends it:
+
+    - the worker, for ``completed`` and ``failed`` (including ``claim_lost``);
+    - ``download-cancel``, for ``cancelled``. Cancel writes the sentinel and then
+      SIGTERMs the worker, which usually dies before it could report, so the
+      worker never reports a cancel and the cancel command always does: one
+      event per cancel, whichever side wins the race.
+
+    Not covered: a worker that dies on its own (``reconcile`` later marks it
+    ``failed`` without telemetry), and a worker killed between the final rename
+    and persisting ``completed``.
+
+    Only the status, the host family, the downloader (from a fixed set), sizes,
+    duration and an exception class name go out: never the URL, the destination
+    or the error message (either can carry a path or a token). Telemetry must
+    never change how a download ends, so any failure here is swallowed.
+    """
+    props: dict[str, Any] = {
+        "status": state.status,
+        "source": _source_kind(state.url),
+        "downloader": state.downloader if state.downloader in _KNOWN_DOWNLOADERS else "other",
+        "seconds": None if seconds is None else round(seconds, 3),
+        "completed_bytes": state.completed_bytes if completed_bytes is None else completed_bytes,
+        "total_bytes": state.total_bytes,
+    }
+    if reason is not None:
+        props["reason"] = reason
+    if error_type is not None:
+        props["error_type"] = error_type
+    with contextlib.suppress(Exception):
+        tracking.track_event("model:download_finished", props)
+
+
 @app.command("_download-worker", hidden=True)
 def _download_worker(
     state_file: Annotated[str, typer.Option("--state", help="Path to the download state file.")],
@@ -1404,6 +1543,7 @@ def _download_worker(
     Hidden: agents address downloads through `comfy model download-status` /
     `downloads` / `download-cancel`, never by invoking this directly.
     """
+    started = time.monotonic()
     path = pathlib.Path(state_file)
     state = download_state.read_path(path)
     if state is None:
@@ -1499,6 +1639,8 @@ def _download_worker(
             state.error = None
             with contextlib.suppress(OSError):
                 download_state.write_path(path, state)
+        # No telemetry here: a cancel is reported by `download-cancel` itself
+        # (see `_track_download_result`).
         # This is the `download-cancel`-before-the-worker-starts path: cancel
         # itself never touches the claim, the worker boots, sees the sentinel and
         # releases it here on the way out.
@@ -1516,8 +1658,10 @@ def _download_worker(
         state.error = "another download claimed this destination first"
         with contextlib.suppress(OSError):
             download_state.write_path(path, state)
+        _track_download_result(state, seconds=time.monotonic() - started, reason="claim_lost")
         raise typer.Exit(code=1)
 
+    result: dict[str, str] | None = None
     try:
         state.pid = os.getpid()
         state.pid_create_time = download_state.process_create_time(os.getpid())
@@ -1577,6 +1721,7 @@ def _download_worker(
             state.error = _friendly_network_error(e) if isinstance(e, Exception) else f"{type(e).__name__}"
             with contextlib.suppress(OSError):
                 download_state.write_path(path, state)
+            result = {"error_type": type(e).__name__}
             raise typer.Exit(code=1) from None
 
         # A transfer that beat the cancel to the finish line stays `completed` and
@@ -1594,8 +1739,14 @@ def _download_worker(
             state.total_bytes = state.completed_bytes
         with contextlib.suppress(OSError):
             download_state.write_path(path, state)
+        result = {}
     finally:
         release()
+        # After `release()`: the terminal status is already on disk, and the
+        # first event lazily starts the providers, which must not hold the
+        # destination claim against an immediate resubmit.
+        if result is not None:
+            _track_download_result(state, seconds=time.monotonic() - started, **result)
 
 
 def _render_download_rows(rows: list[dict]) -> None:
@@ -2634,6 +2785,12 @@ def download_cancel(
     # from the response headers — and that total is the only thing that tells a
     # finished file from a partial one.
     state = download_state.read(workspace, download_id) or state
+    # Whether this cancel is the one that ends the download. A worker that
+    # finished or failed in the race already reported that; a foreground record
+    # has no worker telemetry contract at all. `cancelled` here is the worker
+    # acknowledging *this* invocation's sentinel (a record cancelled earlier
+    # returned above), and the worker never reports a cancel, so it is ours.
+    report_cancel = not state.is_foreground and state.status not in ("completed", "failed")
 
     removed = False
     partial = pathlib.Path(state.dest)
@@ -2678,11 +2835,21 @@ def download_cancel(
                 removed = True
         state.status = "cancelled"
         state.error = None if stopped else "worker may still be running; partial file left in place"
+        progress = state.completed_bytes
         if removed:
             state.completed_bytes = 0
 
     with contextlib.suppress(OSError, ValueError):
         download_state.write(workspace, state)
+
+    if report_cancel and not finished:
+        started_at = download_state._parse_iso(state.started_at)
+        _track_download_result(
+            state,
+            seconds=(datetime.now(timezone.utc) - started_at).total_seconds() if started_at else None,
+            completed_bytes=progress,
+            reason="cancelled",
+        )
 
     payload = download_state.status_payload(state)
     if finished:

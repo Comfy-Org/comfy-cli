@@ -17,6 +17,49 @@ history.
 
 ### Added
 
+- A background `comfy model download` now records how its transfer ended:
+  one `model:download_finished` telemetry event (`status`
+  `completed`/`failed`/`cancelled`, host family `huggingface`/`civitai`/`other`,
+  downloader, sizes, seconds, and on failure the exception class name). The
+  worker sends completed and failed; `comfy model download-cancel` sends
+  cancelled. Before this, `--background` read as `ok` once the worker spawned
+  and whether the model arrived was never recorded. No URL, path or error
+  message is sent; nothing is sent with telemetry off.
+
+- `comfy workflow apply` adds an optional `placement` receipt (`gap`,
+  `overlap_area`, `aspect`, `nearest_fallback`), in both `--ack` shapes, when
+  the batch adds nodes beside an existing graph: how far the new nodes landed
+  from what they belong next to and whether they cover existing nodes. Absent
+  otherwise, so every existing field is unchanged.
+
+- `comfy workflow save --where cloud --folder <name>` writes the workflow into
+  one shared Comfy Cloud Workflows-sidebar folder instead of a new folder per
+  save, so repeated saves such as the Agent's pre-delete backups collect in
+  one folder. A taken file name becomes `<name> (2)`; nothing is replaced.
+  `workflow_name_unavailable` reports every candidate name taken, and a save
+  that falls back to a workflow record warns `folder_ignored`.
+
+- `comfy model download --url <url> --where cloud --type <folder>` imports a
+  Hugging Face or CivitAI model into your Comfy Cloud model library, server
+  side, and waits until Comfy Cloud has it. Only `--where cloud` on this command
+  routes it there: without it (or with `--where local`) the download stays local
+  as before, whatever `COMFY_WHERE` says. Local-only options with `--where
+  cloud`, or `--type` without it, are refused with
+  `model_download_option_conflict`; Comfy Cloud's refusals are
+  `model_import_refused` (a workspace without model imports, which needs an
+  active Creator, Pro, Team or Enterprise plan; full model storage; or a url it
+  cannot download), and a failed download task is `model_import_failed`.
+- `comfy skills install --target codex` writes the skills into
+  `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`), Codex's default
+  global instructions file (at `--scope project` it is the project
+  `AGENTS.md`). A non-empty `AGENTS.override.md` in the same directory takes
+  precedence, so Codex skips the installed block while that override is active.
+  This target was previously refused because no existing target wrote a file
+  Codex loads. It is opt-in: an install with no `--target` neither creates nor
+  prunes inside `~/.codex/`. `comfy setup` adds it when the Codex home already
+  exists, `comfy skills status` lists it, and `comfy skills uninstall` removes
+  its blocks.
+
 - Comfy Cloud project selection. `COMFY_CLOUD_PROJECT_ID`, or else the
   default saved by `comfy cloud project use <id>`, selects the project every
   Comfy Cloud command acts in; with neither, requests act in the workspace's
@@ -64,6 +107,95 @@ history.
 
 ### Fixed
 
+- On Windows, a detached background worker survives a parent that runs inside
+  a kill-on-close Job Object. `comfy model download --background`, the
+  `comfy run` job watcher and the templates cache refresher now ask to break
+  away from the job, so they are no longer killed when the command returns. A
+  job that does not allow breakaway gets the previous behaviour.
+- `comfy install` into a folder that already exists and is not a usable target
+  reports an error envelope under `--json`, where it exited 1 with none:
+  `install_target_not_git_repo` for a folder that is not a git repository, and
+  `install_target_not_comfyui` when a nightly install finds a git repository
+  that is not a ComfyUI checkout. Nothing is cloned or installed into it, and
+  `details.cloned_by_this_run` says whether this run made the folder.
+- `comfy deploy run` reports `deploy_endpoint_unreachable` when the submission
+  never left the machine: a refused connection, a name that does not resolve,
+  or a proxy that refuses the tunnel. It said `deploy_job_submit_unknown` and
+  warned that a job might exist. No job was created, so submitting again is
+  safe. A timeout or a reset stays `deploy_job_submit_unknown`.
+- `comfy jobs status` and `comfy jobs wait` can now update a tracked local job
+  with its finished state from the server when its background watcher has died.
+  The update can replace a `watcher_crashed` entry from `comfy jobs ls` and
+  preserves any finished state already recorded from the server. If a watcher
+  may still be starting or the update fails, `jobs ls` can continue to show
+  the previous state even when the server reports a finished job. For a failed
+  job, the update removes the failed node's `current_inputs` field. Exception
+  messages and tracebacks can still contain input values.
+
+- A Comfy Cloud request made with an API key on a free-tier account (HTTP 403
+  `FREE_TIER_NOT_ALLOWED`) now fails with its own error code,
+  `cloud_api_key_not_allowed`, instead of a generic error. The message names
+  the credential and says to sign in with `comfy cloud login` (and unset
+  `COMFY_CLOUD_API_KEY`) or move to a paid plan. `--json` carries `status` and
+  `reason`; see `docs/json-output.md`.
+
+- `comfy models search` against a local server that is not running now hints
+  `comfy launch` or `--where cloud` instead of "check connectivity / auth"; no
+  auth is involved locally. A refused non-loopback host, a timeout or a non-model
+  answer each get their own hint instead of `comfy launch`.
+- A local agent run with partner nodes no longer fails with "Unauthorized:
+  Please login first to use this node" when the agent's handed-in token
+  expires mid-run. On a loopback ComfyUI, the stored sign-in's renewable
+  partner-node token now outranks a `COMFY_CLOUD_AUTH_TOKEN` that names the
+  same user and workspace. A token for another account is still sent as is.
+
+- `comfy launch` on a machine with no `main.py` in the workspace (not
+  installed, or an interrupted install) now fails with
+  `not_in_workspace` and a hint to run `comfy install`, instead of crashing with
+  `FileNotFoundError` reported as `internal_error` ("a comfy-cli bug"). The
+  default workspace path resolves even when nothing is installed there.
+
+- UI-to-API conversion fills a required dynamic-combo sub-widget the workflow
+  was saved without, such as `should_texture.texture_resolution` on Meshy
+  nodes, with its `widgets_values_named` entry or schema default. The server
+  rejects a prompt that omits it.
+- UI-to-API conversion no longer drops a dynamic combo's sub-widgets when the
+  save marks only some of them and carries an extra trailing value. When the
+  catalog order reads more widgets, `widgets_values_named` agrees with each
+  value read that way, and only control keywords are left over, the catalog
+  order wins and conversion reports that it did.
+  The Seedream 5.5 image edit template now keeps `size_preset`, `background`,
+  `seed` and `watermark` instead of failing validation with four missing
+  inputs (#1152).
+
+- Placement sizes a node with a dynamic combo (most partner nodes, such as
+  Seedream, Flux 2 and Claude) from the widgets the fresh node shows, the same
+  size `add-node` saves on it. The planner used to count only the combo's
+  selector, so it under-measured those nodes by 48-72px and placed the next
+  node over their lower rows.
+
+- Auto-layout keeps the rows of unconnected nodes in a wired batch level when
+  node heights differ.
+- Nodes added with `comfy workflow add-node` or `apply` that are unwired to
+  existing nodes land beside the last added piece and wrap below the active
+  row. Parked nodes outside that row do not set the wrap origin or width.
+  Template and subgraph insertion continue to place whole blocks beside the
+  existing graph. `layout_quality.score_placement` measures one addition's
+  gap, overlap with existing nodes, and resulting aspect ratio.
+
+- Several unconnected nodes added in one edit sit side by side instead of in a
+  column. The next edit anchored on the column's lowest node, so repeated
+  edits stepped down and to the right; they now wrap into rows (#1225). In a
+  batch that wires some of its nodes, the unconnected ones now sit in their own
+  columns right of the wired block instead of under its first column, unless
+  the block feeds a node already on the canvas. A batch wired only through
+  pinned nodes wraps its other nodes into rows the same way. When the wired
+  block is too deep to leave room beside it, they wrap into rows below it.
+
+
+- UI-to-API conversion now sends a `PrimitiveNode`'s value to a widget it is
+  directly linked to. It previously sent the target node's own saved copy, so a save where
+  the two differed ran with the stale value.
 - An INT widget set to a digit string is written as the number instead of
   being refused. `comfy workflow set-widget`, `apply` and slot overrides
   refused `"424242"` for a seed with `expected INT, got str`. A string of

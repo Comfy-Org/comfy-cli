@@ -140,6 +140,92 @@ def get_session(
     return auth_store.get_cloud_session()
 
 
+# Hosts whose stored sign-in may be attributed. An env credential has no base
+# URL of its own; the command sends it to the builder or deploy host.
+_CLOUD_TELEMETRY_BASE_URLS = frozenset(
+    {
+        "https://cloud.comfy.org",
+        "https://stagingcloud.comfy.org",
+        "https://testcloud.comfy.org",
+    }
+)
+
+
+def _jwt_workspace(token: str | None) -> str | None:
+    """Workspace claim of a locally decoded JWT, or ``None`` when it cannot be read.
+
+    Does not verify the signature and does not refresh. A present ``exp`` must
+    be a finite instant still in the future; a token that omits ``exp`` is
+    accepted because a handed-in credential is sent as-is.
+    """
+    import time
+
+    claims = _token_claims(token)
+    if not claims:
+        return None
+    if "exp" in claims:
+        exp = claims.get("exp")
+        if not (isinstance(exp, (int, float)) and not isinstance(exp, bool) and time.time() < exp < float("inf")):
+            return None
+    workspace = claims.get("workspace_id")
+    if isinstance(workspace, str) and workspace.strip():
+        return workspace
+    return None
+
+
+def _stored_sign_in_workspace() -> str | None:
+    """Workspace of the stored credential build/deploy use when no env credential is set.
+
+    The sign-in wins over the saved API key, matching :func:`platform_api_key`.
+    An unreadable sign-in is omitted rather than replaced by that key. The
+    lock is non-blocking: contention skips attribution instead of delaying the
+    command. Never refreshes.
+    """
+    from comfy_cli import locking
+    from comfy_cli.auth import store as auth_store
+
+    with locking.file_lock(auth_store.lock_path(), timeout=0):
+        session = get_session(refresh=False)
+        stored_key = None
+        if session is None:
+            record = auth_store.get(CLOUD_API_KEY_PROVIDER)
+            stored = getattr(record, "key", None) if record is not None else None
+            if isinstance(stored, str) and stored.strip():
+                stored_key = stored.strip()
+    if session is not None:
+        if session.base_url not in _CLOUD_TELEMETRY_BASE_URLS or session.is_expired(leeway_s=0):
+            return None
+        return _jwt_workspace(session.access_token)
+    return _jwt_workspace(stored_key)
+
+
+def command_workspace_id(group: str) -> str | None:
+    """Workspace of the credential a ``build`` or ``deploy`` command will send.
+
+    Precedence matches that command's client and stops at the first credential
+    it would use. ``build`` checks ``COMFY_BUILDER_TOKEN`` first
+    (:func:`comfy_cli.command.build._builder_client`); ``deploy`` does not.
+    Both then use ``COMFY_CLOUD_AUTH_TOKEN``, then ``COMFY_CLOUD_API_KEY``, then
+    the stored sign-in (and the saved key only when no sign-in is stored).
+    When that credential's workspace cannot be read locally, the result is
+    ``None`` — no later credential is consulted. Any error is swallowed.
+    """
+    try:
+        if group == "build":
+            builder_token = _env_value("COMFY_BUILDER_TOKEN")
+            if builder_token is not None:
+                return _jwt_workspace(builder_token)
+        auth_token = _env_value(CLOUD_BEARER_ENV_VAR)
+        if auth_token is not None:
+            return _jwt_workspace(auth_token)
+        api_key = _env_value(_PURPOSES["cloud"][0])
+        if api_key is not None:
+            return _jwt_workspace(api_key)
+        return _stored_sign_in_workspace()
+    except Exception:  # noqa: BLE001 — telemetry must never interfere with a command
+        return None
+
+
 def refreshed_access_token(
     rejected: str | None,
     *,
@@ -345,14 +431,8 @@ class DataPlaneToken:
         return True
 
 
-def _token_account(token: str | None) -> tuple[str | None, str | None] | None:
-    """The user and workspace a Comfy Cloud access token acts as, or ``None`` when it does not say.
-
-    Read from the JWT's ``sub`` and ``workspace_id`` claims WITHOUT verifying the
-    signature: it only tells two locally stored tokens apart, and the server
-    still decides what either may do. A refresh keeps both claims, so two tokens
-    of one sign-in compare equal; a sign-in to another account or workspace does not.
-    """
+def _token_claims(token: str | None) -> dict | None:
+    """Decode local JWT metadata without verifying the signature (not for authorization)."""
     import base64
     import json
 
@@ -363,8 +443,18 @@ def _token_account(token: str | None) -> tuple[str | None, str | None] | None:
         claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
     except (ValueError, RecursionError):  # binascii.Error and UnicodeDecodeError are ValueErrors
         return None
-    if not isinstance(claims, dict):
-        return None
+    return claims if isinstance(claims, dict) else None
+
+
+def _token_account(token: str | None) -> tuple[str | None, str | None] | None:
+    """The user and workspace a Comfy Cloud access token acts as, or ``None`` when it does not say.
+
+    Read from the JWT's ``sub`` and ``workspace_id`` claims WITHOUT verifying the
+    signature: it only tells two locally stored tokens apart, and the server
+    still decides what either may do. A refresh keeps both claims, so two tokens
+    of one sign-in compare equal; a sign-in to another account or workspace does not.
+    """
+    claims = _token_claims(token) or {}
     user, workspace = claims.get("sub"), claims.get("workspace_id")
     account = (user if isinstance(user, str) else None, workspace if isinstance(workspace, str) else None)
     return account if any(account) else None
@@ -557,8 +647,9 @@ def resolve_partner_credential(*, partner_node_token: bool = False) -> tuple[str
     3. a live OAuth session;
     4. the stored ``comfy cloud set-key`` key.
 
-    When 1 or 2 is set the session is not read, refreshed or rewritten. Empty
-    or whitespace-only env values count as unset.
+    When 1 or 2 is set the session is not read, refreshed or rewritten, except
+    the same-account case of 1 with ``partner_node_token=True`` described below.
+    Empty or whitespace-only env values count as unset.
 
     ``partner_node_token=True`` (a run on a loopback ComfyUI) sends the session's
     renewable partner-node token in place of its access token at 3
@@ -566,13 +657,24 @@ def resolve_partner_credential(*, partner_node_token: bool = False) -> tuple[str
     access token is refreshed unless it is under a minute old, so the run starts
     with its full fifteen minutes.
 
+    With ``partner_node_token=True`` that token also outranks 1 when the handed-in
+    token names the same user and workspace as the stored sign-in. A local agent
+    hands in a fifteen minute token that a long run outlives, while the
+    partner-node token lasts about ninety minutes and ComfyUI renews it. The
+    handed-in token is still sent when it names another account, when its
+    account cannot be read, or when no partner-node token can be had; the
+    sign-in's own access token never replaces it.
+
     Best-effort: the session is refreshed when possible, but ``allow_clear=False``
     keeps a fatal refresh error from logging the user out from under a foreground
     command, and any unexpected error falls through to a network-free read of the
     env and stored keys rather than aborting the run.
     """
     handed_in = _partner_env_credential()
-    if handed_in is not None:
+    handed_in_account = None
+    if handed_in is not None and handed_in.kind == "oauth" and partner_node_token:
+        handed_in_account = _token_account(handed_in.value)
+    if handed_in is not None and handed_in_account is None:
         field = "auth_token_comfy_org" if handed_in.kind == "oauth" else "api_key_comfy_org"
         return (field, handed_in.value)
     sign_in = _SignIn()
@@ -580,11 +682,15 @@ def resolve_partner_credential(*, partner_node_token: bool = False) -> tuple[str
         from comfy_cli.cloud.oauth import SessionNotSaved
 
         try:
-            token = _partner_node_token(sign_in) or _fresh_sign_in_token(sign_in)
+            token = _partner_node_token(sign_in, account=handed_in_account)
+            if token is None and handed_in is None:
+                token = _fresh_sign_in_token(sign_in)
         except SessionNotSaved:
             token = None
         if token is not None:
             return ("auth_token_comfy_org", token)
+    if handed_in is not None:
+        return ("auth_token_comfy_org", handed_in.value)
     try:
         cloud = resolve_cloud_credential(purpose="cloud", refresh=not sign_in.refreshed, allow_clear=False)
     except Exception:  # noqa: BLE001 — best-effort: never abort a run on a refresh hiccup
@@ -615,7 +721,13 @@ class _SignIn:
         return get_session(refresh=True, allow_clear=False, leeway_s=leeway_s)
 
 
-def _partner_node_token(sign_in: _SignIn) -> str | None:
+def _partner_node_token(sign_in: _SignIn, *, account: tuple[str | None, str | None] | None = None) -> str | None:
+    """The stored sign-in's partner-node token, or ``None``.
+
+    ``account`` (a handed-in token's user and workspace) limits it to a sign-in
+    for that same account: another account's token would spend its credits, and
+    its refresh token is not this run's to use.
+    """
     from comfy_cli import locking
     from comfy_cli.auth import store as auth_store
     from comfy_cli.cloud import partner_token
@@ -624,7 +736,8 @@ def _partner_node_token(sign_in: _SignIn) -> str | None:
     try:
         with locking.file_lock(auth_store.lock_path(), timeout=_PARTNER_NODE_LOCK_TIMEOUT_S):
             session = get_session(refresh=False)
-            if partner_token.login_key(session) is None:
+            key = partner_token.login_key(session)
+            if key is None or (account is not None and (key["user"], key["workspace"]) != account):
                 return None
             return partner_token.current(session, sign_in.session)
     except SessionNotSaved:

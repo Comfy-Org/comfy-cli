@@ -1,10 +1,12 @@
 import contextlib
+import json
 import os
 import pathlib
 import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from enum import Enum
 from typing import Annotated
@@ -1149,14 +1151,72 @@ def deps(
     )
 
 
-def validate_node_for_publishing():
+SECURITY_RULES = ("S102", "S307", "E702")
+
+
+def _require_complete_security_check(pack: pathlib.Path) -> None:
+    """Run the publishing security rules on untrusted staged bytes.
+
+    Raises ``typer.Exit(2)`` when Ruff cannot give a complete answer. Findings
+    stay warnings, as in ``comfy node validate``.
+    """
+    from comfy_cli.command.custom_nodes.compatibility import has_directory_symlink
+
+    if has_directory_symlink(pack):
+        print("[yellow]Ruff does not follow directory symlinks, so some staged files were not checked.[/yellow]")
+        raise typer.Exit(code=2)
+
+    # Neutral cwd so `python -m` cannot import a pack-supplied `ruff`;
+    # --isolated ignores pack config; --no-cache leaves the staged bytes alone.
+    # Replacing the default excludes and ignoring .gitignore makes Ruff see
+    # every staged file, and E902 reports files it could not read.
+    cmd = [sys.executable, "-m", "ruff", "check", str(pack), "--isolated", "--no-cache", "-q"]
+    cmd += ["--no-respect-gitignore", "--exclude", ""]
+    cmd += ["--select", ",".join((*SECURITY_RULES, "E902")), "--output-format", "json"]
+    try:
+        with tempfile.TemporaryDirectory() as neutral_cwd:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, cwd=neutral_cwd
+            )
+        diagnostics = json.loads(result.stdout) if result.returncode in (0, 1) else None
+    except Exception as e:  # noqa: BLE001 - any failure leaves the check incomplete
+        print(f"[yellow]Ruff could not complete the security check: {sanitize_markup(str(e))}[/yellow]")
+        raise typer.Exit(code=2)
+
+    if not isinstance(diagnostics, list) or not all(isinstance(d, dict) for d in diagnostics):
+        print("[yellow]Ruff could not complete the security check.[/yellow]")
+        if result.stderr:
+            print(sanitize_markup(result.stderr))
+        raise typer.Exit(code=2)
+
+    for diagnostic in diagnostics:
+        print(
+            "[yellow]"
+            + sanitize_markup(
+                f"{diagnostic.get('filename')}:{(diagnostic.get('location') or {}).get('row')} "
+                f"{diagnostic.get('code')} {diagnostic.get('message')}"
+            )
+            + "[/yellow]"
+        )
+    # Syntax errors and anything outside the selected rules mean some files
+    # were not checked.
+    if any(d.get("code") not in SECURITY_RULES for d in diagnostics):
+        print("[yellow]Ruff could not check every file.[/yellow]")
+        raise typer.Exit(code=2)
+
+
+def validate_node_for_publishing(*, require_security_result: bool = False):
     """
     Validates node configuration and runs security checks.
     Returns the validated config if successful, raises typer.Exit if validation fails.
     """
     # Perform some validation logic here
     typer.echo("Validating node configuration...")
-    config = extract_node_configuration()
+    config = (
+        extract_node_configuration("pyproject.toml", raise_io_errors=True)
+        if require_security_result
+        else extract_node_configuration()
+    )
     if config is None:
         raise typer.Exit(code=1)
 
@@ -1171,26 +1231,34 @@ def validate_node_for_publishing():
 
     # Run security checks first
     typer.echo("Running security checks...")
-    try:
-        # Run ruff check with security rules and --exit-zero to only warn
-        cmd = [sys.executable, "-m", "ruff", "check", ".", "-q", "--select", "S102,S307,E702", "--exit-zero"]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+    if require_security_result:
+        _require_complete_security_check(pathlib.Path.cwd().resolve())
+        return config
 
-        if result.stdout:
-            print("[yellow]Security warnings found:[/yellow]")
-            print(result.stdout)
-            print(
-                "[bold yellow]We will soon disable exec and eval, and multiple statements in a single line, so this will be an error soon.[/bold yellow]"
-            )
-        else:
-            print("[green]✓ All validation checks passed successfully[/green]")
+    try:
+        # Run ruff check with security rules and --exit-zero to only warn.
+        # Run from a neutral directory: `python -m` puts the working directory
+        # first on sys.path, so a `ruff.py` in the pack would otherwise run.
+        cmd = [sys.executable, "-m", "ruff", "check", str(pathlib.Path.cwd().resolve()), "-q"]
+        cmd += ["--select", ",".join(SECURITY_RULES), "--exit-zero"]
+        with tempfile.TemporaryDirectory() as neutral_cwd:
+            result = subprocess.run(cmd, capture_output=True, text=True, cwd=neutral_cwd)
 
     except FileNotFoundError:
         print("[red]Ruff is not installed. Please install it with 'pip install ruff'[/red]")
         raise typer.Exit(code=1)
     except Exception as e:
-        print(f"[red]Error running security check: {e}[/red]")
+        print(f"[red]Error running security check: {sanitize_markup(str(e))}[/red]")
         raise typer.Exit(code=1)
+
+    if result.stdout:
+        print("[yellow]Security warnings found:[/yellow]")
+        print(sanitize_markup(result.stdout))
+        print(
+            "[bold yellow]We will soon disable exec and eval, and multiple statements in a single line, so this will be an error soon.[/bold yellow]"
+        )
+    else:
+        print("[green]✓ All validation checks passed successfully[/green]")
 
     return config
 
@@ -1303,6 +1371,45 @@ def validate(
     _report_agent_pack_hygiene(agent_pack)
     _report_catalog_changes(agent_pack)
     validate_node_for_publishing()
+
+
+@app.command("check-compatibility", help="Report Local validation and advisory Cloud route compatibility as JSON.")
+def check_compatibility(
+    routeguard: Annotated[
+        pathlib.Path | None,
+        typer.Option(help="Absolute path to a trusted, pinned Cloud RouteGuard executable outside the pack."),
+    ] = None,
+) -> None:
+    from comfy_cli.command.custom_nodes.compatibility import check_cloud_routes
+
+    renderer = get_renderer()
+    # The result is machine-readable in every mode.
+    renderer.force_json()
+    pack = pathlib.Path.cwd()
+
+    # Decide the Cloud verdict first, so nothing in local validation can hide it.
+    cloud_compatibility = check_cloud_routes(pack, routeguard)
+
+    # Keep package diagnostics off the machine-readable stream. This command
+    # intentionally skips the publishing advisories that can import pack code.
+    with contextlib.redirect_stdout(sys.stderr):
+        try:
+            validate_node_for_publishing(require_security_result=True)
+            local_validation = "passed"
+        except typer.Exit as exc:
+            local_validation = "failed" if exc.exit_code == 1 else "unknown"
+        except Exception as e:  # noqa: BLE001 - malformed or unreadable input leaves validation incomplete
+            print(f"[yellow]Local validation could not complete: {sanitize_markup(repr(e))}[/yellow]")
+            local_validation = "unknown"
+
+    renderer.emit(
+        {
+            "local_validation": local_validation,
+            "cloud_compatibility": cloud_compatibility,
+            "cloud_check": "routeguard",
+        },
+        command="node check-compatibility",
+    )
 
 
 def resolve_publish_changelog(changelog: str | None, changelog_file: str | None) -> str:

@@ -34,8 +34,11 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import knowledge, tracking, workflow_ops
+from comfy_cli.caller import stream_is_tty
+from comfy_cli.detach import popen_detached
 from comfy_cli.file_utils import atomic_write_bytes, cache_dir
 from comfy_cli.http import ResponseTooLarge, plain_urlopen, read_capped
+from comfy_cli.local_hints import local_not_running_hint, local_unreachable_hint
 from comfy_cli.output import get_renderer, rprint
 
 app = typer.Typer(no_args_is_help=True, help="Browse the Comfy workflow-template gallery.")
@@ -380,16 +383,10 @@ def _spawn_background_refresh() -> bool:
         cwd=_refresh_cwd(),
         env=child_env,
     )
-    if sys.platform == "win32":
-        # start_new_session maps to setsid and is silently ignored on Windows;
-        # use the native flags so the child is truly detached from the parent's
-        # console/process group and survives console-close / Ctrl-C.
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-    else:
-        kwargs["start_new_session"] = True
-
     try:
-        subprocess.Popen(argv, **kwargs)
+        # New session on POSIX; native detach (+ job breakaway) flags on Windows
+        # so the child survives console-close / Ctrl-C / a parent Job Object.
+        popen_detached(argv, **kwargs)
     except OSError:
         # Couldn't spawn the refresher (no fork available, exec denied, …). We
         # already served the stale cache, so degrade silently rather than
@@ -1731,7 +1728,7 @@ def _match_local_models(
         raise TemplateCheckError(
             "server_not_running",
             f"local ComfyUI server is unreachable, cannot check installed models: {e}",
-            hint="run `comfy launch` to start a local server",
+            hint=local_unreachable_hint(e, target.base_url),
         ) from e
 
     for req in required:
@@ -2059,7 +2056,7 @@ def _batch_check_rows(
             renderer.error(
                 code="server_not_running",
                 message=f"local ComfyUI server is unreachable, cannot check installed models: {e}",
-                hint="run `comfy launch` to start a local server, or use --local-only for an index-only filter",
+                hint=local_unreachable_hint(e, target.base_url) + ", or use --local-only for an index-only filter",
             )
             raise typer.Exit(code=1) from e
 
@@ -2304,12 +2301,12 @@ def _enforce_spend_gate(
     row: dict[str, Any],
     object_info: dict,
     allow_spend: bool,
-) -> None:
+) -> bool:
     """Consent interlock before submitting a template that spends Comfy credits.
 
-    Returns None when the run may proceed (no paid signals, --allow-spend, or
-    an interactive yes); raises typer.Exit(1) otherwise. Behavior is the
-    spend gate moved verbatim out of run_template_cmd.
+    Returns whether consent was given (--allow-spend or an interactive yes);
+    False means no paid signal was seen, so nothing was consented to. Raises
+    typer.Exit(1) when consent is withheld.
     """
     import sys
 
@@ -2323,7 +2320,7 @@ def _enforce_spend_gate(
             "partner_nodes": paid_nodes,
             "gallery_signals": gallery_signals,
         }
-        if renderer.is_pretty() and sys.stdin and sys.stdin.isatty():
+        if renderer.is_pretty() and stream_is_tty(getattr(sys, "stdin", None)):
             rprint(
                 f"[yellow]⚠ Template [bold]{escape(name)}[/bold] uses partner-API nodes that spend Comfy credits.[/yellow]"
             )
@@ -2338,6 +2335,7 @@ def _enforce_spend_gate(
                     details=evidence,
                 )
                 raise typer.Exit(code=1)
+            return True
         else:
             renderer.error(
                 code="spend_consent_required",
@@ -2349,6 +2347,7 @@ def _enforce_spend_gate(
                 details=evidence,
             )
             raise typer.Exit(code=1)
+    return allow_spend
 
 
 def _resolve_param_addresses(
@@ -2586,7 +2585,7 @@ def run_template_cmd(
         renderer.error(
             code="server_not_running",
             message=f"ComfyUI not running on specified address ({host}:{port})",
-            hint="run: comfy launch",
+            hint=local_not_running_hint(f"{host}:{port}", launch="run: comfy launch"),
             details={"host": host, "port": port},
         )
         raise typer.Exit(code=1)
@@ -2640,7 +2639,7 @@ def run_template_cmd(
 
     # -- Spend gate: partner-API nodes spend Comfy credits. Require
     # explicit consent before submitting anything that would burn them.
-    _enforce_spend_gate(
+    consented = _enforce_spend_gate(
         renderer,
         name=name,
         workflow=workflow,
@@ -2664,11 +2663,12 @@ def run_template_cmd(
             verbose=verbose,
             timeout=timeout,
             api_key=api_key,
-            # run-template's own spend gate (above) has already consented (or
-            # found no paid nodes), so forward consent to avoid a second gate in
-            # execute(). run-template's gate is strictly stronger — it
-            # also inspects gallery signals — and has already run.
-            allow_spend=True,
+            # Forward only consent the gate above actually got, so an
+            # interactive yes is not asked twice. When it saw no paid signal,
+            # execute() gates again on its own catalog fetch: a class that
+            # fetch reveals (a node registered between the two reads, or an
+            # empty first catalog) still needs consent.
+            allow_spend=consented,
         )
     finally:
         try:
