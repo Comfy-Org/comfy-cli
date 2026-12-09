@@ -1299,15 +1299,18 @@ def _cloud_ended_record(job_status: dict) -> dict | None:
     return None
 
 
-def _emit_catalog_refusal(renderer, e) -> None:
-    """The ``cloud_project_refused`` envelope for a refused ``/object_info`` fetch, before anything is submitted."""
+def _refuse_catalog(renderer, e, *, preview: bool = False) -> None:
+    """End the run with ``cloud_project_refused`` for a refused ``/object_info`` fetch; a preview carries on."""
     from comfy_cli.command._cloud_errors import cloud_project_refused_error
 
+    if preview:
+        return
     renderer.error(
         **cloud_project_refused_error(
             e.project_id, e.reason, e.server_message, {"status": e.status, "operation": "object_info"}
         )
     )
+    raise typer.Exit(code=1) from e
 
 
 def execute_cloud(
@@ -1369,8 +1372,7 @@ def execute_cloud(
         try:
             object_info = cloud_object_info = resilient_load_object_info(mode="cloud")
         except CloudProjectRefused as e:
-            _emit_catalog_refusal(renderer, e)
-            raise typer.Exit(code=1) from e
+            _refuse_catalog(renderer, e)
         except Exception as e:  # noqa: BLE001
             renderer.error(
                 code="cql_no_graph",
@@ -1433,8 +1435,9 @@ def execute_cloud(
 
             cloud_object_info = _load_from_target(mode="cloud")
         except CloudProjectRefused as e:
-            _emit_catalog_refusal(renderer, e)
-            raise typer.Exit(code=1) from e
+            # The preview submits nothing, so it degrades like any other catalog failure.
+            _refuse_catalog(renderer, e, preview=print_prompt)
+            cloud_object_info = {}
         except Exception:  # noqa: BLE001
             cloud_object_info = {}
 

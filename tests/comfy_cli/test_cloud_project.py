@@ -1103,3 +1103,39 @@ def test_the_discover_hint_is_safe_after_a_submit():
     assert "If a job was already submitted, keep the project" in hint
     assert "comfy jobs status <prompt_id> --where cloud --cloud-project <id>" in hint
     assert hint.index("keep the project") < hint.index("drop `--cloud-project`")
+
+
+def test_an_api_format_print_prompt_preview_survives_a_refused_catalog(monkeypatch, tmp_path, capsys, signed_in):
+    from comfy_cli.comfy_client import CloudProjectRefused
+    from comfy_cli.command import run as run_mod
+    from comfy_cli.output.renderer import OutputMode, Renderer, reset_renderer_for_testing, set_renderer
+
+    def _raise(**kw):
+        raise CloudProjectRefused(404, "Not Found", project_id="p-x", reason="not_found", server_message="Not found")
+
+    monkeypatch.setattr("comfy_cli.cql.engine._load_from_target", _raise)
+    wf = tmp_path / "wf.json"
+    wf.write_text(json.dumps({"1": {"class_type": "KSampler", "inputs": {}}}))
+    reset_renderer_for_testing()
+    set_renderer(Renderer(mode=OutputMode.JSON, command="run"))
+    try:
+        run_mod.execute_cloud(str(wf), print_prompt=True)
+    finally:
+        reset_renderer_for_testing()
+    envelope = _last_envelope(capsys.readouterr().out)
+    assert envelope["ok"] is True, envelope
+
+
+@pytest.mark.parametrize(
+    ("url", "base", "same"),
+    [
+        ("https://cloud.example.com:0/x", "https://cloud.example.com", False),
+        ("https://cloud.example.com/x", "https://cloud.example.com:0", False),
+        ("https://cloud.example.com:443/x", "https://cloud.example.com", True),
+        ("http://cloud.example.com:80/x", "http://cloud.example.com", True),
+    ],
+)
+def test_same_origin_treats_an_explicit_port_zero_as_its_own_port(url, base, same):
+    from comfy_cli.http import same_origin
+
+    assert same_origin(url, base) is same

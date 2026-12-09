@@ -83,7 +83,8 @@ def same_origin(url: str, base_url: str) -> bool:
             a.scheme.lower() == b.scheme.lower()
             and bool(a.hostname)
             and a.hostname == b.hostname
-            and (a.port or default.get(a.scheme.lower())) == (b.port or default.get(b.scheme.lower()))
+            and (default.get(a.scheme.lower()) if a.port is None else a.port)
+            == (default.get(b.scheme.lower()) if b.port is None else b.port)
         )
     except ValueError:
         return False
