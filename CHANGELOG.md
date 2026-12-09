@@ -80,9 +80,10 @@ history.
   workspace's projects and project quota, `comfy cloud project create <name>`
   creates one, `comfy cloud project members <id>` lists who is in a project,
   `set-role` adds a user with a role or changes their role, and
-  `remove-member` removes them. Roles are passed through as given. These
-  calls send no project header; those that address a project name it in the
-  URL path. A refusal is
+  `remove-member` removes them. Roles are passed through as given. They call
+  `/api/projects` on the Cloud base URL with the usual credential (an API key
+  or a `comfy cloud login` session). These calls send no project header;
+  those that address a project name it in the URL path. A refusal is
   reported as the new `cloud_project_management_refused` error code, with the
   server's code in `details.reason`.
 - `comfy node validate` warns when an agent pack (or any pack with

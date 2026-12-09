@@ -103,7 +103,8 @@ same word would make flags, config keys and errors ambiguous.
 - A job submitted with `--cloud-project` is not recorded with its project, so
   later `comfy jobs` calls need the same selection.
 - Listing and creating projects and managing their members
-  (`comfy cloud project list|create|members|set-role|remove-member`) send no
+  (`comfy cloud project list|create|members|set-role|remove-member`) call
+  `/api/projects` on the Cloud base URL with the usual credential, and send no
   project header; those that address a project name it in the URL path. Their refusals
   are `cloud_project_management_refused`, since they are not about the
   selection. Archiving, renaming and deleting projects are not covered.

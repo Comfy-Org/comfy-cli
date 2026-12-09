@@ -873,12 +873,12 @@ def _management_target(renderer):
 
 
 def _management_refusal(raw: bytes) -> tuple[str, dict] | None:
-    """``(code, details)`` from a ``{"error": {...}}`` body whose code is a known refusal."""
+    """``(code, details)`` from a ``{"code": ..., "details": {...}}`` body whose code is a known refusal."""
     import json
 
     try:
-        err = json.loads(raw).get("error")
-    except (ValueError, RecursionError, AttributeError):
+        err = json.loads(raw)
+    except (ValueError, RecursionError):
         return None
     code = err.get("code") if isinstance(err, dict) else None
     if not isinstance(code, str) or code not in _MANAGEMENT_REFUSALS:
@@ -946,13 +946,13 @@ def _check_outcome_hint(operation: str) -> str:
 
 
 def _management_call(renderer, target, operation: str, *parts: str, method: str = "GET", body: dict | None = None):
-    """``(status, parsed_body)`` for ``/api/v2/projects/<parts>``; every failure becomes an envelope."""
+    """``(status, parsed_body)`` for ``/api/projects/<parts>``; every failure becomes an envelope."""
     import http.client
     import urllib.parse
 
     from comfy_cli.http import ResponseTooLarge, assert_safe_url, request_json, target_auth_headers
 
-    url = target.url("v2", "projects", *(urllib.parse.quote(p, safe="") for p in parts))
+    url = target.url("projects", *(urllib.parse.quote(p, safe="") for p in parts))
     # Only fixed text below: these exceptions' messages can carry the URL, and with it a project id.
     try:
         assert_safe_url(url)

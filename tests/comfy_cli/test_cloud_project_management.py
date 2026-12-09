@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 
 from comfy_cli import cloud_project
 
-BASE = "https://cloud.comfy.org/api/v2/projects"
+BASE = "https://cloud.comfy.org/api/projects"
 
 
 @pytest.fixture
@@ -72,7 +72,7 @@ def _refusal(status: int, code: str, details: dict | None = None) -> urllib.erro
     err = {"code": code, "message": "server says no"}
     if details is not None:
         err["details"] = details
-    return urllib.error.HTTPError(BASE, status, "err", {}, io.BytesIO(json.dumps({"error": err}).encode()))
+    return urllib.error.HTTPError(BASE, status, "err", {}, io.BytesIO(json.dumps(err).encode()))
 
 
 # --- success -----------------------------------------------------------------
@@ -322,7 +322,7 @@ def test_payloads_validate_against_their_schemas(server):
         (404, "not_found", "no such cloud project or member"),
         (409, "project_name_taken", "already exists"),
         (409, "project_limit_reached", "limit of active cloud projects"),
-        (400, "not_workspace_member", "not a member of this workspace"),
+        (422, "not_workspace_member", "not a member of this workspace"),
         (400, "invalid_request", "not valid"),
     ],
 )
@@ -355,7 +355,7 @@ def test_permission_denied_without_a_named_permission(server):
 
 
 def test_not_workspace_member_lists_the_user_ids(server):
-    server["answer"] = _refusal(400, "not_workspace_member", {"user_ids": ["u-7", "u-8"]})
+    server["answer"] = _refusal(422, "not_workspace_member", {"user_ids": ["u-7", "u-8"]})
     error = _envelope(_invoke("set-role", "p-1", "u-7", "--role", "viewer").output)["error"]
     assert "u-7, u-8" in error["message"]
     assert error["details"]["user_ids"] == ["u-7", "u-8"]
@@ -397,11 +397,28 @@ def test_a_5xx_carrying_a_refusal_code_is_a_server_failure(server):
 
 
 def test_selected_project_never_turns_a_refusal_into_cloud_project_refused(server, monkeypatch):
-    # A top-level `code` is the request-header refusal shape; these calls send no header.
     monkeypatch.setenv(cloud_project.ENV_VAR, "p-selected")
-    server["answer"] = urllib.error.HTTPError(BASE, 404, "err", {}, io.BytesIO(b'{"code":"not_found"}'))
+    server["answer"] = _refusal(404, "not_found")
+    error = _envelope(_invoke("members", "p-1").output)["error"]
+    assert error["code"] == "cloud_project_management_refused"
+
+
+def test_a_refusal_wrapped_in_an_error_object_is_not_mapped(server):
+    body = json.dumps({"error": {"code": "not_found"}}).encode()
+    server["answer"] = urllib.error.HTTPError(BASE, 404, "err", {}, io.BytesIO(body))
     error = _envelope(_invoke("members", "p-1").output)["error"]
     assert error["code"] == "cloud_http_error"
+
+
+def test_a_signed_in_session_sends_its_bearer_token(server, monkeypatch):
+    monkeypatch.delenv("COMFY_CLOUD_API_KEY", raising=False)
+    monkeypatch.setenv("COMFY_CLOUD_AUTH_TOKEN", "session-jwt")
+    server["answer"] = (200, LISTING)
+    result = _invoke("list")
+    assert result.exit_code == 0, result.output
+    headers = server["sent"][0]["headers"]
+    assert headers["authorization"] == "Bearer session-jwt"
+    assert "x-api-key" not in headers
 
 
 @pytest.mark.parametrize(("status", "code"), [(401, "cloud_unauthorized"), (500, "cloud_http_error")])
@@ -573,7 +590,7 @@ def test_create_answered_with_an_oversized_integer_says_it_was_likely_created(se
 
 def test_not_workspace_member_drops_odd_ids_and_caps_the_list(server):
     ids = [f"u-{n}" for n in range(30)]
-    server["answer"] = _refusal(400, "not_workspace_member", {"user_ids": ["\x1b[31mevil", "u x", *ids]})
+    server["answer"] = _refusal(422, "not_workspace_member", {"user_ids": ["\x1b[31mevil", "u x", *ids]})
     error = _envelope(_invoke("set-role", "p-1", "u-1", "--role", "viewer").output)["error"]
     assert error["details"]["user_ids"] == ids[:20]
     assert "\x1b" not in error["message"] and "u-20" not in error["message"]
