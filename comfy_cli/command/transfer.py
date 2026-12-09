@@ -145,6 +145,25 @@ def _assert_download_url(url: str) -> None:
         raise ValueError(f"refusing to download from non-HTTP URL: {url}")
 
 
+def _same_origin(url: str, base_url: str) -> bool:
+    """Whether ``url`` has the scheme, host and port of ``base_url``.
+
+    Output links can come from a piped envelope, so the credential and the
+    cloud project header go only to the Cloud origin itself.
+    """
+    try:
+        a, b = urllib.parse.urlsplit(url), urllib.parse.urlsplit(base_url)
+        default = {"http": 80, "https": 443}
+        return (
+            a.scheme.lower() == b.scheme.lower()
+            and bool(a.hostname)
+            and a.hostname == b.hostname
+            and (a.port or default.get(a.scheme.lower())) == (b.port or default.get(b.scheme.lower()))
+        )
+    except ValueError:
+        return False
+
+
 def _declared_content_length(resp: Any) -> int | None:
     """Parse the response's Content-Length header; None when absent or invalid.
 
@@ -1032,7 +1051,7 @@ def execute_download(
             item_counters=item_counters,
             short_id=short_id,
             is_local_job=is_local_job,
-            auth_hdrs=auth_hdrs,
+            auth_hdrs=auth_hdrs if _same_origin(url, target.base_url) else {},
             renderer=renderer,
         )
         saved_files.append(entry)

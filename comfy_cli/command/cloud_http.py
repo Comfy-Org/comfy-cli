@@ -42,8 +42,10 @@ def _authed_request(
     from comfy_cli.http import target_auth_headers
 
     req = urllib.request.Request(url, data=data, method=method)
+    # Unredirected: urllib copies only ``req.headers`` onto a followed redirect,
+    # so the credential and the cloud project never reach the redirect target.
     for name, value in target_auth_headers(target).items():
-        req.add_header(name, value)
+        req.add_unredirected_header(name, value)
     if content_type:
         req.add_header("Content-Type", content_type)
     return req
@@ -83,10 +85,11 @@ def http_request(
     A body longer than ``_MAX_BODY_BYTES``, chunked or not, is never parsed; it
     gets the decode-failure outcome, since the bytes read are not the whole answer.
 
-    The default opener follows a redirect with the credential header copied onto
-    it, whatever host it points at. ``follow_redirects=False`` sends the request
-    through the shared no-redirect opener instead: a 30x raises ``HTTPError``, and
-    a credential goes only to an https or loopback URL.
+    The default opener follows a redirect without the credential or the cloud
+    project header, so a redirected call is unauthenticated wherever it points.
+    ``follow_redirects=False`` sends the request through the shared no-redirect
+    opener instead: a 30x raises ``HTTPError``, and a credential goes only to an
+    https or loopback URL.
     """
     import http.client
     import urllib.request
@@ -144,7 +147,7 @@ def http_request(
 
 
 def handle_cloud_http_error(
-    renderer, e, *, operation: str, workflow_id: str | None = None, is_cloud: bool = True
+    renderer, e, *, operation: str, is_cloud: bool, workflow_id: str | None = None
 ) -> typer.Exit:
     """Map HTTP failures to envelope codes. Returns an Exit to ``raise from``."""
     import http.client

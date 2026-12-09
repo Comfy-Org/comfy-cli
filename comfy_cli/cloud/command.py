@@ -448,7 +448,7 @@ def status_cmd(
     from comfy_cli.target import resolve_target
 
     renderer = get_renderer()
-    target = resolve_target(where="cloud")
+    target = resolve_target(where="cloud", with_project=False)
     renderer.where = target.kind
 
     # Fail before any request when there is no credential at all: an

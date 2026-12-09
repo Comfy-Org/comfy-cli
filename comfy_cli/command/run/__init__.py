@@ -1534,6 +1534,7 @@ def execute_cloud(
             # Detection reads the whole body; only the rendered detail is capped.
             scope_body=e.body,
             www_authenticate=getattr(e, "www_authenticate", None),
+            is_cloud=target.is_cloud,
             # A 429 alone does not prove the submit had no effect, and the
             # client never repeats a submit on its own. Look for the job before
             # re-running so one that did get through is not queued twice.
@@ -1749,7 +1750,11 @@ def execute_cloud(
                 # Like a 429 below: the job was accepted and its outcome is
                 # unknown, so the record stays non-terminal for a later poll.
                 state.error = cloud_project_refused_error(
-                    e.project_id, e.reason, e.server_message, {"status": e.status, "prompt_id": submit.prompt_id}
+                    e.project_id,
+                    e.reason,
+                    e.server_message,
+                    {"status": e.status, "prompt_id": submit.prompt_id},
+                    submitted_prompt_id=submit.prompt_id,
                 )
             elif e.status == 429:
                 # Throttled polling says nothing about the job, which was
@@ -1793,6 +1798,7 @@ def execute_cloud(
                 rate_limited_next_step=follow_up,
                 scope_body=e.body,
                 www_authenticate=getattr(e, "www_authenticate", None),
+                is_cloud=target.is_cloud,
             )
             raise typer.Exit(code=1) from e
         except KeyboardInterrupt:

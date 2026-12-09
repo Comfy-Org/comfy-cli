@@ -58,6 +58,7 @@ def resolve_target(
     port: int | None = None,
     config: Any = None,
     allow_clear: bool = True,
+    with_project: bool = True,
 ) -> Target:
     """Pick a Target based on ``--where`` plus host/port (for local).
 
@@ -69,7 +70,8 @@ def resolve_target(
 
     ``allow_clear=False`` is forwarded to :func:`resolve_cloud_credential` so a
     best-effort background caller cannot wipe the stored session on a failed
-    token refresh.
+    token refresh. ``with_project=False`` leaves the cloud project unresolved,
+    for workspace-level calls that a stale project setting must not break.
     """
     from comfy_cli import where as where_module
 
@@ -116,7 +118,7 @@ def resolve_target(
             jobs_path="jobs",
             auth_token=token,
             api_key=api_key,
-            project_id=get_project_id(),
+            project_id=get_project_id() if with_project else None,
         )
 
     # Local — resolve host/port by precedence: explicit flag > COMFY_LOCAL_URL

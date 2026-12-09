@@ -69,12 +69,16 @@ history.
   `check`) and `comfy assets library` (`ls`, `ensure`, `upload`).
   `comfy cloud project clear` forgets the saved default and
   `comfy cloud whoami` reports the project in effect. The project is sent as
-  the `X-Comfy-Project-ID` header only on requests to Comfy Cloud, and dropped
-  on download redirects that leave it, like the credential; it never goes to
-  a local ComfyUI or to `comfy generate`. A project Cloud refuses is reported
-  as the new `cloud_project_refused` error code, with the server's reason in
-  `details.reason`, and a malformed environment or saved id is a usage error
-  naming where it came from.
+  the `X-Comfy-Project-ID` header only to the Comfy Cloud origin, like the
+  credential, and never survives a followed redirect; it never goes to a local
+  ComfyUI or to `comfy generate`. A project Cloud refuses is reported as the
+  new `cloud_project_refused` error code, with the server's reason
+  (`not_found`, `permission_denied`, `project_frozen`, `project_id_invalid`
+  or `projects_not_available`) in `details.reason`; `comfy workflow check`
+  reports it too instead of a load error or a cached catalog. After a job was
+  submitted, the hint says to follow it with the same `--cloud-project`. A
+  malformed environment or saved id is a usage error naming where it came
+  from and how to clear it; `comfy cloud status` does not read the project.
 - `comfy node validate` warns when an agent pack (or any pack with
   `--agent-pack`) redefines a node class that is already installed and moves
   its inputs. It loads the pack's classes with the workspace's Python and asks
@@ -107,6 +111,11 @@ history.
 
 ### Fixed
 
+- `comfy download` sends the Comfy Cloud credential only to output links on
+  the Cloud origin (same scheme, host and port as the base URL). A link on
+  another host, such as one in an envelope piped in on stdin, is fetched
+  without it. Cloud API calls that follow a redirect no longer carry the
+  credential to the redirect target.
 - On Windows, a detached background worker survives a parent that runs inside
   a kill-on-close Job Object. `comfy model download --background`, the
   `comfy run` job watcher and the templates cache refresher now ask to break

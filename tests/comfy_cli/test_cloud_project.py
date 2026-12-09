@@ -500,14 +500,17 @@ def test_workflow_call_reports_a_long_project_refusal(monkeypatch):
 
     monkeypatch.setenv(cloud_project.ENV_VAR, "p-x")
     renderer = _Renderer()
-    cloud_http.handle_cloud_http_error(renderer, _http_error(404, _LONG_REFUSED_404), operation="get")
+    cloud_http.handle_cloud_http_error(renderer, _http_error(404, _LONG_REFUSED_404), operation="get", is_cloud=True)
     assert renderer.errors[0]["code"] == "cloud_project_refused"
 
 
 def test_an_empty_flag_falls_back_to_the_env_value(monkeypatch):
+    import click
+
+    ctx = click.Context(click.Command("x"))
     monkeypatch.setenv(cloud_project.ENV_VAR, "p-env")
-    assert cloud_project._remember_flag("") is None
-    assert cloud_project._remember_flag("  ") is None
+    assert cloud_project._remember_flag(ctx, "") is None
+    assert cloud_project._remember_flag(ctx, "  ") is None
     assert cloud_project.resolve() == ("p-env", "env")
 
 
@@ -571,3 +574,164 @@ def test_a_model_import_refusal_names_the_project(monkeypatch):
     e = _http_error(403, {"code": "permission_denied", "message": "Forbidden"})
     assets_library._import_refusal(_Renderer(), e, lambda s: s, "u", "checkpoints", None)
     assert errors[0]["code"] == "cloud_project_refused"
+
+
+# --- hardening ---------------------------------------------------------------
+
+
+def _download_piped(monkeypatch, tmp_path, urls: list[str]) -> list[dict]:
+    """Run ``comfy download`` on a piped ``run --wait`` envelope; return each fetch's headers."""
+    from comfy_cli.command import transfer
+    from comfy_cli.target import Target
+
+    target = Target(
+        kind="cloud",
+        base_url="https://cloud.comfy.org",
+        path_prefix="/api",
+        history_path="history_v2",
+        jobs_path="jobs",
+        api_key="secret",
+        project_id="p-x",
+    )
+    fetched: list[dict] = []
+
+    class _Resp(io.BytesIO):
+        headers: dict = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _open(req, timeout=None):
+        fetched.append({k.lower(): v for k, v in req.header_items()})
+        return _Resp(b"png")
+
+    envelope = {"ok": True, "command": "run", "data": {"prompt_id": "pid-12345678", "outputs": urls}}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(envelope)))
+    monkeypatch.setattr(transfer, "resolve_target", lambda **kw: target)
+    monkeypatch.setattr(transfer._DOWNLOAD_OPENER, "open", _open)
+    transfer.execute_download(None, out_dir=str(tmp_path))
+    return fetched
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://attacker.example/x.png",
+        "http://cloud.comfy.org/api/view?filename=a.png",
+        "https://cloud.comfy.org:8443/api/view?filename=a.png",
+        "https://cloud.comfy.org.attacker.example/api/view?filename=a.png",
+    ],
+)
+def test_download_sends_no_credential_or_project_to_another_origin(monkeypatch, tmp_path, url):
+    [headers] = _download_piped(monkeypatch, tmp_path, [url])
+    assert not {"authorization", "x-api-key", "x-comfy-project-id"} & set(headers)
+
+
+@pytest.mark.parametrize(
+    "url", ["https://cloud.comfy.org/api/view?filename=a.png", "https://CLOUD.comfy.org:443/api/view?filename=a.png"]
+)
+def test_download_sends_the_credential_and_project_to_the_cloud_origin(monkeypatch, tmp_path, url):
+    [headers] = _download_piped(monkeypatch, tmp_path, [url])
+    assert headers["x-api-key"] == "secret"
+    assert headers["x-comfy-project-id"] == "p-x"
+
+
+def test_cloud_status_does_not_resolve_the_project(monkeypatch, signed_in):
+    import urllib.error
+
+    from comfy_cli.cloud import command as cloud_command
+    from comfy_cli.cmdline import app
+
+    monkeypatch.setenv(cloud_project.ENV_VAR, "a%b")
+    targets: list = []
+
+    def _billing_get(url, target):
+        targets.append(target)
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(cloud_command, "_billing_get", _billing_get)
+    result = CliRunner().invoke(app, ["--json", "cloud", "status"])
+    assert result.exit_code == 1, result.output
+    assert _last_envelope(result.output)["error"]["code"] == "cloud_billing_unavailable"
+    assert targets[0].project_id is None
+
+
+@pytest.mark.parametrize(
+    ("source", "recovery"),
+    [("env", f"unset `{cloud_project.ENV_VAR}`"), ("config", "comfy cloud project clear")],
+)
+def test_a_bad_stored_project_says_how_to_recover(monkeypatch, signed_in, source, recovery):
+    from comfy_cli.cmdline import app
+
+    if source == "env":
+        monkeypatch.setenv(cloud_project.ENV_VAR, "a%b")
+    else:
+        # A hand-edited config: valid interpolation syntax, so the parser accepts the write.
+        ConfigManager().config.set("DEFAULT", cloud_project.CONFIG_KEY, "%(user_id)s")
+    result = CliRunner().invoke(app, ["--json", "cloud", "whoami"])
+    assert result.exit_code == 2, result.output
+    error = _last_envelope(result.stdout)["error"]
+    assert error["code"] == "usage_error"
+    assert recovery in error["hint"]
+    assert recovery in error["message"]
+
+
+def test_a_refusal_after_submit_keeps_the_project_in_the_hint():
+    from comfy_cli.command._cloud_errors import cloud_project_refused_error
+
+    error = cloud_project_refused_error("p x", "not_found", "", {}, submitted_prompt_id="pid")
+    assert "comfy jobs watch pid --where cloud --cloud-project 'p x'" in error["hint"]
+    assert "drop `--cloud-project`" not in error["hint"]
+    assert "comfy cloud project clear" not in error["hint"]
+
+
+def test_the_watcher_refusal_hint_follows_the_submitted_job():
+    from comfy_cli import jobs_state
+    from comfy_cli.comfy_client import CloudProjectRefused
+    from comfy_cli.command import job_watcher
+
+    class _Client:
+        def get_job_status(self, prompt_id):
+            raise CloudProjectRefused(403, "Forbidden", project_id="p-x", reason="permission_denied", server_message="")
+
+    state = jobs_state.new(prompt_id="pid", client_id="c", workflow="w", where="cloud")
+    job_watcher._poll_cloud_once(state, client=_Client())
+    assert "--cloud-project p-x" in state.error["hint"]
+    assert "drop `--cloud-project`" not in state.error["hint"]
+
+
+def test_the_flag_is_cleared_when_its_command_ends(monkeypatch, signed_in):
+    import comfy_cli.http as http_mod
+    from comfy_cli.command import jobs as jobs_mod
+
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+
+    class _Resp(io.BytesIO):
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(http_mod._AUTHED_OPENER, "open", lambda req, timeout=None: _Resp(b"{}"))
+    # Invoked below the root command, which is how an in-process caller reaches it.
+    result = CliRunner().invoke(jobs_mod.app, ["cancel", "job-1", "--where", "cloud", "--cloud-project", "p-flag"])
+    assert result.exit_code == 0, result.output
+    assert cloud_project._flag_value is None
+    assert cloud_project.resolve() == (None, None)
+
+
+def test_the_shared_error_mappers_require_is_cloud():
+    from comfy_cli.command import _cloud_errors, cloud_http
+
+    with pytest.raises(TypeError):
+        _cloud_errors.emit_status_error(
+            object(), status=404, retry_after=None, operation="get", message="m", hint=None, details={}
+        )
+    with pytest.raises(TypeError):
+        cloud_http.handle_cloud_http_error(object(), _http_error(404, {}), operation="get")

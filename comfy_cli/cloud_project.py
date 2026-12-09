@@ -29,25 +29,40 @@ _REFUSALS = {
 # interpolating config file.
 _VALID_ID = re.compile(r"[\x21-\x24\x26-\x7e]{1,128}")
 
-# Set by the option callback; the root command resets it before each invocation.
+# Set by the option callback and cleared when that command's context closes;
+# the root command also resets it before each invocation.
 _flag_value: str | None = None
 
+_ENV_RECOVERY = f"unset `{ENV_VAR}` or set it to a valid id"
+_SAVED_RECOVERY = "run `comfy cloud project clear` to forget it, or `comfy cloud project use <id>` to replace it"
 
-def validate(value: str | None, *, source: str | None = None) -> str | None:
-    """Strip ``value``; refuse one that is not a single visible-ASCII token without ``%``."""
+
+def validate(value: str | None, *, source: str | None = None, recovery: str | None = None) -> str | None:
+    """Strip ``value``; refuse one that is not a single visible-ASCII token without ``%``.
+
+    ``recovery`` says how to fix a stored value; it is also the usage-error envelope's ``hint``.
+    """
     if value is None:
         return None
     cleaned = value.strip()
     if not _VALID_ID.fullmatch(cleaned):
-        raise typer.BadParameter(
-            "a cloud project id is 1-128 visible ASCII characters, without spaces or `%`", param_hint=source
-        )
+        message = "a cloud project id is 1-128 visible ASCII characters, without spaces or `%`"
+        error = typer.BadParameter(f"{message}; {recovery}" if recovery else message, param_hint=source)
+        error.hint = recovery
+        raise error
     return cleaned
 
 
-def _remember_flag(value: str | None) -> str | None:
+def _forget_flag() -> None:
+    global _flag_value
+    _flag_value = None
+
+
+def _remember_flag(ctx: typer.Context, value: str | None) -> str | None:
     global _flag_value
     _flag_value = validate(value) if value and value.strip() else None
+    # An in-process caller that runs after this command must not inherit its project.
+    ctx.call_on_close(_forget_flag)
     return _flag_value
 
 
@@ -78,7 +93,7 @@ def saved_project_id() -> str | None:
 def env_project_id() -> str | None:
     """The validated ``COMFY_CLOUD_PROJECT_ID``, or None when it is unset or blank."""
     env = os.environ.get(ENV_VAR, "")
-    return validate(env, source=ENV_VAR) if env.strip() else None
+    return validate(env, source=ENV_VAR, recovery=_ENV_RECOVERY) if env.strip() else None
 
 
 def resolve() -> tuple[str | None, str | None]:
@@ -93,7 +108,9 @@ def resolve() -> tuple[str | None, str | None]:
         return env, "env"
     stored = saved_project_id()
     if stored and stored.strip():
-        return validate(stored, source="the saved default (`comfy cloud project use`)"), "config"
+        return validate(
+            stored, source="the saved default (`comfy cloud project use`)", recovery=_SAVED_RECOVERY
+        ), "config"
     return None, None
 
 

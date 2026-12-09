@@ -91,7 +91,7 @@ def _emit_usage_error_envelope(error: click.UsageError, args: list[str] | None =
     renderer.error(
         code="usage_error",
         message=error.format_message(),
-        hint=f"run `{invocation} --help` for the accepted arguments and options",
+        hint=getattr(error, "hint", None) or f"run `{invocation} --help` for the accepted arguments and options",
         details=details,
         exit_code=error.exit_code,
         command=path,

@@ -363,16 +363,29 @@ _PROJECT_REFUSAL_HINTS = {
 }
 
 
-def cloud_project_refused_error(project_id: str, reason: str, server_message: str, details: dict) -> dict:
+def cloud_project_refused_error(
+    project_id: str, reason: str, server_message: str, details: dict, *, submitted_prompt_id: str | None = None
+) -> dict:
+    """``submitted_prompt_id`` names a job already accepted in this project, which only this project can follow."""
     first = _PROJECT_REFUSAL_HINTS.get(reason, "check the project id and that you are a member of it")
+    if submitted_prompt_id:
+        import shlex
+
+        second = (
+            f"job {submitted_prompt_id} was already submitted in this project, so do not drop the project or re-run; "
+            f"follow it with `comfy jobs watch {submitted_prompt_id} --where cloud "
+            f"--cloud-project {shlex.quote(project_id)}`"
+        )
+    else:
+        second = (
+            "to use the workspace's default project, drop `--cloud-project`, "
+            "unset `COMFY_CLOUD_PROJECT_ID` or run `comfy cloud project clear`"
+        )
     return dict(
         code="cloud_project_refused",
         message=f"Comfy Cloud refused cloud project {project_id!r} ({reason})"
         + (f": {server_message}" if server_message else ""),
-        hint=(
-            f"{first}; to use the workspace's default project, drop `--cloud-project`, "
-            "unset `COMFY_CLOUD_PROJECT_ID` or run `comfy cloud project clear`"
-        ),
+        hint=f"{first}; {second}",
         details={**details, "cloud_project": project_id, "reason": reason},
     )
 
@@ -389,7 +402,7 @@ def emit_status_error(
     rate_limited_next_step: str = _DEFAULT_RATE_LIMITED_NEXT_STEP,
     scope_body: str | None = None,
     www_authenticate: tuple[str, ...] | str | None = None,
-    is_cloud: bool = True,
+    is_cloud: bool,
 ) -> None:
     """Emit the envelope for a cloud HTTP status that has no caller-specific code.
 
@@ -485,7 +498,7 @@ def handle_cloud_http_error(
     id_label: str,
     resource_id: str | None = None,
     not_found_details: dict | None = None,
-    is_cloud: bool = True,
+    is_cloud: bool,
 ) -> typer.Exit:
     """Map a cloud HTTP/URL failure to a structured error envelope.
 
