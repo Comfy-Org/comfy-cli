@@ -743,7 +743,10 @@ file into a new folder in the Cloud Workflows sidebar, named after `--name`
 (`<name> (2)` and so on when the folder has files or a workflow of that name
 exists; a plain save never replaces anything, while `--replace <data.filename>`
 overwrites the file an earlier save made), and `data.url` is a link that opens
-that folder. `data.workflow_id` is still the saved workflow's id. When
+that folder. `--folder <name>` instead writes into that one folder, existing or
+new, so repeated saves (for example backups) share it; a file name already
+taken there becomes `<name> (2)` and nothing is replaced.
+`data.workflow_id` is still the saved workflow's id. When
 `private_saved_file_links_enabled` is also on, the link opens only that
 workflow (`workflowId=<data.workflow_id>`) instead; `data.url_opens` is
 `workflow` or `folder`, and for a folder link `data.folder_link_reason` says
@@ -752,8 +755,8 @@ why (`workflow_links_off`, `record_not_found`, `record_ambiguous`,
 does not resolve to the file); treat a value not listed here as `folder`. Hand back
 `data.url` as returned. The link opens
 Comfy Cloud itself unless `--deployment <id>` names a build. `data.warnings[]`
-may carry `description_ignored`, `workspace_unknown` or
-`workflow_record_unknown`. An API-format workflow keeps the record-only save,
+may carry `description_ignored`, `workspace_unknown`,
+`workflow_record_unknown` or `folder_ignored`. An API-format workflow keeps the record-only save,
 with an `api_format_saved_as_record` warning. `workflow delete <id>` only ever
 deletes the record; with the flag on, when the workflow's sidebar file still
 exists, `data.warnings[]` carries `sidebar_file_kept` with the file's path

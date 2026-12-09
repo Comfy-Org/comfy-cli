@@ -282,6 +282,101 @@ def payment_required_error(
     }
 
 
+def free_tier_api_key_error(operation: str, server_message: str | None, details: dict) -> dict:
+    """The envelope for a 403 ``FREE_TIER_NOT_ALLOWED``: a FREE-tier account sent an API key.
+
+    Cloud refuses API-key runs on the free tier before its free-allowance gate,
+    while a signed-in run on the same account can still use the allowance. The
+    caller's generic hint ("check the workflow is valid") would send an agent to
+    rewrite a workflow that is fine, so this names the credential instead. An
+    env ``COMFY_CLOUD_API_KEY`` outranks a stored sign-in, hence the unset step.
+    """
+    out_details = {**details, "status": 403, "reason": "FREE_TIER_NOT_ALLOWED"}
+    return {
+        # Its own code, not ``cloud_payment_required``: that code promises
+        # nothing was queued, which a poll-time refusal cannot (ADR-AUTOMATION-0003
+        # forbids widening a registered code's meaning).
+        "code": "cloud_api_key_not_allowed",
+        "message": (
+            f"Comfy Cloud refused the {operation} (HTTP 403, FREE_TIER_NOT_ALLOWED): "
+            f"{server_message or 'free-tier accounts cannot use an API key'}"
+        ),
+        "hint": (
+            f"Comfy Cloud refused this {operation} because free-tier accounts cannot use an API key, so retrying "
+            "will not help: sign in with `comfy cloud login` instead of the key (unset COMFY_CLOUD_API_KEY if it is "
+            "set, since it outranks a sign-in) to use the free allowance, or move the workspace to a paid plan"
+        ),
+        "details": out_details,
+    }
+
+
+def free_tier_refusal(operation: str, status: int, body: str | None, details: dict) -> dict | None:
+    """The ``FREE_TIER_NOT_ALLOWED`` envelope for a typed 403, else ``None``.
+
+    One classification for every caller, so ``run``'s poll persists the same
+    code in the job record that it renders. Any other 403 stays generic.
+    """
+    if status != 403:
+        return None
+    reason, server_message = _typed_error({"body": body})
+    if reason != "FREE_TIER_NOT_ALLOWED":
+        return None
+    return free_tier_api_key_error(operation, server_message, details)
+
+
+def project_refusal_error(status: int, body: str | None, details: dict, *, is_cloud: bool) -> dict | None:
+    """The ``cloud_project_refused`` envelope fields when a Cloud ``body`` refuses the selected project, else None."""
+    from comfy_cli.cloud_project import get_project_id, refusal
+
+    project_id = get_project_id() if is_cloud else None
+    refused = refusal(status, body) if project_id else None
+    if refused is None:
+        return None
+    return cloud_project_refused_error(project_id, *refused, details)
+
+
+def peek_project_refusal(
+    e: urllib.error.HTTPError, details: dict, *, is_cloud: bool
+) -> tuple[dict | None, urllib.error.HTTPError]:
+    """``(cloud_project_refused fields or None, e)`` for a caller that would read ``e`` as its own answer.
+
+    The body is read only while a project is selected; then the returned error is
+    a copy whose body can still be read.
+    """
+    import io
+
+    from comfy_cli.cloud_project import get_project_id
+
+    if not (is_cloud and get_project_id()):
+        return None, e
+    try:
+        raw = e.read(_MAX_SCOPE_BODY_BYTES) or b""
+    except Exception:  # noqa: BLE001 — a failed read must not pre-empt the caller's envelope
+        raw = b""
+    fresh = urllib.error.HTTPError(e.url, e.code, e.msg, e.headers, io.BytesIO(raw))
+    return project_refusal_error(e.code, raw.decode("utf-8", "replace"), details, is_cloud=True), fresh
+
+
+_PROJECT_REFUSAL_HINTS = {
+    "permission_denied": "your role in the project or in the workspace does not allow this; ask an admin",
+    "project_frozen": "the project takes no changes while the workspace's plan does not include Projects",
+}
+
+
+def cloud_project_refused_error(project_id: str, reason: str, server_message: str, details: dict) -> dict:
+    first = _PROJECT_REFUSAL_HINTS.get(reason, "check the project id and that you are a member of it")
+    return dict(
+        code="cloud_project_refused",
+        message=f"Comfy Cloud refused cloud project {project_id!r} ({reason})"
+        + (f": {server_message}" if server_message else ""),
+        hint=(
+            f"{first}; to use the workspace's default project, drop `--cloud-project`, "
+            "unset `COMFY_CLOUD_PROJECT_ID` or run `comfy cloud project clear`"
+        ),
+        details={**details, "cloud_project": project_id, "reason": reason},
+    )
+
+
 def emit_status_error(
     renderer,
     *,
@@ -294,6 +389,7 @@ def emit_status_error(
     rate_limited_next_step: str = _DEFAULT_RATE_LIMITED_NEXT_STEP,
     scope_body: str | None = None,
     www_authenticate: tuple[str, ...] | str | None = None,
+    is_cloud: bool = True,
 ) -> None:
     """Emit the envelope for a cloud HTTP status that has no caller-specific code.
 
@@ -313,6 +409,12 @@ def emit_status_error(
     ``scope_body`` / ``www_authenticate`` let a caller whose ``details`` omit
     the body (``run``'s poll) still have a 403 ``insufficient_scope`` detected.
     """
+    project_error = project_refusal_error(
+        status, scope_body if scope_body is not None else details.get("body"), details, is_cloud=is_cloud
+    )
+    if project_error is not None:
+        renderer.error(**project_error)
+        return
     scope_error = insufficient_scope_error(
         status,
         scope_body if scope_body is not None else details.get("body"),
@@ -325,6 +427,15 @@ def emit_status_error(
     if status == 402:
         renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details))
         return
+    if status == 403:
+        # Same body source as the scope check: ``run``'s poll puts the body only
+        # in ``scope_body``, and its submit truncates ``details.body``.
+        free_tier = free_tier_refusal(
+            operation, status, scope_body if scope_body is not None else details.get("body"), details
+        )
+        if free_tier is not None:
+            renderer.error(**free_tier)
+            return
     if status != 429:
         renderer.error(code="cloud_http_error", message=message, hint=hint, details=details)
         return
@@ -374,6 +485,7 @@ def handle_cloud_http_error(
     id_label: str,
     resource_id: str | None = None,
     not_found_details: dict | None = None,
+    is_cloud: bool = True,
 ) -> typer.Exit:
     """Map a cloud HTTP/URL failure to a structured error envelope.
 
@@ -391,9 +503,17 @@ def handle_cloud_http_error(
         resource_id: the id being operated on, or ``None`` for id-less
             operations (e.g. ``list``).
         not_found_details: extra ``details`` keys for the 404 envelope only.
+        is_cloud: False for a local target, whose errors are never project refusals.
     """
     id_detail = {id_label: resource_id}
+    project_error = None
     if isinstance(e, urllib.error.HTTPError):
+        project_error, e = peek_project_refusal(
+            e, {"status": e.code, "operation": operation, **id_detail}, is_cloud=is_cloud
+        )
+    if project_error is not None:
+        renderer.error(**project_error)
+    elif isinstance(e, urllib.error.HTTPError):
         if e.code == 404:
             renderer.error(
                 code=not_found_code,
@@ -423,6 +543,7 @@ def handle_cloud_http_error(
                 message=f"HTTP {e.code} during {operation}",
                 hint="check `details.body` for the server's message",
                 details={"status": e.code, "body": _read_error_body(e), "operation": operation, **id_detail},
+                is_cloud=is_cloud,
             )
     else:
         renderer.error(

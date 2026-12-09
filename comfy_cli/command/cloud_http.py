@@ -39,13 +39,11 @@ def _authed_request(
     loosely to keep urllib out of the module's top-level imports."""
     import urllib.request
 
-    from comfy_cli.http import USAGE_SOURCE_HEADERS
+    from comfy_cli.http import USAGE_SOURCE_HEADERS, target_auth_headers
 
     req = urllib.request.Request(url, data=data, method=method, headers=USAGE_SOURCE_HEADERS)
-    if target.api_key:
-        req.add_header("X-API-Key", target.api_key)
-    elif target.auth_token:
-        req.add_header("Authorization", f"Bearer {target.auth_token}")
+    for name, value in target_auth_headers(target).items():
+        req.add_header(name, value)
     if content_type:
         req.add_header("Content-Type", content_type)
     return req
@@ -145,7 +143,9 @@ def http_request(
         return status, None
 
 
-def handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | None = None) -> typer.Exit:
+def handle_cloud_http_error(
+    renderer, e, *, operation: str, workflow_id: str | None = None, is_cloud: bool = True
+) -> typer.Exit:
     """Map HTTP failures to envelope codes. Returns an Exit to ``raise from``."""
     import http.client
     import urllib.error
@@ -160,11 +160,24 @@ def handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | N
         else:
             # Best effort: a server that drops the connection partway through its
             # error body must not keep the status from being classified.
+            from comfy_cli.command._cloud_errors import _MAX_SCOPE_BODY_BYTES
+
             try:
-                body = (e.read() or b"")[:1000].decode("utf-8", "replace")
+                raw = e.read(_MAX_SCOPE_BODY_BYTES) or b""
             except (http.client.HTTPException, OSError):
-                body = ""
-        if e.code == 404:
+                raw = b""
+            scope_body, body = raw.decode("utf-8", "replace"), raw[:1000].decode("utf-8", "replace")
+        from comfy_cli.command._cloud_errors import project_refusal_error
+
+        project_error = project_refusal_error(
+            e.code,
+            scope_body,
+            {"status": e.code, "operation": operation},
+            is_cloud=is_cloud,
+        )
+        if project_error is not None:
+            renderer.error(**project_error)
+        elif e.code == 404:
             renderer.error(
                 code="workflow_not_found",
                 message=f"no saved workflow with id {workflow_id!r}"
@@ -199,6 +212,7 @@ def handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | N
                 message=f"HTTP {e.code} during {operation}",
                 hint="check `details.body` for the server's message",
                 details={"status": e.code, "body": body, "operation": operation},
+                is_cloud=is_cloud,
             )
     else:
         renderer.error(

@@ -9,6 +9,7 @@ respond", and a server that answered with an HTTP error is already running.
 from __future__ import annotations
 
 import json
+import os
 import socket
 import urllib.error
 import urllib.parse
@@ -39,10 +40,42 @@ def _is_this_machine(hostname: str) -> bool:
     return hostname in _THIS_MACHINE_WILDCARDS or is_loopback_host(hostname)
 
 
+def _install_hint(launch: str) -> str | None:
+    """Suggest installation only when the local workspace selection supports it."""
+    try:
+        from comfy_cli.workspace_manager import WorkspaceManager, WorkspaceType, _has_comfyui_markers
+
+        manager = WorkspaceManager()
+        path, workspace_type = manager.workspace_for_hint()
+        if not path:
+            return None
+        explicit = workspace_type == WorkspaceType.SPECIFIED or manager.use_here or manager.use_recent
+        if os.path.lexists(path):
+            if explicit and not (os.path.isfile(os.path.join(path, "main.py")) and _has_comfyui_markers(path)):
+                return f"{path} is not a complete ComfyUI installation; select an installed workspace with `--workspace`, then {launch}"
+            if not explicit and not os.path.isfile(os.path.join(path, "main.py")):
+                return (
+                    f"no ComfyUI installation at {path}; choose a path that does not exist and run "
+                    "`comfy --workspace <new-path> install`. Keep the same `--workspace` for local commands, "
+                    f"then {launch}"
+                )
+            return None
+        if workspace_type == WorkspaceType.SPECIFIED:
+            return f"no ComfyUI workspace exists at {path}; run `comfy --workspace <path> install` with that path and keep `--workspace` for local commands, then {launch}"
+        if manager.use_here:
+            return f"no ComfyUI workspace exists at {path}; run `comfy --here install` from the same directory and keep `--here` for local commands, then {launch}"
+        if manager.use_recent:
+            return None
+        return f"{launch}; if you have not installed ComfyUI yet, run `comfy install` first"
+    except Exception:
+        # Formatting the connection error must still work if workspace lookup fails.
+        return None
+
+
 def local_not_running_hint(address: str, *, launch: str = LAUNCH_HINT) -> str:
     """Nothing answered at *address* (``host:port`` or a base URL)."""
     if _is_this_machine(_hostname(address)):
-        return launch
+        return _install_hint(launch) or launch
     return f"nothing is answering at {address}; start ComfyUI on that machine or check `--host`/`--port` or COMFY_LOCAL_URL"
 
 

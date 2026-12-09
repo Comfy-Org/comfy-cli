@@ -1825,6 +1825,7 @@ class _FakeTarget:
     is_cloud = True
     auth_token = "tok"
     api_key = None
+    project_id = None
 
 
 def _install_cloud_stubs(monkeypatch, *, client_cls, object_info=None, watcher_spawned=True):
@@ -2933,6 +2934,34 @@ class TestPollRateLimitedIsNotTerminal:
         assert error["details"]["retry_after"] == 3
         assert error["details"]["status"] == 429
 
+    def test_poll_project_refusal_leaves_the_record_non_terminal(self, monkeypatch, workflow_file, capsys):
+        from comfy_cli import jobs_state as jobs_state_mod
+        from comfy_cli.comfy_client import CloudProjectRefused
+
+        base = _fake_client()
+
+        class Refused(base):
+            def wait_for_completion(self, prompt_id, **k):
+                raise CloudProjectRefused(
+                    404, "Not Found", project_id="p-x", reason="not_found", server_message="Not found"
+                )
+
+        _install_cloud_stubs(monkeypatch, client_cls=Refused)
+        monkeypatch.setattr(_FakeTarget, "project_id", "p-x")
+        writes: list[tuple] = []
+        monkeypatch.setattr(
+            jobs_state_mod, "write", lambda state: writes.append((state.status, state.error)) or "/tmp/state.json"
+        )
+        lines, exit_code = _cloud_capture(capsys, workflow_file, wait=True, timeout=5)
+
+        assert exit_code == 1
+        assert _envelope(lines)["error"]["code"] == "cloud_project_refused"
+        status, error = writes[-1]
+        assert status not in jobs_state_mod.TERMINAL_STATUSES
+        assert error["code"] == "cloud_project_refused"
+        assert error["details"]["cloud_project"] == "p-x"
+        assert error["details"]["prompt_id"] == "cloud-pid"
+
     def test_poll_500_still_records_a_terminal_error(self, monkeypatch, workflow_file, capsys):
         from comfy_cli import jobs_state as jobs_state_mod
         from comfy_cli.comfy_client import HTTPError
@@ -2988,6 +3017,40 @@ class TestPollRateLimitedIsNotTerminal:
         assert error["details"]["reason"] == "insufficient_scope"
         assert error["details"]["required_scope"] == "comfy-cloud:jobs:read"
         assert error["details"]["prompt_id"] == "cloud-pid"
+
+    @pytest.mark.parametrize(
+        ("body", "code"),
+        [
+            (
+                '{"error":{"message":"API key auth unavailable","type":"FREE_TIER_NOT_ALLOWED"}}',
+                "cloud_api_key_not_allowed",
+            ),
+            ('{"error":{"message":"nope","type":"SOMETHING_ELSE"}}', "cloud_http_error"),
+        ],
+    )
+    def test_poll_403_free_tier_record_matches_the_rendered_code(self, monkeypatch, workflow_file, capsys, body, code):
+        """A typed FREE_TIER_NOT_ALLOWED 403 is persisted as rendered; any other 403 stays generic in both."""
+        from comfy_cli import jobs_state as jobs_state_mod
+        from comfy_cli.comfy_client import HTTPError
+
+        base = _fake_client()
+
+        class Refused(base):
+            def wait_for_completion(self, prompt_id, **k):
+                raise HTTPError(403, "Forbidden", body)
+
+        _install_cloud_stubs(monkeypatch, client_cls=Refused)
+        writes: list[tuple] = []
+        monkeypatch.setattr(
+            jobs_state_mod, "write", lambda state: writes.append((state.status, state.error)) or "/tmp/state.json"
+        )
+        lines, exit_code = _cloud_capture(capsys, workflow_file, wait=True, timeout=5)
+
+        assert exit_code == 1
+        rendered = _envelope(lines)["error"]
+        status, error = writes[-1]
+        assert status == "error"
+        assert error["code"] == rendered["code"] == code
 
 
 # ---------------------------------------------------------------------------

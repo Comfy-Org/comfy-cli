@@ -17,6 +17,64 @@ history.
 
 ### Added
 
+- A background `comfy model download` now records how its transfer ended:
+  one `model:download_finished` telemetry event (`status`
+  `completed`/`failed`/`cancelled`, host family `huggingface`/`civitai`/`other`,
+  downloader, sizes, seconds, and on failure the exception class name). The
+  worker sends completed and failed; `comfy model download-cancel` sends
+  cancelled. Before this, `--background` read as `ok` once the worker spawned
+  and whether the model arrived was never recorded. No URL, path or error
+  message is sent; nothing is sent with telemetry off.
+
+- `comfy workflow apply` adds an optional `placement` receipt (`gap`,
+  `overlap_area`, `aspect`, `nearest_fallback`), in both `--ack` shapes, when
+  the batch adds nodes beside an existing graph: how far the new nodes landed
+  from what they belong next to and whether they cover existing nodes. Absent
+  otherwise, so every existing field is unchanged.
+
+- `comfy workflow save --where cloud --folder <name>` writes the workflow into
+  one shared Comfy Cloud Workflows-sidebar folder instead of a new folder per
+  save, so repeated saves such as the Agent's pre-delete backups collect in
+  one folder. A taken file name becomes `<name> (2)`; nothing is replaced.
+  `workflow_name_unavailable` reports every candidate name taken, and a save
+  that falls back to a workflow record warns `folder_ignored`.
+
+- `comfy model download --url <url> --where cloud --type <folder>` imports a
+  Hugging Face or CivitAI model into your Comfy Cloud model library, server
+  side, and waits until Comfy Cloud has it. Only `--where cloud` on this command
+  routes it there: without it (or with `--where local`) the download stays local
+  as before, whatever `COMFY_WHERE` says. Local-only options with `--where
+  cloud`, or `--type` without it, are refused with
+  `model_download_option_conflict`; Comfy Cloud's refusals are
+  `model_import_refused` (a workspace without model imports, which needs an
+  active Creator, Pro, Team or Enterprise plan; full model storage; or a url it
+  cannot download), and a failed download task is `model_import_failed`.
+- `comfy skills install --target codex` writes the skills into
+  `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`), Codex's default
+  global instructions file (at `--scope project` it is the project
+  `AGENTS.md`). A non-empty `AGENTS.override.md` in the same directory takes
+  precedence, so Codex skips the installed block while that override is active.
+  This target was previously refused because no existing target wrote a file
+  Codex loads. It is opt-in: an install with no `--target` neither creates nor
+  prunes inside `~/.codex/`. `comfy setup` adds it when the Codex home already
+  exists, `comfy skills status` lists it, and `comfy skills uninstall` removes
+  its blocks.
+
+- Comfy Cloud project selection. `COMFY_CLOUD_PROJECT_ID`, or else the
+  default saved by `comfy cloud project use <id>`, selects the project every
+  Comfy Cloud command acts in; with neither, requests act in the workspace's
+  default project as before. `--cloud-project <id>` overrides both on
+  `comfy run`, `comfy download`, `comfy jobs` (`ls`, `status`, `wait`,
+  `watch`, `cancel`), `comfy workflow` (`list`, `get`, `save`, `delete`,
+  `check`) and `comfy assets library` (`ls`, `ensure`, `upload`).
+  `comfy cloud project clear` forgets the saved default and
+  `comfy cloud whoami` reports the project in effect. The project is sent as
+  the `X-Comfy-Project-ID` header only on requests to Comfy Cloud, and dropped
+  on download redirects that leave it, like the credential; it never goes to
+  a local ComfyUI or to `comfy generate`. A project Cloud refuses is reported
+  as the new `cloud_project_refused` error code, with the server's reason in
+  `details.reason`, and a malformed environment or saved id is a usage error
+  naming where it came from.
 - `comfy node validate` warns when an agent pack (or any pack with
   `--agent-pack`) redefines a node class that is already installed and moves
   its inputs. It loads the pack's classes with the workspace's Python and asks
@@ -48,6 +106,38 @@ history.
   Dynamic selectors and row counts still use their positional values ([#1212](https://github.com/Comfy-Org/comfy-cli/issues/1212)).
 
 ### Fixed
+
+- On Windows, a detached background worker survives a parent that runs inside
+  a kill-on-close Job Object. `comfy model download --background`, the
+  `comfy run` job watcher and the templates cache refresher now ask to break
+  away from the job, so they are no longer killed when the command returns. A
+  job that does not allow breakaway gets the previous behaviour.
+- `comfy install` into a folder that already exists and is not a usable target
+  reports an error envelope under `--json`, where it exited 1 with none:
+  `install_target_not_git_repo` for a folder that is not a git repository, and
+  `install_target_not_comfyui` when a nightly install finds a git repository
+  that is not a ComfyUI checkout. Nothing is cloned or installed into it, and
+  `details.cloned_by_this_run` says whether this run made the folder.
+- `comfy deploy run` reports `deploy_endpoint_unreachable` when the submission
+  never left the machine: a refused connection, a name that does not resolve,
+  or a proxy that refuses the tunnel. It said `deploy_job_submit_unknown` and
+  warned that a job might exist. No job was created, so submitting again is
+  safe. A timeout or a reset stays `deploy_job_submit_unknown`.
+- `comfy jobs status` and `comfy jobs wait` can now update a tracked local job
+  with its finished state from the server when its background watcher has died.
+  The update can replace a `watcher_crashed` entry from `comfy jobs ls` and
+  preserves any finished state already recorded from the server. If a watcher
+  may still be starting or the update fails, `jobs ls` can continue to show
+  the previous state even when the server reports a finished job. For a failed
+  job, the update removes the failed node's `current_inputs` field. Exception
+  messages and tracebacks can still contain input values.
+
+- A Comfy Cloud request made with an API key on a free-tier account (HTTP 403
+  `FREE_TIER_NOT_ALLOWED`) now fails with its own error code,
+  `cloud_api_key_not_allowed`, instead of a generic error. The message names
+  the credential and says to sign in with `comfy cloud login` (and unset
+  `COMFY_CLOUD_API_KEY`) or move to a paid plan. `--json` carries `status` and
+  `reason`; see `docs/json-output.md`.
 
 - `comfy models search` against a local server that is not running now hints
   `comfy launch` or `--where cloud` instead of "check connectivity / auth"; no

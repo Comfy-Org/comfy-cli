@@ -286,6 +286,7 @@ class TestSearchUnreachableLocalHint:
     """A refused local connection is a stopped server, not an auth problem."""
 
     def test_local_refused_points_at_launch_or_cloud(self, local_target, monkeypatch, capsys):
+        monkeypatch.delenv("COMFY_WHERE", raising=False)
         err = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
         _patch_urlopen(monkeypatch, {"127.0.0.1:8188": err})
         env = _run(["search", "--text", "flux", "--where", "local"], capsys)
@@ -294,6 +295,43 @@ class TestSearchUnreachableLocalHint:
         assert "comfy launch" in env["error"]["hint"]
         assert "--where cloud" in env["error"]["hint"]
         assert "auth" not in env["error"]["hint"]
+
+    def test_comfy_mcp_caller_omits_the_cloud_clause(self, local_target, monkeypatch, capsys):
+        # comfy-mcp declares COMFY_USER_AGENT=comfy-mcp and its tools cannot pass --where.
+        monkeypatch.setenv("COMFY_WHERE", "local")
+        monkeypatch.setenv("COMFY_USER_AGENT", "comfy-mcp")
+        err = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        _patch_urlopen(monkeypatch, {"127.0.0.1:8188": err})
+        env = _run(["search", "--text", "flux"], capsys)
+        assert env["error"]["code"] == "server_not_running"
+        assert "comfy launch" in env["error"]["hint"]
+        assert "--where cloud" not in env["error"]["hint"]
+
+    def test_shell_user_pinning_local_keeps_the_cloud_clause(self, local_target, monkeypatch, capsys):
+        # A person who sets COMFY_WHERE=local can still run --where cloud.
+        monkeypatch.setenv("COMFY_WHERE", "local")
+        for var in ("COMFY_USER_AGENT", "AI_AGENT", "CLAUDECODE"):
+            monkeypatch.delenv(var, raising=False)
+        err = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        _patch_urlopen(monkeypatch, {"127.0.0.1:8188": err})
+        env = _run(["search", "--text", "flux"], capsys)
+        assert env["error"]["code"] == "server_not_running"
+        assert "--where cloud" in env["error"]["hint"]
+
+    def test_global_where_flag_keeps_the_cloud_clause(self, local_target, monkeypatch):
+        from comfy_cli.cmdline import app
+
+        # The root callback writes os.environ directly, so register the key for teardown.
+        monkeypatch.setenv("COMFY_WHERE", "local")
+        err = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+        _patch_urlopen(monkeypatch, {"127.0.0.1:8188": err})
+
+        result = CliRunner().invoke(app, ["--json", "--where", "local", "models", "search", "--text", "flux"])
+
+        assert result.exit_code == 1, result.output
+        env = json.loads(result.stdout.strip().splitlines()[-1])
+        assert env["error"]["code"] == "server_not_running"
+        assert "--where cloud" in env["error"]["hint"]
 
     def test_local_timeout_is_not_a_stopped_server(self, local_target, monkeypatch, capsys):
         err = urllib.error.URLError(TimeoutError("timed out"))
