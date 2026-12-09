@@ -456,7 +456,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "server's code: `projects_not_available` (Projects is off for the workspace), `permission_denied` "
         "(`details.permission` names the missing permission when sent), `project_frozen`, `not_found`, "
         "`project_name_taken`, `project_limit_reached`, `not_workspace_member` (`details.user_ids`) or "
-        "`project_id_invalid`. Nothing changed.",
+        "`invalid_request` (`details.fields` names the fields). Nothing changed.",
         "follow the hint for `details.reason`; `comfy cloud project list` shows the projects and quota",
     ),
     ErrorCode(

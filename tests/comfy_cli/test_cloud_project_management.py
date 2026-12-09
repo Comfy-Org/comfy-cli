@@ -81,7 +81,7 @@ def _refusal(status: int, code: str, details: dict | None = None) -> urllib.erro
 LISTING = {
     "projects": [{"id": "p-1", "name": "Alpha", "description": "first"}, {"id": "p-2", "name": "Beta"}],
     "quota": {"max_active": 5, "active": 2, "can_create": True},
-    "projects_in_use": 2,
+    "projects_in_use": True,
 }
 
 
@@ -103,13 +103,50 @@ def test_list_emits_projects_and_quota_without_the_project_header(server, monkey
 def test_list_pretty_shows_the_table_and_a_blocked_quota(server):
     server["answer"] = (
         200,
-        {**LISTING, "quota": {"max_active": 2, "active": 2, "can_create": False, "denied_reasons": ["limit"]}},
+        {
+            **LISTING,
+            "quota": {
+                "max_active": 2,
+                "active": 2,
+                "can_create": False,
+                "denied_reasons": {"can_create": "limit_reached"},
+            },
+        },
     )
     result = _invoke("list", json_mode=False)
     assert result.exit_code == 0, result.output
     assert "Alpha" in result.output and "p-2" in result.output
     assert "Active projects: 2 of 2" in result.output
-    assert "New projects cannot be created: limit" in result.output
+    assert "New projects cannot be created: the workspace is at its project limit" in result.output
+
+
+@pytest.mark.parametrize(
+    ("reason", "shown"),
+    [
+        ("permission_denied", "your role does not allow creating projects"),
+        ("frozen", "the workspace's plan no longer includes Projects"),
+        ("some_new_rule", "some_new_rule"),
+    ],
+)
+def test_list_pretty_names_why_create_is_denied(server, reason, shown):
+    quota = {"max_active": 2, "active": 0, "can_create": False, "denied_reasons": {"can_create": reason}}
+    server["answer"] = (200, {**LISTING, "quota": quota})
+    result = _invoke("list", json_mode=False)
+    assert result.exit_code == 0, result.output
+    assert f"New projects cannot be created: {shown}" in " ".join(result.output.split())
+
+
+def test_list_json_passes_denied_reasons_through_and_validates(server):
+    import jsonschema
+
+    from comfy_cli.discovery import COMMAND_SCHEMAS, _read_schema
+
+    quota = {"max_active": 2, "active": 2, "can_create": False, "denied_reasons": {"can_create": "limit_reached"}}
+    server["answer"] = (200, {**LISTING, "quota": quota})
+    data = _envelope(_invoke("list").output)["data"]
+    assert data["quota"]["denied_reasons"] == {"can_create": "limit_reached"}
+    assert data["projects_in_use"] is True
+    jsonschema.validate(data, _read_schema(COMMAND_SCHEMAS["comfy cloud project list"]))
 
 
 def test_list_rejects_a_body_without_projects(server):
@@ -254,7 +291,7 @@ def test_payloads_validate_against_their_schemas(server):
         (409, "project_name_taken", "already exists"),
         (409, "project_limit_reached", "limit of active cloud projects"),
         (400, "not_workspace_member", "not a member of this workspace"),
-        (400, "project_id_invalid", "malformed"),
+        (400, "invalid_request", "not valid"),
     ],
 )
 def test_each_refusal_maps_to_a_clear_message(server, status, code, message):
@@ -293,10 +330,38 @@ def test_not_workspace_member_lists_the_user_ids(server):
 
 
 def test_project_limit_on_create(server):
-    server["answer"] = _refusal(409, "project_limit_reached")
-    error = _envelope(_invoke("create", "Gamma").output)["error"]
-    assert error["details"]["reason"] == "project_limit_reached"
-    assert error["details"]["operation"] == "create"
+    server["answer"] = _refusal(409, "project_limit_reached", {"max_active": 2, "active": 2})
+    result = _invoke("create", "Gamma")
+    assert result.exit_code == 1
+    error = _envelope(result.output)["error"]
+    assert error["code"] == "cloud_project_management_refused"
+    assert "limit of active cloud projects" in error["message"]
+    assert error["details"] == {"status": 409, "reason": "project_limit_reached", "operation": "create"}
+
+
+def test_invalid_request_on_create_names_the_fields(server):
+    server["answer"] = _refusal(400, "invalid_request", {"fields": ["name", "description", "\x1b[31mbad"]})
+    result = _invoke("create", "x" * 81)
+    assert result.exit_code == 1
+    error = _envelope(result.output)["error"]
+    assert error["code"] == "cloud_project_management_refused"
+    assert error["message"] == "Comfy Cloud refused these fields as not valid: name, description"
+    assert error["details"]["reason"] == "invalid_request"
+    assert error["details"]["fields"] == ["name", "description"]
+    assert "80" in error["hint"]
+
+
+def test_invalid_request_without_fields(server):
+    server["answer"] = _refusal(400, "invalid_request")
+    error = _envelope(_invoke("set-role", "p-1", "u-1", "--role", "boss").output)["error"]
+    assert error["message"] == "Comfy Cloud refused the request as not valid"
+    assert "fields" not in error["details"]
+
+
+def test_a_5xx_carrying_a_refusal_code_is_a_server_failure(server):
+    server["answer"] = _refusal(502, "not_found")
+    error = _envelope(_invoke("members", "p-1").output)["error"]
+    assert error["code"] == "cloud_http_error"
 
 
 def test_selected_project_never_turns_a_refusal_into_cloud_project_refused(server, monkeypatch):
@@ -315,18 +380,21 @@ def test_other_http_errors_use_the_shared_mapping(server, status, code):
     assert error["details"]["operation"] == "list"
 
 
-@pytest.mark.parametrize("failure", ["url", "http_client"])
+@pytest.mark.parametrize("failure", ["url", "os", "http_client"])
 def test_network_failure_does_not_echo_the_url(server, failure):
     import http.client
 
-    server["answer"] = (
-        urllib.error.URLError("connection refused") if failure == "url" else http.client.IncompleteRead(b"", 10)
-    )
+    server["answer"] = {
+        "url": urllib.error.URLError(f"connection refused by {BASE}/p-secret"),
+        "os": OSError(f"cannot reach {BASE}/p-secret"),
+        "http_client": http.client.IncompleteRead(b"", 10),
+    }[failure]
     result = _invoke("members", "p-secret")
     assert result.exit_code == 1
     error = _envelope(result.output)["error"]
     assert error["code"] == "cloud_http_error"
-    assert "p-secret" not in error["message"]
+    assert error["message"] == "members failed: connection error"
+    assert "p-secret" not in json.dumps(error)
 
 
 def test_no_credential_is_cloud_not_configured(server, monkeypatch):
@@ -379,3 +447,9 @@ def test_telemetry_redacts_management_arguments():
         "project_description": "<redacted>",
         "role": "<redacted>",
     }
+
+
+def test_project_group_help_shows_the_preview_marker():
+    result = _invoke("--help", json_mode=False)
+    assert result.exit_code == 0, result.output
+    assert "Preview: available to workspaces with Projects enabled" in " ".join(result.output.split())

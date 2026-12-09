@@ -729,11 +729,13 @@ def set_base_url_cmd(
     )
 
 
+_PREVIEW = " Preview: available to workspaces with Projects enabled."
+
 project_app = typer.Typer(
     no_args_is_help=True,
     help=(
         "Choose the Comfy Cloud project that cloud commands act in when --cloud-project is not given, "
-        "and list and manage cloud projects and their members."
+        "and list and manage cloud projects and their members." + _PREVIEW
     ),
 )
 app.add_typer(project_app, name="project")
@@ -782,7 +784,6 @@ def project_clear_cmd():
 
 # --- project and member management (preview) ---------------------------------
 
-_PREVIEW = " Preview: available to workspaces with Projects enabled."
 _PROJECTS_MAX_BYTES = 4 * 1024 * 1024
 _PATH_ID = re.compile(r"[\x21-\x7e]{1,128}")
 
@@ -816,10 +817,19 @@ _MANAGEMENT_REFUSALS = {
         "The user is not a member of this workspace",
         "invite the user to the workspace first",
     ),
-    "project_id_invalid": (
-        "Comfy Cloud refused the cloud project id as malformed",
-        "check the id with `comfy cloud project list`",
+    "invalid_request": (
+        "Comfy Cloud refused the request as not valid",
+        "a project name is 1-80 characters, a description at most 500, and a role e.g. viewer, editor or project_admin",
     ),
+}
+# Only these statuses carry a refusal; a 5xx stays a server failure whatever its body says.
+_MANAGEMENT_REFUSAL_STATUSES = frozenset({400, 403, 404, 409, 422})
+_FIELD_NAME = re.compile(r"[A-Za-z0-9_.]{1,64}")
+# ProjectQuotaCreateDenialReason -> why `can_create` is false.
+_CREATE_DENIALS = {
+    "limit_reached": "the workspace is at its project limit",
+    "permission_denied": "your role does not allow creating projects",
+    "frozen": "the workspace's plan no longer includes Projects",
 }
 
 
@@ -886,7 +896,7 @@ def _management_http_error(renderer, e: urllib.error.HTTPError, operation: str) 
         raw = e.read(64 * 1024) or b""
     except Exception:  # noqa: BLE001 — a failed read must not pre-empt the envelope
         raw = b""
-    refused = _management_refusal(raw)
+    refused = _management_refusal(raw) if e.code in _MANAGEMENT_REFUSAL_STATUSES else None
     if refused is None:
         # No project header was sent, so a refusal here is never about the selected project.
         fresh = urllib.error.HTTPError(e.url, e.code, e.msg, e.headers, io.BytesIO(raw))
@@ -913,6 +923,11 @@ def _management_http_error(renderer, e: urllib.error.HTTPError, operation: str) 
         details["user_ids"] = [u for u in user_ids if isinstance(u, str)]
         if details["user_ids"]:
             message = f"Not members of this workspace: {', '.join(details['user_ids'])}"
+    fields = server_details.get("fields")
+    if reason == "invalid_request" and isinstance(fields, list):
+        details["fields"] = [f for f in fields if isinstance(f, str) and _FIELD_NAME.fullmatch(f)]
+        if details["fields"]:
+            message = f"Comfy Cloud refused these fields as not valid: {', '.join(details['fields'])}"
     renderer.error(code="cloud_project_management_refused", message=message, hint=hint, details=details)
     return typer.Exit(code=1)
 
@@ -938,8 +953,6 @@ def _management_call(renderer, target, operation: str, *parts: str, method: str 
             else "unsafe URL"
             if unsafe_url
             else "connection error"
-            if isinstance(e, http.client.HTTPException)
-            else e
         )
         renderer.error(
             code="cloud_http_error",
@@ -977,7 +990,7 @@ def project_list_cmd():
     payload = {
         "projects": _dicts(body["projects"]),
         "quota": body.get("quota") if isinstance(body.get("quota"), dict) else None,
-        "projects_in_use": body.get("projects_in_use"),
+        "projects_in_use": body["projects_in_use"] if isinstance(body.get("projects_in_use"), bool) else None,
     }
     if renderer.is_pretty():
         from rich.table import Table
@@ -998,7 +1011,9 @@ def project_list_cmd():
                 f"{sanitize_markup(quota.get('max_active'))}[/dim]"
             )
         if quota.get("can_create") is False:
-            reasons = ", ".join(sanitize_markup(r) for r in quota.get("denied_reasons") or [])
+            denied = quota.get("denied_reasons")
+            reason = denied.get("can_create") if isinstance(denied, dict) else None
+            reasons = _CREATE_DENIALS.get(reason, sanitize_markup(reason)) if isinstance(reason, str) else ""
             rprint(f"[yellow]New projects cannot be created{f': {reasons}' if reasons else ''}.[/yellow]")
     renderer.emit(payload, command="cloud project list")
 

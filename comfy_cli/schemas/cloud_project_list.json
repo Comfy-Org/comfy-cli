@@ -15,9 +15,17 @@
         "max_active": {"type": ["integer", "null"]},
         "active": {"type": ["integer", "null"]},
         "can_create": {"type": ["boolean", "null"]},
-        "denied_reasons": {"type": ["array", "null"]}
+        "denied_reasons": {
+          "description": "Why a quota fact is false, keyed by the fact it explains; `can_create` is permission_denied, limit_reached or frozen.",
+          "type": ["object", "null"],
+          "additionalProperties": true,
+          "properties": {"can_create": {"type": "string"}}
+        }
       }
     },
-    "projects_in_use": {"description": "Passed through from the server as sent."}
+    "projects_in_use": {
+      "description": "Whether the workspace has a project other than the default; null when the server sent no boolean.",
+      "type": ["boolean", "null"]
+    }
   }
 }
