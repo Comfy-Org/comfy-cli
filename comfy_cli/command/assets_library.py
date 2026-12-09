@@ -591,7 +591,9 @@ def _http_failure(
     from comfy_cli.command._cloud_errors import project_refusal_error
 
     # Every caller here talks to Comfy Cloud (`cloud_target_or_local_error`).
-    project_error = project_refusal_error(e.code, body, {"status": e.code, "operation": operation}, is_cloud=True)
+    project_error = project_refusal_error(
+        e.code, body, {"status": e.code, "operation": operation}, is_cloud=True, redact=redact
+    )
     if project_error is not None:
         renderer.error(**project_error)
         return typer.Exit(code=1)
@@ -1644,7 +1646,9 @@ def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, fol
     body = hide(_error_text(e))
     from comfy_cli.command._cloud_errors import project_refusal_error
 
-    project_error = project_refusal_error(e.code, body, {"status": e.code, "operation": "import"}, is_cloud=True)
+    project_error = project_refusal_error(
+        e.code, body, {"status": e.code, "operation": "import"}, is_cloud=True, redact=hide
+    )
     if project_error is not None:
         renderer.error(**project_error)
         return typer.Exit(code=1)

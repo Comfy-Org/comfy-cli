@@ -645,6 +645,9 @@ class Client:
             if progress_probe is not None:
                 try:
                     signal = progress_probe()
+                except CloudProjectRefused:
+                    # A verdict on the request, not a flaky probe: waiting it out ends in a false timeout.
+                    raise
                 except Exception:  # noqa: BLE001 — a flaky probe must not abort the wait
                     signal = last_signal
                 if signal != last_signal:

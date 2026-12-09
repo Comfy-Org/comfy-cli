@@ -32,6 +32,9 @@ _VALID_ID = re.compile(r"[\x21-\x24\x26-\x7e]{1,128}")
 # Set by the option callback and cleared when that command's context closes;
 # the root command also resets it before each invocation.
 _flag_value: str | None = None
+# Set by the watcher's hidden `--cloud-project-none`: the submit used the default
+# project, so a later env or saved value must not redirect the poll.
+_force_default = False
 
 _ENV_RECOVERY = f"unset `{ENV_VAR}` or set it to a valid id"
 _SAVED_RECOVERY = "run `comfy cloud project clear` to forget it, or `comfy cloud project use <id>` to replace it"
@@ -54,8 +57,16 @@ def validate(value: str | None, *, source: str | None = None, recovery: str | No
 
 
 def _forget_flag() -> None:
-    global _flag_value
+    global _flag_value, _force_default
     _flag_value = None
+    _force_default = False
+
+
+def _remember_force_default(ctx: typer.Context, value: bool) -> bool:
+    global _force_default
+    _force_default = bool(value)
+    ctx.call_on_close(_forget_flag)
+    return _force_default
 
 
 def _remember_flag(ctx: typer.Context, value: str | None) -> str | None:
@@ -77,6 +88,12 @@ CloudProjectOption = Annotated[
             "omit for the workspace's default project. Ignored for local targets."
         ),
     ),
+]
+
+# Internal: the detached run watcher's way to say the submit named no project.
+CloudProjectNoneOption = Annotated[
+    bool,
+    typer.Option("--cloud-project-none", hidden=True, callback=_remember_force_default),
 ]
 
 
@@ -104,6 +121,8 @@ def resolve() -> tuple[str | None, str | None]:
     """
     if _flag_value:
         return _flag_value, "flag"
+    if _force_default:
+        return None, None
     if env := env_project_id():
         return env, "env"
     stored = saved_project_id()
@@ -118,8 +137,12 @@ def get_project_id() -> str | None:
     return resolve()[0]
 
 
-def refusal(status: int, body: str | None) -> tuple[str, str] | None:
-    """``(server_code, server_message)`` when ``body`` is Cloud refusing the named project."""
+def refusal(status: int, body: str | None, redact=None) -> tuple[str, str] | None:
+    """``(server_code, server_message)`` when ``body`` is Cloud refusing the named project.
+
+    ``redact`` is the caller's own scrubber, applied to the decoded message: a JSON
+    escape can hide a secret from one run over the raw body.
+    """
     codes = _REFUSALS.get(status)
     if not codes or not body:
         return None
@@ -135,4 +158,5 @@ def refusal(status: int, body: str | None) -> tuple[str, str] | None:
         return code, ""
     from comfy_cli.comfy_client import _redact
 
-    return code, _redact(message)[:300]
+    message = _redact(message)
+    return code, (redact(message) if redact is not None else message)[:300]

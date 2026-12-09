@@ -445,8 +445,9 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "`permission_denied` (your project role does not allow this), `project_frozen` (the project takes no "
         "changes), `project_id_invalid` (malformed id) or `projects_not_available` (Projects is off for the "
         "workspace, on routes that require Projects; elsewhere Cloud ignores the selection). The refused request "
-        "had no effect, but a refusal while following a submitted job leaves that job's outcome unknown: follow it "
-        "with `comfy jobs watch <prompt_id> --where cloud` and the same `--cloud-project` instead of submitting again.",
+        "had no effect, but a refusal while following a submitted job leaves that job's outcome unknown: restore "
+        "access to the project, then check the job with `comfy jobs status <prompt_id> --where cloud "
+        "--cloud-project <id>` instead of submitting again.",
         "check the project id and your access; to use the workspace's default project, drop `--cloud-project`, "
         "unset `COMFY_CLOUD_PROJECT_ID` or run `comfy cloud project clear`",
     ),

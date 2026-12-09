@@ -324,12 +324,15 @@ def free_tier_refusal(operation: str, status: int, body: str | None, details: di
     return free_tier_api_key_error(operation, server_message, details)
 
 
-def project_refusal_error(status: int, body: str | None, details: dict, *, is_cloud: bool) -> dict | None:
-    """The ``cloud_project_refused`` envelope fields when a Cloud ``body`` refuses the selected project, else None."""
+def project_refusal_error(status: int, body: str | None, details: dict, *, is_cloud: bool, redact=None) -> dict | None:
+    """The ``cloud_project_refused`` envelope fields when a Cloud ``body`` refuses the selected project, else None.
+
+    ``redact`` scrubs the decoded server message (see :func:`comfy_cli.cloud_project.refusal`).
+    """
     from comfy_cli.cloud_project import get_project_id, refusal
 
     project_id = get_project_id() if is_cloud else None
-    refused = refusal(status, body) if project_id else None
+    refused = refusal(status, body, redact) if project_id else None
     if refused is None:
         return None
     return cloud_project_refused_error(project_id, *refused, details)
@@ -340,14 +343,14 @@ def peek_project_refusal(
 ) -> tuple[dict | None, urllib.error.HTTPError]:
     """``(cloud_project_refused fields or None, e)`` for a caller that would read ``e`` as its own answer.
 
-    The body is read only while a project is selected; then the returned error is
-    a copy whose body can still be read.
+    The body is read only while a project is selected and the status can carry a
+    project refusal; then the returned error is a copy whose body can still be read.
     """
     import io
 
-    from comfy_cli.cloud_project import get_project_id
+    from comfy_cli.cloud_project import _REFUSALS, get_project_id
 
-    if not (is_cloud and get_project_id()):
+    if e.code not in _REFUSALS or not (is_cloud and get_project_id()):
         return None, e
     try:
         raw = e.read(_MAX_SCOPE_BODY_BYTES) or b""
@@ -373,8 +376,8 @@ def cloud_project_refused_error(
 
         second = (
             f"job {submitted_prompt_id} was already submitted in this project, so do not drop the project or re-run; "
-            f"follow it with `comfy jobs watch {submitted_prompt_id} --where cloud "
-            f"--cloud-project {shlex.quote(project_id)}`"
+            f"restore your access to the project, then check the job with `comfy jobs status {submitted_prompt_id} "
+            f"--where cloud --cloud-project {shlex.quote(project_id)}`"
         )
     else:
         second = (

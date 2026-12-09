@@ -65,7 +65,10 @@ same word would make flags, config keys and errors ambiguous.
   `permission_denied` can come from the caller's role in the project or in
   the workspace.
 - A detached `comfy run` watcher is started with the run's project, so it polls
-  the project the job was submitted to.
+  the project the job was submitted to; a run that named none starts it with
+  the hidden `--cloud-project-none`, so a later env or saved value cannot
+  redirect it. A refusal raised while `run --wait` probes progress ends the
+  wait instead of being absorbed into a silence timeout.
 
 ## Alternatives considered
 

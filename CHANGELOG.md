@@ -76,7 +76,10 @@ history.
   (`not_found`, `permission_denied`, `project_frozen`, `project_id_invalid`
   or `projects_not_available`) in `details.reason`; `comfy workflow check`
   reports it too instead of a load error or a cached catalog. After a job was
-  submitted, the hint says to follow it with the same `--cloud-project`. A
+  submitted, `run --wait` and the background watcher keep the job
+  non-terminal and the hint says to check it with the same
+  `--cloud-project`; a watcher for a run that named no project stays on the
+  default project. A
   malformed environment or saved id is a usage error naming where it came
   from and how to clear it; `comfy cloud status` does not read the project.
 - `comfy node validate` warns when an agent pack (or any pack with

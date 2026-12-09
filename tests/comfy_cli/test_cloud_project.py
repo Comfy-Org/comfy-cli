@@ -160,8 +160,10 @@ def test_watcher_is_started_with_the_runs_project(monkeypatch):
     monkeypatch.setattr(watcher.subprocess, "Popen", lambda argv, **kw: argvs.append(argv))
     assert watcher._spawn_watcher("job-1", where="cloud", project_id="p-submitted")
     assert watcher._spawn_watcher("job-2", where="local")
+    assert watcher._spawn_watcher("job-3", where="cloud")
     assert argvs[0][-2:] == ["--cloud-project", "p-submitted"]
-    assert "--cloud-project" not in argvs[1]
+    assert "--cloud-project" not in argvs[1] and "--cloud-project-none" not in argvs[1]
+    assert argvs[2][-1] == "--cloud-project-none" and "--cloud-project" not in argvs[2]
 
 
 # --- refusal mapping ----------------------------------------------------------
@@ -683,7 +685,7 @@ def test_a_refusal_after_submit_keeps_the_project_in_the_hint():
     from comfy_cli.command._cloud_errors import cloud_project_refused_error
 
     error = cloud_project_refused_error("p x", "not_found", "", {}, submitted_prompt_id="pid")
-    assert "comfy jobs watch pid --where cloud --cloud-project 'p x'" in error["hint"]
+    assert "comfy jobs status pid --where cloud --cloud-project 'p x'" in error["hint"]
     assert "drop `--cloud-project`" not in error["hint"]
     assert "comfy cloud project clear" not in error["hint"]
 
@@ -735,3 +737,203 @@ def test_the_shared_error_mappers_require_is_cloud():
         )
     with pytest.raises(TypeError):
         cloud_http.handle_cloud_http_error(object(), _http_error(404, {}), operation="get")
+
+
+# --- review follow-ups ---------------------------------------------------------
+
+# The secret is JSON-escaped in the raw body, so only a pass over the decoded message finds it.
+_ESCAPED_SECRET_BODY = b'{"code": "permission_denied", "message": "denied for sig=abc\\u0031\\u00323"}'
+
+
+def _hide(text: str) -> str:
+    return text.replace("abc123", "***")
+
+
+def _raw_http_error(status: int, body: bytes) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://cloud.comfy.org/api/x", status, "err", {}, io.BytesIO(body))
+
+
+def test_an_import_start_refusal_applies_the_callers_redactor_to_the_decoded_message(monkeypatch):
+    from comfy_cli.command import assets_library
+
+    monkeypatch.setattr(cloud_project, "_flag_value", "p-x")
+    renderer = _Renderer()
+    e = _raw_http_error(403, _ESCAPED_SECRET_BODY)
+    assets_library._import_refusal(renderer, e, _hide, "u", "checkpoints", None)
+    [error] = renderer.errors
+    assert error["code"] == "cloud_project_refused"
+    assert "abc123" not in error["message"] and "sig=***" in error["message"]
+
+
+def test_a_task_poll_refusal_applies_the_callers_redactor_to_the_decoded_message(monkeypatch):
+    import typer
+
+    from comfy_cli.command import assets_library
+
+    monkeypatch.setattr(cloud_project, "_flag_value", "p-x")
+
+    def _send(target, sign_in, url, **kw):
+        raise _raw_http_error(403, _ESCAPED_SECRET_BODY)
+
+    monkeypatch.setattr(assets_library, "_send", _send)
+    renderer = _Renderer()
+    with pytest.raises(typer.Exit):
+        assets_library._wait_for_task(renderer, _cloud_target(), "task-1", reporter=object(), redact=_hide)
+    [error] = renderer.errors
+    assert error["code"] == "cloud_project_refused"
+    assert "abc123" not in error["message"] and "sig=***" in error["message"]
+
+
+def test_a_refusal_from_the_progress_probe_ends_the_wait_instead_of_timing_out(monkeypatch):
+    from comfy_cli import comfy_client
+    from comfy_cli.comfy_client import CloudProjectRefused
+    from comfy_cli.target import Target
+
+    class _Resp(io.BytesIO):
+        status = 200
+        headers: dict = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _open(req, timeout=None):
+        if "/jobs/" in req.full_url:
+            raise _http_error(403, {"code": "permission_denied", "message": "no"})
+        return _Resp(b"{}")  # history: not done yet
+
+    monkeypatch.setattr(comfy_client._OPENER, "open", _open)
+    monkeypatch.setattr(comfy_client.time, "sleep", lambda s: None)
+    target = Target(
+        kind="cloud",
+        base_url="https://cloud.comfy.org",
+        path_prefix="/api",
+        history_path="history_v2",
+        jobs_path="jobs",
+        api_key="k",
+        project_id="p-x",
+    )
+    client = comfy_client.Client(target)
+    with pytest.raises(CloudProjectRefused) as raised:
+        client.wait_for_completion(
+            "job-1", timeout=0.0, poll_interval=0.0, progress_probe=lambda: client.get_job_status("job-1")
+        )
+    assert raised.value.reason == "permission_denied"
+
+
+def test_a_flaky_progress_probe_is_still_tolerated(monkeypatch):
+    from comfy_cli import comfy_client
+    from comfy_cli.target import Target
+
+    class _Resp(io.BytesIO):
+        status = 200
+        headers: dict = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(comfy_client._OPENER, "open", lambda req, timeout=None: _Resp(b"{}"))
+    monkeypatch.setattr(comfy_client.time, "sleep", lambda s: None)
+    target = Target(kind="cloud", base_url="https://cloud.comfy.org", path_prefix="/api", api_key="k")
+
+    def _probe():
+        raise RuntimeError("blip")
+
+    with pytest.raises(TimeoutError):
+        comfy_client.Client(target).wait_for_completion("job-1", timeout=0.0, poll_interval=0.0, progress_probe=_probe)
+
+
+def test_a_watcher_for_a_default_project_run_ignores_env_and_saved_projects(monkeypatch):
+    import click
+
+    monkeypatch.setenv(cloud_project.ENV_VAR, "p-env")
+    ConfigManager().set(cloud_project.CONFIG_KEY, "p-saved")
+    ctx = click.Context(click.Command("x"))
+    with ctx:
+        cloud_project._remember_force_default(ctx, True)
+        assert cloud_project.resolve() == (None, None)
+    assert cloud_project._force_default is False
+    assert cloud_project.resolve() == ("p-env", "env")
+
+
+def test_the_watcher_command_accepts_the_no_project_marker(monkeypatch):
+    from comfy_cli.command import job_watcher
+
+    seen: list = []
+    monkeypatch.setenv(cloud_project.ENV_VAR, "p-env")
+    monkeypatch.setattr(job_watcher.jobs_state, "read", lambda pid: seen.append(cloud_project.resolve()))
+    result = CliRunner().invoke(job_watcher.app, ["job-1", "--where", "cloud", "--cloud-project-none"])
+    assert result.exit_code == 0, result.output
+    assert seen == [(None, None)]
+
+
+def test_assets_ls_never_sends_the_project_across_a_redirect(monkeypatch):
+    import http.server
+    import threading
+
+    from comfy_cli.command import assets_library
+    from comfy_cli.output.renderer import reset_renderer_for_testing
+    from comfy_cli.target import Target
+
+    seen: list[tuple] = []
+    sent: list[tuple] = []
+
+    class Elsewhere(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.headers.get("X-API-Key"), self.headers.get("X-Comfy-Project-ID")))
+            body = b'{"assets": [], "has_more": false}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    other = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
+
+    class Redirecting(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            sent.append((self.headers.get("X-API-Key"), self.headers.get("X-Comfy-Project-ID")))
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{other.server_port}/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    cloud = http.server.HTTPServer(("127.0.0.1", 0), Redirecting)
+    for server in (other, cloud):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    target = Target(kind="cloud", base_url=f"http://127.0.0.1:{cloud.server_port}", path_prefix="/api", api_key="k")
+    monkeypatch.setattr(
+        "comfy_cli.target.resolve_target", lambda **kw: Target(**{**target.__dict__, "project_id": "p-x"})
+    )
+    try:
+        reset_renderer_for_testing()
+        result = CliRunner().invoke(assets_library.app, ["ls", "--where", "cloud", "--cloud-project", "p-x"])
+        assert result.exit_code == 0, result.output
+    finally:
+        for server in (other, cloud):
+            server.shutdown()
+            server.server_close()
+        reset_renderer_for_testing()
+    assert sent == [("k", "p-x")]
+    assert seen == [(None, None)]
+
+
+def test_a_rate_limited_answer_is_not_peeked_for_a_project_refusal(monkeypatch):
+    from comfy_cli.command import _cloud_errors
+
+    monkeypatch.setattr(cloud_project, "_flag_value", "p-x")
+    e = _http_error(429, {"code": "permission_denied"})
+    refused, returned = _cloud_errors.peek_project_refusal(e, {}, is_cloud=True)
+    assert refused is None
+    assert returned is e
+    assert e.fp.tell() == 0  # the body stream was not read
