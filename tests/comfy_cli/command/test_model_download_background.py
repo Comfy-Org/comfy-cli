@@ -918,6 +918,28 @@ class TestWorkerResultTelemetry:
 
         assert events == []
 
+    def test_download_cancel_reports_a_cancel_the_worker_acknowledged_first(
+        self, workspace, json_renderer, tmp_path, events
+    ):
+        """The worker saw this invocation's sentinel and wrote `cancelled` before the re-read."""
+        state = _state(dest=str(tmp_path / "m.safetensors"), status="starting", pid=None, total_bytes=100)
+        download_state.write(workspace, state)
+
+        real_read = download_state.read
+        reads = {"n": 0}
+
+        def read(ws, download_id):
+            reads["n"] += 1
+            record = real_read(ws, download_id)
+            if reads["n"] > 1 and record is not None:
+                record.status = "cancelled"
+            return record
+
+        with patch.object(download_state, "read", side_effect=read):
+            models.download_cancel(None, download_id=state.id)
+
+        assert [(p["status"], p["reason"]) for _, p in events] == [("cancelled", "cancelled")]
+
     def test_an_unknown_downloader_value_is_not_sent_verbatim(self, workspace, monkeypatch, tmp_path, events):
         state = _state(dest=str(tmp_path / "m.safetensors"), downloader="/home/someone/bin/curl")
         path = download_state.write(workspace, state)
