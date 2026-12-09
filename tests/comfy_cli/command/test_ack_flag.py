@@ -11,7 +11,8 @@ field-contract manifest):
 
 plus an OPTIONAL `placement: {gap, overlap_area, aspect, nearest_fallback}`
 present only when the batch added nodes beside an existing graph that has
-geometry (the runtime placement signal), and with NO `ops` echo. `--ack` only changes the SHAPE of the payload — never the
+geometry (the runtime placement signal; the full shape carries it too), and
+with NO `ops` echo. `--ack` only changes the SHAPE of the payload — never the
 outcome: file writes, version bookkeeping, error codes, and exit semantics are
 identical in both modes, and the default (no flag) payload stays byte-identical
 to today's.
@@ -159,12 +160,17 @@ class TestAckSummaryPlacement:
         assert env["ok"] is True, env
         assert set(env["data"]) == SUMMARY_KEYS
 
-    def test_full_ack_has_no_placement(self, patched_graph, tmp_path, capsys):
+    def test_full_ack_carries_the_same_placement(self, patched_graph, tmp_path, capsys):
+        # The Cloud agent asks for the full shape in CRDT/local mode and rebuilds
+        # the summary itself, so the full shape must carry the receipt too.
+        ops = [{"op": "add_node", "class_type": "CLIPTextEncode", "as": "pos"}]
         path = _write(tmp_path, self._sized_graph())
-        ops_path = _ops_file(tmp_path, [{"op": "add_node", "class_type": "CLIPTextEncode", "as": "pos"}])
-        env = _run(["apply", str(path), "--ops", str(ops_path)], capsys)
-        assert env["ok"] is True, env
-        assert "placement" not in env["data"]
+        full = _run(["apply", str(path), "--ops", str(_ops_file(tmp_path, ops))], capsys)
+        path = _write(tmp_path, self._sized_graph())
+        summary = _run(["apply", str(path), "--ops", str(_ops_file(tmp_path, ops)), "--ack", "summary"], capsys)
+        assert full["ok"] is True, full
+        assert set(full["data"]["placement"]) == PLACEMENT_KEYS
+        assert full["data"]["placement"] == summary["data"]["placement"]
 
 
 class TestAckDefaultUnchanged:

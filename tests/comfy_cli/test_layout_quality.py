@@ -482,3 +482,20 @@ class TestPlacementSummary:
         wf = {"nodes": [{"id": 1, **_n(-1e308, 0)}, {"id": 2, **_n(1e308, 0)}], "links": []}
         s = placement_summary(wf, [2])
         assert s["gap"] is None
+
+    def test_malformed_nodes_do_not_raise(self):
+        wf = {
+            "nodes": [
+                {"id": 1, **_n(0, 0), "outputs": [{"links": [1]}, "junk"]},
+                {"outputs": [{"links": [2]}], "inputs": [{"link": 1}]},
+                "not-a-node",
+                {"id": 2, **_n(260, 0), "inputs": [{"link": 1}, {"link": [9]}, "junk"]},
+            ],
+            "links": [],
+        }
+        s = placement_summary(wf, [2])
+        assert s["gap"] == 60 and s["nearest_fallback"] is False
+
+    def test_huge_finite_metric_is_none(self):
+        wf = {"nodes": [{"id": 1, **_n(0, 0)}, {"id": 2, **_n(1e20, 0)}], "links": []}
+        assert placement_summary(wf, [2])["gap"] is None

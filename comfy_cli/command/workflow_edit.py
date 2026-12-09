@@ -15,6 +15,7 @@ not array index. See ``workflow_ops``.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import stat
 from pathlib import Path
@@ -1415,18 +1416,6 @@ def apply_cmd(
             "version": base_version + len(ops),
             "changed": True,
         }
-        # Additive and optional: present only when the batch added nodes beside an
-        # existing graph. It is the runtime placement signal (how far the new nodes
-        # landed from what they belong next to, and whether they cover existing
-        # ones); without it a far-away or stacked batch in production is invisible.
-        # The workflow is already written: a receipt that cannot be scored is
-        # dropped, never turned into a failed apply.
-        try:
-            placement = layout_quality.placement_summary(workflow, payload["nodes_added"])
-        except Exception:  # noqa: BLE001 — telemetry only; the edit already succeeded
-            placement = None
-        if placement is not None:
-            payload["placement"] = placement
     else:
         payload = {
             "workflow": str(p),
@@ -1437,6 +1426,21 @@ def apply_cmd(
             "version": base_version + len(ops),
             "wrote": wrote,
         }
+    # Additive and optional, in BOTH ack shapes: present only when the batch added
+    # nodes beside an existing graph with geometry. It is the runtime placement
+    # signal (how far the new nodes landed from what they belong next to, and
+    # whether they cover existing ones). Both shapes carry it because the Cloud
+    # agent requests the full shape in CRDT and local mode and rebuilds the
+    # summary itself, keeping keys it does not know. The workflow is already
+    # written, so a receipt that cannot be scored is dropped, never turned into
+    # a failed apply.
+    try:
+        placement = layout_quality.placement_summary(workflow, [op["node_id"] for op in ops if op["op"] == "add_node"])
+    except Exception:  # noqa: BLE001 — telemetry only; the edit already succeeded
+        logging.debug("placement receipt skipped: scoring raised", exc_info=True)
+        placement = None
+    if placement is not None:
+        payload["placement"] = placement
     if stdout:
         # Additive-only against the pinned summary shape: present only under
         # --stdout, where the envelope is the sole place the document can ride.

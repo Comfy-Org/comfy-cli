@@ -194,7 +194,8 @@ def _workflow_graph(workflow: dict) -> tuple[dict, list[tuple]]:
     Understands both the `links` array and per-node `inputs[].link`
     back-references, because both appear in the wild.
     """
-    nodes = {str(n["id"]): n for n in workflow.get("nodes", []) if "id" in n}
+    raw_nodes = [n for n in (workflow.get("nodes") or []) if isinstance(n, dict) and "id" in n]
+    nodes = {str(n["id"]): n for n in raw_nodes}
 
     edges: list[tuple] = []
     for link in workflow.get("links") or []:
@@ -205,13 +206,17 @@ def _workflow_graph(workflow: dict) -> tuple[dict, list[tuple]]:
 
     if not edges:
         by_link = {}
-        for n in workflow.get("nodes", []):
+        for n in raw_nodes:
             for out in n.get("outputs") or []:
-                for link_id in out.get("links") or []:
-                    by_link[link_id] = str(n["id"])
-        for n in workflow.get("nodes", []):
+                for link_id in (out.get("links") or []) if isinstance(out, dict) else []:
+                    if isinstance(link_id, (int, str)):
+                        by_link[link_id] = str(n["id"])
+        for n in raw_nodes:
             for inp in n.get("inputs") or []:
-                src = by_link.get(inp.get("link"))
+                if not isinstance(inp, dict):
+                    continue
+                link = inp.get("link")
+                src = by_link.get(link) if isinstance(link, (int, str)) else None
                 if src is not None:
                     edges.append((src, str(n["id"])))
 
@@ -361,7 +366,8 @@ def placement_summary(workflow: dict, new_ids) -> dict | None:
     Rounded so the receipt stays small: this rides every `--ack summary` that adds
     nodes beside an existing graph, and its job is a runtime signal (a far-away or
     stacked batch), not a precise measurement. A metric that is not finite (no
-    extent on one axis, or coordinates so large the distance overflows) is None.
+    extent on one axis, or coordinates so large the distance overflows) or is
+    beyond 2**53 is None.
     """
     new_ids = list(new_ids or ())
     if not new_ids:
@@ -371,7 +377,9 @@ def placement_summary(workflow: dict, new_ids) -> dict | None:
         return None
 
     def _finite(value: float, digits: int | None = None):
-        if not math.isfinite(value):
+        # Above 2**53 a JSON number stops being an exact integer for most
+        # decoders; a crafted graph can get there, a real one cannot.
+        if not math.isfinite(value) or abs(value) > 2**53:
             return None
         return round(value, digits) if digits is not None else round(value)
 
