@@ -950,7 +950,7 @@ def _management_call(renderer, target, operation: str, *parts: str, method: str 
     import http.client
     import urllib.parse
 
-    from comfy_cli.http import ResponseTooLarge, assert_safe_url, request_json
+    from comfy_cli.http import ResponseTooLarge, assert_safe_url, request_json, target_auth_headers
 
     url = target.url("v2", "projects", *(urllib.parse.quote(p, safe="") for p in parts))
     # Only fixed text below: these exceptions' messages can carry the URL, and with it a project id.
@@ -963,19 +963,25 @@ def _management_call(renderer, target, operation: str, *parts: str, method: str 
             hint="the cloud base URL must be https (or loopback); fix it with `comfy cloud set-base-url`",
         )
         raise typer.Exit(code=1) from e
+    # Encode the credential headers the way http.client will, without connecting, so a ValueError
+    # from the request itself can only come after it was sent.
+    probe = http.client.HTTPConnection("localhost")
+    probe.putrequest(method, "/", skip_host=True, skip_accept_encoding=True)
     try:
-        return request_json(url, target, method=method, body=body, max_bytes=_PROJECTS_MAX_BYTES)
-    except urllib.error.HTTPError as e:
-        raise _management_http_error(renderer, e, operation) from e
+        for name, value in target_auth_headers(target).items():
+            probe.putheader(name, value)
     except ValueError as e:
-        # Raised before sending: a credential an HTTP header cannot carry.
         renderer.error(
             code="cloud_http_error",
             message=f"{operation} failed: the Comfy Cloud credential is not a valid header value",
             hint="run `comfy cloud login` again, or fix COMFY_CLOUD_API_KEY / `comfy cloud set-key`",
         )
         raise typer.Exit(code=1) from e
-    except (OSError, ResponseTooLarge, http.client.HTTPException) as e:
+    try:
+        return request_json(url, target, method=method, body=body, max_bytes=_PROJECTS_MAX_BYTES)
+    except urllib.error.HTTPError as e:
+        raise _management_http_error(renderer, e, operation) from e
+    except (OSError, ValueError, ResponseTooLarge, http.client.HTTPException) as e:
         # urllib wraps a failure to connect or send in URLError; anything else came after the request went out.
         sent = not isinstance(e, urllib.error.URLError)
         if sent and method != "GET":
@@ -985,6 +991,8 @@ def _management_call(renderer, target, operation: str, *parts: str, method: str 
                 hint=_check_outcome_hint(operation),
             )
             raise typer.Exit(code=1) from e
+        if isinstance(e, ValueError):
+            raise _unexpected_response(renderer, operation) from e
         reason = "response too large" if isinstance(e, ResponseTooLarge) else "connection error"
         renderer.error(
             code="cloud_http_error",

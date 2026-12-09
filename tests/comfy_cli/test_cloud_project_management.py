@@ -535,21 +535,40 @@ def test_a_plain_http_base_url_is_an_unsafe_url(server, monkeypatch):
     assert server["sent"] == []
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        UnicodeEncodeError("latin-1", "\u20ac", 0, 1, "ordinal not in range(256)"),
-        ValueError("Invalid header value b'key\\nX-Evil: 1'"),
-    ],
-)
-def test_a_credential_no_header_can_carry_is_not_called_an_unsafe_url(server, failure):
-    # What http.client raises for a header value outside latin-1 or holding a newline.
-    server["answer"] = failure
-    error = _envelope(_invoke("list").output)["error"]
+@pytest.mark.parametrize("key", ["k\u00e9y-\u20ac", "key\nX-Evil: 1"])
+def test_a_credential_no_header_can_carry_is_refused_before_sending(server, monkeypatch, key):
+    monkeypatch.setenv("COMFY_CLOUD_API_KEY", key)
+    error = _envelope(_invoke("create", "Gamma").output)["error"]
     assert error["code"] == "cloud_http_error"
     assert "credential" in error["message"]
     assert "unsafe" not in error["message"]
     assert "comfy cloud login" in error["hint"]
+    assert server["sent"] == []
+
+
+@pytest.mark.parametrize(
+    "args", [("create", "Gamma"), ("set-role", "p-1", "u-1", "--role", "viewer"), ("remove-member", "p-1", "u-1")]
+)
+def test_a_value_error_after_sending_a_mutation_is_an_unknown_outcome(server, args):
+    server["answer"] = ValueError("bad response")
+    error = _envelope(_invoke(*args).output)["error"]
+    assert "unknown" in error["message"]
+    assert "credential" not in error["message"]
+    assert "before retrying" in error["hint"]
+
+
+def test_a_value_error_after_sending_a_read_is_an_unexpected_response(server):
+    server["answer"] = ValueError("bad response")
+    error = _envelope(_invoke("list").output)["error"]
+    assert error["message"] == "unexpected response from Comfy Cloud during list"
+
+
+def test_create_answered_with_an_oversized_integer_says_it_was_likely_created(server, monkeypatch):
+    import comfy_cli.http as http_mod
+
+    monkeypatch.setattr(http_mod._AUTHED_OPENER, "open", lambda req, timeout=None: _Resp(201, b"9" * 5000))
+    error = _envelope(_invoke("create", "Gamma").output)["error"]
+    assert "likely created" in error["message"]
 
 
 def test_not_workspace_member_drops_odd_ids_and_caps_the_list(server):
