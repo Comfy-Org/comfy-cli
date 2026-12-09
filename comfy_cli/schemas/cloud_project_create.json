@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/cloud_project_create.json",
+  "title": "comfy cloud project create --json data payload",
+  "description": "The cloud project POST /api/v2/projects created. Preview: available to workspaces with Projects enabled.",
+  "type": "object",
+  "required": ["project"],
+  "additionalProperties": true,
+  "properties": {
+    "project": {"type": "object", "additionalProperties": true}
+  }
+}
