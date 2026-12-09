@@ -188,14 +188,14 @@ def score(nodes: dict, edges: list[tuple]) -> LayoutScore:
     )
 
 
-def score_workflow(workflow: dict) -> LayoutScore:
-    """Score a workflow in the frontend's serialised format.
+def _workflow_graph(workflow: dict) -> tuple[dict, list[tuple]]:
+    """Nodes by string id and (origin, target) edges from a serialised workflow.
 
-    Convenience for the telemetry and CI paths, which hold a whole workflow rather
-    than the placer's internal dicts. Understands both the `links` array and
-    per-node `inputs[].link` back-references, because both appear in the wild.
+    Understands both the `links` array and per-node `inputs[].link`
+    back-references, because both appear in the wild.
     """
-    nodes = {str(n["id"]): n for n in workflow.get("nodes", []) if "id" in n}
+    raw_nodes = [n for n in (workflow.get("nodes") or []) if isinstance(n, dict) and "id" in n]
+    nodes = {str(n["id"]): n for n in raw_nodes}
 
     edges: list[tuple] = []
     for link in workflow.get("links") or []:
@@ -206,17 +206,30 @@ def score_workflow(workflow: dict) -> LayoutScore:
 
     if not edges:
         by_link = {}
-        for n in workflow.get("nodes", []):
+        for n in raw_nodes:
             for out in n.get("outputs") or []:
-                for link_id in out.get("links") or []:
-                    by_link[link_id] = str(n["id"])
-        for n in workflow.get("nodes", []):
+                for link_id in (out.get("links") or []) if isinstance(out, dict) else []:
+                    if isinstance(link_id, (int, str)):
+                        by_link[link_id] = str(n["id"])
+        for n in raw_nodes:
             for inp in n.get("inputs") or []:
-                src = by_link.get(inp.get("link"))
+                if not isinstance(inp, dict):
+                    continue
+                link = inp.get("link")
+                src = by_link.get(link) if isinstance(link, (int, str)) else None
                 if src is not None:
                     edges.append((src, str(n["id"])))
 
-    return score(nodes, edges)
+    return nodes, edges
+
+
+def score_workflow(workflow: dict) -> LayoutScore:
+    """Score a workflow in the frontend's serialised format.
+
+    Convenience for the telemetry and CI paths, which hold a whole workflow rather
+    than the placer's internal dicts.
+    """
+    return score(*_workflow_graph(workflow))
 
 
 @dataclass(frozen=True)
@@ -339,3 +352,40 @@ def score_placement(nodes: dict, edges: list[tuple], new_ids) -> PlacementScore 
     short = min(width, height)
     aspect = max(width, height) / short if short > 0 else math.inf
     return PlacementScore(gap=gap, overlap_area=overlap, aspect=aspect, nearest_fallback=not anchored)
+
+
+def score_workflow_placement(workflow: dict, new_ids) -> PlacementScore | None:
+    """`score_placement` for a serialised workflow and the ids one batch added."""
+    nodes, edges = _workflow_graph(workflow)
+    return score_placement(nodes, edges, {str(i) for i in new_ids})
+
+
+def placement_summary(workflow: dict, new_ids) -> dict | None:
+    """JSON-safe placement receipt for one batch, or None when there is nothing to judge.
+
+    Rounded so the receipt stays small: this rides every `--ack summary` that adds
+    nodes beside an existing graph, and its job is a runtime signal (a far-away or
+    stacked batch), not a precise measurement. A metric that is not finite (no
+    extent on one axis, or coordinates so large the distance overflows) or is
+    beyond 2**53 is None.
+    """
+    new_ids = list(new_ids or ())
+    if not new_ids:
+        return None
+    s = score_workflow_placement(workflow, new_ids)
+    if s is None:
+        return None
+
+    def _finite(value: float, digits: int | None = None):
+        # Above 2**53 a JSON number stops being an exact integer for most
+        # decoders; a crafted graph can get there, a real one cannot.
+        if not math.isfinite(value) or abs(value) > 2**53:
+            return None
+        return round(value, digits) if digits is not None else round(value)
+
+    return {
+        "gap": _finite(s.gap),
+        "overlap_area": _finite(s.overlap_area),
+        "aspect": _finite(s.aspect, 2),
+        "nearest_fallback": s.nearest_fallback,
+    }
