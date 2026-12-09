@@ -771,8 +771,14 @@ class TestWorkerResultTelemetry:
 
     @pytest.fixture
     def events(self, monkeypatch):
+        # Only this event: the poll verbs' own command events go through the same function.
         sent: list[tuple[str, dict]] = []
-        monkeypatch.setattr(models.tracking, "track_event", lambda name, props=None, **kw: sent.append((name, props)))
+
+        def record(name, props=None, **kw):
+            if name == "model:download_finished":
+                sent.append((name, props))
+
+        monkeypatch.setattr(models.tracking, "track_event", record)
         return sent
 
     def test_completed_transfer_reports_status_source_and_size(self, workspace, monkeypatch, tmp_path, events):
@@ -814,7 +820,8 @@ class TestWorkerResultTelemetry:
         assert (props["status"], props["source"], props["error_type"]) == ("failed", "civitai", "DownloadException")
         assert "/home/someone" not in repr(props)
 
-    def test_cancel_before_start_is_reported(self, workspace, tmp_path, events):
+    def test_the_worker_never_reports_a_cancel(self, workspace, tmp_path, events):
+        """`download-cancel` reports cancels; the worker usually dies to its SIGTERM first."""
         state = _state(dest=str(tmp_path / "m.safetensors"))
         path = download_state.write(workspace, state)
         download_state.cancel_marker_for(path).touch()
@@ -822,29 +829,70 @@ class TestWorkerResultTelemetry:
         with pytest.raises(typer.Exit):
             models._download_worker(state_file=str(path))
 
-        assert len(events) == 1
-        props = events[0][1]
-        assert (props["status"], props["source"], props["reason"]) == ("cancelled", "other", "cancelled_before_start")
+        assert download_state.read(workspace, state.id).status == "cancelled"
+        assert events == []
 
-    def test_a_record_cancel_already_persisted_is_reported(self, workspace, tmp_path, events):
-        state = _state(dest=str(tmp_path / "m.safetensors"), status="cancelled")
+    def test_a_cooperative_mid_transfer_cancel_is_not_reported_by_the_worker(
+        self, workspace, monkeypatch, tmp_path, events
+    ):
+        state = _state(dest=str(tmp_path / "m.safetensors"))
         path = download_state.write(workspace, state)
 
-        with pytest.raises(typer.Exit):
-            models._download_worker(state_file=str(path))
+        def cancelled_mid_transfer(*args, **kwargs):
+            raise file_utils.DownloadCancelled()
 
-        assert [(n, p["status"], p["reason"]) for n, p in events] == [
-            ("model:download_finished", "cancelled", "cancelled_before_start")
-        ]
-
-    def test_an_already_finished_record_sends_nothing(self, workspace, tmp_path, events):
-        state = _state(dest=str(tmp_path / "m.safetensors"), status="completed")
-        path = download_state.write(workspace, state)
-
+        monkeypatch.setattr(models, "download_file", cancelled_mid_transfer)
         with pytest.raises(typer.Exit):
             models._download_worker(state_file=str(path))
 
         assert events == []
+
+    def test_an_already_terminal_record_sends_nothing(self, workspace, tmp_path, events):
+        for status in ("cancelled", "completed", "failed"):
+            state = _state(dest=str(tmp_path / f"{status}.safetensors"), status=status)
+            path = download_state.write(workspace, state)
+            with pytest.raises(typer.Exit):
+                models._download_worker(state_file=str(path))
+        assert events == []
+
+    def test_download_cancel_reports_the_cancel_with_the_progress_it_reached(
+        self, workspace, json_renderer, tmp_path, events
+    ):
+        dest = tmp_path / "m.safetensors"
+        dest.write_bytes(b"x" * 10)
+        state = _state(
+            dest=str(dest),
+            status="downloading",
+            downloader="aria2",
+            pid=5150,
+            pid_create_time=1.0,
+            total_bytes=100,
+            completed_bytes=10,
+        )
+        download_state.write(workspace, state)
+
+        alive = [True, True, False]
+        with patch.object(download_state, "is_worker_process", side_effect=lambda *a: alive.pop(0) if alive else False):
+            with patch.object(download_state, "kill_worker", return_value=True):
+                models.download_cancel(None, download_id=state.id)
+
+        assert len(events) == 1
+        name, props = events[0]
+        assert name == "model:download_finished"
+        assert (props["status"], props["reason"], props["downloader"]) == ("cancelled", "cancelled", "aria2")
+        # The progress it reached, not the 0 written after the partial is removed.
+        assert props["completed_bytes"] == 10
+        assert props["seconds"] is not None
+        assert str(dest) not in repr(props)
+
+    def test_an_unknown_downloader_value_is_not_sent_verbatim(self, workspace, monkeypatch, tmp_path, events):
+        state = _state(dest=str(tmp_path / "m.safetensors"), downloader="/home/someone/bin/curl")
+        path = download_state.write(workspace, state)
+        monkeypatch.setattr(models, "download_file", lambda url, filepath, *a, **kw: filepath.write_bytes(b"ok"))
+
+        models._download_worker(state_file=str(path))
+
+        assert events[0][1]["downloader"] == "other"
 
     def test_a_telemetry_failure_never_changes_the_result(self, workspace, monkeypatch, tmp_path):
         def explode(*args, **kwargs):
