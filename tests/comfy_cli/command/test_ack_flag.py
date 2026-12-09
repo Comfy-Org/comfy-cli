@@ -148,6 +148,17 @@ class TestAckSummaryPlacement:
         assert env["ok"] is True, env
         assert set(env["data"]) == SUMMARY_KEYS
 
+    def test_unscorable_placement_never_fails_the_apply(self, patched_graph, tmp_path, capsys, monkeypatch):
+        def boom(*_a, **_kw):
+            raise RuntimeError("scorer bug")
+
+        monkeypatch.setattr(workflow_edit.layout_quality, "placement_summary", boom)
+        path = _write(tmp_path, self._sized_graph())
+        ops_path = _ops_file(tmp_path, [{"op": "add_node", "class_type": "CLIPTextEncode", "as": "pos"}])
+        env = _run(["apply", str(path), "--ops", str(ops_path), "--ack", "summary"], capsys)
+        assert env["ok"] is True, env
+        assert set(env["data"]) == SUMMARY_KEYS
+
     def test_full_ack_has_no_placement(self, patched_graph, tmp_path, capsys):
         path = _write(tmp_path, self._sized_graph())
         ops_path = _ops_file(tmp_path, [{"op": "add_node", "class_type": "CLIPTextEncode", "as": "pos"}])

@@ -1419,7 +1419,12 @@ def apply_cmd(
         # existing graph. It is the runtime placement signal (how far the new nodes
         # landed from what they belong next to, and whether they cover existing
         # ones); without it a far-away or stacked batch in production is invisible.
-        placement = layout_quality.placement_summary(workflow, payload["nodes_added"])
+        # The workflow is already written: a receipt that cannot be scored is
+        # dropped, never turned into a failed apply.
+        try:
+            placement = layout_quality.placement_summary(workflow, payload["nodes_added"])
+        except Exception:  # noqa: BLE001 — telemetry only; the edit already succeeded
+            placement = None
         if placement is not None:
             payload["placement"] = placement
     else:

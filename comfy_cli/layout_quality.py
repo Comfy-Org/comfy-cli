@@ -360,15 +360,24 @@ def placement_summary(workflow: dict, new_ids) -> dict | None:
 
     Rounded so the receipt stays small: this rides every `--ack summary` that adds
     nodes beside an existing graph, and its job is a runtime signal (a far-away or
-    stacked batch), not a precise measurement. `aspect` is None when the graph has
-    no extent on one axis.
+    stacked batch), not a precise measurement. A metric that is not finite (no
+    extent on one axis, or coordinates so large the distance overflows) is None.
     """
+    new_ids = list(new_ids or ())
+    if not new_ids:
+        return None
     s = score_workflow_placement(workflow, new_ids)
     if s is None:
         return None
+
+    def _finite(value: float, digits: int | None = None):
+        if not math.isfinite(value):
+            return None
+        return round(value, digits) if digits is not None else round(value)
+
     return {
-        "gap": round(s.gap),
-        "overlap_area": round(s.overlap_area),
-        "aspect": round(s.aspect, 2) if math.isfinite(s.aspect) else None,
+        "gap": _finite(s.gap),
+        "overlap_area": _finite(s.overlap_area),
+        "aspect": _finite(s.aspect, 2),
         "nearest_fallback": s.nearest_fallback,
     }

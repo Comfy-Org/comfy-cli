@@ -471,3 +471,14 @@ class TestPlacementSummary:
         s = placement_summary(wf, [2])
         assert s["nearest_fallback"] is True
         assert s["gap"] == 300 - 100 - TITLE_H
+
+    def test_empty_batch_skips_parsing(self):
+        # An id-less node with output links would trip the graph reader; an empty
+        # batch must not even read it.
+        wf = {"nodes": [{"outputs": [{"links": [1]}]}], "links": []}
+        assert placement_summary(wf, []) is None
+
+    def test_overflowing_distance_is_none_not_an_error(self):
+        wf = {"nodes": [{"id": 1, **_n(-1e308, 0)}, {"id": 2, **_n(1e308, 0)}], "links": []}
+        s = placement_summary(wf, [2])
+        assert s["gap"] is None
