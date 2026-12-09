@@ -824,6 +824,8 @@ _MANAGEMENT_REFUSALS = {
 }
 # Only these statuses carry a refusal; a 5xx stays a server failure whatever its body says.
 _MANAGEMENT_REFUSAL_STATUSES = frozenset({400, 403, 404, 409, 422})
+_ID_FREE_OPERATIONS = frozenset({"list", "create"})
+_MAX_USER_IDS = 20
 _FIELD_NAME = re.compile(r"[A-Za-z0-9_.]{1,64}")
 # ProjectQuotaCreateDenialReason -> why `can_create` is false.
 _CREATE_DENIALS = {
@@ -856,11 +858,9 @@ RoleOption = Annotated[
 
 def _management_target(renderer):
     """The signed-in cloud Target with no project selected: these calls name the project in the path."""
-    import dataclasses
-
     from comfy_cli.target import resolve_target
 
-    target = resolve_target(where="cloud")
+    target = resolve_target(where="cloud", with_project=False)
     renderer.where = target.kind
     if not target.auth_token and not target.api_key:
         renderer.error(
@@ -869,7 +869,7 @@ def _management_target(renderer):
             hint="run `comfy cloud login`",
         )
         raise typer.Exit(code=1)
-    return dataclasses.replace(target, project_id=None)
+    return target
 
 
 def _management_refusal(raw: bytes) -> tuple[str, dict] | None:
@@ -906,13 +906,15 @@ def _management_http_error(renderer, e: urllib.error.HTTPError, operation: str) 
             operation=operation,
             not_found_code="cloud_http_error",
             not_found_message=f"HTTP 404 during {operation}",
-            not_found_hint="check the ids with `comfy cloud project list`",
+            not_found_hint=_not_found_hint(operation),
             id_label="operation",
             resource_id=operation,
             is_cloud=False,
         )
     reason, server_details = refused
     message, hint = _MANAGEMENT_REFUSALS[reason]
+    if reason == "not_found" and operation in _ID_FREE_OPERATIONS:
+        message, hint = "Comfy Cloud does not serve Projects for this workspace", _not_found_hint(operation)
     details: dict[str, Any] = {"status": e.code, "reason": reason, "operation": operation}
     permission = server_details.get("permission")
     if reason == "permission_denied" and isinstance(permission, str) and permission:
@@ -920,7 +922,7 @@ def _management_http_error(renderer, e: urllib.error.HTTPError, operation: str) 
         message = f"Your role does not grant the {permission!r} permission"
     user_ids = server_details.get("user_ids")
     if reason == "not_workspace_member" and isinstance(user_ids, list):
-        details["user_ids"] = [u for u in user_ids if isinstance(u, str)]
+        details["user_ids"] = [u for u in user_ids if isinstance(u, str) and _PATH_ID.fullmatch(u)][:_MAX_USER_IDS]
         if details["user_ids"]:
             message = f"Not members of this workspace: {', '.join(details['user_ids'])}"
     fields = server_details.get("fields")
@@ -932,36 +934,62 @@ def _management_http_error(renderer, e: urllib.error.HTTPError, operation: str) 
     return typer.Exit(code=1)
 
 
+def _not_found_hint(operation: str) -> str:
+    if operation in _ID_FREE_OPERATIONS:
+        return "the projects API may not be available for this workspace; check `comfy cloud whoami`"
+    return "check the ids with `comfy cloud project list` and `comfy cloud project members`"
+
+
+def _check_outcome_hint(operation: str) -> str:
+    where = "`comfy cloud project list`" if operation == "create" else "`comfy cloud project members <project_id>`"
+    return f"check {where} before retrying"
+
+
 def _management_call(renderer, target, operation: str, *parts: str, method: str = "GET", body: dict | None = None):
     """``(status, parsed_body)`` for ``/api/v2/projects/<parts>``; every failure becomes an envelope."""
     import http.client
     import urllib.parse
 
-    from comfy_cli.http import ResponseTooLarge, request_json
+    from comfy_cli.http import ResponseTooLarge, assert_safe_url, request_json
 
     url = target.url("v2", "projects", *(urllib.parse.quote(p, safe="") for p in parts))
+    # Only fixed text below: these exceptions' messages can carry the URL, and with it a project id.
+    try:
+        assert_safe_url(url)
+    except ValueError as e:
+        renderer.error(
+            code="cloud_http_error",
+            message=f"{operation} failed: unsafe URL",
+            hint="the cloud base URL must be https (or loopback); fix it with `comfy cloud set-base-url`",
+        )
+        raise typer.Exit(code=1) from e
     try:
         return request_json(url, target, method=method, body=body, max_bytes=_PROJECTS_MAX_BYTES)
     except urllib.error.HTTPError as e:
         raise _management_http_error(renderer, e, operation) from e
-    except (urllib.error.URLError, OSError, ValueError, ResponseTooLarge, http.client.HTTPException) as e:
-        # Only fixed text: some of these messages carry the URL, and with it a project id.
-        unsafe_url = isinstance(e, ValueError)
-        reason = (
-            "response too large"
-            if isinstance(e, ResponseTooLarge)
-            else "unsafe URL"
-            if unsafe_url
-            else "connection error"
+    except ValueError as e:
+        # Raised before sending: a credential an HTTP header cannot carry.
+        renderer.error(
+            code="cloud_http_error",
+            message=f"{operation} failed: the Comfy Cloud credential is not a valid header value",
+            hint="run `comfy cloud login` again, or fix COMFY_CLOUD_API_KEY / `comfy cloud set-key`",
         )
+        raise typer.Exit(code=1) from e
+    except (OSError, ResponseTooLarge, http.client.HTTPException) as e:
+        # urllib wraps a failure to connect or send in URLError; anything else came after the request went out.
+        sent = not isinstance(e, urllib.error.URLError)
+        if sent and method != "GET":
+            renderer.error(
+                code="cloud_http_error",
+                message=f"{operation}: the answer from Comfy Cloud was lost, so whether it took effect is unknown",
+                hint=_check_outcome_hint(operation),
+            )
+            raise typer.Exit(code=1) from e
+        reason = "response too large" if isinstance(e, ResponseTooLarge) else "connection error"
         renderer.error(
             code="cloud_http_error",
             message=f"{operation} failed: {reason}",
-            hint=(
-                "the cloud base URL must be https (or loopback); fix it with `comfy cloud set-base-url`"
-                if unsafe_url
-                else "check network / `comfy cloud whoami`"
-            ),
+            hint="check network / `comfy cloud whoami`",
         )
         raise typer.Exit(code=1) from e
 
@@ -973,6 +1001,27 @@ def _unexpected_response(renderer, operation: str) -> typer.Exit:
         hint="retry shortly; if it persists, update comfy-cli",
     )
     return typer.Exit(code=1)
+
+
+def _int_or_none(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _quota(raw: Any) -> dict | None:
+    """The quota's known keys, each null unless it has the schema's type."""
+    if not isinstance(raw, dict):
+        return None
+    denied = raw.get("denied_reasons")
+    return {
+        "max_active": _int_or_none(raw.get("max_active")),
+        "active": _int_or_none(raw.get("active")),
+        "can_create": raw.get("can_create") if isinstance(raw.get("can_create"), bool) else None,
+        "denied_reasons": (
+            {k: v for k, v in denied.items() if isinstance(k, str) and isinstance(v, str)}
+            if isinstance(denied, dict)
+            else None
+        ),
+    }
 
 
 def _dicts(value: Any) -> list[dict]:
@@ -989,7 +1038,7 @@ def project_list_cmd():
         raise _unexpected_response(renderer, "list")
     payload = {
         "projects": _dicts(body["projects"]),
-        "quota": body.get("quota") if isinstance(body.get("quota"), dict) else None,
+        "quota": _quota(body.get("quota")),
         "projects_in_use": body["projects_in_use"] if isinstance(body.get("projects_in_use"), bool) else None,
     }
     if renderer.is_pretty():
@@ -1005,15 +1054,12 @@ def project_list_cmd():
             tbl.add_row(*(sanitize_markup(p.get(k) or "") for k in ("id", "name", "description")))
         renderer.console().print(tbl)
         quota = payload["quota"] or {}
-        if "active" in quota or "max_active" in quota:
-            rprint(
-                f"[dim]Active projects: {sanitize_markup(quota.get('active'))} of "
-                f"{sanitize_markup(quota.get('max_active'))}[/dim]"
-            )
+        if quota.get("active") is not None:
+            limit = f" of {quota['max_active']}" if quota.get("max_active") is not None else ""
+            rprint(f"[dim]Active projects: {quota['active']}{limit}[/dim]")
         if quota.get("can_create") is False:
-            denied = quota.get("denied_reasons")
-            reason = denied.get("can_create") if isinstance(denied, dict) else None
-            reasons = _CREATE_DENIALS.get(reason, sanitize_markup(reason)) if isinstance(reason, str) else ""
+            reason = (quota.get("denied_reasons") or {}).get("can_create")
+            reasons = _CREATE_DENIALS.get(reason, sanitize_markup(reason)) if reason else ""
             rprint(f"[yellow]New projects cannot be created{f': {reasons}' if reasons else ''}.[/yellow]")
     renderer.emit(payload, command="cloud project list")
 
@@ -1033,7 +1079,12 @@ def project_create_cmd(
         request["description"] = project_description
     _, body = _management_call(renderer, target, "create", method="POST", body=request)
     if not isinstance(body, dict):
-        raise _unexpected_response(renderer, "create")
+        renderer.error(
+            code="cloud_http_error",
+            message="Comfy Cloud accepted the create but sent no readable project, so it was likely created",
+            hint=_check_outcome_hint("create"),
+        )
+        raise typer.Exit(code=1)
     if renderer.is_pretty():
         from comfy_cli.output.sanitize import sanitize_markup
 

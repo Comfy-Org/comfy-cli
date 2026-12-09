@@ -80,9 +80,41 @@ def _refusal(status: int, code: str, details: dict | None = None) -> urllib.erro
 
 LISTING = {
     "projects": [{"id": "p-1", "name": "Alpha", "description": "first"}, {"id": "p-2", "name": "Beta"}],
-    "quota": {"max_active": 5, "active": 2, "can_create": True},
+    "quota": {"max_active": 5, "active": 2, "can_create": True, "denied_reasons": None},
     "projects_in_use": True,
 }
+
+
+@pytest.mark.parametrize("source", ["env", "config"])
+def test_list_ignores_a_malformed_project_selection(server, monkeypatch, source):
+    from comfy_cli.config_manager import ConfigManager
+
+    if source == "env":
+        monkeypatch.setenv(cloud_project.ENV_VAR, "p 1")
+    else:
+        ConfigManager().config.set("DEFAULT", cloud_project.CONFIG_KEY, "%(user_id)s")
+    server["answer"] = (200, LISTING)
+    result = _invoke("list")
+    assert result.exit_code == 0, result.output
+    assert "x-comfy-project-id" not in server["sent"][0]["headers"]
+
+
+def test_list_normalizes_a_mistyped_quota(server):
+    quota = {"max_active": "2", "active": 1, "can_create": False, "denied_reasons": 7, "extra": 1}
+    server["answer"] = (200, {**LISTING, "quota": quota})
+    data = _envelope(_invoke("list").output)["data"]
+    assert data["quota"] == {"max_active": None, "active": 1, "can_create": False, "denied_reasons": None}
+    result = _invoke("list", json_mode=False)
+    assert result.exit_code == 0, result.output
+    assert "Active projects: 1\n" in result.output
+    assert "New projects cannot be created." in result.output
+
+
+def test_list_pretty_omits_a_missing_limit_and_count(server):
+    server["answer"] = (200, {**LISTING, "quota": {"can_create": True}})
+    result = _invoke("list", json_mode=False)
+    assert result.exit_code == 0, result.output
+    assert "Active projects" not in result.output
 
 
 def test_list_emits_projects_and_quota_without_the_project_header(server, monkeypatch):
@@ -453,3 +485,93 @@ def test_project_group_help_shows_the_preview_marker():
     result = _invoke("--help", json_mode=False)
     assert result.exit_code == 0, result.output
     assert "Preview: available to workspaces with Projects enabled" in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize("body", [None, [1], "x"])
+def test_create_with_an_unreadable_2xx_body_says_it_was_likely_created(server, body):
+    server["answer"] = (201, body)
+    result = _invoke("create", "Gamma")
+    assert result.exit_code == 1
+    error = _envelope(result.output)["error"]
+    assert error["code"] == "cloud_http_error"
+    assert "likely created" in error["message"]
+    assert "comfy cloud project list" in error["hint"]
+    assert "retry shortly" not in error["hint"]
+
+
+@pytest.mark.parametrize(
+    "args", [("create", "Gamma"), ("set-role", "p-1", "u-1", "--role", "viewer"), ("remove-member", "p-1", "u-1")]
+)
+@pytest.mark.parametrize("failure", ["timeout", "incomplete", "reset", "too_large"])
+def test_a_mutation_that_lost_its_answer_reports_an_unknown_outcome(server, args, failure):
+    import http.client
+
+    from comfy_cli.http import ResponseTooLarge
+
+    server["answer"] = {
+        "timeout": TimeoutError("timed out"),
+        "incomplete": http.client.IncompleteRead(b"", 10),
+        "reset": ConnectionResetError("reset"),
+        "too_large": ResponseTooLarge(f"response from {BASE}/p-1 exceeds cap"),
+    }[failure]
+    error = _envelope(_invoke(*args).output)["error"]
+    assert error["code"] == "cloud_http_error"
+    assert "unknown" in error["message"]
+    assert "before retrying" in error["hint"]
+    assert ("project list" if args[0] == "create" else "project members") in error["hint"]
+
+
+def test_a_mutation_that_never_connected_is_a_connection_error(server):
+    server["answer"] = urllib.error.URLError("connection refused")
+    error = _envelope(_invoke("create", "Gamma").output)["error"]
+    assert error["message"] == "create failed: connection error"
+
+
+def test_a_plain_http_base_url_is_an_unsafe_url(server, monkeypatch):
+    monkeypatch.setenv("COMFY_CLOUD_BASE_URL", "http://cloud.example.test")
+    error = _envelope(_invoke("list").output)["error"]
+    assert error["message"] == "list failed: unsafe URL"
+    assert "set-base-url" in error["hint"]
+    assert server["sent"] == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        UnicodeEncodeError("latin-1", "\u20ac", 0, 1, "ordinal not in range(256)"),
+        ValueError("Invalid header value b'key\\nX-Evil: 1'"),
+    ],
+)
+def test_a_credential_no_header_can_carry_is_not_called_an_unsafe_url(server, failure):
+    # What http.client raises for a header value outside latin-1 or holding a newline.
+    server["answer"] = failure
+    error = _envelope(_invoke("list").output)["error"]
+    assert error["code"] == "cloud_http_error"
+    assert "credential" in error["message"]
+    assert "unsafe" not in error["message"]
+    assert "comfy cloud login" in error["hint"]
+
+
+def test_not_workspace_member_drops_odd_ids_and_caps_the_list(server):
+    ids = [f"u-{n}" for n in range(30)]
+    server["answer"] = _refusal(400, "not_workspace_member", {"user_ids": ["\x1b[31mevil", "u x", *ids]})
+    error = _envelope(_invoke("set-role", "p-1", "u-1", "--role", "viewer").output)["error"]
+    assert error["details"]["user_ids"] == ids[:20]
+    assert "\x1b" not in error["message"] and "u-20" not in error["message"]
+
+
+@pytest.mark.parametrize(
+    ("args", "hint"),
+    [
+        (("list",), "may not be available for this workspace"),
+        (("create", "Gamma"), "may not be available for this workspace"),
+        (("members", "p-1"), "check the ids"),
+    ],
+)
+@pytest.mark.parametrize("coded", [True, False])
+def test_404_hint_depends_on_the_operation(server, args, hint, coded):
+    server["answer"] = (
+        _refusal(404, "not_found") if coded else urllib.error.HTTPError(BASE, 404, "err", {}, io.BytesIO(b"nope"))
+    )
+    error = _envelope(_invoke(*args).output)["error"]
+    assert hint in error["hint"]
