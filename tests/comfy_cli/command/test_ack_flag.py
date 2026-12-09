@@ -9,7 +9,9 @@ field-contract manifest):
     {count, ops_by_kind: {<kind>: n}, nodes_added: [ids], nodes_deleted: [ids],
      aliases: {alias: id}, base_version, version, changed}
 
-with NO `ops` echo. `--ack` only changes the SHAPE of the payload — never the
+plus an OPTIONAL `placement: {gap, overlap_area, aspect, nearest_fallback}`
+present only when the batch added nodes beside an existing graph that has
+geometry (the runtime placement signal), and with NO `ops` echo. `--ack` only changes the SHAPE of the payload — never the
 outcome: file writes, version bookkeeping, error codes, and exit semantics are
 identical in both modes, and the default (no flag) payload stays byte-identical
 to today's.
@@ -48,6 +50,8 @@ SUMMARY_KEYS = {
     "version",
     "changed",
 }
+# Optional: only when the batch added nodes beside existing nodes with geometry.
+PLACEMENT_KEYS = {"gap", "overlap_area", "aspect", "nearest_fallback"}
 
 
 @pytest.fixture
@@ -114,6 +118,42 @@ class TestAckSummary:
         env = _run(["apply", str(path), "--ops", str(ops_path), "--ack", "bogus"], capsys)
         assert env["ok"] is False
         assert env["error"]["code"] == "workflow_edit_invalid"
+
+
+class TestAckSummaryPlacement:
+    def _sized_graph(self):
+        wf = _base_workflow()
+        for n in wf["nodes"]:
+            n["size"] = [300, 200]
+        wf["nodes"][1]["pos"] = [-400, 100]
+        return wf
+
+    def test_summary_reports_placement_when_nodes_join_a_graph(self, patched_graph, tmp_path, capsys):
+        path = _write(tmp_path, self._sized_graph())
+        ops_path = _ops_file(tmp_path, [{"op": "add_node", "class_type": "CLIPTextEncode", "as": "pos"}])
+        env = _run(["apply", str(path), "--ops", str(ops_path), "--ack", "summary"], capsys)
+        assert env["ok"] is True, env
+        data = env["data"]
+        assert set(data) == SUMMARY_KEYS | {"placement"}, data
+        p = data["placement"]
+        assert set(p) == PLACEMENT_KEYS
+        assert p["overlap_area"] == 0  # the placer avoids existing nodes
+        assert p["nearest_fallback"] is True  # unwired addition
+        assert 0 <= p["gap"] < 1000  # lands beside the graph, not far away
+
+    def test_summary_omits_placement_without_additions(self, patched_graph, tmp_path, capsys):
+        path = _write(tmp_path, self._sized_graph())
+        ops_path = _ops_file(tmp_path, [{"op": "delete_node", "node": 7}])
+        env = _run(["apply", str(path), "--ops", str(ops_path), "--ack", "summary"], capsys)
+        assert env["ok"] is True, env
+        assert set(env["data"]) == SUMMARY_KEYS
+
+    def test_full_ack_has_no_placement(self, patched_graph, tmp_path, capsys):
+        path = _write(tmp_path, self._sized_graph())
+        ops_path = _ops_file(tmp_path, [{"op": "add_node", "class_type": "CLIPTextEncode", "as": "pos"}])
+        env = _run(["apply", str(path), "--ops", str(ops_path)], capsys)
+        assert env["ok"] is True, env
+        assert "placement" not in env["data"]
 
 
 class TestAckDefaultUnchanged:

@@ -11,7 +11,7 @@ import math
 
 import pytest
 
-from comfy_cli.layout_quality import TITLE_H, score, score_placement, score_workflow
+from comfy_cli.layout_quality import TITLE_H, placement_summary, score, score_placement, score_workflow
 
 
 def _n(x, y, w=200.0, h=100.0):
@@ -435,3 +435,39 @@ class TestPlacementScore:
     def test_nothing_to_compare_returns_none(self):
         assert score_placement({"new": _n(0, 0)}, [], {"new"}) is None
         assert score_placement({"a": _n(0, 0)}, [], {"missing"}) is None
+
+
+class TestPlacementSummary:
+    """The JSON receipt `workflow apply --ack summary` carries as its runtime placement signal."""
+
+    def _wf(self, new_pos):
+        return {
+            "nodes": [
+                {"id": 1, **_n(0, 0)},
+                {"id": 2, **_n(new_pos[0], new_pos[1])},
+            ],
+            "links": [[1, 1, 0, 2, 0, "IMAGE"]],
+        }
+
+    def test_adjacent_wired_node_reports_small_gap_and_no_overlap(self):
+        s = placement_summary(self._wf((260, 0)), [2])
+        assert s == {"gap": 60, "overlap_area": 0, "aspect": s["aspect"], "nearest_fallback": False}
+        assert isinstance(s["aspect"], float)
+
+    def test_far_node_reports_the_distance(self):
+        assert placement_summary(self._wf((5200, 0)), [2])["gap"] == 5000
+
+    def test_stacked_node_reports_overlap(self):
+        assert placement_summary(self._wf((0, 0)), ["2"])["overlap_area"] > 0
+
+    def test_nothing_to_judge_is_none(self):
+        # Batch is the whole graph (nothing existing to sit beside).
+        assert placement_summary({"nodes": [{"id": 1, **_n(0, 0)}], "links": []}, [1]) is None
+        # No geometry on the existing graph.
+        assert placement_summary({"nodes": [{"id": 1, "pos": [0, 0]}, {"id": 2, **_n(0, 0)}]}, [2]) is None
+
+    def test_unwired_batch_measures_to_nearest_existing(self):
+        wf = {"nodes": [{"id": 1, **_n(0, 0)}, {"id": 2, **_n(0, 300)}], "links": []}
+        s = placement_summary(wf, [2])
+        assert s["nearest_fallback"] is True
+        assert s["gap"] == 300 - 100 - TITLE_H

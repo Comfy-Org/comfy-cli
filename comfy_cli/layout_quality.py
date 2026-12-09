@@ -188,12 +188,11 @@ def score(nodes: dict, edges: list[tuple]) -> LayoutScore:
     )
 
 
-def score_workflow(workflow: dict) -> LayoutScore:
-    """Score a workflow in the frontend's serialised format.
+def _workflow_graph(workflow: dict) -> tuple[dict, list[tuple]]:
+    """Nodes by string id and (origin, target) edges from a serialised workflow.
 
-    Convenience for the telemetry and CI paths, which hold a whole workflow rather
-    than the placer's internal dicts. Understands both the `links` array and
-    per-node `inputs[].link` back-references, because both appear in the wild.
+    Understands both the `links` array and per-node `inputs[].link`
+    back-references, because both appear in the wild.
     """
     nodes = {str(n["id"]): n for n in workflow.get("nodes", []) if "id" in n}
 
@@ -216,7 +215,16 @@ def score_workflow(workflow: dict) -> LayoutScore:
                 if src is not None:
                     edges.append((src, str(n["id"])))
 
-    return score(nodes, edges)
+    return nodes, edges
+
+
+def score_workflow(workflow: dict) -> LayoutScore:
+    """Score a workflow in the frontend's serialised format.
+
+    Convenience for the telemetry and CI paths, which hold a whole workflow rather
+    than the placer's internal dicts.
+    """
+    return score(*_workflow_graph(workflow))
 
 
 @dataclass(frozen=True)
@@ -339,3 +347,28 @@ def score_placement(nodes: dict, edges: list[tuple], new_ids) -> PlacementScore 
     short = min(width, height)
     aspect = max(width, height) / short if short > 0 else math.inf
     return PlacementScore(gap=gap, overlap_area=overlap, aspect=aspect, nearest_fallback=not anchored)
+
+
+def score_workflow_placement(workflow: dict, new_ids) -> PlacementScore | None:
+    """`score_placement` for a serialised workflow and the ids one batch added."""
+    nodes, edges = _workflow_graph(workflow)
+    return score_placement(nodes, edges, {str(i) for i in new_ids})
+
+
+def placement_summary(workflow: dict, new_ids) -> dict | None:
+    """JSON-safe placement receipt for one batch, or None when there is nothing to judge.
+
+    Rounded so the receipt stays small: this rides every `--ack summary` that adds
+    nodes beside an existing graph, and its job is a runtime signal (a far-away or
+    stacked batch), not a precise measurement. `aspect` is None when the graph has
+    no extent on one axis.
+    """
+    s = score_workflow_placement(workflow, new_ids)
+    if s is None:
+        return None
+    return {
+        "gap": round(s.gap),
+        "overlap_area": round(s.overlap_area),
+        "aspect": round(s.aspect, 2) if math.isfinite(s.aspect) else None,
+        "nearest_fallback": s.nearest_fallback,
+    }

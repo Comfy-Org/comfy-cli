@@ -22,7 +22,7 @@ from typing import Annotated, Any
 
 import typer
 
-from comfy_cli import tracking, workflow_ops
+from comfy_cli import layout_quality, tracking, workflow_ops
 from comfy_cli.command.workflow import (
     _atomic_write_text,
     _get_graph,
@@ -1415,6 +1415,13 @@ def apply_cmd(
             "version": base_version + len(ops),
             "changed": True,
         }
+        # Additive and optional: present only when the batch added nodes beside an
+        # existing graph. It is the runtime placement signal (how far the new nodes
+        # landed from what they belong next to, and whether they cover existing
+        # ones); without it a far-away or stacked batch in production is invisible.
+        placement = layout_quality.placement_summary(workflow, payload["nodes_added"])
+        if placement is not None:
+            payload["placement"] = placement
     else:
         payload = {
             "workflow": str(p),

@@ -17,6 +17,12 @@ history.
 
 ### Added
 
+- `comfy workflow apply --ack summary` adds an optional `placement` receipt
+  (`gap`, `overlap_area`, `aspect`, `nearest_fallback`) when the batch adds
+  nodes beside an existing graph: how far the new nodes landed from what they
+  belong next to and whether they cover existing nodes. Absent otherwise, so
+  every existing summary field is unchanged.
+
 - `comfy workflow save --where cloud --folder <name>` writes the workflow into
   one shared Comfy Cloud Workflows-sidebar folder instead of a new folder per
   save, so repeated saves such as the Agent's pre-delete backups collect in
