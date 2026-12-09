@@ -17,6 +17,15 @@ history.
 
 ### Added
 
+- A background `comfy model download` now records how its transfer ended:
+  one `model:download_finished` telemetry event (`status`
+  `completed`/`failed`/`cancelled`, host family `huggingface`/`civitai`/`other`,
+  downloader, sizes, seconds, and on failure the exception class name). The
+  worker sends completed and failed; `comfy model download-cancel` sends
+  cancelled. Before this, `--background` read as `ok` once the worker spawned
+  and whether the model arrived was never recorded. No URL, path or error
+  message is sent; nothing is sent with telemetry off.
+
 - `comfy workflow apply` adds an optional `placement` receipt (`gap`,
   `overlap_area`, `aspect`, `nearest_fallback`), in both `--ack` shapes, when
   the batch adds nodes beside an existing graph: how far the new nodes landed

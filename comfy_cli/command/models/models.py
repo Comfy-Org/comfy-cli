@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Annotated, Any
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit, urlunsplit
 
@@ -1472,6 +1473,67 @@ def _submit_background_download(
     )
 
 
+def _source_kind(url: str) -> str:
+    """Which host family a download came from, for telemetry: never the URL itself."""
+    try:
+        if _host_allowed(url, constants.HF_ALLOWED_HOSTS):
+            return "huggingface"
+        if _host_allowed(url, constants.CIVITAI_ALLOWED_HOSTS):
+            return "civitai"
+    except Exception:  # noqa: BLE001 — a malformed URL is just "other"
+        pass
+    return "other"
+
+
+_KNOWN_DOWNLOADERS = frozenset({"httpx", "aria2"})
+
+
+def _track_download_result(
+    state: download_state.DownloadState,
+    *,
+    seconds: float | None,
+    completed_bytes: int | None = None,
+    reason: str | None = None,
+    error_type: str | None = None,
+) -> None:
+    """Send ``model:download_finished`` once a background transfer reaches a terminal status.
+
+    `model download --background` returns as soon as the worker is spawned, so its
+    ``command_finished`` row says only that the submit worked; and
+    ``download-status`` reports the status without telemetry seeing it. This event
+    is where the transfer's result is recorded. Who sends it:
+
+    - the worker, for ``completed`` and ``failed`` (including ``claim_lost``);
+    - ``download-cancel``, for ``cancelled``. Cancel writes the sentinel and then
+      SIGTERMs the worker, which usually dies before it could report, so the
+      worker never reports a cancel and the cancel command always does: one
+      event per cancel, whichever side wins the race.
+
+    Not covered: a worker that dies on its own (``reconcile`` later marks it
+    ``failed`` without telemetry), and a worker killed between the final rename
+    and persisting ``completed``.
+
+    Only the status, the host family, the downloader (from a fixed set), sizes,
+    duration and an exception class name go out: never the URL, the destination
+    or the error message (either can carry a path or a token). Telemetry must
+    never change how a download ends, so any failure here is swallowed.
+    """
+    props: dict[str, Any] = {
+        "status": state.status,
+        "source": _source_kind(state.url),
+        "downloader": state.downloader if state.downloader in _KNOWN_DOWNLOADERS else "other",
+        "seconds": None if seconds is None else round(seconds, 3),
+        "completed_bytes": state.completed_bytes if completed_bytes is None else completed_bytes,
+        "total_bytes": state.total_bytes,
+    }
+    if reason is not None:
+        props["reason"] = reason
+    if error_type is not None:
+        props["error_type"] = error_type
+    with contextlib.suppress(Exception):
+        tracking.track_event("model:download_finished", props)
+
+
 @app.command("_download-worker", hidden=True)
 def _download_worker(
     state_file: Annotated[str, typer.Option("--state", help="Path to the download state file.")],
@@ -1481,6 +1543,7 @@ def _download_worker(
     Hidden: agents address downloads through `comfy model download-status` /
     `downloads` / `download-cancel`, never by invoking this directly.
     """
+    started = time.monotonic()
     path = pathlib.Path(state_file)
     state = download_state.read_path(path)
     if state is None:
@@ -1576,6 +1639,8 @@ def _download_worker(
             state.error = None
             with contextlib.suppress(OSError):
                 download_state.write_path(path, state)
+        # No telemetry here: a cancel is reported by `download-cancel` itself
+        # (see `_track_download_result`).
         # This is the `download-cancel`-before-the-worker-starts path: cancel
         # itself never touches the claim, the worker boots, sees the sentinel and
         # releases it here on the way out.
@@ -1593,8 +1658,10 @@ def _download_worker(
         state.error = "another download claimed this destination first"
         with contextlib.suppress(OSError):
             download_state.write_path(path, state)
+        _track_download_result(state, seconds=time.monotonic() - started, reason="claim_lost")
         raise typer.Exit(code=1)
 
+    result: dict[str, str] | None = None
     try:
         state.pid = os.getpid()
         state.pid_create_time = download_state.process_create_time(os.getpid())
@@ -1654,6 +1721,7 @@ def _download_worker(
             state.error = _friendly_network_error(e) if isinstance(e, Exception) else f"{type(e).__name__}"
             with contextlib.suppress(OSError):
                 download_state.write_path(path, state)
+            result = {"error_type": type(e).__name__}
             raise typer.Exit(code=1) from None
 
         # A transfer that beat the cancel to the finish line stays `completed` and
@@ -1671,8 +1739,14 @@ def _download_worker(
             state.total_bytes = state.completed_bytes
         with contextlib.suppress(OSError):
             download_state.write_path(path, state)
+        result = {}
     finally:
         release()
+        # After `release()`: the terminal status is already on disk, and the
+        # first event lazily starts the providers, which must not hold the
+        # destination claim against an immediate resubmit.
+        if result is not None:
+            _track_download_result(state, seconds=time.monotonic() - started, **result)
 
 
 def _render_download_rows(rows: list[dict]) -> None:
@@ -2711,6 +2785,12 @@ def download_cancel(
     # from the response headers — and that total is the only thing that tells a
     # finished file from a partial one.
     state = download_state.read(workspace, download_id) or state
+    # Whether this cancel is the one that ends the download. A worker that
+    # finished or failed in the race already reported that; a foreground record
+    # has no worker telemetry contract at all. `cancelled` here is the worker
+    # acknowledging *this* invocation's sentinel (a record cancelled earlier
+    # returned above), and the worker never reports a cancel, so it is ours.
+    report_cancel = not state.is_foreground and state.status not in ("completed", "failed")
 
     removed = False
     partial = pathlib.Path(state.dest)
@@ -2755,11 +2835,21 @@ def download_cancel(
                 removed = True
         state.status = "cancelled"
         state.error = None if stopped else "worker may still be running; partial file left in place"
+        progress = state.completed_bytes
         if removed:
             state.completed_bytes = 0
 
     with contextlib.suppress(OSError, ValueError):
         download_state.write(workspace, state)
+
+    if report_cancel and not finished:
+        started_at = download_state._parse_iso(state.started_at)
+        _track_download_result(
+            state,
+            seconds=(datetime.now(timezone.utc) - started_at).total_seconds() if started_at else None,
+            completed_bytes=progress,
+            reason="cancelled",
+        )
 
     payload = download_state.status_payload(state)
     if finished:
