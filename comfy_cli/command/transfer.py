@@ -71,8 +71,9 @@ def _default_out_dir() -> str:
 # ---------------------------------------------------------------------------
 
 
-# Stripped on every download redirect so auth never crosses origins.
-_AUTH_HEADERS_TO_STRIP = frozenset({"authorization", "x-api-key", "x-comfy-api-key", "cookie"})
+# Stripped on every download redirect so auth, and the cloud project it is
+# scoped to, never cross origins.
+_AUTH_HEADERS_TO_STRIP = frozenset({"authorization", "x-api-key", "x-comfy-api-key", "cookie", "x-comfy-project-id"})
 _MAX_REDIRECTS = 5
 
 

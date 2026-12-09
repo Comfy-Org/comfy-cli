@@ -19,6 +19,7 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import tracking
+from comfy_cli.cloud_project import CloudProjectOption
 from comfy_cli.command.cloud_http import (
     ResponseUnparseable,
     cloud_target_or_local_error,
@@ -156,6 +157,7 @@ def ls_cmd(
         ),
     ] = True,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import http.client
     import urllib.error
@@ -284,6 +286,7 @@ def ensure_cmd(
         typer.Option("--tags", help="Comma-separated tags to attach (>=1 required by the API)."),
     ] = "input",
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import http.client
     import urllib.error
@@ -311,6 +314,12 @@ def ensure_cmd(
         )
         extra = None
         if isinstance(e, urllib.error.HTTPError) and e.code == 404:
+            from comfy_cli.command._cloud_errors import peek_project_refusal
+
+            refused, e = peek_project_refusal(e, {"status": 404, "operation": "ensure"}, is_cloud=target.is_cloud)
+            if refused is not None:
+                renderer.error(**refused)
+                raise typer.Exit(code=1) from e
             suggestions = _near_hash_suggestions(hash, target)
             if suggestions:
                 best = suggestions[0]
@@ -536,8 +545,11 @@ class _ResumableRefused(Exception):
 
 
 def _error_text(e) -> str:
+    from comfy_cli.command._cloud_errors import _MAX_SCOPE_BODY_BYTES
+
+    # Whole (bounded) so a long refusal still parses; `details.body` is capped where it is emitted.
     try:
-        return (e.read(1000) or b"").decode("utf-8", "replace")
+        return (e.read(_MAX_SCOPE_BODY_BYTES) or b"").decode("utf-8", "replace")
     except Exception:  # noqa: BLE001 — a failed read must not pre-empt the envelope
         return ""
 
@@ -575,6 +587,13 @@ def _http_failure(
         )
         return typer.Exit(code=1)
     body = redact(_error_text(e) if body is None else body)
+    from comfy_cli.command._cloud_errors import project_refusal_error
+
+    # Every caller here talks to Comfy Cloud (`cloud_target_or_local_error`).
+    project_error = project_refusal_error(e.code, body, {"status": e.code, "operation": operation}, is_cloud=True)
+    if project_error is not None:
+        renderer.error(**project_error)
+        return typer.Exit(code=1)
     try:
         parsed = json.loads(body)
     except (ValueError, RecursionError):
@@ -623,7 +642,7 @@ def _http_failure(
             operation=operation,
             message=f"HTTP {e.code} during {operation}",
             hint="check `details.body` for the server's message",
-            details={"status": e.code, "body": body, "operation": operation},
+            details={"status": e.code, "body": body[:1000], "operation": operation},
         )
     return typer.Exit(code=1)
 
@@ -837,6 +856,12 @@ def _complete_upload(renderer, target, sign_in, upload_id: str, body: dict, *, r
         except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
             code = e.code if isinstance(e, urllib.error.HTTPError) else None
             if code == 404:
+                from comfy_cli.command._cloud_errors import peek_project_refusal
+
+                refused, e = peek_project_refusal(e, {"status": 404, "operation": "complete"}, is_cloud=target.is_cloud)
+                if refused is not None:
+                    renderer.error(**refused)
+                    raise typer.Exit(code=1) from None
                 raise SessionExpired() from None
             if (code is not None and code != 429 and code < 500) or _clock() - started >= STALL_SECONDS:
                 raise _http_failure(renderer, e, "complete", sign_in) from None
@@ -1079,6 +1104,7 @@ def upload_cmd(
         ),
     ] = False,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     get_renderer().info(DEPLOYMENT_POINTER)
     run_upload(file, folder, where=where, dry_run=dry_run, command="assets library upload")
@@ -1614,6 +1640,12 @@ def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, fol
     if not isinstance(e, urllib.error.HTTPError):
         return _http_failure(renderer, e, "import", sign_in, redact=hide)
     body = hide(_error_text(e))
+    from comfy_cli.command._cloud_errors import project_refusal_error
+
+    project_error = project_refusal_error(e.code, body, {"status": e.code, "operation": "import"}, is_cloud=True)
+    if project_error is not None:
+        renderer.error(**project_error)
+        return typer.Exit(code=1)
     if e.code not in (400, 403, 422):
         return _http_failure(renderer, e, "import", sign_in, body=body, redact=hide)
     try:

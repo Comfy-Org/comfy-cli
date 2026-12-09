@@ -42,6 +42,7 @@ import typer
 from websocket import WebSocket, WebSocketException, WebSocketTimeoutException
 
 from comfy_cli import cancellation, execution_errors, jobs_state, tracking
+from comfy_cli.cloud_project import CloudProjectOption
 from comfy_cli.env_checker import check_comfy_server_running
 from comfy_cli.host_port import report_usage_error
 from comfy_cli.host_port import resolve_host_port as _resolve_host_port
@@ -712,6 +713,7 @@ def ls_cmd(
             help="Live-refresh the table every 2s (pretty mode only). Ctrl-C to exit.",
         ),
     ] = False,
+    cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
 
@@ -1509,6 +1511,7 @@ def status_cmd(
         str | None,
         typer.Option("--where", help="'local' (default) or 'cloud'."),
     ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
     if _stamp_where(renderer, where) == "cloud":
@@ -1977,6 +1980,7 @@ def wait_cmd(
     ] = 5.0,
     timeout: Annotated[float, typer.Option("--timeout", help="Give up after this many seconds total.")] = 1800.0,
     wait_all: Annotated[bool, typer.Option("--all", help="Wait on all locally-tracked non-terminal jobs.")] = False,
+    cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
     where_label = _stamp_where(renderer, where)
@@ -2101,6 +2105,7 @@ def cancel_cmd(
         str | None,
         typer.Option("--where", help="'local' (default) or 'cloud'."),
     ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
     if _stamp_where(renderer, where) == "cloud":
@@ -2897,6 +2902,7 @@ def watch_cmd(
             ),
         ),
     ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
 

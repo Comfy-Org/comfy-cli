@@ -30,6 +30,7 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import tracking
+from comfy_cli.cloud_project import CloudProjectOption
 from comfy_cli.file_utils import atomic_write_text
 
 # Aliased at module scope rather than lazy-imported: a class used in ``except``
@@ -1585,7 +1586,12 @@ def _cloud_folder_is_empty(target, folder: str) -> bool:
         _, body = _http_request(target.url("userdata") + "?" + query, target)
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return True
+            from comfy_cli.command._cloud_errors import peek_project_refusal
+
+            refused, readable = peek_project_refusal(e, {}, is_cloud=target.is_cloud)
+            if refused is None:
+                return True
+            raise readable from e
         raise
     return not body
 
@@ -1993,6 +1999,13 @@ def _cloud_replace_save(
         _, current = _userdata_request(_userdata_file_url(target, key), target)
     except urllib.error.HTTPError as e:
         if e.code == 404:
+            from comfy_cli.command._cloud_errors import peek_project_refusal
+
+            refused, e = peek_project_refusal(e, {"status": 404, "operation": "save"}, is_cloud=target.is_cloud)
+            if refused is not None:
+                renderer.error(**refused)
+                raise typer.Exit(code=1) from e
+        if e.code == 404:
             renderer.error(
                 code="workflow_replace_missing",
                 message=f"the Cloud Workflows sidebar has no file {filename!r} to replace; nothing was saved",
@@ -2247,6 +2260,7 @@ def list_cmd(
         typer.Option("--order", help="Sort direction: asc | desc."),
     ] = "desc",
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
     import urllib.parse
@@ -2409,6 +2423,7 @@ def get_cmd(
         typer.Option("--out", "-o", show_default=False, help="Write JSON to this file instead of stdout."),
     ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
@@ -2531,6 +2546,7 @@ def save_cmd(
         ),
     ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
@@ -2751,6 +2767,7 @@ def delete_cmd(
         typer.Argument(help="Workflow id to delete: cloud UUID, or local path under workflows/ (e.g. flux.json)."),
     ],
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 

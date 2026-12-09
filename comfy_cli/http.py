@@ -89,6 +89,9 @@ def target_auth_headers(target) -> dict[str, str]:
     given both credentials it would authenticate at the gateway as the API
     key while handing partner-API nodes the OAuth identity, and the resulting
     401 could never refresh.
+
+    The selected cloud project rides here too, so it shares the ``is_cloud``
+    gate and reaches every authed Cloud call a command makes.
     """
     headers: dict[str, str] = {}
     if target.is_cloud:
@@ -96,6 +99,10 @@ def target_auth_headers(target) -> dict[str, str]:
             headers["Authorization"] = f"Bearer {target.auth_token}"
         elif target.api_key:
             headers["X-API-Key"] = target.api_key
+        if getattr(target, "project_id", None):
+            from comfy_cli.cloud_project import HEADER
+
+            headers[HEADER] = target.project_id
     return headers
 
 

@@ -9,6 +9,7 @@ patch surface stays stable.
 
 import json
 import logging
+import shlex
 import sys
 import time
 import uuid
@@ -1319,8 +1320,13 @@ def execute_cloud(
     ``preloaded`` short-circuits file loading with an in-memory API-format graph
     (the ``comfy run --prompt`` injected default), mirroring :func:`execute`.
     """
-    from comfy_cli.comfy_client import Client, HTTPError, Unauthenticated, _group_outputs
-    from comfy_cli.command._cloud_errors import emit_status_error, free_tier_refusal, insufficient_scope_error
+    from comfy_cli.comfy_client import Client, CloudProjectRefused, HTTPError, Unauthenticated, _group_outputs
+    from comfy_cli.command._cloud_errors import (
+        cloud_project_refused_error,
+        emit_status_error,
+        free_tier_refusal,
+        insufficient_scope_error,
+    )
     from comfy_cli.target import resolve_target
 
     renderer = get_renderer()
@@ -1595,6 +1601,11 @@ def execute_cloud(
             base_url=target.base_url,
         )
 
+    # The CLI's own follow-up commands must ask the project the job went to.
+    watch_command = f"comfy jobs watch {submit.prompt_id} --where cloud" + (
+        f" --cloud-project {shlex.quote(target.project_id)}" if target.project_id else ""
+    )
+
     if not wait:
         _, state_file = _init_queued_state(
             submit.prompt_id,
@@ -1615,10 +1626,11 @@ def execute_cloud(
         # watcher inherits COMFY_CLOUD_AUTH_TOKEN / COMFY_CLOUD_API_KEY and
         # outlives us, so launching one that can read no record is a
         # credential-holding orphan for nothing.
-        watcher_spawned = state_file is not None and _spawn_watcher(submit.prompt_id, where="cloud", notify=notify)
+        watcher_spawned = state_file is not None and _spawn_watcher(
+            submit.prompt_id, where="cloud", notify=notify, project_id=target.project_id
+        )
         # Durable record + watcher exist: safe to announce.
         _emit_queued_cloud()
-        watch_command = f"comfy jobs watch {submit.prompt_id} --where cloud"
         _announce_async_queued(
             submit.prompt_id,
             client_id,
@@ -1718,7 +1730,7 @@ def execute_cloud(
             renderer.error(
                 code="cloud_timeout",
                 message=str(e),
-                hint=f"the cloud job went silent for {timeout}s; raise --timeout or watch via `comfy jobs watch {submit.prompt_id} --where cloud`",
+                hint=f"the cloud job went silent for {timeout}s; raise --timeout or watch via `{watch_command}`",
                 details={"prompt_id": submit.prompt_id},
             )
             raise typer.Exit(code=1) from e
@@ -1730,10 +1742,16 @@ def execute_cloud(
             raise typer.Exit(code=1) from e
         except HTTPError as e:
             follow_up = (
-                f"follow the job already submitted with `comfy jobs watch {submit.prompt_id} --where cloud`;"
+                f"follow the job already submitted with `{watch_command}`;"
                 " do not re-run, that would submit a second job"
             )
-            if e.status == 429:
+            if isinstance(e, CloudProjectRefused):
+                # Like a 429 below: the job was accepted and its outcome is
+                # unknown, so the record stays non-terminal for a later poll.
+                state.error = cloud_project_refused_error(
+                    e.project_id, e.reason, e.server_message, {"status": e.status, "prompt_id": submit.prompt_id}
+                )
+            elif e.status == 429:
                 # Throttled polling says nothing about the job, which was
                 # accepted and may still be running. Leave the record
                 # non-terminal, like the detached watcher does, so the next
@@ -1761,6 +1779,9 @@ def execute_cloud(
                     or {"code": "cloud_http_error", "message": str(e)}
                 )
             jobs_state.write(state)
+            if isinstance(e, CloudProjectRefused):
+                renderer.error(**state.error)
+                raise typer.Exit(code=1) from e
             emit_status_error(
                 renderer,
                 status=e.status,

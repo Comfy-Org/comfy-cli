@@ -22,6 +22,7 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import execution_errors, jobs_state
+from comfy_cli.cloud_project import CloudProjectOption
 
 app = typer.Typer(hidden=True)
 
@@ -78,6 +79,7 @@ def watch_job(
     host: Annotated[str | None, typer.Option("--host")] = None,
     port: Annotated[int | None, typer.Option("--port")] = None,
     notify: Annotated[bool, typer.Option("--notify/--no-notify")] = True,
+    cloud_project: CloudProjectOption = None,
 ):
     state = jobs_state.read(prompt_id)
     if state is None:
@@ -428,10 +430,17 @@ def _cloud_poll_error(prompt_id: str, e: Exception) -> dict[str, Any]:
     A 429 the client already retried to exhaustion is throttling, not a broken
     poll: record the same ``cloud_rate_limited`` shape the foreground commands
     emit (with the prompt id and ``details.retry_after``) so a reader of the
-    state file knows to back off. Anything else stays ``watcher_poll_error``.
+    state file knows to back off. A refused cloud project keeps its
+    ``cloud_project_refused`` shape. Anything else stays ``watcher_poll_error``.
     """
-    from comfy_cli.comfy_client import HTTPError
+    from comfy_cli.comfy_client import CloudProjectRefused, HTTPError
 
+    if isinstance(e, CloudProjectRefused):
+        from comfy_cli.command._cloud_errors import cloud_project_refused_error
+
+        return cloud_project_refused_error(
+            e.project_id, e.reason, e.server_message, {"status": e.status, "prompt_id": prompt_id}
+        )
     if isinstance(e, HTTPError) and e.status == 429:
         from comfy_cli.command._cloud_errors import rate_limited_error
 
