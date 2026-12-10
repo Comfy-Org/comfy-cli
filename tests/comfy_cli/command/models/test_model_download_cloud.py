@@ -36,6 +36,14 @@ _DONE = {
 _RECORD = {"id": _ASSET, "name": "style.safetensors", "loader_path": "style.safetensors"}
 
 
+def _patch_open(monkeypatch, fake):
+    """Serve ``fake`` for both plain ``urlopen`` and ``cloud_http.http_request``'s redirect-following opener."""
+    from comfy_cli.command import cloud_http
+
+    monkeypatch.setattr("urllib.request.urlopen", fake)
+    monkeypatch.setattr(cloud_http._follow_opener(), "open", fake)
+
+
 class _Resp:
     def __init__(self, status: int, body: Any):
         self.status = status
@@ -110,7 +118,7 @@ def cloud_target(monkeypatch):
 
 def _import(monkeypatch, json_renderer, args: list[str], routes: dict) -> tuple[dict, int, _Cloud]:
     cloud = _Cloud(routes)
-    monkeypatch.setattr("urllib.request.urlopen", cloud)
+    _patch_open(monkeypatch, cloud)
     result = runner.invoke(models.app, ["download", *args])
     lines = json_renderer.machine_stream.getvalue().strip().splitlines()
     assert len(lines) == 1, f"expected one envelope, got {lines!r} (exc={result.exception!r})"

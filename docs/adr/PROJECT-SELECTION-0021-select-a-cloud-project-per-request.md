@@ -35,11 +35,17 @@ same word would make flags, config keys and errors ambiguous.
   `download`, `jobs`, `workflow` list/get/save/delete/check and `assets
   library`). A value is 1-128 visible ASCII characters without `%`; a
   malformed environment or saved value is a usage error naming its source,
-  never a silent fall back to the default project. `comfy_cli/cloud_project.py`
-  owns the resolution, and the root command clears the flag before each
-  invocation.
-- The header is sent only on requests to Comfy Cloud, and dropped on download
-  redirects that leave it, like the credential. `resolve_target` puts the
+  never a silent fall back to the default project; its hint says how to
+  recover (`comfy cloud project clear`, or unset `COMFY_CLOUD_PROJECT_ID`).
+  `cloud status` reads workspace billing and does not resolve the project.
+  `comfy_cli/cloud_project.py` owns the resolution; the flag is cleared when
+  its command's context or the root context closes (so also after a parse
+  failure), and the root command clears it before each invocation.
+- The header is sent only to the Comfy Cloud origin (scheme, host and port of
+  the base URL), like the credential: `comfy download` attaches neither to an
+  output link on another origin, including links piped in on stdin.
+  `cloud_http.http_request` keeps both on a redirect only while it stays on
+  the same origin; a download redirect never keeps them. `resolve_target` puts the
   project on the cloud `Target`, and `target_auth_headers` adds the header
   behind the same `is_cloud` gate as the credential. Local targets, `Target`s built by hand
   (deploy and build APIs) and the Router path (`comfy generate`, which uses
@@ -49,11 +55,21 @@ same word would make flags, config keys and errors ambiguous.
   cloud error handlers map it, so do the paths that read a 404 as their own
   answer (an empty folder, a lost upload session), and a refusal raised by the
   `Client` that no command handles is mapped where the CLI catches uncaught
-  errors. A local target's errors are never read as project refusals.
+  errors. The `/object_info` catalog fetch raises it rather than a load error,
+  and the catalog cache is keyed by base URL and project, so no cached
+  catalog answers for a refused project; `run` maps it before submitting. A local target's errors
+  are never read as project refusals: the shared handlers take `is_cloud` as a
+  required argument. The reasons are `not_found`, `permission_denied`,
+  `project_frozen`, `project_id_invalid` and `projects_not_available`. A
+  refusal after a job was submitted tells the user to follow that job with the
+  same `--cloud-project`, not to drop it.
   `permission_denied` can come from the caller's role in the project or in
   the workspace.
 - A detached `comfy run` watcher is started with the run's project, so it polls
-  the project the job was submitted to.
+  the project the job was submitted to; a run that named none starts it with
+  the hidden `--cloud-project-none`, so a later env or saved value cannot
+  redirect it. A refusal raised while `run --wait` probes progress ends the
+  wait instead of being absorbed into a silence timeout.
 
 ## Alternatives considered
 
@@ -82,8 +98,9 @@ same word would make flags, config keys and errors ambiguous.
 
 ### Negative
 
-- The flag is module state set by the option callback and cleared by the
-  root command before each invocation.
+- The flag is module state set by the option callback and cleared when the
+  command's or the root context closes. A single-command Typer app invoked
+  in-process whose own parse fails has no outer context to close.
 - A saved default applies to every cloud command, so a stale id fails every
   call until it is cleared; the error hint says how.
 
@@ -93,10 +110,8 @@ same word would make flags, config keys and errors ambiguous.
   the default project, so the CLI cannot report that case on job, workflow or
   asset routes.
 - A few callers with their own error handling do not map a refusal yet:
-  `cloud status` reports a project 403 as `cloud_unauthorized`, `system`
-  reports it as a generic HTTP error, `jobs ls --watch` keeps rendering after a
-  failed list, and `workflow check` treats a refused `/object_info` as a load
-  error and may use its cache.
+  `system` reports it as a generic HTTP error and `jobs ls --watch` keeps
+  rendering after a failed list.
 - A 404 `not_found` from the project check is told apart from a missing job or
   workflow only by the server's lowercase code; resource lookups answer
   `NOT_FOUND`.
@@ -108,9 +123,6 @@ same word would make flags, config keys and errors ambiguous.
   project header; those that address a project name it in the URL path. Their refusals
   are `cloud_project_management_refused`, since they are not about the
   selection. Archiving, renaming and deleting projects are not covered.
-- `cloud_http.http_request` follows redirects by default and keeps every
-  header, the credential included; the project header shares that existing
-  gap until the credential's is closed.
 
 ## Validation
 

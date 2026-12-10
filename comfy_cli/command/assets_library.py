@@ -189,7 +189,7 @@ def ls_cmd(
         _, body = http_request(url, target, strict_json=True)
     # HTTPException: a connection closed partway through the body (IncompleteRead).
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, http.client.HTTPException) as e:
-        raise handle_cloud_http_error(renderer, e, operation="list") from e
+        raise handle_cloud_http_error(renderer, e, operation="list", is_cloud=target.is_cloud) from e
     except ResponseUnparseable as e:
         renderer.error(
             code="cloud_http_error",
@@ -338,6 +338,7 @@ def ensure_cmd(
             id_label="hash",
             resource_id=hash,
             not_found_details=extra,
+            is_cloud=target.is_cloud,
         ) from e
 
     # Unlike `ls`, an EMPTY body is an error here, not an empty result: a POST
@@ -590,7 +591,9 @@ def _http_failure(
     from comfy_cli.command._cloud_errors import project_refusal_error
 
     # Every caller here talks to Comfy Cloud (`cloud_target_or_local_error`).
-    project_error = project_refusal_error(e.code, body, {"status": e.code, "operation": operation}, is_cloud=True)
+    project_error = project_refusal_error(
+        e.code, body, {"status": e.code, "operation": operation}, is_cloud=True, redact=redact
+    )
     if project_error is not None:
         renderer.error(**project_error)
         return typer.Exit(code=1)
@@ -643,6 +646,7 @@ def _http_failure(
             message=f"HTTP {e.code} during {operation}",
             hint="check `details.body` for the server's message",
             details={"status": e.code, "body": body[:1000], "operation": operation},
+            is_cloud=True,
         )
     return typer.Exit(code=1)
 
@@ -1642,7 +1646,9 @@ def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, fol
     body = hide(_error_text(e))
     from comfy_cli.command._cloud_errors import project_refusal_error
 
-    project_error = project_refusal_error(e.code, body, {"status": e.code, "operation": "import"}, is_cloud=True)
+    project_error = project_refusal_error(
+        e.code, body, {"status": e.code, "operation": "import"}, is_cloud=True, redact=hide
+    )
     if project_error is not None:
         renderer.error(**project_error)
         return typer.Exit(code=1)

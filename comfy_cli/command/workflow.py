@@ -1116,7 +1116,9 @@ def _http_request(
         raise _ResponseUnparseable() from e
 
 
-def _handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | None = None) -> typer.Exit:
+def _handle_cloud_http_error(
+    renderer, e, *, operation: str, is_cloud: bool, workflow_id: str | None = None
+) -> typer.Exit:
     """Map HTTP failures to envelope codes. Returns an Exit to ``raise from``.
 
     Thin wrapper over the shared cloud-error mapper that supplies the
@@ -1154,6 +1156,7 @@ def _handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | 
         not_found_hint="list available workflows via `comfy --json workflow list`",
         id_label="workflow_id",
         resource_id=workflow_id,
+        is_cloud=is_cloud,
     )
 
 
@@ -1806,9 +1809,9 @@ def _cloud_folder_save(
         except urllib.error.HTTPError as e:
             if e.code == 409:
                 continue
-            raise _handle_cloud_http_error(renderer, e, operation="save") from e
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
         except _request_errors() as e:
-            raise _handle_cloud_http_error(renderer, e, operation="save") from e
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
         saved = (folder, key, raw)
         break
     if saved is None:
@@ -1887,9 +1890,9 @@ def _cloud_shared_folder_save(
         except urllib.error.HTTPError as e:
             if e.code == 409:
                 continue
-            raise _handle_cloud_http_error(renderer, e, operation="save") from e
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
         except _request_errors() as e:
-            raise _handle_cloud_http_error(renderer, e, operation="save") from e
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
         saved = (key, raw)
         break
     if saved is None:
@@ -2013,9 +2016,9 @@ def _cloud_replace_save(
                 details={"filename": filename},
             )
             raise typer.Exit(code=1) from e
-        raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
     except _request_errors() as e:
-        raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
 
     current_sha256 = hashlib.sha256(current).hexdigest()
     if expected_sha256 is not None and current_sha256 != expected_sha256:
@@ -2040,7 +2043,7 @@ def _cloud_replace_save(
             headers=headers,
         )
     except _request_errors() as e:
-        raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
 
     warnings: list[dict[str, str]] = []
     if name_ignored:
@@ -2305,7 +2308,7 @@ def list_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="list") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="list") from e
 
     # A non-empty body decodes here only if it was valid JSON; guard the shape the
     # way ``get``/``save`` do. An empty body is a legitimate ``None`` (→ no rows), but
@@ -2447,7 +2450,9 @@ def get_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="get", workflow_id=workflow_id) from e
+        raise _handle_cloud_http_error(
+            renderer, e, is_cloud=target.is_cloud, operation="get", workflow_id=workflow_id
+        ) from e
 
     if not isinstance(body, dict) or "workflow_json" not in body:
         renderer.error(
@@ -2719,7 +2724,7 @@ def save_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
 
     workflow_id = (resp or {}).get("id") if isinstance(resp, dict) else None
     payload = {
@@ -2792,7 +2797,9 @@ def delete_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="delete", workflow_id=workflow_id) from e
+        raise _handle_cloud_http_error(
+            renderer, e, is_cloud=target.is_cloud, operation="delete", workflow_id=workflow_id
+        ) from e
 
     payload: dict[str, Any] = {"workflow_id": workflow_id, "deleted": True}
     if kept is not None:

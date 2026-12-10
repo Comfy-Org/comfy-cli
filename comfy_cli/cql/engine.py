@@ -4479,9 +4479,26 @@ def _load_from_target(*, mode: str = "local", host: str | None = None, port: int
     except urllib.error.HTTPError as e:
         body = ""
         try:
-            body = e.read().decode("utf-8", errors="replace")[:500]
+            body = (e.read(64 * 1024) or b"").decode("utf-8", errors="replace")
         except Exception:
             pass
+        if target.is_cloud and target.project_id:
+            from comfy_cli.cloud_project import refusal
+
+            refused = refusal(e.code, body)
+            if refused is not None:
+                from comfy_cli.comfy_client import CloudProjectRefused
+
+                # Not a LoadError: a cached catalog must not answer for a refused project.
+                raise CloudProjectRefused(
+                    e.code,
+                    e.reason or "HTTP error",
+                    body,
+                    project_id=target.project_id,
+                    reason=refused[0],
+                    server_message=refused[1],
+                ) from e
+        body = body[:500]
         hint = "run `comfy cloud login`" if target.is_cloud else "run `comfy launch` first"
         raise LoadError(
             f"HTTP {e.code} from {url}: {body[:200]}",

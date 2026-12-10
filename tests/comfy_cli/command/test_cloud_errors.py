@@ -35,6 +35,7 @@ def _handle(renderer, e: Exception) -> typer.Exit:
         not_found_hint="check `comfy jobs ls --where cloud`",
         id_label="prompt_id",
         resource_id="p1",
+        is_cloud=True,
     )
 
 
@@ -267,6 +268,7 @@ def _emit_submit(body: str, status: int = 429):
         hint="check the workflow is valid",
         details={"status": status, "body": body},
         rate_limited_next_step="check `comfy jobs ls --where cloud` for this job before re-running",
+        is_cloud=True,
     )
     return renderer.calls[0]
 
@@ -372,6 +374,7 @@ def test_403_free_tier_detected_from_scope_body_when_details_omit_or_cut_the_bod
             hint="check the workflow is valid",
             details=details,
             scope_body=full,
+            is_cloud=True,
         )
         call = renderer.calls[0]
         assert call["code"] == "cloud_api_key_not_allowed", details
@@ -576,6 +579,7 @@ def test_emit_status_error_maps_insufficient_scope():
         message="Cloud server rejected the workflow (HTTP 403)",
         hint="check the workflow",
         details={"status": 403, "body": _SCOPE_BODY.decode()},
+        is_cloud=True,
     )
 
     (call,) = renderer.calls
@@ -599,6 +603,7 @@ def test_emit_status_error_poll_detects_scope_without_body_in_details():
         details={"status": 403, "prompt_id": "p1"},
         scope_body="denied",
         www_authenticate='Bearer error="insufficient_scope", scope="comfy-cloud:jobs:read"',
+        is_cloud=True,
     )
 
     (call,) = renderer.calls
@@ -682,7 +687,7 @@ def test_cloud_http_handler_maps_insufficient_scope():
     renderer = _FakeRenderer()
     e = urllib.error.HTTPError("https://x/api/x", 403, "Forbidden", _SCOPE_HEADERS, io.BytesIO(_SCOPE_BODY))
 
-    exit_exc = workflow_handler(renderer, e, operation="save")
+    exit_exc = workflow_handler(renderer, e, operation="save", is_cloud=True)
 
     assert exit_exc.exit_code == 1
     (call,) = renderer.calls
@@ -715,7 +720,7 @@ def test_cloud_http_handler_detects_scope_field_past_display_cap():
     renderer = _FakeRenderer()
     e = urllib.error.HTTPError("https://x/api/x", 403, "Forbidden", {}, io.BytesIO(_LONG_SCOPE_BODY))
 
-    workflow_handler(renderer, e, operation="save")
+    workflow_handler(renderer, e, operation="save", is_cloud=True)
 
     (call,) = renderer.calls
     assert call["details"]["required_scope"] == "comfy-cloud:agent:write"
