@@ -1223,8 +1223,10 @@ def _with_build_origin(definition: dict) -> dict:
     so a build made here is told apart from one made in Platform or Desktop:
     ``comfy-cli`` at a terminal, ``comfy-cli/<agent>`` under an agent. The
     CLI made this build, so a create names it even when the spec was pulled
-    from a build Desktop or Platform made."""
-    return {**definition, "uiOrigin": usage_source()}
+    from a build Desktop or Platform made. A custom ``COMFY_USER_AGENT``
+    label gets the same credential scrub as ``caller_kind``."""
+    client, sep, kind = usage_source().partition("/")
+    return {**definition, "uiOrigin": f"{client}{sep}{tracking._sanitize_caller_kind(kind)}"}
 
 
 def _reject_rival_import(renderer, from_snapshot: str | None, from_workflow: str | None) -> None:

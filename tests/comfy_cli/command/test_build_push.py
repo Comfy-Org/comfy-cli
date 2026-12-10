@@ -1544,3 +1544,8 @@ def test_build_limit_under_another_status_keeps_the_generic_envelope(
     # Then
     error = envelope(result)["error"]
     assert (error["code"], error["details"]["status"]) == ("build_builder_error", 500)
+
+
+def test_a_custom_agent_label_shaped_like_a_url_loses_its_credentials(monkeypatch):
+    monkeypatch.setattr(build, "usage_source", lambda: "comfy-cli/https://svc:secret@host/agent?token=t")
+    assert build._with_build_origin({"models": []})["uiOrigin"] == "comfy-cli/https://host/agent"
