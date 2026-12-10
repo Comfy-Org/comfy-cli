@@ -159,6 +159,9 @@ def _spawn_watcher(
     if project_id:
         # The watcher must poll the project the job was submitted to.
         argv += ["--cloud-project", project_id]
+    elif where == "cloud":
+        # The submit used the default project; a later env or saved value must not change that.
+        argv += ["--cloud-project-none"]
 
     try:
         popen_detached(

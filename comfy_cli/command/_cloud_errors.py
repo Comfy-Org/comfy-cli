@@ -324,12 +324,15 @@ def free_tier_refusal(operation: str, status: int, body: str | None, details: di
     return free_tier_api_key_error(operation, server_message, details)
 
 
-def project_refusal_error(status: int, body: str | None, details: dict, *, is_cloud: bool) -> dict | None:
-    """The ``cloud_project_refused`` envelope fields when a Cloud ``body`` refuses the selected project, else None."""
+def project_refusal_error(status: int, body: str | None, details: dict, *, is_cloud: bool, redact=None) -> dict | None:
+    """The ``cloud_project_refused`` envelope fields when a Cloud ``body`` refuses the selected project, else None.
+
+    ``redact`` scrubs the decoded server message (see :func:`comfy_cli.cloud_project.refusal`).
+    """
     from comfy_cli.cloud_project import get_project_id, refusal
 
     project_id = get_project_id() if is_cloud else None
-    refused = refusal(status, body) if project_id else None
+    refused = refusal(status, body, redact) if project_id else None
     if refused is None:
         return None
     return cloud_project_refused_error(project_id, *refused, details)
@@ -340,14 +343,14 @@ def peek_project_refusal(
 ) -> tuple[dict | None, urllib.error.HTTPError]:
     """``(cloud_project_refused fields or None, e)`` for a caller that would read ``e`` as its own answer.
 
-    The body is read only while a project is selected; then the returned error is
-    a copy whose body can still be read.
+    The body is read only while a project is selected and the status can carry a
+    project refusal; then the returned error is a copy whose body can still be read.
     """
     import io
 
-    from comfy_cli.cloud_project import get_project_id
+    from comfy_cli.cloud_project import _REFUSALS, get_project_id
 
-    if not (is_cloud and get_project_id()):
+    if e.code not in _REFUSALS or not (is_cloud and get_project_id()):
         return None, e
     try:
         raw = e.read(_MAX_SCOPE_BODY_BYTES) or b""
@@ -363,16 +366,29 @@ _PROJECT_REFUSAL_HINTS = {
 }
 
 
-def cloud_project_refused_error(project_id: str, reason: str, server_message: str, details: dict) -> dict:
+def cloud_project_refused_error(
+    project_id: str, reason: str, server_message: str, details: dict, *, submitted_prompt_id: str | None = None
+) -> dict:
+    """``submitted_prompt_id`` names a job already accepted in this project, which only this project can follow."""
     first = _PROJECT_REFUSAL_HINTS.get(reason, "check the project id and that you are a member of it")
+    if submitted_prompt_id:
+        import shlex
+
+        second = (
+            f"job {submitted_prompt_id} was already submitted in this project, so do not drop the project or re-run; "
+            "restore your access to the project, then check the job with "
+            f"`comfy jobs status {shlex.quote(submitted_prompt_id)} --where cloud --cloud-project {shlex.quote(project_id)}`"
+        )
+    else:
+        second = (
+            "to use the workspace's default project, drop `--cloud-project`, "
+            "unset `COMFY_CLOUD_PROJECT_ID` or run `comfy cloud project clear`"
+        )
     return dict(
         code="cloud_project_refused",
         message=f"Comfy Cloud refused cloud project {project_id!r} ({reason})"
         + (f": {server_message}" if server_message else ""),
-        hint=(
-            f"{first}; to use the workspace's default project, drop `--cloud-project`, "
-            "unset `COMFY_CLOUD_PROJECT_ID` or run `comfy cloud project clear`"
-        ),
+        hint=f"{first}; {second}",
         details={**details, "cloud_project": project_id, "reason": reason},
     )
 
@@ -389,7 +405,7 @@ def emit_status_error(
     rate_limited_next_step: str = _DEFAULT_RATE_LIMITED_NEXT_STEP,
     scope_body: str | None = None,
     www_authenticate: tuple[str, ...] | str | None = None,
-    is_cloud: bool = True,
+    is_cloud: bool,
 ) -> None:
     """Emit the envelope for a cloud HTTP status that has no caller-specific code.
 
@@ -485,7 +501,7 @@ def handle_cloud_http_error(
     id_label: str,
     resource_id: str | None = None,
     not_found_details: dict | None = None,
-    is_cloud: bool = True,
+    is_cloud: bool,
 ) -> typer.Exit:
     """Map a cloud HTTP/URL failure to a structured error envelope.
 

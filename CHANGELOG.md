@@ -69,12 +69,31 @@ history.
   `check`) and `comfy assets library` (`ls`, `ensure`, `upload`).
   `comfy cloud project clear` forgets the saved default and
   `comfy cloud whoami` reports the project in effect. The project is sent as
-  the `X-Comfy-Project-ID` header only on requests to Comfy Cloud, and dropped
-  on download redirects that leave it, like the credential; it never goes to
-  a local ComfyUI or to `comfy generate`. A project Cloud refuses is reported
-  as the new `cloud_project_refused` error code, with the server's reason in
-  `details.reason`, and a malformed environment or saved id is a usage error
-  naming where it came from.
+  the `X-Comfy-Project-ID` header only to the Comfy Cloud origin, like the
+  credential, and a followed redirect keeps it only on that origin; it never
+  goes to a local ComfyUI or to `comfy generate`. A project Cloud refuses is reported as the
+  new `cloud_project_refused` error code, with the server's reason
+  (`not_found`, `permission_denied`, `project_frozen`, `project_id_invalid`
+  or `projects_not_available`) in `details.reason`; `comfy workflow check`
+  and `comfy run` report it too instead of a load error or another project's
+  cached catalog (the catalog cache is per project). After a job was
+  submitted, `run --wait` and the background watcher keep the job
+  non-terminal and the hint says to check it with the same
+  `--cloud-project`; a watcher for a run that named no project stays on the
+  default project. A
+  malformed environment or saved id is a usage error naming where it came
+  from and how to clear it; `comfy cloud status` does not read the project.
+- Comfy Cloud project and member management (preview: available to
+  workspaces with Projects enabled). `comfy cloud project list` shows the
+  workspace's projects and project quota, `comfy cloud project create <name>`
+  creates one, `comfy cloud project members <id>` lists who is in a project,
+  `set-role` adds a user with a role or changes their role, and
+  `remove-member` removes them. Roles are passed through as given. They call
+  `/api/projects` on the Cloud base URL with the usual credential (an API key
+  or a `comfy cloud login` session). These calls send no project header;
+  those that address a project name it in the URL path. A refusal is
+  reported as the new `cloud_project_management_refused` error code, with the
+  server's code in `details.reason`.
 - `comfy node validate` warns when an agent pack (or any pack with
   `--agent-pack`) redefines a node class that is already installed and moves
   its inputs. It loads the pack's classes with the workspace's Python and asks
@@ -107,6 +126,11 @@ history.
 
 ### Fixed
 
+- `comfy download` sends the Comfy Cloud credential only to output links on
+  the Cloud origin (same scheme, host and port as the base URL). A link on
+  another host, such as one in an envelope piped in on stdin, is fetched
+  without it. Cloud API calls that follow a redirect keep the credential only
+  while the redirect stays on the Cloud origin.
 - On Windows, a detached background worker survives a parent that runs inside
   a kill-on-close Job Object. `comfy model download --background`, the
   `comfy run` job watcher and the templates cache refresher now ask to break

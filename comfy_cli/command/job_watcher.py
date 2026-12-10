@@ -22,7 +22,7 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import execution_errors, jobs_state
-from comfy_cli.cloud_project import CloudProjectOption
+from comfy_cli.cloud_project import CloudProjectNoneOption, CloudProjectOption
 from comfy_cli.http import USAGE_SOURCE_HEADERS
 
 app = typer.Typer(hidden=True)
@@ -81,6 +81,7 @@ def watch_job(
     port: Annotated[int | None, typer.Option("--port")] = None,
     notify: Annotated[bool, typer.Option("--notify/--no-notify")] = True,
     cloud_project: CloudProjectOption = None,
+    cloud_project_none: CloudProjectNoneOption = False,
 ):
     state = jobs_state.read(prompt_id)
     if state is None:
@@ -442,7 +443,11 @@ def _cloud_poll_error(prompt_id: str, e: Exception) -> dict[str, Any]:
         from comfy_cli.command._cloud_errors import cloud_project_refused_error
 
         return cloud_project_refused_error(
-            e.project_id, e.reason, e.server_message, {"status": e.status, "prompt_id": prompt_id}
+            e.project_id,
+            e.reason,
+            e.server_message,
+            {"status": e.status, "prompt_id": prompt_id},
+            submitted_prompt_id=prompt_id,
         )
     if isinstance(e, HTTPError) and e.status == 429:
         from comfy_cli.command._cloud_errors import rate_limited_error

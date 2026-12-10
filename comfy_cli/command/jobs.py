@@ -2299,6 +2299,7 @@ def _cloud_cancel(prompt_id: str) -> None:
             not_found_hint="check `comfy jobs ls --where cloud`",
             id_label="prompt_id",
             resource_id=prompt_id,
+            is_cloud=target.is_cloud,
         ) from e
 
     parsed: dict | None

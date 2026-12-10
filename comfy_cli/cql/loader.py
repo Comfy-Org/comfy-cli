@@ -151,7 +151,8 @@ def _resolve_host_key(mode: str, host: str | None, port: int | None) -> str:
         from comfy_cli.target import resolve_target
 
         target = resolve_target(where=mode, host=host, port=port)
-        return target.base_url
+        # Per cloud project: a catalog fetched in one project must not answer for another.
+        return f"{target.base_url}#cloud-project={target.project_id}" if target.project_id else target.base_url
     except Exception:  # noqa: BLE001 — never let key resolution break the fetch
         return f"{mode}:{host}:{port}"
 
