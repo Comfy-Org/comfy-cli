@@ -872,8 +872,13 @@ _LOCAL_TOO_LARGE_HINTS = {
 _LOCAL_SORT_KEYS = {"create_time": "created", "update_time": "modified", "name": "path"}
 
 
-def _resolve_where_target(where: str | None):
+def _resolve_where_target(where: str | None, host: str | None = None, port: int | None = None):
     """Resolve the routing Target for a saved-workflow verb (cloud or local).
+
+    ``host``/``port`` pick the local ComfyUI server (``--host h[:p]``/``--port``),
+    the same flags ``comfy run`` takes. They are parsed and validated only when
+    passed, so a bare ``--where local`` resolves exactly as before. Passing either
+    with a cloud target is a usage error rather than a silently ignored flag.
 
     This is the single point where ``workflow list/get/save/delete`` decide
     local-vs-cloud, so it is also where the routed target gets stamped on the
@@ -884,8 +889,31 @@ def _resolve_where_target(where: str | None):
     """
     from comfy_cli.target import resolve_target
 
-    target = resolve_target(where=where)
-    get_renderer().where = target.kind
+    renderer = get_renderer()
+    if host is None and port is None:
+        target = resolve_target(where=where)
+        renderer.where = target.kind
+        return target
+
+    from comfy_cli.host_port import parse_host_port_arg, report_usage_error, resolve_host_port
+
+    # `is not None`, not truthiness: `--host ""` must reach the parser and be
+    # rejected, and an explicit `--port` wins over a port embedded in `--host`.
+    with report_usage_error(renderer):
+        if host is not None:
+            host, parsed_port = parse_host_port_arg(host)
+            if port is None and parsed_port is not None:
+                port = parsed_port
+        host, port = resolve_host_port(host, port)
+    target = resolve_target(where=where, host=host, port=port)
+    renderer.where = target.kind
+    if target.is_cloud:
+        renderer.error(
+            code="invalid_argument",
+            message="--host/--port pick a local ComfyUI server; they do not apply to the cloud store",
+            hint="add `--where local`, or drop `--host`/`--port`",
+        )
+        raise typer.Exit(code=1)
     return target
 
 
@@ -2263,6 +2291,13 @@ def list_cmd(
         typer.Option("--order", help="Sort direction: asc | desc."),
     ] = "desc",
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
@@ -2288,7 +2323,7 @@ def list_cmd(
         )
         raise typer.Exit(code=1)
 
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port)
     if not target.is_cloud:
         return _local_list(renderer, target, name=name, limit=limit, offset=offset, sort=sort, order=order_norm)
 
@@ -2426,12 +2461,19 @@ def get_cmd(
         typer.Option("--out", "-o", show_default=False, help="Write JSON to this file instead of stdout."),
     ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port)
     if not target.is_cloud:
         return _local_get(renderer, target, workflow_id, out)
 
@@ -2551,6 +2593,13 @@ def save_cmd(
         ),
     ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
@@ -2597,7 +2646,7 @@ def save_cmd(
             )
             raise typer.Exit(code=1)
         expected_sha256 = expected_sha256.lower()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port)
     if not target.is_cloud:
         if replace is not None:
             renderer.error(
@@ -2772,12 +2821,19 @@ def delete_cmd(
         typer.Argument(help="Workflow id to delete: cloud UUID, or local path under workflows/ (e.g. flux.json)."),
     ],
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port)
     if not target.is_cloud:
         return _local_delete(renderer, target, workflow_id)
 

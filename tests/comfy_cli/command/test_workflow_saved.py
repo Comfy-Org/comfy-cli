@@ -2244,3 +2244,54 @@ class TestListMalformedShape:
         env = _run(["list", "--where", "cloud"], capsys)
         assert env["ok"] is True
         assert env["data"]["count"] == 0
+
+
+class TestLocalHostFlag:
+    """`--host`/`--port` pick the local server for the saved-workflow verbs."""
+
+    def _capture(self, monkeypatch):
+        from comfy_cli.target import Target
+
+        seen: dict[str, Any] = {}
+
+        def fake_resolve(**kw):
+            seen.update(kw)
+            host = kw.get("host") or "127.0.0.1"
+            port = kw.get("port") or 8188
+            return Target(
+                kind="local",
+                base_url=f"http://{host}:{port}",
+                path_prefix="",
+                history_path="history",
+                host=host,
+                port=port,
+            )
+
+        monkeypatch.setattr("comfy_cli.target.resolve_target", fake_resolve)
+        monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
+        return seen
+
+    def test_list_host_port_reach_the_target(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        calls = _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        env = _run(["list", "--where", "local", "--host", "10.0.0.5:8190"], capsys)
+        assert env["ok"] is True
+        assert (seen["host"], seen["port"]) == ("10.0.0.5", 8190)
+        assert calls[0]["url"].startswith("http://10.0.0.5:8190/")
+
+    def test_explicit_port_beats_port_in_host(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local", "--host", "10.0.0.5:8190", "--port", "9000"], capsys)
+        assert seen["port"] == 9000
+
+    def test_no_flag_keeps_old_resolution(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local"], capsys)
+        assert "host" not in seen and "port" not in seen
+
+    def test_host_with_cloud_target_is_refused(self, cloud_target, monkeypatch, capsys):
+        env = _run(["list", "--where", "cloud", "--host", "10.0.0.5"], capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "invalid_argument"
