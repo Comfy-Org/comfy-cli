@@ -554,5 +554,6 @@ def request_json(
         return status, None
     try:
         return status, json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+    # Any ValueError: json.loads also raises a plain one, e.g. for an integer past the digit limit.
+    except (ValueError, RecursionError):
         return status, None
