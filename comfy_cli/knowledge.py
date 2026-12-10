@@ -144,6 +144,7 @@ class Bundle:
     nodes: dict[str, list[str]]  # node class -> model ids
     model_capabilities: dict[str, list[str]]  # model id -> capability ids that rank it
     custom_node_authoring: tuple[dict[str, Any], ...]
+    playbook_slices: dict[str, tuple[dict[str, str], ...]]
     # _normalize(alias) -> id. A key two ids would share is left out, so only the
     # exact path decides it; a real id always keeps its own key.
     normalized_aliases: dict[str, str] = field(default_factory=dict)
@@ -697,6 +698,48 @@ def _index_custom_node_authoring(data: dict) -> tuple[dict[str, Any], ...]:
     return tuple(indexed)
 
 
+def _index_playbook_slices(data: dict) -> dict[str, tuple[dict[str, str], ...]]:
+    """Index every playbook that declares ``slices``, keyed by playbook name.
+
+    Only ``id`` and ``heading`` are required; routing metadata a slice also
+    carries belongs to its own reader. A malformed, duplicate or oversized
+    slice is skipped, and a playbook with no usable slice is left out.
+    """
+    playbooks = data.get("playbooks")
+    if not isinstance(playbooks, dict):
+        return {}
+    indexed: dict[str, tuple[dict[str, str], ...]] = {}
+    for name, playbook in playbooks.items():
+        if not isinstance(playbook, dict) or not isinstance(playbook.get("content"), str):
+            continue
+        slices = playbook.get("slices")
+        if not isinstance(slices, list):
+            continue
+        rows: dict[str, dict[str, str]] = {}
+        for item in slices:
+            if not isinstance(item, dict):
+                continue
+            slice_id, heading = item.get("id"), item.get("heading")
+            if not isinstance(slice_id, str) or not isinstance(heading, str) or not slice_id or slice_id in rows:
+                continue
+            metadata_size = _utf8_size(slice_id + heading)
+            if metadata_size is None or metadata_size > MAX_AUTHORING_METADATA_BYTES:
+                continue
+            content = _heading_section(playbook["content"], heading)
+            content_size = _utf8_size(content) if content is not None else None
+            if (
+                content is None
+                or not content.strip()
+                or content_size is None
+                or content_size > MAX_AUTHORING_SLICE_BYTES
+            ):
+                continue
+            rows[slice_id] = {"id": slice_id, "heading": heading, "content": content}
+        if rows:
+            indexed[name] = tuple(rows.values())
+    return indexed
+
+
 def _index(data: dict, manifest: dict | None, *, source: str, stale: bool, path: str, mtime: float) -> Bundle:
     models = {mid: row for mid, row in data["models"].items() if isinstance(mid, str) and isinstance(row, dict)}
 
@@ -734,6 +777,7 @@ def _index(data: dict, manifest: dict | None, *, source: str, stale: bool, path:
         else {}
     )
     custom_node_authoring = _index_custom_node_authoring(data)
+    playbook_slices = _index_playbook_slices(data)
     deps_raw = data.get("deprecations")
     deprecations = (
         {d["id"]: d for d in deps_raw if isinstance(d, dict) and isinstance(d.get("id"), str)}
@@ -835,6 +879,7 @@ def _index(data: dict, manifest: dict | None, *, source: str, stale: bool, path:
         nodes=nodes,
         model_capabilities=model_capabilities,
         custom_node_authoring=custom_node_authoring,
+        playbook_slices=playbook_slices,
         normalized_aliases=normalized_aliases,
         normalized_capabilities=_normalized_map(capability_keys, ids=capabilities),
         capability_tokens=capability_tokens,

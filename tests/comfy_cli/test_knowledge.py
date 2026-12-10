@@ -809,6 +809,37 @@ class TestCli:
         }
         _validate(data)
 
+    @pytest.mark.parametrize(
+        ("args", "rc", "expected"),
+        [
+            (["run-errors"], 0, {"slices": [{"id": "oom", "heading": "Out of memory"}]}),
+            (["run-errors", "--slice", "oom"], 0, {"slice_id": "oom", "content": "## Out of memory\n\nOOM TEXT\n"}),
+            (["run-errors", "--slice", "nope"], 1, {"code": "knowledge_unknown_slice"}),
+            (["unsliced"], 1, {"code": "knowledge_unknown_playbook"}),
+        ],
+        ids=["list", "slice", "unknown-slice", "unknown-playbook"],
+    )
+    def test_playbook_serves_any_sliced_playbook(self, tmp_path, monkeypatch, capsys, args, rc, expected):
+        path = _env_bundle(tmp_path, monkeypatch, manifest=None)
+        data = json.loads(path.read_text())
+        data["playbooks"] = {
+            "run-errors": {
+                "content": "# Guide\n\n## Out of memory\n\nOOM TEXT\n\n## Billing\n\nOTHER\n",
+                "slices": [{"id": "oom", "heading": "Out of memory"}, {"id": "gone", "heading": "No such heading"}],
+            },
+            "unsliced": {"content": "# Guide\n"},
+        }
+        path.write_text(json.dumps(data))
+        knowledge._reset_for_testing()
+
+        code, env = _run(["playbook", *args], capsys)
+
+        assert code == rc
+        payload = env["data"] if rc == 0 else env["error"]
+        assert {key: payload[key] for key in expected} == expected
+        if rc == 0:
+            _validate(payload)
+
     def test_authoring_uses_only_requested_canonical_slice(self, tmp_path, monkeypatch, capsys):
         path = _env_bundle(tmp_path, monkeypatch, manifest=None)
         data = json.loads(path.read_text())
