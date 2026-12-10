@@ -162,14 +162,32 @@ def test_first_push_names_the_client_as_the_build_origin(workspace: Path, monkey
     assert created["definition"]["uiOrigin"] == "comfy-cli/claude-code"
 
 
-def test_build_origin_keeps_an_origin_the_definition_already_names(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_later_pushes_keep_the_origin_the_first_push_named(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given
+    write_spec(workspace, models=[], nodes=[])
+    client = RecordingBuilder()
+    _install_client(monkeypatch, client)
+    monkeypatch.setattr(build, "usage_source", lambda: "comfy-cli")
+
+    # When
+    first = invoke_push(workspace)
+    second = invoke_push(workspace)
+
+    # Then
+    assert first.exit_code == 0, first.stderr
+    assert second.exit_code == 0, second.stderr
+    assert reloaded(workspace)["definition"]["uiOrigin"] == "comfy-cli"
+    [update] = _calls(client, "update_build")
+    assert update["definition"]["uiOrigin"] == "comfy-cli"
+
+
+def test_a_new_build_names_this_client_even_from_a_pulled_origin(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(build, "usage_source", lambda: "comfy-cli")
 
     assert build._with_build_origin({"models": [], "uiOrigin": "desktop-snapshot"}) == {
         "models": [],
-        "uiOrigin": "desktop-snapshot",
+        "uiOrigin": "comfy-cli",
     }
-    assert build._with_build_origin({"models": []}) == {"models": [], "uiOrigin": "comfy-cli"}
 
 
 def test_explicit_different_id_refuses_without_force(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:

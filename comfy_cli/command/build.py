@@ -1221,10 +1221,9 @@ def _with_build_origin(definition: dict) -> dict:
 
     The builder reports ``uiOrigin`` as ``ui_origin`` on its build analytics,
     so a build made here is told apart from one made in Platform or Desktop:
-    ``comfy-cli`` at a terminal, ``comfy-cli/<agent>`` under an agent. A
-    definition that already names an origin keeps it."""
-    if definition.get("uiOrigin"):
-        return definition
+    ``comfy-cli`` at a terminal, ``comfy-cli/<agent>`` under an agent. The
+    CLI made this build, so a create names it even when the spec was pulled
+    from a build Desktop or Platform made."""
     return {**definition, "uiOrigin": usage_source()}
 
 
@@ -2343,10 +2342,12 @@ def push_cmd(
     name = str(spec["name"])
     description = str(spec["description"])
     if target_id is None:
+        created_definition = _with_build_origin(wire_definition)
         created_build = _builder_call(
-            renderer, lambda: client.create_build_response(name, _with_build_origin(wire_definition), description)
+            renderer, lambda: client.create_build_response(name, created_definition, description)
         )
         target_id = created_build["id"]
+        preparation.spec["definition"]["uiOrigin"] = created_definition["uiOrigin"]
         saved = {
             **_builder_call(renderer, lambda: client.get_build(target_id)),
             "warnings": created_build.get("warnings"),
