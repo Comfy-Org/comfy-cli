@@ -96,6 +96,18 @@ def _parse(token: object) -> _Token | None:
     return _Token(token, sid, float(exp), lifetime)
 
 
+def handed_in(value: str | None) -> str | None:
+    """``value`` when it is a partner-node token with more than a minute left, else ``None``.
+
+    For a token the caller hands in (``COMFY_PARTNER_NODE_TOKEN``): it is read,
+    never renewed, cached or revoked here. ComfyUI renews it during the run.
+    """
+    token = _parse(value)
+    if token is None or token.left() <= _STILL_VALID_S:
+        return None
+    return token.value
+
+
 def _epoch(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < _LATEST_EPOCH_S
 

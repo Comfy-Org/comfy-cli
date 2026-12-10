@@ -66,6 +66,12 @@ _log = logging.getLogger(__name__)
 # validates it at request time (and a 401 surfaces normally).
 CLOUD_BEARER_ENV_VAR = "COMFY_CLOUD_AUTH_TOKEN"
 
+# Env var carrying a renewable partner-node token the caller already holds (a
+# local agent passes the one Comfy Desktop mints for its own queue). Sent only
+# for runs on a loopback ComfyUI, ahead of every other credential, while it has
+# more than a minute left. comfy-cli never renews, caches or revokes it.
+PARTNER_NODE_TOKEN_ENV_VAR = "COMFY_PARTNER_NODE_TOKEN"
+
 Purpose = Literal["cloud", "partner"]
 
 _PARTNER_NODE_LOCK_TIMEOUT_S = 90.0
@@ -641,6 +647,8 @@ def resolve_partner_credential(*, partner_node_token: bool = False) -> tuple[str
     Shared by the local exec and ``deploy run`` submit paths, so it consults
     every source either one already read. In precedence order:
 
+    0. ``COMFY_PARTNER_NODE_TOKEN`` (:data:`PARTNER_NODE_TOKEN_ENV_VAR`), only with
+       ``partner_node_token=True``: see :func:`_handed_in_partner_node_token`;
     1. ``COMFY_CLOUD_AUTH_TOKEN`` (:data:`CLOUD_BEARER_ENV_VAR`), handed in by the
        caller for this run;
     2. ``COMFY_API_KEY``, then ``COMFY_CLOUD_API_KEY``;
@@ -670,6 +678,10 @@ def resolve_partner_credential(*, partner_node_token: bool = False) -> tuple[str
     command, and any unexpected error falls through to a network-free read of the
     env and stored keys rather than aborting the run.
     """
+    if partner_node_token:
+        partner = _handed_in_partner_node_token()
+        if partner is not None:
+            return ("auth_token_comfy_org", partner)
     handed_in = _partner_env_credential()
     handed_in_account = None
     if handed_in is not None and handed_in.kind == "oauth" and partner_node_token:
@@ -701,6 +713,28 @@ def resolve_partner_credential(*, partner_node_token: bool = False) -> tuple[str
     if key_credential is None:
         return None
     return ("api_key_comfy_org", key_credential.value)
+
+
+def _handed_in_partner_node_token() -> str | None:
+    """A partner-node token handed in for this loopback run, or ``None``.
+
+    The caller's own renewable token outranks the fifteen minute token it hands
+    in through ``COMFY_CLOUD_AUTH_TOKEN`` and any stored sign-in. It is skipped
+    when it is not a partner-node token, has a minute or less left, or names
+    another user than a handed-in ``COMFY_CLOUD_AUTH_TOKEN``: two tokens for two
+    accounts mean a confused caller, and the request-scoped token decides.
+    """
+    from comfy_cli.cloud import partner_token
+
+    token = partner_token.handed_in(_env_value(PARTNER_NODE_TOKEN_ENV_VAR))
+    if token is None:
+        return None
+    bearer_account = _token_account(cloud_bearer_env_token())
+    partner_user = (_token_claims(token) or {}).get("sub")
+    if bearer_account is not None and bearer_account[0] is not None and partner_user != bearer_account[0]:
+        _log.info("ignoring %s: it names another user than %s", PARTNER_NODE_TOKEN_ENV_VAR, CLOUD_BEARER_ENV_VAR)
+        return None
+    return token
 
 
 class _SignIn:
