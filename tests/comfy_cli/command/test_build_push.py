@@ -1548,6 +1548,5 @@ def test_build_limit_under_another_status_keeps_the_generic_envelope(
 
 
 def test_a_custom_agent_label_shaped_like_a_url_loses_its_credentials(monkeypatch):
-    label = "https://svc:" + "x" * 60 + "@host/agent?token=t"
-    monkeypatch.setattr(build, "detect_caller", lambda: Caller(label, True, "COMFY_USER_AGENT"))
+    monkeypatch.setenv("COMFY_USER_AGENT", "https://svc:" + "x" * 60 + "@host/agent?token=t")
     assert build._with_build_origin({"models": []})["uiOrigin"] == "comfy-cli/https://host/agent"
