@@ -449,11 +449,11 @@ def test_the_model_lookup_never_follows_a_redirect_with_the_credential():
     from comfy_cli.command.workflow_check import _fetch_model_assets
     from comfy_cli.target import Target
 
-    seen: list[str | None] = []
+    seen: list[tuple[str | None, str | None]] = []
 
     class Elsewhere(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            seen.append(self.headers.get("X-API-Key"))
+            seen.append((self.headers.get("X-API-Key"), self.headers.get("X-Comfy-Project-ID")))
             body = b'{"assets": []}'
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -465,8 +465,11 @@ def test_the_model_lookup_never_follows_a_redirect_with_the_credential():
 
     other = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
 
+    sent: list[tuple[str | None, str | None]] = []
+
     class Redirecting(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            sent.append((self.headers.get("X-API-Key"), self.headers.get("X-Comfy-Project-ID")))
             self.send_response(302)
             self.send_header("Location", f"http://127.0.0.1:{other.server_port}/elsewhere")
             self.send_header("Content-Length", "0")
@@ -481,11 +484,16 @@ def test_the_model_lookup_never_follows_a_redirect_with_the_credential():
         threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         target = Target(
-            kind="cloud", base_url=f"http://127.0.0.1:{cloud.server_port}", path_prefix="/api", api_key="secret"
+            kind="cloud",
+            base_url=f"http://127.0.0.1:{cloud.server_port}",
+            path_prefix="/api",
+            api_key="secret",
+            project_id="p-x",
         )
-        # Control: the default opener follows it and copies the key across.
+        # The default opener follows it, without the key or the project.
         cloud_http.http_request(target.url("assets"), target)
-        assert seen == ["secret"]
+        assert sent == [("secret", "p-x")]
+        assert seen == [(None, None)]
         seen.clear()
         with pytest.raises(urllib.error.HTTPError) as caught:
             _fetch_model_assets(target, "mine.safetensors", include_public=False)
@@ -495,3 +503,40 @@ def test_the_model_lookup_never_follows_a_redirect_with_the_credential():
         for server in servers:
             server.shutdown()
             server.server_close()
+
+
+_REFUSED = b'{"code": "not_found", "message": "Not found"}'
+
+
+def test_a_refused_project_on_the_node_list_is_reported_not_a_load_error(monkeypatch, tmp_path, capsys):
+    import io
+
+    from comfy_cli.cql import engine
+
+    def refuse(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(_REFUSED))
+
+    monkeypatch.setenv("COMFY_OBJECT_INFO_TTL", "0")
+    monkeypatch.setattr("comfy_cli.target.resolve_target", lambda **kw: _cloud_target(api_key="k", project_id="p-x"))
+    monkeypatch.setattr(engine._opener, "open", refuse)
+    error = _err(_run([str(_write(tmp_path, _ui())), "--where", "cloud"], capsys), "cloud_project_refused")
+    assert error["details"]["cloud_project"] == "p-x"
+    assert error["details"]["reason"] == "not_found"
+
+
+def test_a_refused_project_on_the_file_lookup_is_reported_not_a_warning(cloud, monkeypatch, tmp_path, capsys):
+    import io
+
+    def refuse(url, target, **kw):
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(_REFUSED))
+
+    monkeypatch.setattr("comfy_cli.command.cloud_http.http_request", refuse)
+    models = tmp_path / "models" / "checkpoints"
+    models.mkdir(parents=True)
+    (models / "sd15.safetensors").write_bytes(SD15)
+    wf = _write(tmp_path, _ui((1, "CheckpointLoaderSimple", ["sd15.safetensors"])))
+    error = _err(
+        _run([str(wf), "--where", "cloud", "--models-dir", str(tmp_path / "models"), "--cloud-project", "p-x"], capsys),
+        "cloud_project_refused",
+    )
+    assert error["details"]["cloud_project"] == "p-x"

@@ -30,7 +30,7 @@ from comfy_cli import jobs_state
 from comfy_cli.comfy_client import Client, Unauthenticated, extract_output_entries, extract_text_outputs
 from comfy_cli.credentials import DataPlaneToken
 from comfy_cli.host_port import report_usage_error, validate_host, validate_port
-from comfy_cli.http import NoRedirectHandler, build_http_only_opener
+from comfy_cli.http import NoRedirectHandler, build_http_only_opener, same_origin
 from comfy_cli.http import target_auth_headers as _auth_headers
 from comfy_cli.output import get_renderer
 from comfy_cli.output import rprint as pprint
@@ -71,8 +71,9 @@ def _default_out_dir() -> str:
 # ---------------------------------------------------------------------------
 
 
-# Stripped on every download redirect so auth never crosses origins.
-_AUTH_HEADERS_TO_STRIP = frozenset({"authorization", "x-api-key", "x-comfy-api-key", "cookie"})
+# Stripped on every download redirect so auth, and the cloud project it is
+# scoped to, never cross origins.
+_AUTH_HEADERS_TO_STRIP = frozenset({"authorization", "x-api-key", "x-comfy-api-key", "cookie", "x-comfy-project-id"})
 _MAX_REDIRECTS = 5
 
 
@@ -1045,7 +1046,7 @@ def execute_download(
             item_counters=item_counters,
             short_id=short_id,
             is_local_job=is_local_job,
-            auth_hdrs=auth_hdrs,
+            auth_hdrs=auth_hdrs if same_origin(url, target.base_url) else {},
             renderer=renderer,
         )
         saved_files.append(entry)

@@ -120,7 +120,15 @@ def _resolve_subdir(skill_name: str) -> str:
     raise ValueError(f"unknown bundled skill {skill_name!r}; choices: {', '.join(readable_skill_names())}")
 
 
-TargetKind = Literal["claude-code", "cursor", "agents-md"]
+TargetKind = Literal["claude-code", "cursor", "agents-md", "codex"]
+
+# Kinds whose file is an AGENTS.md carrying one fenced block per skill.
+_FENCED_KINDS: frozenset[str] = frozenset({"agents-md", "codex"})
+
+# What an install with no --target writes. ``codex`` is opt-in: it writes into
+# ~/.codex/, and creating that directory for someone who does not use Codex is
+# not something an argument-free install should do.
+DEFAULT_TARGETS: tuple[TargetKind, ...] = ("claude-code", "cursor", "agents-md")
 Scope = Literal["user", "project"]
 
 
@@ -318,7 +326,7 @@ def _compute_skill_state(path: Path, skill_name: str, manifest: dict) -> SkillSt
 
     try:
         file_content = path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return "missing"
 
     file_sha = _sha256(file_content)
@@ -355,6 +363,12 @@ def _agents_fence(skill_name: str) -> tuple[str, str]:
     return (f"<!-- {skill_name}:start -->", f"<!-- {skill_name}:end -->")
 
 
+def codex_home() -> Path:
+    """Codex's home directory: ``$CODEX_HOME`` when set, else ``~/.codex``."""
+    env = os.environ.get("CODEX_HOME", "").strip()
+    return Path(env).expanduser() if env else Path.home() / ".codex"
+
+
 def _resolve_paths(*, skill_name: str, scope: Scope, project_root: Path) -> dict[TargetKind, Path]:
     """Map each target kind to the path it would be written to under `scope`.
 
@@ -367,12 +381,36 @@ def _resolve_paths(*, skill_name: str, scope: Scope, project_root: Path) -> dict
             "claude-code": home / ".claude" / "skills" / skill_name / "SKILL.md",
             "cursor": home / ".cursor" / "rules" / f"{skill_name}.mdc",
             "agents-md": home / "AGENTS.md",
+            # Codex reads its global instructions from $CODEX_HOME/AGENTS.md
+            # (default ~/.codex/AGENTS.md).
+            "codex": codex_home() / "AGENTS.md",
         }
+    # At project scope Codex reads <project root>/AGENTS.md, the same file
+    # ``agents-md`` writes, so ``codex`` has no entry of its own here and
+    # ``_select_kinds`` folds it into ``agents-md``.
     return {
         "claude-code": project_root / ".claude" / "skills" / skill_name / "SKILL.md",
         "cursor": project_root / ".cursor" / "rules" / f"{skill_name}.mdc",
         "agents-md": project_root / "AGENTS.md",
     }
+
+
+def _select_kinds(
+    targets: Sequence[TargetKind] | None, all_paths: dict[TargetKind, Path], *, defaults: Sequence[TargetKind]
+) -> list[TargetKind]:
+    """The kinds to act on, each naming a distinct file.
+
+    ``codex`` at project scope is the ``agents-md`` file; it is folded into that
+    kind so one run never writes, removes or reports the same block twice.
+    """
+    requested: Sequence[TargetKind] = targets if targets else [k for k in defaults if k in all_paths]
+    out: list[TargetKind] = []
+    for kind in requested:
+        if kind not in all_paths and kind == "codex":
+            kind = "agents-md"
+        if kind not in out:
+            out.append(kind)
+    return out
 
 
 def default_skill_names() -> tuple[str, ...]:
@@ -431,15 +469,15 @@ def plan_install(
 ) -> list[TargetPlan]:
     """Return a TargetPlan per (skill, target) pair.
 
-    Default skills: every bundled one. Default targets: all three. Default
-    scope: user.
+    Default skills: every bundled one. Default targets: ``DEFAULT_TARGETS``.
+    Default scope: user.
     """
     root = project_root or Path.cwd()
     plans: list[TargetPlan] = []
     for resolved in _resolve(skills, fetch=False):
         name = resolved.name
         all_paths = _resolve_paths(skill_name=name, scope=scope, project_root=root)
-        kinds: list[TargetKind] = list(targets) if targets else list(all_paths.keys())
+        kinds = _select_kinds(targets, all_paths, defaults=DEFAULT_TARGETS)
         for kind in kinds:
             path = all_paths[kind]
             plans.append(TargetPlan(skill=name, kind=kind, scope=scope, path=path, exists=path.exists()))
@@ -463,7 +501,7 @@ def install(
     results: list[TargetResult] = []
     for resolved in _resolve(skills, fetch=True, refuse_shipped=True):
         all_paths = _resolve_paths(skill_name=resolved.name, scope=scope, project_root=root)
-        kinds: list[TargetKind] = list(targets) if targets else list(all_paths.keys())
+        kinds = _select_kinds(targets, all_paths, defaults=DEFAULT_TARGETS)
         for kind in kinds:
             path = all_paths[kind]
             if dry_run:
@@ -479,10 +517,10 @@ def install(
                 elif kind == "cursor":
                     _write_cursor_rule(path, content, skill_name=resolved.name)
                     _record_installed(path, resolved.name, content)
-                elif kind == "agents-md":
+                elif kind in _FENCED_KINDS:
                     _upsert_agents_md_block(path, content, skill_name=resolved.name)
                 results.append(TargetResult(skill=resolved.name, kind=kind, scope=scope, path=path, action="wrote"))
-            except OSError as e:
+            except (OSError, UnicodeDecodeError) as e:
                 results.append(
                     TargetResult(
                         skill=resolved.name, kind=kind, scope=scope, path=path, action="skipped", reason=str(e)
@@ -501,15 +539,23 @@ def uninstall(
 ) -> list[TargetResult]:
     """Remove the chosen skills from each target. AGENTS.md keeps its other content."""
     results: list[TargetResult] = []
-    for plan in plan_install(scope=scope, targets=targets, skills=skills, project_root=project_root):
+    # Removal also covers the opt-in ``codex`` file, so a bare uninstall undoes
+    # an explicit ``--target codex`` install. At project scope it folds into
+    # ``agents-md``.
+    chosen = targets if targets else (*DEFAULT_TARGETS, "codex")
+    for plan in plan_install(scope=scope, targets=chosen, skills=skills, project_root=project_root):
         if dry_run:
-            action: Literal["would_remove", "absent"] = "would_remove" if plan.exists else "absent"
+            try:
+                present = _agents_block_present(plan.path, plan.skill) if plan.kind in _FENCED_KINDS else plan.exists
+            except (OSError, UnicodeDecodeError):
+                present = plan.exists
+            action: Literal["would_remove", "absent"] = "would_remove" if present else "absent"
             results.append(
                 TargetResult(skill=plan.skill, kind=plan.kind, scope=plan.scope, path=plan.path, action=action)
             )
             continue
         try:
-            if plan.kind == "agents-md":
+            if plan.kind in _FENCED_KINDS:
                 removed = _remove_agents_md_block(plan.path, skill_name=plan.skill)
                 results.append(
                     TargetResult(
@@ -543,7 +589,7 @@ def uninstall(
                             action="absent",
                         )
                     )
-        except OSError as e:
+        except (OSError, UnicodeDecodeError) as e:
             results.append(
                 TargetResult(
                     skill=plan.skill,
@@ -566,14 +612,17 @@ def _agents_block_present(path: Path, skill_name: str) -> bool:
 
 
 def _prune_one(name: str, kind: TargetKind, scope: Scope, path: Path, dry_run: bool) -> TargetResult:
-    present = _agents_block_present(path, name) if kind == "agents-md" else path.exists()
+    try:
+        present = _agents_block_present(path, name) if kind in _FENCED_KINDS else path.exists()
+    except (OSError, UnicodeDecodeError) as e:
+        return TargetResult(skill=name, kind=kind, scope=scope, path=path, action="skipped", reason=str(e))
     if not present:
         return TargetResult(skill=name, kind=kind, scope=scope, path=path, action="absent")
 
     # Manifest guard: only delete a file when:
     #   (a) the manifest records it as comfy-managed, OR
     #   (b) no manifest file exists (legacy pre-manifest installs — converge anyway).
-    if kind != "agents-md":
+    if kind not in _FENCED_KINDS:
         mfile = manifest_path()
         manifest_exists = mfile.exists()
         if manifest_exists:
@@ -591,7 +640,7 @@ def _prune_one(name: str, kind: TargetKind, scope: Scope, path: Path, dry_run: b
             action="would_remove",
         )
     try:
-        if kind == "agents-md":
+        if kind in _FENCED_KINDS:
             _remove_agents_md_block(path, skill_name=name)
         else:
             path.unlink()
@@ -621,7 +670,9 @@ def prune_retired(
     results: list[TargetResult] = []
     for name in RETIRED_SKILLS:
         all_paths = _resolve_paths(skill_name=name, scope=scope, project_root=root)
-        kinds: list[TargetKind] = list(targets) if targets else list(all_paths.keys())
+        # ``codex`` is opt-in: no retired skill was ever written there, so a
+        # bare prune leaves the user's Codex instructions file untouched.
+        kinds = _select_kinds(targets, all_paths, defaults=DEFAULT_TARGETS)
         for kind in kinds:
             results.append(_prune_one(name, kind, scope, all_paths[kind], dry_run))
     return results
@@ -722,6 +773,13 @@ def _write_cursor_rule(path: Path, content: str, *, skill_name: str) -> None:
 
 def _upsert_agents_md_block(path: Path, content: str, *, skill_name: str) -> None:
     start, end = _agents_fence(skill_name)
+    if start in content or end in content:
+        # A body carrying its own fence marker would end the block early, and
+        # whatever followed would survive uninstall and prune.
+        raise OSError(f"skill body contains its own fence marker {end!r}; refusing to write it")
+    # Write through a symlink (e.g. a dotfiles-managed AGENTS.md) rather than
+    # replacing the link with a regular file.
+    path = path.resolve()
     block = f"\n{start}\n{content}\n{end}\n"
     if not path.exists():
         atomic_write_text(path, block.lstrip("\n"))
@@ -746,7 +804,7 @@ def _remove_agents_md_block(path: Path, *, skill_name: str) -> bool:
     before, _, rest = text.partition(start)
     _, _, after = rest.partition(end)
     new = before.rstrip() + ("\n" + after.lstrip("\n") if after.strip() else "\n")
-    path.write_text(new, encoding="utf-8")
+    atomic_write_text(path.resolve(), new)
     return True
 
 
