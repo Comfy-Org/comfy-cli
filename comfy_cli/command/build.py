@@ -48,6 +48,7 @@ import typer
 
 from comfy_cli import tracking
 from comfy_cli._safe_exec import BinaryNotFoundError, resolve_required_binary
+from comfy_cli.caller import usage_source
 from comfy_cli.command import build_quota
 from comfy_cli.command.build_diff import (
     DefinitionDiff,
@@ -1215,6 +1216,18 @@ def _reject_scan_options(
     raise typer.Exit(code=1)
 
 
+def _with_build_origin(definition: dict) -> dict:
+    """The definition a create sends, naming the client that made the build.
+
+    The builder reports ``uiOrigin`` as ``ui_origin`` on its build analytics,
+    so a build made here is told apart from one made in Platform or Desktop:
+    ``comfy-cli`` at a terminal, ``comfy-cli/<agent>`` under an agent. A
+    definition that already names an origin keeps it."""
+    if definition.get("uiOrigin"):
+        return definition
+    return {**definition, "uiOrigin": usage_source()}
+
+
 def _reject_rival_import(renderer, from_snapshot: str | None, from_workflow: str | None) -> None:
     """Refuse ``--from-snapshot`` and ``--from-workflow`` together.
 
@@ -2331,7 +2344,7 @@ def push_cmd(
     description = str(spec["description"])
     if target_id is None:
         created_build = _builder_call(
-            renderer, lambda: client.create_build_response(name, wire_definition, description)
+            renderer, lambda: client.create_build_response(name, _with_build_origin(wire_definition), description)
         )
         target_id = created_build["id"]
         saved = {

@@ -146,6 +146,32 @@ def test_first_push_creates_instead_of_selecting_an_unknown_id(
     assert len(_calls(client, "get_build")) == 1
 
 
+def test_first_push_names_the_client_as_the_build_origin(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given
+    write_spec(workspace, models=[], nodes=[])
+    client = RecordingBuilder()
+    _install_client(monkeypatch, client)
+    monkeypatch.setattr(build, "usage_source", lambda: "comfy-cli/claude-code")
+
+    # When
+    result = invoke_push(workspace)
+
+    # Then
+    assert result.exit_code == 0, result.stderr
+    [created] = _calls(client, "create_build")
+    assert created["definition"]["uiOrigin"] == "comfy-cli/claude-code"
+
+
+def test_build_origin_keeps_an_origin_the_definition_already_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(build, "usage_source", lambda: "comfy-cli")
+
+    assert build._with_build_origin({"models": [], "uiOrigin": "desktop-snapshot"}) == {
+        "models": [],
+        "uiOrigin": "desktop-snapshot",
+    }
+    assert build._with_build_origin({"models": []}) == {"models": [], "uiOrigin": "comfy-cli"}
+
+
 def test_explicit_different_id_refuses_without_force(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Given
     write_spec(workspace, build_id="build-a", revision="revision-a", models=[], nodes=[])
