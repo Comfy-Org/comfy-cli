@@ -48,7 +48,7 @@ import typer
 
 from comfy_cli import tracking
 from comfy_cli._safe_exec import BinaryNotFoundError, resolve_required_binary
-from comfy_cli.caller import usage_source
+from comfy_cli.caller import detect_caller, usage_source_for
 from comfy_cli.command import build_quota
 from comfy_cli.command.build_diff import (
     DefinitionDiff,
@@ -1225,8 +1225,10 @@ def _with_build_origin(definition: dict) -> dict:
     CLI made this build, so a create names it even when the spec was pulled
     from a build Desktop or Platform made. A custom ``COMFY_USER_AGENT``
     label gets the same credential scrub as ``caller_kind``."""
-    client, sep, kind = usage_source().partition("/")
-    return {**definition, "uiOrigin": f"{client}{sep}{tracking._sanitize_caller_kind(kind)}"}
+    caller = detect_caller()
+    if not caller.agentic:
+        return {**definition, "uiOrigin": usage_source_for(caller)}
+    return {**definition, "uiOrigin": f"comfy-cli/{tracking._sanitize_caller_kind(caller.kind)}"}
 
 
 def _reject_rival_import(renderer, from_snapshot: str | None, from_workflow: str | None) -> None:

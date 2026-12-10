@@ -26,6 +26,7 @@ from build_push_support import (
 
 from comfy_cli import error_codes
 from comfy_cli.builder_api import BuilderClient
+from comfy_cli.caller import Caller
 from comfy_cli.command import build
 from comfy_cli.command.build_package import NodePackageError, package_node
 from comfy_cli.command.build_paths import resolve_build_paths
@@ -151,7 +152,7 @@ def test_first_push_names_the_client_as_the_build_origin(workspace: Path, monkey
     write_spec(workspace, models=[], nodes=[])
     client = RecordingBuilder()
     _install_client(monkeypatch, client)
-    monkeypatch.setattr(build, "usage_source", lambda: "comfy-cli/claude-code")
+    monkeypatch.setattr(build, "detect_caller", lambda: Caller("claude-code", True, "CLAUDECODE"))
 
     # When
     result = invoke_push(workspace)
@@ -167,7 +168,7 @@ def test_later_pushes_keep_the_origin_the_first_push_named(workspace: Path, monk
     write_spec(workspace, models=[], nodes=[])
     client = RecordingBuilder()
     _install_client(monkeypatch, client)
-    monkeypatch.setattr(build, "usage_source", lambda: "comfy-cli")
+    monkeypatch.setattr(build, "detect_caller", lambda: Caller("user", False, None))
 
     # When
     first = invoke_push(workspace)
@@ -182,7 +183,7 @@ def test_later_pushes_keep_the_origin_the_first_push_named(workspace: Path, monk
 
 
 def test_a_new_build_names_this_client_even_from_a_pulled_origin(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(build, "usage_source", lambda: "comfy-cli")
+    monkeypatch.setattr(build, "detect_caller", lambda: Caller("user", False, None))
 
     assert build._with_build_origin({"models": [], "uiOrigin": "desktop-snapshot"}) == {
         "models": [],
@@ -1547,5 +1548,6 @@ def test_build_limit_under_another_status_keeps_the_generic_envelope(
 
 
 def test_a_custom_agent_label_shaped_like_a_url_loses_its_credentials(monkeypatch):
-    monkeypatch.setattr(build, "usage_source", lambda: "comfy-cli/https://svc:secret@host/agent?token=t")
+    label = "https://svc:" + "x" * 60 + "@host/agent?token=t"
+    monkeypatch.setattr(build, "detect_caller", lambda: Caller(label, True, "COMFY_USER_AGENT"))
     assert build._with_build_origin({"models": []})["uiOrigin"] == "comfy-cli/https://host/agent"
