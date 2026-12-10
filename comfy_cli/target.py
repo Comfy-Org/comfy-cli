@@ -70,8 +70,10 @@ def resolve_target(
 
     ``allow_clear=False`` is forwarded to :func:`resolve_cloud_credential` so a
     best-effort background caller cannot wipe the stored session on a failed
-    token refresh. ``with_project=False`` leaves the cloud project unresolved,
-    for workspace-level calls that a stale project setting must not break.
+    token refresh.
+
+    ``with_project=False`` leaves the cloud project selection unread, so a
+    malformed saved or env selection cannot fail a call that sends no project.
     """
     from comfy_cli import where as where_module
 
