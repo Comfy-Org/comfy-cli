@@ -317,6 +317,11 @@ def _overlay_promoted_host_values(api_prompt: dict, workflow: dict, subgraph_def
                 if isinstance(current, list) and len(current) == 2:
                     continue  # wired from inside the definition: the link wins
                 inputs[input_name] = value
+                if input_name == "audio" and entry.get("class_type") == "LoadAudio" and inputs.get("audioUI"):
+                    # The injected URL describes the file, so follow the promoted value.
+                    url = _audio_ui_url(value)
+                    if url is not None:
+                        inputs["audioUI"] = url
 
     for node in workflow.get("nodes") or []:
         if not isinstance(node, dict):
@@ -2986,13 +2991,21 @@ def _frontend_widget_inputs(
         final = {"audio": widgets.get("audio")}
         _normalize_combo_values(schema, final)
         audio = final["audio"]
-        if isinstance(audio, str) and audio:
-            # Mirrors the frontend: split on the last ``/``, encode only the
-            # filename (``safe`` matches ``encodeURIComponent``).
-            subfolder, _, name = audio.rpartition("/")
-            filename = quote(name, safe="!~*'()", errors="replace")
-            return {"audioUI": f"/api/view?filename={filename}&type=input&subfolder={subfolder}&"}
+        url = _audio_ui_url(audio)
+        if url is not None:
+            return {"audioUI": url}
     return {}
+
+
+def _audio_ui_url(audio: Any) -> str | None:
+    """The ``audioUI`` URL the frontend derives from a LoadAudio ``audio`` value."""
+    if not isinstance(audio, str) or not audio:
+        return None
+    # Mirrors the frontend: split on the last ``/``, encode only the
+    # filename (``safe`` matches ``encodeURIComponent``).
+    subfolder, _, name = audio.rpartition("/")
+    filename = quote(name, safe="!~*'()", errors="replace")
+    return f"/api/view?filename={filename}&type=input&subfolder={subfolder}&"
 
 
 def _is_absorbable_dict(value: Any) -> bool:
