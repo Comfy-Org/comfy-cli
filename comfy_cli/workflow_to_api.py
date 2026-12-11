@@ -2962,7 +2962,9 @@ def _frontend_widget_inputs(
     """
     raw = node.get("inputs")
     marked = {
-        inp.get("name") for inp in (raw if isinstance(raw, list) else []) if isinstance(inp, dict) and inp.get("widget")
+        inp["name"]
+        for inp in (raw if isinstance(raw, list) else [])
+        if isinstance(inp, dict) and inp.get("widget") and isinstance(inp.get("name"), str)
     }
     if node_type in _PREVIEW_IMAGE_CLASSES and "image" in marked:
         # The slot follows the declared widgets. Any other length means the

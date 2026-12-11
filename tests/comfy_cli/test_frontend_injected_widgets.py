@@ -47,3 +47,8 @@ def test_load_audio_builds_the_view_url_from_the_filename():
 )
 def test_nothing_is_added_without_the_marker_or_the_expected_layout(node_type, markers, values):
     assert list(_convert(node_type, markers, values)) == ["filename_prefix"]
+
+
+def test_a_marker_with_a_non_string_name_does_not_drop_the_node():
+    inputs = _convert("SaveGLB", ["filename_prefix", ["bad"]], ["mesh/out"])
+    assert inputs == {"filename_prefix": "mesh/out"}
