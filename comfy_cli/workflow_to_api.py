@@ -25,6 +25,7 @@ import random
 import re
 from collections.abc import Iterable
 from typing import Any
+from urllib.parse import quote
 
 from comfy_cli.cql.engine import (
     _FRONTEND_DOM_WIDGET_TYPES,
@@ -2910,6 +2911,9 @@ def _collect_widget_inputs(
             if not name or name in link_inputs:
                 continue
             out[name] = emit(name, value)
+        for name, value in _frontend_widget_inputs(node, node_type, input_specs, pairs, out).items():
+            if name not in link_inputs:
+                out[name] = emit(name, value)
         return out, layout_confirmed, trusted_named
 
     # No schema, or the schema declares no widget inputs: fall back to the
@@ -2939,6 +2943,44 @@ def _collect_widget_inputs(
             continue
         out[name] = emit(name, value)
     return out, False, None
+
+
+# Widgets the frontend adds after the object_info ones and still serializes into
+# the API prompt. Same entries as ``FRONTEND_EXTRA_WIDGETS`` in
+# ``@comfyorg/api-to-workflow`` (``widgetMapper.ts``).
+_PREVIEW_IMAGE_CLASSES = frozenset({"SaveGLB", "Preview3D"})
+_AUDIO_UI_EMPTY_CLASSES = frozenset({"SaveAudioMP3"})
+
+
+def _frontend_widget_inputs(
+    node: dict, node_type: str, input_specs: list[Any], pairs: list[tuple[str, Any]], widgets: dict[str, Any]
+) -> dict[str, Any]:
+    """Frontend-injected inputs that the saved node marks as widgets.
+
+    A node without the ``inputs[].widget`` marker gets nothing: there is no
+    evidence its save had the extension's widget.
+    """
+    raw = node.get("inputs")
+    marked = {
+        inp.get("name") for inp in (raw if isinstance(raw, list) else []) if isinstance(inp, dict) and inp.get("widget")
+    }
+    if node_type in _PREVIEW_IMAGE_CLASSES and "image" in marked:
+        # The slot follows the declared widgets. Any other length means the
+        # array does not have the layout this reads.
+        values = node["widgets_values"]
+        declared = sum(_is_widget_input(spec)[0] for spec in input_specs)
+        if len(values) == declared + 1 and len(pairs) == declared:
+            return {"image": values[-1]}
+    if node_type in _AUDIO_UI_EMPTY_CLASSES and "audioUI" in marked:
+        return {"audioUI": ""}
+    if node_type == "LoadAudio" and "audioUI" in marked:
+        # The saved slot is null; the frontend builds the value from ``audio``.
+        audio = widgets.get("audio")
+        if isinstance(audio, str) and audio:
+            # ``safe`` matches JavaScript's ``encodeURIComponent``.
+            filename = quote(audio, safe="!~*'()")
+            return {"audioUI": f"/api/view?filename={filename}&type=input&subfolder=&"}
+    return {}
 
 
 def _is_absorbable_dict(value: Any) -> bool:

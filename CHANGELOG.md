@@ -21,6 +21,7 @@ history.
 
 ### Fixed
 
+- UI-to-API conversion now emits the widgets the frontend adds itself: `image` on `SaveGLB` and `Preview3D`, and `audioUI` on `SaveAudioMP3` and `LoadAudio`. They are emitted only for nodes that record them as widgets.
 - Converting a UI workflow no longer sends a declared default for an unconnected optional socket input (for example `null` for `WanVideoModelLoader.lora`).
 
 ## [1.30.0] - 2026-12-10
