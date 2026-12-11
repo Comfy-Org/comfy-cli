@@ -52,3 +52,21 @@ def test_nothing_is_added_without_the_marker_or_the_expected_layout(node_type, m
 def test_a_marker_with_a_non_string_name_does_not_drop_the_node():
     inputs = _convert("SaveGLB", ["filename_prefix", ["bad"]], ["mesh/out"])
     assert inputs == {"filename_prefix": "mesh/out"}
+
+
+def test_load_audio_url_splits_the_subfolder_and_uses_the_catalog_spelling():
+    inputs = _convert("LoadAudio", ["audio", "audioUI"], ["A B&C.mp3", None])
+    assert inputs["audioUI"] == "/api/view?filename=a%20b%26c.mp3&type=input&subfolder=&"
+    inputs = _convert("LoadAudio", ["audio", "audioUI"], ["x/y/z.mp3", None])
+    assert inputs["audioUI"] == "/api/view?filename=z.mp3&type=input&subfolder=x/y&"
+
+
+def test_a_declared_widget_value_is_not_overwritten():
+    info = {"SaveAudioMP3": {"input": {"required": {"audioUI": ["STRING", {}]}}}}
+    node = {
+        "id": 1,
+        "type": "SaveAudioMP3",
+        "inputs": [{"name": "audioUI", "widget": {"name": "audioUI"}, "link": None}],
+        "widgets_values": ["kept"],
+    }
+    assert convert_ui_to_api({"nodes": [node], "links": []}, info)["1"]["inputs"] == {"audioUI": "kept"}

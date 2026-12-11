@@ -2911,8 +2911,9 @@ def _collect_widget_inputs(
             if not name or name in link_inputs:
                 continue
             out[name] = emit(name, value)
-        for name, value in _frontend_widget_inputs(node, node_type, input_specs, pairs, out).items():
-            if name not in link_inputs:
+        for name, value in _frontend_widget_inputs(node, node_type, schema, input_specs, pairs, out).items():
+            # A value read for a widget the server declares wins over the extra.
+            if name not in link_inputs and out.get(name) is None:
                 out[name] = emit(name, value)
         return out, layout_confirmed, trusted_named
 
@@ -2953,7 +2954,12 @@ _AUDIO_UI_EMPTY_CLASSES = frozenset({"SaveAudioMP3"})
 
 
 def _frontend_widget_inputs(
-    node: dict, node_type: str, input_specs: list[Any], pairs: list[tuple[str, Any]], widgets: dict[str, Any]
+    node: dict,
+    node_type: str,
+    schema: dict | None,
+    input_specs: list[Any],
+    pairs: list[tuple[str, Any]],
+    widgets: dict[str, Any],
 ) -> dict[str, Any]:
     """Frontend-injected inputs that the saved node marks as widgets.
 
@@ -2977,11 +2983,15 @@ def _frontend_widget_inputs(
         return {"audioUI": ""}
     if node_type == "LoadAudio" and "audioUI" in marked:
         # The saved slot is null; the frontend builds the value from ``audio``.
-        audio = widgets.get("audio")
+        final = {"audio": widgets.get("audio")}
+        _normalize_combo_values(schema, final)
+        audio = final["audio"]
         if isinstance(audio, str) and audio:
-            # ``safe`` matches JavaScript's ``encodeURIComponent``.
-            filename = quote(audio, safe="!~*'()")
-            return {"audioUI": f"/api/view?filename={filename}&type=input&subfolder=&"}
+            # Mirrors the frontend: split on the last ``/``, encode only the
+            # filename (``safe`` matches ``encodeURIComponent``).
+            subfolder, _, name = audio.rpartition("/")
+            filename = quote(name, safe="!~*'()", errors="replace")
+            return {"audioUI": f"/api/view?filename={filename}&type=input&subfolder={subfolder}&"}
     return {}
 
 
