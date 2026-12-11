@@ -3130,6 +3130,15 @@ class TestAbsentOptionalWidgetsAreNotSynthesized:
         )
         assert inputs == {"fps": 16, "codec": "h264"}
 
+    def test_an_unlinked_optional_force_input_with_a_default_is_omitted(self):
+        inputs = self._convert(
+            [16],
+            {"fps": ["INT", {"default": 30}]},
+            {"seed": ["INT", {"forceInput": True, "default": 5}]},
+            marker_names=["fps"],
+        )
+        assert inputs == {"fps": 16}
+
     def test_an_unlinked_optional_socket_with_a_null_default_is_omitted(self):
         # The frontend prompts only widgets and links, so a plain socket's
         # `default: null` is never an input.

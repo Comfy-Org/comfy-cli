@@ -21,7 +21,7 @@ history.
 
 ### Fixed
 
-- Converting a UI workflow no longer sends `null` for an unconnected optional socket input that declares `default: null` (for example `WanVideoModelLoader.lora`).
+- Converting a UI workflow no longer sends a declared default for an unconnected optional socket input (for example `null` for `WanVideoModelLoader.lora`).
 
 ## [1.30.0] - 2026-12-10
 

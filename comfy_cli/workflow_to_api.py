@@ -3174,13 +3174,9 @@ def _collect_default_inputs(
             if input_name in widget_inputs or input_name in primitive_inputs or input_name in link_inputs:
                 continue
             default = _extract_default(input_spec)
-            # `default: null` on a plain socket is a node signature detail, not
-            # a value: the frontend prompts only widgets and links.
-            if (
-                section == "optional"
-                and default is None
-                and not (_is_widget_input(input_spec)[0] or _is_socketless_widget(input_spec))
-            ):
+            # A default on a plain socket is a node signature detail, not a
+            # value: the frontend prompts only widgets and links.
+            if section == "optional" and not (_is_widget_input(input_spec)[0] or _is_socketless_widget(input_spec)):
                 continue
             if default is not _MISSING and not _widget_absent_from_the_save(
                 input_name, input_spec, section, saved_widget_coverage
