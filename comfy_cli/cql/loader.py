@@ -4,7 +4,7 @@ This module is the resilient object_info cache/fetch wrapper.
 ``resilient_load_object_info`` wraps the engine's loaders
 (``comfy_cli.cql.engine._load_from_file`` / ``_load_from_target``) with a
 cache-first TTL gate (cloud targets only; local targets always fetch live),
-auto-caches every successful fetch per host, retries
+auto-caches every successful fetch per target (and per cloud caller), retries
 once after a token refresh on failure, and falls back to the cached dump
 (with a stderr warning) when the retry still fails.
 
@@ -46,13 +46,18 @@ from comfy_cli.file_utils import atomic_write_text, cache_dir
 #
 # An explicit ``--input <object_info.json>`` always wins and is never cached.
 
+# Cloud object_info acquired before this schema omitted caller-imported models.
+# Keep those files on disk (cache cleanup is best-effort and unrelated here),
+# but never treat them as compatible with the caller-scoped response.
+_CLOUD_CACHE_SCHEMA = "include-user-models-v1"
+
 
 def _host_key_digest(host_key: str) -> str:
     """Short, filesystem-safe hash of the target identity.
 
-    ``host_key`` is the resolved base URL (e.g. ``https://api.comfy.org`` or
-    ``http://127.0.0.1:8188``) so local and cloud — and distinct cloud envs —
-    each get their own cache file and never clobber one another.
+    Local ``host_key`` values are resolved base URLs; cloud keys additionally
+    include the response schema, project, credential kind and a caller
+    fingerprint. The resulting filename reveals none of those values.
     """
     return hashlib.sha256(host_key.encode("utf-8")).hexdigest()[:16]
 
@@ -141,20 +146,44 @@ def read_fresh_object_info_cache(host_key: str, ttl: float) -> dict[str, Any] | 
 
 
 def _resolve_host_key(mode: str, host: str | None, port: int | None) -> str:
-    """Resolve the cache key (the target base URL) without doing any I/O.
+    """Resolve the cache key (target plus cloud caller) without catalog I/O.
 
     Mirrors how the engine resolves its fetch target so the cache key matches
-    the server actually queried. Falls back to a host:port string if the
-    Target machinery is unavailable (e.g. unconfigured cloud).
+    the server actually queried. A cloud catalog includes imported models, so
+    its key also versions that response contract and fingerprints the selected
+    credential. The secret itself is never stored in the path or cache body.
+    Local keys retain their historical base-URL shape.
+
+    Falls back to a host:port string if Target resolution is unavailable (e.g.
+    unconfigured cloud); a failed fetch under that key cannot populate a cache.
     """
     try:
         from comfy_cli.target import resolve_target
 
         target = resolve_target(where=mode, host=host, port=port)
-        # Per cloud project: a catalog fetched in one project must not answer for another.
-        return f"{target.base_url}#cloud-project={target.project_id}" if target.project_id else target.base_url
+        if not target.is_cloud:
+            return target.base_url
+
+        # Per cloud project and selected caller: a catalog fetched for one must
+        # not answer another. Hashing the exact selected credential is stricter
+        # than decoding an unverified identity claim and naturally preserves
+        # env-credential priority from resolve_target.
+        credential_kind = "oauth" if target.auth_token else "api-key" if target.api_key else "anonymous"
+        credential = target.auth_token or target.api_key or ""
+        caller = hashlib.sha256(f"{credential_kind}\0{credential}".encode()).hexdigest()[:16]
+        project = target.project_id or "default"
+        return (
+            f"{target.base_url}#cloud-project={project}#object-info={_CLOUD_CACHE_SCHEMA}"
+            f"#caller={credential_kind}:{caller}"
+        )
     except Exception:  # noqa: BLE001 — never let key resolution break the fetch
         return f"{mode}:{host}:{port}"
+
+
+def _cache_target_label(host_key: str) -> str:
+    """Human-readable target for warnings, without the cache-only caller key."""
+    label = host_key.split("#object-info=", 1)[0]
+    return label.removesuffix("#cloud-project=default")
 
 
 def resilient_load_object_info(
@@ -182,8 +211,10 @@ def resilient_load_object_info(
     6. No cache: re-raise the original ``LoadError`` (callers map it to the
        ``cql_no_graph`` envelope with their existing hint).
 
-    The cache key is the resolved target base URL, so local vs cloud — and
-    distinct base URLs — never share an entry.
+    Local cache keys are resolved target base URLs. Cloud keys additionally
+    include the selected project, caller credential fingerprint and response
+    schema, so imported-model catalogs cannot cross those boundaries and a
+    cache written by the older plain request is not reused.
 
     ``_warn`` is an injectable sink for the stale-cache warning (defaults to
     stderr); tests pass their own to assert on it.
@@ -244,6 +275,10 @@ def resilient_load_object_info(
             pass
 
         try:
+            # A forced OAuth refresh can replace the selected access token.
+            # Re-resolve before the retry so its caller-scoped response is not
+            # cached (or read as stale) under the rejected credential's key.
+            host_key = _resolve_host_key(mode, host, port)
             data = _load_from_target(mode=mode, host=host, port=port)
             write_object_info_cache(host_key, data)
             return data
@@ -256,7 +291,7 @@ def resilient_load_object_info(
         if cached is not None:
             warn = _warn if _warn is not None else _default_warn
             warn(
-                f"WARNING: could not refresh object_info from {host_key} "
+                f"WARNING: could not refresh object_info from {_cache_target_label(host_key)} "
                 f"({first_err}); using a cached copy that may be stale. "
                 f"Run the command again once the server/session is reachable."
             )

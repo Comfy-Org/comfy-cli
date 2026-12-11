@@ -4432,6 +4432,11 @@ def _load_from_target(*, mode: str = "local", host: str | None = None, port: int
 
     target = resolve_target(where=mode, host=host, port=port)
     url = target.url("object_info")
+    if target.is_cloud:
+        # Cloud's catalog is caller-scoped: imported models are appended only
+        # when this flag is present. Local ComfyUI has no equivalent query
+        # contract and keeps its historical plain /object_info request.
+        url = f"{url}?include_user_models=true"
 
     # Loopback guard for local targets
     if not target.is_cloud:
