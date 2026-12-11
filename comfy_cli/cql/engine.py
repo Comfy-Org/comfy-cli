@@ -33,7 +33,7 @@ from comfy_cli.http import NoRedirectHandler, build_http_only_opener
 # Types — mirrors nodegraph/types.go
 # ---------------------------------------------------------------------------
 
-_IMPLICIT_WIDGET_TYPES = frozenset({"STRING", "INT", "FLOAT", "NUMBER", "BOOLEAN", "COMBO"})
+_IMPLICIT_WIDGET_TYPES = frozenset({"STRING", "INT", "FLOAT", "BOOLEAN", "COMBO"})
 
 # Uppercase custom types the frontend renders as a DOM widget that SERIALIZES
 # into ``widgets_values`` (``ComponentWidgetImpl`` / ``DOMWidget``), so they
