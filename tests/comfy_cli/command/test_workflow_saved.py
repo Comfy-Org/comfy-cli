@@ -2339,11 +2339,14 @@ class TestRecoveryHintsCarryAddress:
         hint = workflow_cmd._LOCAL_TOO_LARGE_HINTS["save"].format(addr=workflow_cmd._local_addr_flags(t))
         assert "workflow list --host 10.0.0.5 --port 8190" in hint
 
-    def test_ipv6_host_is_bracketed(self):
+    def test_ipv6_host_is_bare_and_round_trips(self):
+        # Bare so the hint works unquoted in cmd.exe and is no POSIX glob.
+        from comfy_cli.host_port import parse_host_port_arg
         from comfy_cli.target import Target
 
         t = Target(kind="local", base_url="http://[::1]:8188", host="::1", port=8188)
-        assert workflow_cmd._local_addr_flags(t) == " --host '[::1]' --port 8188"
+        assert workflow_cmd._local_addr_flags(t) == " --host ::1 --port 8188"
+        assert parse_host_port_arg("::1") == ("::1", None)
 
     def test_no_target_keeps_the_bare_command(self):
         assert workflow_cmd._local_addr_flags(None) == ""

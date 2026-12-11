@@ -876,9 +876,11 @@ def _local_addr_flags(target=None) -> str:
     """
     if target is None or target.host is None:
         return ""
-    host = f"[{target.host}]" if ":" in target.host else target.host
-    # Quoted: an unquoted `[::1]` is a shell glob and expands to a file named `1`.
-    flags = f" --host {shlex.quote(host)}"
+    # Unbracketed: `--host` takes a bare IPv6 literal (2+ colons, port via
+    # `--port`), and `[::1]` would need quotes that cmd.exe passes through
+    # literally while an unquoted one is a POSIX shell glob. shlex.quote leaves
+    # plain hosts and IPv6 literals bare and only quotes something unusual.
+    flags = f" --host {shlex.quote(target.host)}"
     if target.port is not None:
         flags += f" --port {target.port}"
     return flags
