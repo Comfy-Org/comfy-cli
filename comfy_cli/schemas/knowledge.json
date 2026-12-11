@@ -35,7 +35,9 @@
       "description": "The playbook's slices (playbook without --slice).",
       "items": {
         "type": "object",
-        "properties": { "id": { "type": "string" }, "heading": { "type": "string" } }
+        "properties": { "id": { "type": "string" }, "heading": { "type": "string" } },
+        "required": ["id", "heading"],
+        "additionalProperties": false
       }
     },
     "slice_id": { "type": "string", "description": "Loaded slice id (playbook --slice)." },

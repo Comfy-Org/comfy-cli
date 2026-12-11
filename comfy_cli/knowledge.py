@@ -698,25 +698,36 @@ def _index_custom_node_authoring(data: dict) -> tuple[dict[str, Any], ...]:
     return tuple(indexed)
 
 
+MAX_PLAYBOOK_SLICES = 256
+
+
 def _index_playbook_slices(data: dict) -> dict[str, tuple[dict[str, str], ...]]:
     """Index every playbook that declares ``slices``, keyed by playbook name.
 
     Only ``id`` and ``heading`` are required; routing metadata a slice also
     carries belongs to its own reader. A malformed, duplicate or oversized
-    slice is skipped, and a playbook with no usable slice is left out.
+    slice is skipped, and a playbook with no usable slice is left out. At most
+    ``MAX_PLAYBOOK_SLICES`` entries are read across the bundle.
+    ``custom-node-authoring`` is served only by ``knowledge authoring``.
     """
     playbooks = data.get("playbooks")
     if not isinstance(playbooks, dict):
         return {}
     indexed: dict[str, tuple[dict[str, str], ...]] = {}
+    budget = MAX_PLAYBOOK_SLICES
     for name, playbook in playbooks.items():
-        if not isinstance(playbook, dict) or not isinstance(playbook.get("content"), str):
+        if (
+            name == "custom-node-authoring"
+            or not isinstance(playbook, dict)
+            or not isinstance(playbook.get("content"), str)
+        ):
             continue
         slices = playbook.get("slices")
         if not isinstance(slices, list):
             continue
         rows: dict[str, dict[str, str]] = {}
-        for item in slices:
+        for item in slices[:budget]:
+            budget -= 1
             if not isinstance(item, dict):
                 continue
             slice_id, heading = item.get("id"), item.get("heading")

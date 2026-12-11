@@ -816,8 +816,9 @@ class TestCli:
             (["run-errors", "--slice", "oom"], 0, {"slice_id": "oom", "content": "## Out of memory\n\nOOM TEXT\n"}),
             (["run-errors", "--slice", "nope"], 1, {"code": "knowledge_unknown_slice"}),
             (["unsliced"], 1, {"code": "knowledge_unknown_playbook"}),
+            ([" run-errors ", "--slice", "oom "], 0, {"slice_id": "oom"}),
         ],
-        ids=["list", "slice", "unknown-slice", "unknown-playbook"],
+        ids=["list", "slice", "unknown-slice", "unknown-playbook", "padded-args"],
     )
     def test_playbook_serves_any_sliced_playbook(self, tmp_path, monkeypatch, capsys, args, rc, expected):
         path = _env_bundle(tmp_path, monkeypatch, manifest=None)

@@ -113,6 +113,9 @@ _SENSITIVE_EXACT = frozenset(
         "from_workflow",
         "workflow",
         "capability",
+        # `knowledge playbook` arguments: typed text, reported only via log_query.
+        "playbook",
+        "slice_id",
         # A ComfyUI clientId is capability-bearing: anyone who can reach the
         # server and knows it both receives that client's execution events and
         # evicts its socket by connecting as it. Redacted rather than dropped,

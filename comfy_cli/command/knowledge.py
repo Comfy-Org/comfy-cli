@@ -218,7 +218,7 @@ def authoring_cmd(
 @app.command("playbook", help="List a knowledge playbook's slices, or load one with --slice.")
 @tracking.track_command("knowledge")
 def playbook_cmd(
-    name: Annotated[str, typer.Argument(help="Playbook name, e.g. run-errors.")],
+    playbook: Annotated[str, typer.Argument(metavar="NAME", help="Playbook name, e.g. run-errors.")],
     slice_id: Annotated[
         str | None,
         typer.Option("--slice", help="Slice id to load; omit it to list the playbook's slices."),
@@ -226,31 +226,30 @@ def playbook_cmd(
 ):
     renderer = get_renderer()
     bundle = _require_bundle(renderer)
-    logged = [(name if slice_id is None else f"{name} {slice_id}").strip()[: knowledge.MAX_QUERY_CHARS]]
-    rows = bundle.playbook_slices.get(name)
+    playbook = playbook.strip()
+    slice_id = None if slice_id is None else slice_id.strip()
+    logged = [(playbook if slice_id is None else f"{playbook} {slice_id}")[: knowledge.MAX_QUERY_CHARS]]
+    rows = bundle.playbook_slices.get(playbook)
     row = None if rows is None or slice_id is None else next((r for r in rows if r["id"] == slice_id), None)
     if rows is None or (slice_id is not None and row is None):
         knowledge.log_query("knowledge playbook", logged, hit_ids=[], zero_hit=True, bundle=bundle)
-        hint = "use one of the listed names"
         if rows is None:
             renderer.error(
                 code="knowledge_unknown_playbook",
-                message=f"no sliced playbook is named {name!r}",
-                hint=hint,
+                message=f"no sliced playbook is named {playbook!r}",
                 details={"playbooks": sorted(bundle.playbook_slices)},
             )
         else:
             renderer.error(
                 code="knowledge_unknown_slice",
-                message=f"playbook {name!r} has no slice {slice_id!r}",
-                hint=hint,
+                message=f"playbook {playbook!r} has no slice {slice_id!r}",
                 details={"slices": [r["id"] for r in rows]},
             )
         raise typer.Exit(code=1)
-    hit = f"playbook:{name}" if row is None else f"playbook:{name}#{row['id']}"
+    hit = f"playbook:{playbook}" if row is None else f"playbook:{playbook}#{row['id']}"
     knowledge.log_query("knowledge playbook", logged, hit_ids=[hit], zero_hit=False, bundle=bundle)
     payload: dict[str, Any] = {
-        "playbook": name,
+        "playbook": playbook,
         "bundle_version": bundle.version,
         "compiled_at": bundle.compiled_at,
         "stale": bundle.stale,
