@@ -496,7 +496,8 @@ class TestLocalTooLargeHints:
         assert env["ok"] is False
         assert env["error"]["code"] == "workflow_too_large"
         assert env["error"]["details"]["operation"] == verb
-        assert env["error"]["hint"] == workflow_cmd._LOCAL_TOO_LARGE_HINTS[verb]
+        template = workflow_cmd._LOCAL_TOO_LARGE_HINTS[verb]
+        assert env["error"]["hint"].startswith(template.split("{addr}")[0])
 
     def test_list_hint_does_not_name_a_single_workflow(self):
         # The listing is the whole workflows/ dir — "the saved workflow" (the old
@@ -2325,3 +2326,24 @@ class TestLocalHostFlag:
         env = _run(["list", "--where", "cloud", "--host", "10.0.0.5"], capsys)
         assert env["ok"] is False
         assert env["error"]["code"] == "invalid_argument"
+
+
+class TestRecoveryHintsCarryAddress:
+    """A hint that says "confirm with list" must read the server the write went to."""
+
+    def test_flags_name_the_resolved_host_and_port(self):
+        from comfy_cli.target import Target
+
+        t = Target(kind="local", base_url="http://10.0.0.5:8190", host="10.0.0.5", port=8190)
+        assert workflow_cmd._local_addr_flags(t) == " --host 10.0.0.5 --port 8190"
+        hint = workflow_cmd._LOCAL_TOO_LARGE_HINTS["save"].format(addr=workflow_cmd._local_addr_flags(t))
+        assert "workflow list --host 10.0.0.5 --port 8190" in hint
+
+    def test_ipv6_host_is_bracketed(self):
+        from comfy_cli.target import Target
+
+        t = Target(kind="local", base_url="http://[::1]:8188", host="::1", port=8188)
+        assert workflow_cmd._local_addr_flags(t) == " --host [::1] --port 8188"
+
+    def test_no_target_keeps_the_bare_command(self):
+        assert workflow_cmd._local_addr_flags(None) == ""
