@@ -18,12 +18,13 @@ history.
 ### Added
 
 - `comfy node validate` records how its advisory agent-pack checks ended: one
-  `node:validate_advisory` telemetry event (`hygiene` and `catalog` status
-  `clean`/`findings`/`changes`/`incomplete`/`no_agent`/`error`, finding and
-  change counts by compatibility, `forced` for `--agent-pack`, and on error the
-  exception class name). Sent only when a check ran, so ordinary registry packs
-  add no event. No path, class name or message is sent; nothing is sent with
-  telemetry off.
+  `node:validate_advisory` telemetry event with `hygiene`
+  (`clean`/`findings`/`incomplete`/`error`/`skipped`) and `catalog`
+  (`clean`/`changes`/`incomplete`/`no_agent`/`error`/`skipped`), finding and
+  change counts (changes split by `breaking`/`migrates`/`compatible`/`other`),
+  `forced` for `--agent-pack`, and on error the exception type. Sent only when a
+  check ran, so ordinary registry packs add no event. No path, node class name,
+  finding or message text is sent; nothing is sent with telemetry off.
 
 - `COMFY_PARTNER_NODE_TOKEN`: a caller can hand in a renewable partner-node token for runs on a loopback ComfyUI (a local agent on Comfy Desktop, which has no comfy-cli sign-in). It is sent ahead of `COMFY_CLOUD_AUTH_TOKEN` while it has more than a minute left.
 

@@ -445,6 +445,7 @@ def test_validate_advisory_event_reports_breaking_counts(tmp_path, monkeypatch):
     assert props["catalog_breaking"] == 1
     assert props["catalog_compatible"] == 1
     assert props["catalog_migrates"] == 0
+    assert props["catalog_other"] == 0
     # Never the class names or paths.
     assert "Cushion" not in repr(props) and str(tmp_path) not in repr(props)
 
@@ -499,3 +500,31 @@ def test_validate_advisory_telemetry_failure_never_fails_validate(tmp_path, monk
     result = _run_validate(tmp_path, monkeypatch, "--agent-pack")
     assert result.exit_code == 0
     assert sent == ["node:validate_advisory"]
+
+
+def test_validate_advisory_event_counts_unknown_verdicts(tmp_path, monkeypatch):
+    seen = _capture_events(monkeypatch)
+    change = CatalogChange("Cushion", "reshuffled", ["a"], ["b"])
+    with (
+        patch.object(catalog_advisory, "find_local_agent", return_value=(1, TOKEN)),
+        patch.object(catalog_advisory, "check_pack", return_value=[change]),
+    ):
+        _run_validate(tmp_path, monkeypatch, "--agent-pack")
+    [(_, props)] = seen
+    assert props["catalog_other"] == 1
+
+
+def test_validate_advisory_failing_gate_sends_no_event(tmp_path, monkeypatch):
+    from comfy_cli.command.custom_nodes import agent_pack_hygiene
+
+    seen = _capture_events(monkeypatch)
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    monkeypatch.chdir(pack)
+    with (
+        patch("comfy_cli.command.custom_nodes.command.validate_node_for_publishing"),
+        patch.object(agent_pack_hygiene, "is_agent_pack", side_effect=OSError("unreadable")),
+    ):
+        result = runner.invoke(app, ["validate"])
+    assert result.exit_code == 0
+    assert seen == []

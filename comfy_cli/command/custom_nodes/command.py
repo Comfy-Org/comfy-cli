@@ -1276,12 +1276,17 @@ def _report_agent_pack_hygiene(force: bool) -> dict:
 
     pack = pathlib.Path.cwd()
     notes: list[str] = []
+    gate_passed = force
     try:
         if not (force or agent_pack_hygiene.is_agent_pack(pack)):
             return {"hygiene": "skipped"}
+        gate_passed = True
         findings = agent_pack_hygiene.check_pack(pack, notes)
     except Exception as e:  # noqa: BLE001 - advisory only: never block the publishing checks
         print(f"[yellow]Agent pack hygiene check could not run: {sanitize_markup(str(e))}[/yellow]")
+        # A failing agent-pack gate is not evidence this is an agent pack: report it skipped.
+        if not gate_passed:
+            return {"hygiene": "skipped"}
         return {"hygiene": "error", "hygiene_error_type": type(e).__name__}
     outcome = {
         "hygiene": "findings" if findings else ("incomplete" if notes else "clean"),
@@ -1322,11 +1327,13 @@ def _report_catalog_changes(force: bool) -> dict:
 
     pack = pathlib.Path.cwd()
     notes: list[str] = []
+    gate_passed = force
     try:
         # Loading the classes imports the pack, so it runs for agent packs (or
         # on request), the same gate as the hygiene check.
         if not (force or agent_pack_hygiene.is_agent_pack(pack)):
             return {"catalog": "skipped"}
+        gate_passed = True
         agent = catalog_advisory.find_local_agent()
         if agent is None:
             notes.append("no local agent is running, so nothing judged input-order changes")
@@ -1339,6 +1346,8 @@ def _report_catalog_changes(force: bool) -> dict:
             )
     except Exception as e:  # noqa: BLE001 - advisory only: never block the publishing checks
         print(f"[yellow]Input order check could not run: {sanitize_markup(str(e))}[/yellow]")
+        if not gate_passed:
+            return {"catalog": "skipped"}
         return {"catalog": "error", "catalog_error_type": type(e).__name__}
     if agent is None:
         status = "no_agent"
@@ -1349,6 +1358,8 @@ def _report_catalog_changes(force: bool) -> dict:
     outcome: dict = {"catalog": status, "catalog_changes": len(changes), "catalog_notes": len(notes)}
     for kind in _CATALOG_COMPATIBILITY_KINDS:
         outcome[f"catalog_{kind}"] = sum(1 for c in changes if c.compatibility == kind)
+    # The agent's verdict is an unvalidated string: count anything new so the buckets sum to the total.
+    outcome["catalog_other"] = sum(1 for c in changes if c.compatibility not in _CATALOG_COMPATIBILITY_KINDS)
     if not changes and not notes:
         print("[green]Input order check: no installed node class changes its inputs.[/green]")
         return outcome
