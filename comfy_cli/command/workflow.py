@@ -895,25 +895,47 @@ def _resolve_where_target(where: str | None, host: str | None = None, port: int 
         renderer.where = target.kind
         return target
 
-    from comfy_cli.host_port import parse_host_port_arg, report_usage_error, resolve_host_port
+    from comfy_cli import where as where_module
+    from comfy_cli.host_port import parse_host_port_arg, report_usage_error, validate_host, validate_port
+    from comfy_cli.target import local_target
 
-    # `is not None`, not truthiness: `--host ""` must reach the parser and be
-    # rejected, and an explicit `--port` wins over a port embedded in `--host`.
-    with report_usage_error(renderer):
-        if host is not None:
-            host, parsed_port = parse_host_port_arg(host)
-            if port is None and parsed_port is not None:
-                port = parsed_port
-        host, port = resolve_host_port(host, port)
-    target = resolve_target(where=where, host=host, port=port)
-    renderer.where = target.kind
-    if target.is_cloud:
+    # Decide the route BEFORE building a Target: resolve_target's cloud branch
+    # refreshes (and on a fatal error clears) the stored session and reads the
+    # project, which a command about to be refused must not do.
+    config_value: str | None = None
+    try:
+        from comfy_cli.config_manager import ConfigManager
+
+        config_value = ConfigManager().get(where_module.CONFIG_KEY_WHERE_DEFAULT)
+    except Exception:  # noqa: BLE001 -- same tolerance as resolve_target
+        pass
+    if where_module.resolve(flag=where, config_value=config_value).target is where_module.WhereTarget.CLOUD:
+        renderer.where = "cloud"
         renderer.error(
             code="invalid_argument",
             message="--host/--port pick a local ComfyUI server; they do not apply to the cloud store",
             hint="add `--where local`, or drop `--host`/`--port`",
         )
         raise typer.Exit(code=1)
+
+    # `is not None`, not truthiness: `--host ""` must reach the parser and be
+    # rejected, and an explicit `--port` wins over a port embedded in `--host`.
+    # The half that was not passed resolves exactly as a bare `--where local`
+    # does (COMFY_LOCAL_URL, then the default), never from `config.background`,
+    # so `--port` alone cannot land on a different machine than `list` reads.
+    with report_usage_error(renderer):
+        if host is not None:
+            host, parsed_port = parse_host_port_arg(host)
+            if port is None and parsed_port is not None:
+                port = parsed_port
+            host = validate_host(host)
+            # urllib encodes the Host header as Latin-1; hand it the IDNA form.
+            if not host.isascii():
+                host = host.encode("idna").decode("ascii")
+        if port is not None:
+            port = validate_port(port)
+    target = local_target(host, port)
+    renderer.where = target.kind
     return target
 
 
