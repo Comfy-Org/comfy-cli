@@ -407,3 +407,95 @@ def test_validate_survives_an_unexpected_error(tmp_path, monkeypatch):
         result = _run_validate(tmp_path, monkeypatch, "--agent-pack")
     assert result.exit_code == 0
     assert "could not run: kaboom" in result.output
+
+
+# --- node:validate_advisory telemetry --------------------------------------
+
+
+def _capture_events(monkeypatch):
+    from comfy_cli import tracking
+
+    seen = []
+
+    def record(name, props=None, **kw):
+        if name == "node:validate_advisory":
+            seen.append((name, props))
+
+    monkeypatch.setattr(tracking, "track_event", record)
+    return seen
+
+
+def test_validate_advisory_event_reports_breaking_counts(tmp_path, monkeypatch):
+    seen = _capture_events(monkeypatch)
+    changes = [
+        CatalogChange("Cushion", "breaking", ["radius", "color"], ["color", "radius"]),
+        CatalogChange("Pillow", "compatible", ["a"], ["a", "b"]),
+    ]
+    with (
+        patch.object(catalog_advisory, "find_local_agent", return_value=(1, TOKEN)),
+        patch.object(catalog_advisory, "check_pack", return_value=changes),
+    ):
+        result = _run_validate(tmp_path, monkeypatch, "--agent-pack")
+    assert result.exit_code == 0
+    [(name, props)] = seen
+    assert name == "node:validate_advisory"
+    assert props["forced"] is True
+    assert props["catalog"] == "changes"
+    assert props["catalog_changes"] == 2
+    assert props["catalog_breaking"] == 1
+    assert props["catalog_compatible"] == 1
+    assert props["catalog_migrates"] == 0
+    # Never the class names or paths.
+    assert "Cushion" not in repr(props) and str(tmp_path) not in repr(props)
+
+
+def test_validate_advisory_event_no_agent(tmp_path, monkeypatch):
+    seen = _capture_events(monkeypatch)
+    monkeypatch.setenv("AGENT_DATA_DIR", str(tmp_path / "no-agent"))
+    result = _run_validate(tmp_path, monkeypatch, "--agent-pack")
+    assert result.exit_code == 0
+    [(_, props)] = seen
+    assert props["catalog"] == "no_agent"
+
+
+def test_validate_advisory_event_error_sends_class_name_only(tmp_path, monkeypatch):
+    seen = _capture_events(monkeypatch)
+    with (
+        patch.object(catalog_advisory, "find_local_agent", return_value=(1, TOKEN)),
+        patch.object(catalog_advisory, "check_pack", side_effect=RuntimeError("secret /home/x")),
+    ):
+        result = _run_validate(tmp_path, monkeypatch, "--agent-pack")
+    assert result.exit_code == 0
+    [(_, props)] = seen
+    assert props["catalog"] == "error"
+    assert props["catalog_error_type"] == "RuntimeError"
+    assert "secret" not in repr(props)
+
+
+def test_validate_advisory_event_not_sent_for_a_registry_pack(tmp_path, monkeypatch):
+    seen = _capture_events(monkeypatch)
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    (pack / "__init__.py").write_text("")
+    monkeypatch.chdir(pack)
+    with patch("comfy_cli.command.custom_nodes.command.validate_node_for_publishing"):
+        result = runner.invoke(app, ["validate"])
+    assert result.exit_code == 0
+    assert seen == []
+
+
+def test_validate_advisory_telemetry_failure_never_fails_validate(tmp_path, monkeypatch):
+    from comfy_cli import tracking
+
+    sent = []
+
+    def boom(name, *a, **k):
+        if name == "node:validate_advisory":
+            sent.append(name)
+            raise RuntimeError("telemetry down")
+
+    monkeypatch.setattr(tracking, "track_event", boom)
+    monkeypatch.setenv("AGENT_DATA_DIR", str(tmp_path / "no-agent"))
+    result = _run_validate(tmp_path, monkeypatch, "--agent-pack")
+    assert result.exit_code == 0
+    assert sent == ["node:validate_advisory"]
