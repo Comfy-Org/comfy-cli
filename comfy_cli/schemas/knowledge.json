@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "comfy knowledge *",
-  "description": "Output shape for the knowledge-bundle commands (status, resolve, pick). All subcommands share this schema; each field is optional because the payload varies per subcommand.",
+  "description": "Output shape for the knowledge-bundle commands (status, resolve, pick, playbook). All subcommands share this schema; each field is optional because the payload varies per subcommand.",
   "type": "object",
   "properties": {
     "loaded": { "type": "boolean", "description": "Whether a bundle is loaded (status)." },
@@ -29,6 +29,18 @@
     "deprecation": { "type": ["object", "null"], "description": "Matching deprecations entry, if any (resolve)." },
     "bundle_version": { "type": "string", "description": "Bundle version the answer came from (resolve, pick)." },
     "compiled_at": { "type": ["string", "null"], "description": "Committer date of the commit the bundle was compiled from, ISO-8601 UTC. The content's date, unlike `as_of` (when this machine got the file) and `stale` (a fetch-failure flag). Null for a bundle compiled before the manifest carried the key. Treat as an opaque string; it is not validated." },
+    "playbook": { "type": "string", "description": "Playbook name (playbook)." },
+    "slices": {
+      "type": "array",
+      "description": "The playbook's slices (playbook without --slice).",
+      "items": {
+        "type": "object",
+        "properties": { "id": { "type": "string" }, "heading": { "type": "string" } },
+        "required": ["id", "heading"],
+        "additionalProperties": false
+      }
+    },
+    "slice_id": { "type": "string", "description": "Loaded slice id (playbook --slice)." },
     "capability": { "type": "string", "description": "Capability id (pick)." },
     "capabilities": {
       "type": "array",

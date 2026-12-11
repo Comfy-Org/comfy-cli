@@ -2289,6 +2289,18 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "try one of `details.close_matches`, or ask which of `details.candidate_ids` is intended and retry "
         "`comfy knowledge resolve <exact-id>`",
     ),
+    ErrorCode(
+        "knowledge_unknown_playbook",
+        "`comfy knowledge playbook` found no sliced playbook with that name. `details.playbooks` lists the names "
+        "that have slices.",
+        "use one of `details.playbooks`",
+    ),
+    ErrorCode(
+        "knowledge_unknown_slice",
+        "`comfy knowledge playbook --slice` named a slice the playbook does not have. `details.slices` lists its "
+        "slice ids.",
+        "use one of `details.slices`",
+    ),
 )
 
 

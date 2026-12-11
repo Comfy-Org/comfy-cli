@@ -103,6 +103,7 @@ comfy jobs watch
 comfy knowledge
 comfy knowledge authoring
 comfy knowledge pick
+comfy knowledge playbook
 comfy knowledge resolve
 comfy knowledge status
 comfy launch

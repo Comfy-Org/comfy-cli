@@ -195,6 +195,7 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy knowledge resolve": "knowledge",
     "comfy knowledge pick": "knowledge",
     "comfy knowledge authoring": "knowledge",
+    "comfy knowledge playbook": "knowledge",
     # template gallery
     "comfy templates ls": "templates",
     "comfy templates show": "templates",
