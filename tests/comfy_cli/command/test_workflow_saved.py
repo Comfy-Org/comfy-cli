@@ -2343,7 +2343,7 @@ class TestRecoveryHintsCarryAddress:
         from comfy_cli.target import Target
 
         t = Target(kind="local", base_url="http://[::1]:8188", host="::1", port=8188)
-        assert workflow_cmd._local_addr_flags(t) == " --host [::1] --port 8188"
+        assert workflow_cmd._local_addr_flags(t) == " --host '[::1]' --port 8188"
 
     def test_no_target_keeps_the_bare_command(self):
         assert workflow_cmd._local_addr_flags(None) == ""

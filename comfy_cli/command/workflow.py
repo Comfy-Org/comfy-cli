@@ -877,7 +877,8 @@ def _local_addr_flags(target=None) -> str:
     if target is None or target.host is None:
         return ""
     host = f"[{target.host}]" if ":" in target.host else target.host
-    flags = f" --host {host}"
+    # Quoted: an unquoted `[::1]` is a shell glob and expands to a file named `1`.
+    flags = f" --host {shlex.quote(host)}"
     if target.port is not None:
         flags += f" --port {target.port}"
     return flags
