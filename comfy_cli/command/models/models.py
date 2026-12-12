@@ -1958,7 +1958,7 @@ def _holder_workspace(payload: dict | None) -> pathlib.Path | None:
     if payload is None:
         return None
     try:
-        own = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        own = download_state.state_base(pathlib.Path(get_workspace()))
         record_file = download_state.claim_holder_state_file(payload, own)
     except (OSError, ValueError, KeyError):
         return None
@@ -1981,7 +1981,7 @@ def _dest_claim_path(dest: pathlib.Path) -> pathlib.Path | None:
     bookkeeping, and the caller degrades to the advisory guard.
     """
     try:
-        state_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        state_dir = download_state.state_base(pathlib.Path(get_workspace()))
         key = _dest_key(dest)
     except (OSError, ValueError):
         return None
@@ -2078,7 +2078,7 @@ def _holder_record_or_none(payload: dict | None) -> download_state.DownloadState
     to stop it. Not reconciled, as before: wording a refusal rewrites nothing.
     """
     try:
-        default_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        default_dir = download_state.state_base(pathlib.Path(get_workspace()))
         holder, _ = _claim_holder(payload, default_dir)
     except (OSError, ValueError):
         return None
@@ -2117,7 +2117,7 @@ def _spawn_gap_holder(holder_id: str, payload: dict | None = None) -> Any:
     if payload is None:
         payload = {"download_id": holder_id}
     try:
-        default_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        default_dir = download_state.state_base(pathlib.Path(get_workspace()))
     except (OSError, ValueError):
         return None
     record, record_file = _claim_holder(payload, default_dir)

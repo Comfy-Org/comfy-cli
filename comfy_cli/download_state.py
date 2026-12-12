@@ -92,6 +92,15 @@ STATE_SCHEMA = "download-state/1"
 
 STATE_DIRNAME = ".comfy-downloads"
 
+# Moves the per-download state directory out of the workspace, for installs
+# whose workspace the invoking user cannot write (a system-wide ComfyUI owned
+# by a service user, comfy-cli#1285). Like CLAIMS_DIR_ENV it names a PARENT:
+# the state still lives in a `.comfy-downloads` leaf beneath it, because
+# `claim_holder_state_file` only trusts a record pointer inside a directory of
+# that name. A relative or empty value is ignored rather than resolved against
+# the current directory, which a background worker does not share.
+STATE_DIR_ENV = "COMFY_DOWNLOAD_STATE_DIR"
+
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 ACTIVE_STATUSES = frozenset({"starting", "downloading"})
 
@@ -130,9 +139,21 @@ def new_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def state_base(workspace: Path) -> Path:
+    """Where download state lives, without creating it.
+
+    ``$COMFY_DOWNLOAD_STATE_DIR/.comfy-downloads`` when that variable holds an
+    absolute path, else ``<workspace>/.comfy-downloads``.
+    """
+    override = os.environ.get(STATE_DIR_ENV, "").strip()
+    if override and Path(override).is_absolute():
+        return Path(override) / STATE_DIRNAME
+    return Path(workspace) / STATE_DIRNAME
+
+
 def state_dir(workspace: Path) -> Path:
-    """Return ``<workspace>/.comfy-downloads`` and ensure it exists, owner-only."""
-    base = Path(workspace) / STATE_DIRNAME
+    """Return :func:`state_base` and ensure it exists, owner-only."""
+    base = state_base(workspace)
     base.mkdir(parents=True, exist_ok=True, mode=STATE_DIR_MODE)
     if sys.platform != "win32":
         # mkdir's mode is masked by the umask, and the directory may predate
@@ -375,7 +396,7 @@ def workspace_claims_dir(workspace: Path) -> Path:
     :func:`prune` sweeps it so a workspace upgraded from that version does not
     keep its old claim files forever.
     """
-    return Path(workspace) / STATE_DIRNAME / CLAIMS_DIRNAME
+    return state_base(workspace) / CLAIMS_DIRNAME
 
 
 def claim_filename(dest_key: str) -> str:
@@ -929,7 +950,7 @@ def _sort_key(state: DownloadState) -> tuple[str, str]:
 
 def list_all(workspace: Path) -> list[DownloadState]:
     """Every readable state file, newest ``started_at`` first."""
-    base = Path(workspace) / STATE_DIRNAME
+    base = state_base(workspace)
     if not base.is_dir():
         return []
     states = [s for s in (read_path(p) for p in sorted(base.glob("*.json"))) if s is not None]
@@ -1131,12 +1152,12 @@ def prune(workspace: Path) -> int:
     # `mkdir`, and the sweep's record and lock calls can raise too. That `OSError`
     # would escape `prune` and land in a download, which is exactly what the
     # contract above promises never happens.
-    default_dir = Path(workspace) / STATE_DIRNAME
+    default_dir = state_base(workspace)
     with contextlib.suppress(OSError):
         _sweep_claims(workspace_claims_dir(workspace), default_dir, sweep_tmp=True)
     with contextlib.suppress(OSError):
         _sweep_claims(global_state_dir(), default_dir)
-    base = Path(workspace) / STATE_DIRNAME
+    base = state_base(workspace)
     try:
         if not base.is_dir():
             return 0
