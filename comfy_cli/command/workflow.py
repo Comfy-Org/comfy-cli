@@ -3513,3 +3513,11 @@ app.command(
     "check",
     help="Check whether Comfy Cloud runs a workflow as it is, with model remaps, or only with a build.",
 )(_wcheck.check_cmd)
+
+# `comfy workflow models`: which of a workflow's model files the local ComfyUI lacks, and where each goes.
+from comfy_cli.command import workflow_models as _wmodels  # noqa: E402
+
+app.command(
+    "models",
+    help="List the model files a workflow needs that the local ComfyUI lacks, with each one's folder and download link.",
+)(_wmodels.models_cmd)

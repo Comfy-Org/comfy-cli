@@ -320,12 +320,28 @@ def find_uses(workflow: Mapping[str, Any], object_info: Mapping[str, Any]) -> di
     return {"format": fmt, "nodes": nodes, "models": models, "skipped": skipped}
 
 
-def combo_choices(class_info: Any) -> dict[str, str]:
+def combo_choices(class_info: Any, widget: str | None = None) -> dict[str, str]:
     """Every string a node type's dropdowns accept, mapped to the input that accepts it.
+
+    With ``widget`` naming one of the node type's dropdowns, only that dropdown
+    (even when it is empty): a file another widget of the same node lists is not
+    installed for this one. An unknown ``widget`` falls back to every dropdown.
 
     Reads both object_info forms: ``[["a", "b"], {...}]`` and ``["COMBO", {"options": [...]}]``.
     """
+    dropdowns = _dropdowns(class_info)
+    if widget is not None and widget in dropdowns:
+        return dict.fromkeys(dropdowns[widget], widget)
     choices: dict[str, str] = {}
+    for name, options in dropdowns.items():
+        for option in options:
+            choices.setdefault(option, name)
+    return choices
+
+
+def _dropdowns(class_info: Any) -> dict[str, list[str]]:
+    """Each dropdown input's name -> its string options, in declaration order."""
+    found: dict[str, list[str]] = {}
     inputs = class_info.get("input") if isinstance(class_info, dict) else None
     for section in ("required", "optional"):
         group = inputs.get(section) if isinstance(inputs, dict) else None
@@ -335,10 +351,9 @@ def combo_choices(class_info: Any) -> dict[str, str]:
             options = spec[0]
             if not isinstance(options, list) and len(spec) > 1 and isinstance(spec[1], dict):
                 options = spec[1].get("options")
-            for option in options if isinstance(options, list) else []:
-                if isinstance(option, str):
-                    choices.setdefault(option, name)
-    return choices
+            if isinstance(options, list):
+                found.setdefault(name, []).extend(o for o in options if isinstance(o, str))
+    return found
 
 
 def content_hash(value: Any) -> str | None:
@@ -412,7 +427,7 @@ def resolve_models(
         if class_type not in object_info:
             row["status"] = "not_checked"
             continue
-        choices = combo_choices(object_info[class_type])
+        choices = combo_choices(object_info[class_type], use["widget"])
         name = _basename(value)
         same_name = sorted(c for c in choices if _basename(c) == name)
         if value in choices:
@@ -522,27 +537,59 @@ _FOLDER_BY_CLASS = {
 }
 
 
-def download_notes(workflow: Mapping[str, Any]) -> dict[str, dict[str, str | None]]:
-    """``{filename: {"folder", "url"}}`` from the download notes an editor save may carry
-    (top-level ``models[]`` and each node's ``properties.models[]``, as the ComfyUI
-    templates write them)."""
-    entries: list[Any] = []
+def _note_entries(workflow: Mapping[str, Any]) -> Iterator[tuple[str | None, dict[str, Any]]]:
+    """Every download note an editor save carries, with the node it sits on (``None`` for
+    the top-level ``models[]``), as the ComfyUI templates write them."""
     if isinstance(workflow.get("models"), list):
-        entries.extend(workflow["models"])
+        for entry in workflow["models"]:
+            yield None, entry
     if workflow_format(workflow) == "ui":
-        for _, node in _ui_nodes(workflow):
+        for node_id, node in _ui_nodes(workflow):
             props = node.get("properties")
             if isinstance(props, dict) and isinstance(props.get("models"), list):
-                entries.extend(props["models"])
+                for entry in props["models"]:
+                    yield node_id, entry
+
+
+def _note(entry: Mapping[str, Any]) -> dict[str, str | None]:
+    folder, url = entry.get("directory"), entry.get("url")
+    return {"folder": folder if isinstance(folder, str) else None, "url": url if isinstance(url, str) else None}
+
+
+def download_notes(workflow: Mapping[str, Any]) -> dict[str, dict[str, str | None]]:
+    """``{filename: {"folder", "url"}}`` from the download notes an editor save may carry
+    (top-level ``models[]`` and each node's ``properties.models[]``); the first note per
+    file name wins. :func:`add_sources` reads them per node instead."""
     notes: dict[str, dict[str, str | None]] = {}
-    for entry in entries:
+    for _node_id, entry in _note_entries(workflow):
         if isinstance(entry, dict) and isinstance(entry.get("name"), str):
-            folder, url = entry.get("directory"), entry.get("url")
-            notes.setdefault(
-                _basename(entry["name"]),
-                {"folder": folder if isinstance(folder, str) else None, "url": url if isinstance(url, str) else None},
-            )
+            notes.setdefault(_basename(entry["name"]), _note(entry))
     return notes
+
+
+def _note_for(
+    model: Mapping[str, Any],
+    name: str,
+    own: Mapping[tuple[str, str], dict[str, str | None]],
+    shared: Mapping[str, list[dict[str, str | None]]],
+    inferred: str | None,
+) -> dict[str, str | None]:
+    """The download note that belongs to this use of the file.
+
+    A note on the model's own node wins. Otherwise every distinct note naming the file
+    is a candidate: one is used as is; when they disagree (two loaders naming one file
+    for different folders), the one for the folder the loader itself implies is used,
+    and with no such match none is, so no download is offered for a folder that may
+    belong to another loader."""
+    if (model["node_id"], name) in own:
+        return own[(model["node_id"], name)]
+    candidates = shared.get(name, [])
+    if len(candidates) <= 1:
+        return candidates[0] if candidates else {}
+    for note in candidates:
+        if inferred and note["folder"] == inferred:
+            return note
+    return {}
 
 
 def add_sources(
@@ -554,16 +601,22 @@ def add_sources(
     ``folder`` (the ComfyUI models folder, or ``None`` when unknown), ``url`` (from the
     workflow's download notes, else ``None``) and ``local_paths`` (copies under
     ``--models-dir``; empty without one)."""
-    notes = download_notes(workflow)
+    own: dict[tuple[str, str], dict[str, str | None]] = {}
+    shared: dict[str, list[dict[str, str | None]]] = {}
+    for node_id, entry in _note_entries(workflow):
+        if not (isinstance(entry, dict) and isinstance(entry.get("name"), str)):
+            continue
+        name, note = _basename(entry["name"]), _note(entry)
+        if node_id is not None:
+            own.setdefault((node_id, name), note)
+        if note not in shared.setdefault(name, []):
+            shared[name].append(note)
     for model in models:
         name = _basename(model["value"])
-        note = notes.get(name, {})
+        inferred = _FOLDER_BY_INPUT.get(model.get("widget") or "") or _FOLDER_BY_CLASS.get(model["class_type"])
+        note = _note_for(model, name, own, shared, inferred)
         model["filename"] = name
-        model["folder"] = (
-            note.get("folder")
-            or _FOLDER_BY_INPUT.get(model.get("widget") or "")
-            or _FOLDER_BY_CLASS.get(model["class_type"])
-        )
+        model["folder"] = note.get("folder") or inferred
         model["url"] = note.get("url")
         model["local_paths"] = [path for path, _ in (index or {}).get(name, [])]
 
