@@ -129,6 +129,26 @@ _FENCED_KINDS: frozenset[str] = frozenset({"agents-md", "codex"})
 # ~/.codex/, and creating that directory for someone who does not use Codex is
 # not something an argument-free install should do.
 DEFAULT_TARGETS: tuple[TargetKind, ...] = ("claude-code", "cursor", "agents-md")
+
+# What an argument-free install writes into an AGENTS.md. Claude Code and
+# Cursor load a skill's body only when its description matches, but every
+# AGENTS.md is read whole on every session: the full bundled set there is
+# ~219 KB, ~54.6k tokens before the first prompt (measured with Codex 0.172.0).
+# So a default install writes only the parent skill there, with a pointer that
+# reads a sibling on demand. Naming skills explicitly still writes them.
+FENCED_DEFAULT_SKILLS: tuple[str, ...] = ("comfy",)
+_FENCED_SIBLING_NOTE = (
+    "\n\n> This AGENTS.md carries only the `comfy` skill, because the whole file loads "
+    "on every session. Read a sibling skill named above when the task needs it: "
+    "`comfy skills show <name>`."
+)
+
+
+def _skip_for_fenced_default(name: str, kind: str, skills: Sequence[str] | None) -> bool:
+    """True when a default install should not write ``name`` into an AGENTS.md."""
+    return not skills and kind in _FENCED_KINDS and name not in FENCED_DEFAULT_SKILLS
+
+
 Scope = Literal["user", "project"]
 
 
@@ -503,6 +523,8 @@ def install(
         all_paths = _resolve_paths(skill_name=resolved.name, scope=scope, project_root=root)
         kinds = _select_kinds(targets, all_paths, defaults=DEFAULT_TARGETS)
         for kind in kinds:
+            if _skip_for_fenced_default(resolved.name, kind, skills):
+                continue
             path = all_paths[kind]
             if dry_run:
                 results.append(
@@ -518,6 +540,8 @@ def install(
                     _write_cursor_rule(path, content, skill_name=resolved.name)
                     _record_installed(path, resolved.name, content)
                 elif kind in _FENCED_KINDS:
+                    if not skills and resolved.name in FENCED_DEFAULT_SKILLS:
+                        content = content.rstrip("\n") + _FENCED_SIBLING_NOTE
                     _upsert_agents_md_block(path, content, skill_name=resolved.name)
                 results.append(TargetResult(skill=resolved.name, kind=kind, scope=scope, path=path, action="wrote"))
             except (OSError, UnicodeDecodeError) as e:
