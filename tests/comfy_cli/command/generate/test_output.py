@@ -80,7 +80,7 @@ def test_save_binary_response_keeps_a_remote_job_id_inside_the_download_dir(tmp_
 
 
 def test_a_benign_job_id_and_extension_are_unchanged(tmp_path):
-    assert output._resolve_template(f"{tmp_path}/", "req-01.AB_c", 0, "webp") == tmp_path / "req-01.AB_c_0.webp"
+    assert output._resolve_template(f"{tmp_path}/", "req-01.ab_c", 0, "webp") == tmp_path / "req-01.ab_c_0.webp"
 
 
 @pytest.mark.parametrize("names", [("a:b", "a_b"), ("a" * 128 + "x", "a" * 128 + "y"), ("", "output")])
@@ -94,3 +94,32 @@ def test_download_distinguishes_job_ids(tmp_path, monkeypatch, names, template):
     assert first != second
     assert first.read_bytes() == b"https://cdn.example/0.png"
     assert second.read_bytes() == b"https://cdn.example/1.png"
+
+
+@pytest.mark.parametrize("inline", [False, True])
+@pytest.mark.parametrize("template", ["{request_id}", "{request_id}.mp4"])
+def test_multi_output_keeps_dotted_job_id(tmp_path, monkeypatch, inline, template):
+    monkeypatch.setattr(output.client, "download_bytes", lambda url: b"url output")
+    template = str(tmp_path / template)
+    names = ["job." + "a" * 100 + letter + ".tail" + "z" * 30 for letter in "xy"]
+
+    if inline:
+        paths = [output.save_inline_blobs([("image/png", b"a"), ("image/png", b"b")], template, name) for name in names]
+    else:
+        urls = ["https://cdn.example/one.png", "https://cdn.example/two.png"]
+        paths = [output.save_urls(urls, template, name) for name in names]
+
+    assert len(set(paths[0] + paths[1])) == 4
+    for name, saved in zip(names, paths):
+        assert [path.name for path in saved] == [f"{output._safe_name(name)}_{i}.png" for i in range(2)]
+
+
+def test_job_ids_are_distinct_on_case_insensitive_filesystems():
+    pairs = [("JobA", "joba"), ("abc.", "abc"), ("a:b", output._safe_name("a:b"))]
+    for first, second in pairs:
+        assert output._safe_name(first).casefold() != output._safe_name(second).casefold()
+
+
+@pytest.mark.parametrize("name", ["nul", "aux.txt", "com1", "lpt9.JPG"])
+def test_windows_device_names_are_rewritten(name):
+    assert output._safe_name(name).split(".", 1)[0].lower() != name.split(".", 1)[0].lower()
