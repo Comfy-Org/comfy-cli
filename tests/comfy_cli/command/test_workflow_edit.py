@@ -2949,6 +2949,32 @@ class TestOpModel:
             assert names == {"images.frame0", "images.frame1"}
         assert ops.canonical(ab) == ops.canonical(ba)
 
+    def test_p9_legacy_autogrow_op_keeps_minted_name_without_catalog(self):
+        """An op stored before `grow.template` existed, replayed with no
+        catalog, keeps its minted schema name instead of being renamed to the
+        pluralization guess (#826 review, Kishore P2)."""
+        ops = self._ops()
+        graph = _graph_with_autogrow_template({"prefix": "frame"})
+        base = _autogrow_workflow()
+        _, op1 = ops.connect(copy.deepcopy(base), graph, 20, "IMAGE", 10, "images", actor="a")
+        _, op2 = ops.connect(copy.deepcopy(base), graph, 21, "IMAGE", 10, "images", actor="b")
+        for op in (op1, op2):
+            op["grow"].pop("template", None)  # legacy shape
+        assert op1["grow"]["name"] == "images.frame0"
+
+        def grown(out):
+            inputs = next(node for node in out["nodes"] if node["id"] == 10)["inputs"]
+            return [item["name"] for item in inputs if item.get("grow_id") is not None]
+
+        alone = ops.apply_op(copy.deepcopy(base), op1, None)
+        assert grown(alone) == ["images.frame0"]
+
+        ab = ops.apply_op(ops.apply_op(copy.deepcopy(base), op1, None), op2, None)
+        ba = ops.apply_op(ops.apply_op(copy.deepcopy(base), op2, None), op1, None)
+        assert "images.frame0" in grown(ab)
+        assert len(set(grown(ab))) == 2
+        assert ops.canonical(ab) == ops.canonical(ba)
+
     # ---------------------------------------------------------------------
     # replace_ops on autogrow canvases: the CLI's repeated-edit
     # paths leave sparse numbering where the FE compacts; the bulk-writer

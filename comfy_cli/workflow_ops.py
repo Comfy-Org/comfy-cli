@@ -1039,6 +1039,20 @@ def _rank_autogrow_group(workflow: dict, dst: dict, base: str, template: dict | 
     ranked = sorted((inp for _, inp in indexed), key=lambda inp: ranks[str(inp["grow_id"])])
     fixed_names = {inp.get("name") for inp in ins if inp not in ranked}
     names: list[str] = []
+    if template is None:
+        # No schema template (legacy op without `grow.template`, no catalog):
+        # the guessed stem would rename a minted schema name such as
+        # `images.frame0` to `images.image0`. Replay each grow's requested name
+        # in rank order instead, and only a collision falls back to the guess.
+        taken = set(fixed_names)
+        for inp in ranked:
+            rank = ranks[str(inp["grow_id"])]
+            requested = rank[3] if len(rank) > 3 else str(inp.get("name"))
+            if requested in taken or _autogrow_base(requested) != base:
+                n = _first_free_autogrow_index(taken, base, None)
+                requested = f"{base}.{_autogrow_elem_name(base, n, None)}"
+            taken.add(requested)
+            names.append(requested)
     n = 0
     while len(names) < len(ranked):
         name = f"{base}.{_autogrow_elem_name(base, n, template)}"
@@ -4703,7 +4717,9 @@ def _apply_connect_body(workflow: dict, op: dict, graph, rank_state: dict) -> No
             ins.append(entry)
             to_idx = len(ins) - 1
             if not grow.get("promoted") and not grow.get("widget") and inputcount is None:
-                workflow.setdefault("_autogrow_ranks", {})[str(op["link_id"])] = _stamp_key(op)
+                # The requested name rides after the (unique) stamp so it never
+                # affects order; a template-less rank replays it verbatim.
+                workflow.setdefault("_autogrow_ranks", {})[str(op["link_id"])] = _stamp_key(op) + [str(grow["name"])]
             if inputcount is not None:
                 # Bump using the op's mint-time-planned value (NOT re-derived
                 # from a post-collision-renamed slot number): every op's
