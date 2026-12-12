@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import urllib.error
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import Final
 
@@ -18,6 +18,7 @@ from comfy_cli.deploy_api_errors import (
 )
 from comfy_cli.http import request_json
 from comfy_cli.target import Target
+from comfy_cli.workflow_source import workflow_source_headers
 
 DEFAULT_DEPLOY_URL: Final = "https://platformapi.comfy.org/deploy"
 _MAX_JSON: Final = 5 * 1024 * 1024
@@ -45,6 +46,7 @@ class _Request:
     params: dict | None = None
     headers: dict[str, str] | None = None
     max_bytes: int = _MAX_JSON
+    before_retry: Callable[[], None] | None = None
 
 
 def _resolved_base_url(base_url: str | None) -> str:
@@ -150,13 +152,17 @@ class DeployClient:
         return parsed if isinstance(parsed, dict) else {}
 
     def _send(self, url: str, request: _Request) -> tuple[int, dict | list | None]:
+        headers = request.headers
+        if request.operation in {"create", "move", "start"}:
+            headers = {**workflow_source_headers(), **(headers or {})} or None
+
         def send() -> tuple[int, dict | list | None]:
             return request_json(
                 url,
                 self.target,
                 method=request.method,
                 body=request.body,
-                headers=request.headers,
+                headers=headers,
                 max_bytes=request.max_bytes,
             )
 
@@ -172,6 +178,8 @@ class DeployClient:
             if token is None:
                 raise
             self.target = replace(self.target, auth_token=token)
+            if request.before_retry is not None:
+                request.before_retry()
             return send()
 
     def _get(self, operation: str, parts: tuple[str, ...], params: dict | None = None) -> dict:
@@ -220,11 +228,23 @@ class DeployClient:
     def list_deployments(self, *, status: str | None = None, limit: int | None = None) -> dict:
         return self._get("list", ("deployments",), {"status": status, "limit": limit})
 
-    def iter_deployments(self, *, status: str | None = None, limit: int | None = None) -> Iterator[dict]:
+    def iter_deployments(
+        self, *, status: str | None = None, limit: int | None = None, before_page: Callable[[], None] | None = None
+    ) -> Iterator[dict]:
+        """``before_page`` runs before each request, a sign-in retry included, and stops the walk by raising."""
         after: str | None = None
         seen: set[str] = set()
         for _ in range(_MAX_PAGES):
-            page = self._get("list", ("deployments",), {"status": status, "limit": limit, "after": after})
+            if before_page is not None:
+                before_page()
+            page = self._request(
+                _Request(
+                    operation="list",
+                    parts=("deployments",),
+                    params={"status": status, "limit": limit, "after": after},
+                    before_retry=before_page,
+                )
+            )
             yield page
             next_cursor = page.get("nextCursor")
             if not isinstance(next_cursor, str) or not next_cursor:
@@ -243,11 +263,18 @@ class DeployClient:
             details={"operation": "list", "pages": _MAX_PAGES},
         )
 
-    def list_all_deployments(self, *, status: str | None = None, limit: int | None = None) -> list[dict]:
+    def list_all_deployments(
+        self, *, status: str | None = None, limit: int | None = None, before_page: Callable[[], None] | None = None
+    ) -> list[dict]:
         deployments: list[dict] = []
-        for page in self.iter_deployments(status=status, limit=limit):
+        for page in self.iter_deployments(status=status, limit=limit, before_page=before_page):
             deployments.extend(page.get("deployments", []))
         return deployments
+
+    def get_limits(self) -> dict:
+        """GET /v1/limits -> the deploy caps the workspace is held to, ``maxActiveDeployments`` always among them;
+        a newer comfy-deploy also sends ``used: {activeDeployments}``."""
+        return self._get("limits", ("limits",))
 
     def get_deployment(self, deployment_id: str) -> dict:
         return self._get("get", ("deployments", deployment_id))
@@ -298,16 +325,15 @@ class DeployClient:
             body["toRevision"] = to_revision
         return self._post("move", ("deployments", deployment_id, "rollback"), body)
 
-    def cancel_pending_update(self, deployment_id: str) -> dict:
-        """End the update the deployment waits on; it keeps serving its release, at the same revision.
+    def stop_kept_release(self, deployment_id: str, release_id: str) -> dict:
+        """PATCH /v1/deployments/{id}/releases/{releaseId}: stop a release's copy the deployment keeps.
 
-        The reply is the deployment, with ``cancelledUpdate`` naming the update
-        it ended. Where nothing waits, the service answers 409
-        NO_PENDING_UPDATE and nothing changes.
+        Stopping the release an update waits on ends that update first, even
+        when it shares the serving release id, and the deployment keeps serving
+        its release. Where the release is the one served and no update waits on
+        it, the service answers 409 CURRENT_RELEASE.
         """
-        return self._request(
-            _Request(operation="cancel", parts=("deployments", deployment_id, "pending-update"), method="DELETE")
-        )
+        return self._patch("cancel", ("deployments", deployment_id, "releases", release_id), {"status": "stopped"})
 
     def get_deployment_revisions(self, deployment_id: str) -> dict:
         """GET /v1/deployments/{id}/revisions: every revision, oldest first."""
@@ -328,6 +354,17 @@ class DeployClient:
     def get_deployment_logs(self, deployment_id: str) -> dict:
         return self._request(
             _Request(operation="logs", parts=("deployments", deployment_id, "logs"), max_bytes=_MAX_LOG_JSON)
+        )
+
+    def add_deployment_model(self, deployment_id: str, blob_id: str, folder: str) -> dict:
+        return self._post("models", ("deployments", deployment_id, "models"), {"blobId": blob_id, "type": folder})
+
+    def list_deployment_models(self, deployment_id: str) -> dict:
+        return self._get("models", ("deployments", deployment_id, "models"))
+
+    def remove_deployment_model(self, deployment_id: str, model_id: str) -> dict:
+        return self._request(
+            _Request(operation="models", parts=("deployments", deployment_id, "models", model_id), method="DELETE")
         )
 
     def get_deploy_estimate(self, release_id: str, gpu_class: str, region: str) -> dict:

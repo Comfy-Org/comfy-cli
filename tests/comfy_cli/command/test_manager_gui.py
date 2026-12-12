@@ -200,8 +200,9 @@ class TestLaunchManagerFlagInjection:
     @patch("comfy_cli.command.launch._get_manager_flags", return_value=["--enable-manager"])
     @patch("comfy_cli.command.launch.workspace_manager")
     @patch("os.chdir")
-    def test_launch_injects_enable_manager(self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui):
-        mock_ws.workspace_path = "/fake/workspace"
+    def test_launch_injects_enable_manager(self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui, tmp_path):
+        (tmp_path / "main.py").touch()
+        mock_ws.workspace_path = str(tmp_path)
         mock_ws.workspace_type = "default"
         mock_ws.config_manager.config = {"DEFAULT": {}}
 
@@ -218,8 +219,9 @@ class TestLaunchManagerFlagInjection:
     @patch("comfy_cli.command.launch._get_manager_flags", return_value=[])
     @patch("comfy_cli.command.launch.workspace_manager")
     @patch("os.chdir")
-    def test_launch_no_inject_when_disabled(self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui):
-        mock_ws.workspace_path = "/fake/workspace"
+    def test_launch_no_inject_when_disabled(self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui, tmp_path):
+        (tmp_path / "main.py").touch()
+        mock_ws.workspace_path = str(tmp_path)
         mock_ws.workspace_type = "default"
         mock_ws.config_manager.config = {"DEFAULT": {}}
 
@@ -235,8 +237,11 @@ class TestLaunchManagerFlagInjection:
     @patch("comfy_cli.command.launch._get_manager_flags", return_value=["--enable-manager"])
     @patch("comfy_cli.command.launch.workspace_manager")
     @patch("os.chdir")
-    def test_launch_injects_when_extra_is_none(self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui):
-        mock_ws.workspace_path = "/fake/workspace"
+    def test_launch_injects_when_extra_is_none(
+        self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui, tmp_path
+    ):
+        (tmp_path / "main.py").touch()
+        mock_ws.workspace_path = str(tmp_path)
         mock_ws.workspace_type = "not_default"
         mock_ws.config_manager.config = {"DEFAULT": {}}
 
@@ -252,8 +257,9 @@ class TestLaunchManagerFlagInjection:
     @patch("comfy_cli.command.launch._get_manager_flags", return_value=["--enable-manager", "--disable-manager-ui"])
     @patch("comfy_cli.command.launch.workspace_manager")
     @patch("os.chdir")
-    def test_launch_injects_disable_gui_flags(self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui):
-        mock_ws.workspace_path = "/fake/workspace"
+    def test_launch_injects_disable_gui_flags(self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui, tmp_path):
+        (tmp_path / "main.py").touch()
+        mock_ws.workspace_path = str(tmp_path)
         mock_ws.workspace_type = "not_default"
         mock_ws.config_manager.config = {"DEFAULT": {}}
 
@@ -272,8 +278,9 @@ class TestLaunchManagerFlagInjection:
     )
     @patch("comfy_cli.command.launch.workspace_manager")
     @patch("os.chdir")
-    def test_launch_injects_legacy_gui_flags(self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui):
-        mock_ws.workspace_path = "/fake/workspace"
+    def test_launch_injects_legacy_gui_flags(self, mock_chdir, mock_ws, mock_get_flags, mock_launch_comfyui, tmp_path):
+        (tmp_path / "main.py").touch()
+        mock_ws.workspace_path = str(tmp_path)
         mock_ws.workspace_type = "not_default"
         mock_ws.config_manager.config = {"DEFAULT": {}}
 
@@ -572,7 +579,7 @@ class TestInstallSkipManager:
         """When --skip-manager is used, config should be set to disable."""
         # Setup mocks
         mock_exists.side_effect = lambda p: p == "/fake/comfy"  # repo exists
-        mock_check_repo.return_value = (True, None)
+        mock_check_repo.return_value = (True, "/fake/comfy")
         mock_ws.skip_prompting = True
         mock_config_manager = MagicMock()
         mock_config_manager_cls.return_value = mock_config_manager
@@ -629,7 +636,7 @@ class TestInstallManagerFailure:
         """When pip_install_manager fails, config should be set to disable."""
         # Setup mocks
         mock_exists.side_effect = lambda p: p == "/fake/comfy"  # repo exists
-        mock_check_repo.return_value = (True, None)
+        mock_check_repo.return_value = (True, "/fake/comfy")
         mock_ws.skip_prompting = True
         mock_pip_manager.return_value = False  # Manager installation fails
         mock_config_manager = MagicMock()
@@ -682,7 +689,7 @@ class TestInstallManagerFailure:
         """When pip_install_manager succeeds, config should NOT be set to disable."""
         # Setup mocks
         mock_exists.side_effect = lambda p: p == "/fake/comfy"  # repo exists
-        mock_check_repo.return_value = (True, None)
+        mock_check_repo.return_value = (True, "/fake/comfy")
         mock_ws.skip_prompting = True
         mock_pip_manager.return_value = True  # Manager installation succeeds
         mock_config_manager = MagicMock()
@@ -737,7 +744,7 @@ class TestInstallManagerFailure:
         """When fast_deps=True and pip_install_manager fails, config should be set to disable."""
         # Setup mocks
         mock_exists.side_effect = lambda p: p == "/fake/comfy"
-        mock_check_repo.return_value = (True, None)
+        mock_check_repo.return_value = (True, "/fake/comfy")
         mock_ws.skip_prompting = True
         mock_pip_manager.return_value = False  # Manager installation fails
         mock_config_manager = MagicMock()
@@ -834,11 +841,12 @@ class TestFillPrintTable:
 
         result = ws.fill_print_table()
 
-        assert len(result) == 3
+        assert len(result) == 4
         assert result[0][0] == "Current selected workspace"
         assert result[1][0] == "Manager"
         assert "Disabled" in result[1][1]
         assert result[2][0] == "UV Compile Default"
+        assert result[3] == ("Warning", "Workspace directory does not exist: /fake/workspace")
 
     @patch("comfy_cli.command.custom_nodes.cm_cli_util.resolve_manager_gui_mode", return_value="enable-gui")
     def test_fill_print_table_enable_gui_mode(self, mock_resolve, mock_workspace_config_manager):
@@ -1056,9 +1064,19 @@ class TestManagerModeReconciliation:
         with self._env(configured_mode=None, has_cm_cli=True, has_legacy_clone=False) as ws:
             data = ws.fill_data()
 
-        assert set(data) == {"path", "type", "manager_mode", "manager_detected", "uv_compile_default"}
+        assert set(data) == {
+            "path",
+            "type",
+            "manager_mode",
+            "manager_detected",
+            "uv_compile_default",
+            "exists",
+            "warnings",
+        }
         assert data["path"] == "/fake/workspace"
         assert data["uv_compile_default"] is False
+        assert data["exists"] is False
+        assert data["warnings"][0]["code"] == "workspace_not_found"
 
     def test_fill_print_table_reports_legacy_clone(self):
         """The table view matches the JSON view for the legacy-clone case."""

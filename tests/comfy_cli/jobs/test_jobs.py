@@ -2386,6 +2386,144 @@ def test_cloud_status_snapshot_without_item_map_emits_empty_by_item(monkeypatch)
     assert snap["outputs_by_item"] == {}
 
 
+def _targeted_cloud_job(prompt_id, *, targets, run_graph, checked=True, graph_outputs=None):
+    from comfy_cli import jobs_state
+
+    state = jobs_state.new(prompt_id=prompt_id, client_id="c", workflow="w", where="cloud")
+    state.output_node_ids = targets
+    state.run_graph_node_ids = run_graph
+    state.output_node_ids_checked = checked
+    state.graph_output_node_ids = graph_outputs
+    jobs_state.write(state)
+
+
+def test_cloud_status_snapshot_warns_when_a_targeted_job_ran_untargeted_nodes(monkeypatch):
+    """An async `comfy run --output-node-ids` is judged when it is
+    watched. Node 12 is outside target 9's run graph and still produced an
+    output, so the server ignored the targets."""
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _CompletedCloudClient())
+    _targeted_cloud_job("pid-ignored", targets=["9"], run_graph=["9", "4"])
+
+    snap = jobs_mod._cloud_status_snapshot("pid-ignored")
+    [warning] = snap["warnings"]
+    assert warning["code"] == "partial_execution_targets_ignored"
+    assert warning["untargeted_output_node_ids"] == ["12"]
+
+
+def test_cloud_status_snapshot_ignores_a_replayed_preview_from_a_non_output_node(monkeypatch):
+    """Node 12 is outside the run graph but its class is not an output node
+    (recorded at submit), so its output is a replayed cached preview, not a
+    sign the server ran the whole graph."""
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _CompletedCloudClient())
+    _targeted_cloud_job("pid-preview", targets=["9"], run_graph=["9", "4"], graph_outputs=["9"])
+
+    assert jobs_mod._cloud_status_snapshot("pid-preview")["warnings"] == []
+
+
+def test_cloud_status_snapshot_warns_when_a_target_returned_nothing(monkeypatch):
+    record = {"status": {"status_str": "success"}, "outputs": {"9": {"images": [{"filename": "a.png"}]}}}
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _CompletedCloudClient(record))
+    _targeted_cloud_job("pid-missing", targets=["9", "12"], run_graph=["9", "12"])
+
+    [warning] = jobs_mod._cloud_status_snapshot("pid-missing")["warnings"]
+    assert warning["code"] == "partial_execution"
+    assert warning["missing_output_node_ids"] == ["12"]
+
+
+def test_cloud_status_snapshot_targeted_job_that_ran_as_asked_has_no_warnings(monkeypatch):
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _CompletedCloudClient())
+    _targeted_cloud_job("pid-clean", targets=["9", "12"], run_graph=["9", "12"])
+
+    assert jobs_mod._cloud_status_snapshot("pid-clean")["warnings"] == []
+
+
+def test_cloud_status_snapshot_untargeted_job_carries_no_warnings_key(monkeypatch):
+    """Only a targeted job is judged; the snapshot shape of every other job
+    is unchanged."""
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _CompletedCloudClient())
+
+    assert "warnings" not in jobs_mod._cloud_status_snapshot("pid-untargeted")
+
+
+def test_cloud_watch_prints_the_targets_warning(monkeypatch, capsys):
+    """`comfy jobs watch --where cloud` ends on the same snapshot, so its
+    terminal envelope carries the warning too."""
+    from comfy_cli.output import Renderer, set_renderer
+    from comfy_cli.output.renderer import OutputMode
+
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _CompletedCloudClient())
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+    _targeted_cloud_job("pid-watch", targets=["9"], run_graph=["9"])
+    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs watch"))
+    jobs_mod._cloud_watch("pid-watch", poll_interval=0.0, max_wait=1.0)
+    lines = [json.loads(ln) for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    [warning] = lines[-1]["data"]["warnings"]
+    assert warning["code"] == "partial_execution_targets_ignored"
+
+
+@pytest.mark.parametrize(
+    "record",
+    [None, {"status": {"completed": True, "status_str": "success"}}],
+    ids=["no-history-yet", "status-only-record"],
+)
+def test_cloud_status_snapshot_does_not_judge_targets_before_outputs_exist(monkeypatch, record):
+    """History can lag `completed` and come back empty or status-only. Judging
+    then would call every target missing; leaving `warnings` out would read as
+    an untargeted job. Say the check could not run yet instead."""
+
+    class _LaggingHistory(_CompletedCloudClient):
+        def get_history(self, prompt_id):
+            return record
+
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _LaggingHistory())
+    _targeted_cloud_job("pid-lag", targets=["9"], run_graph=["9"])
+
+    [warning] = jobs_mod._cloud_status_snapshot("pid-lag")["warnings"]
+    assert warning["code"] == "output_node_ids_unchecked"
+    assert "comfy jobs status pid-lag --where cloud" in warning["message"]
+
+
+@pytest.mark.parametrize(
+    ("targets", "run_graph"),
+    [(9, ["9"]), ([["9"]], ["9"]), ("9", ["9"]), (["9"], 4), (["9"], [["4"]])],
+)
+def test_cloud_status_snapshot_ignores_malformed_recorded_targets(monkeypatch, targets, run_graph):
+    """A hand-edited or corrupted state file must not crash `jobs status`,
+    nor have a bare string split into one target per character."""
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _CompletedCloudClient())
+    _targeted_cloud_job("pid-bad", targets=targets, run_graph=run_graph)
+
+    snap = jobs_mod._cloud_status_snapshot("pid-bad")
+    assert snap["status"] == "completed"
+    assert "warnings" not in snap
+
+
+def test_cloud_status_snapshot_reads_numeric_recorded_ids_as_strings(monkeypatch):
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _CompletedCloudClient())
+    _targeted_cloud_job("pid-int", targets=[9], run_graph=[9])
+
+    [warning] = jobs_mod._cloud_status_snapshot("pid-int")["warnings"]
+    assert warning["untargeted_output_node_ids"] == ["12"]
+
+
+def test_jobs_wait_row_carries_the_targets_warning(monkeypatch, capsys):
+    """`jobs wait` copies only some snapshot fields onto each row; the targets
+    verdict is one of them, since the row is the whole result of the wait."""
+    from comfy_cli.output import Renderer, set_renderer
+    from comfy_cli.output.renderer import OutputMode
+
+    warning = {"code": "partial_execution_targets_ignored", "message": "m", "untargeted_output_node_ids": ["12"]}
+    snap = {"prompt_id": "pid-wait-targets", "status": "completed", "outputs": ["u"], "warnings": [warning]}
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda *a, **k: True)
+    monkeypatch.setattr(jobs_mod, "_resolve_host_port", lambda h, p: ("h", 8188))
+    monkeypatch.setattr(jobs_mod, "_wait_fetch_snapshot", lambda pid, **kw: snap)
+
+    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs wait"))
+    jobs_mod.wait_cmd(["pid-wait-targets"], poll_interval=0.01, timeout=5)
+    env = json.loads([ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1])
+    assert env["data"]["jobs"][0]["warnings"] == [warning]
+
+
 def test_cloud_status_snapshot_non_terminal_keeps_empty_groupings(monkeypatch):
     """In-flight jobs have no record to group — keys present, empty dicts."""
 
@@ -2573,7 +2711,14 @@ class TestFinishedRunWithNothingToDownload:
         """Both extractors recognize a narrow set of shapes: media entries, and
         a `text` list of `str`. A node can report in neither, and such a run
         must not be told it reported nothing and that re-running changes
-        nothing — so the note is decided on the raw record outputs."""
+        nothing — so the EMPTY note is decided on the raw record outputs.
+
+        It must not be answered with silence either: `jobs ls` reports cloud's
+        `outputs_count`, which counts these entries, so the listing says 1
+        where this payload says `outputs: []`. That unexplained disagreement is
+        what the reported session read as a dead service, so the run gets the
+        unresolved note instead — which says what was observed without
+        claiming the run reported nothing."""
         record = {"status": {"completed": True, "status_str": "success"}, "outputs": {"7": node_output}}
         monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _CompletedCloudClient(record))
 
@@ -2583,8 +2728,14 @@ class TestFinishedRunWithNothingToDownload:
         # Nothing the extractors could use, so both views are empty …
         assert snap["outputs"] == []
         assert snap["text_outputs"] == {}
-        # … and precisely because of that, the note must stay off.
-        assert "note" not in snap
+        # … so the note says that, and says it is not an outage.
+        note = snap["note"]
+        assert "cannot resolve to a file or to text" in note
+        assert "not a service outage" in note
+        # The empty-completion claim and its cache-hit possibility belong to a
+        # record that reported nothing. This one reported something.
+        assert "reported no outputs" not in note
+        assert "cache" not in note
 
     def test_a_record_with_no_outputs_key_withholds_the_note(self, monkeypatch):
         """On cloud, completion comes from `/api/jobs/<id>` while the history
@@ -2604,15 +2755,255 @@ class TestFinishedRunWithNothingToDownload:
         assert snap["text_outputs"] == {}
         assert "note" not in snap
 
-    def test_a_node_entry_that_exists_but_is_empty_withholds_the_note(self, monkeypatch):
-        """`{"images": []}` is a node that reported, with nothing in it. Err
-        toward saying less."""
-        record = {"status": {"completed": True, "status_str": "success"}, "outputs": {"9": {"images": []}}}
+    @pytest.mark.parametrize(
+        ("label", "outputs"),
+        [
+            # A node that reported, with nothing in it.
+            ("empty node list", {"9": {"images": []}}),
+            # `animated` holds `(True,)` flags, not file entries, and cloud's
+            # own count skips the key — so neither tool saw an output here.
+            ("animated flags only", {"6": {"animated": [True]}}),
+            ("no node at all", {}),
+        ],
+    )
+    def test_a_record_that_reported_no_items_is_an_empty_completion(self, monkeypatch, label, outputs):
+        """An empty array is not a payload: no node reported an item, which is
+        the empty completion whatever shape the map took.
+
+        This used to withhold the note, on the reading that a present node
+        entry is a report. The cost was the silence this whole class exists to
+        remove: `{"images": []}` is the most natural "nothing came out" shape
+        after `{}`, and it answered with a bare `completed` / `outputs: []`.
+        The reviewed decision it narrows — never deciding the EMPTY note on
+        what the EXTRACTORS recognized — is untouched: a record that reported
+        an item in an unreadable shape still gets the unresolved note, not
+        this one."""
+        record = {"status": {"completed": True, "status_str": "success"}, "outputs": outputs}
         monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _CompletedCloudClient(record))
 
-        snap = jobs_mod._cloud_status_snapshot("pid-empty-node-entry")
+        snap = jobs_mod._cloud_status_snapshot(f"pid-{label.replace(' ', '-')}")
         assert snap is not None
+        assert snap["status"] == "completed"
+        assert snap["outputs"] == []
+        assert snap["note"] == jobs_mod._EMPTY_COMPLETION_NOTE
+
+    # ---- the listing's count and this payload must stop contradicting ----
+
+    def test_the_note_reconciles_the_count_jobs_ls_reports(self, monkeypatch):
+        """ "the listing and the status must agree on the output count" — the
+        half of it that is fixable in this tool.
+
+        `jobs ls` reports cloud's `/api/jobs` `outputs_count`, which counts
+        every non-null item under every node-output key bar `animated`/`result`
+        (measured against `common.CountOutputs`: a `{"tags": [...]}` entry
+        counts 1). `jobs status` reports what the extractors can turn into a
+        `/view` URL or a text string. The two vocabularies differ, so one job
+        reads as `outputs: 1` in the listing and `outputs: []` here — and the
+        agent goes looking for a file that was never there. The note has to
+        name that, or the contradiction is merely explained to nobody."""
+        record = {
+            "status": {"completed": True, "status_str": "success"},
+            "outputs": {"7": {"tags": ["1girl", "solo"]}},
+        }
+        monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _CompletedCloudClient(record))
+
+        snap = jobs_mod._cloud_status_snapshot("pid-count-disagreement")
+        assert snap is not None
+        note = snap["note"]
+        # Both entries are counted, and the key is named so the caller can see
+        # what the listing counted.
+        assert "2 output entries" in note
+        assert "key: tags" in note
+        # The listing's ACTUAL number, by the cloud rule, not a vague "it
+        # counts these": a reconciliation that quotes the wrong number is worse
+        # than none.
+        assert "`jobs ls` reports 2 for this run" in note
+        assert "not a file this tool failed to fetch" in note
+
+    def test_the_reconciliation_uses_the_listing_rule_of_the_source_it_read(self, monkeypatch):
+        """The two listings do not count alike: cloud's `outputs_count` takes
+        every non-null item under every key bar `animated`/`result`, while the
+        local listing takes `len()` of the five media keys with nulls included
+        and ignores `tags` entirely. This note is emitted from both snapshots,
+        so quoting cloud's rule on a local record would state a number the
+        local `jobs ls` does not show — the same class of mismatch the note
+        exists to remove."""
+        tags = {"9": {"tags": ["1girl", "solo"]}}
+        nulls = {"9": {"images": [None]}}
+
+        # Local: `tags` is not counted there, so there is no count to reconcile
+        # and the sentence stays off …
+        note = jobs_mod._nothing_to_show_note("completed", tags, where="local")
+        assert note is not None and "jobs ls" not in note
+        # … while a null media item IS counted locally, so it is reconciled.
+        note = jobs_mod._nothing_to_show_note("completed", nulls, where="local")
+        assert "`jobs ls` reports 1 for this run" in note
+
+        # Cloud is the mirror image of both.
+        assert "`jobs ls` reports 2 for this run" in jobs_mod._nothing_to_show_note("completed", tags)
+        assert "jobs ls" not in jobs_mod._nothing_to_show_note("completed", nulls)
+
+    def test_a_legacy_result_path_string_is_a_report_not_an_empty_completion(self):
+        """`extract_output_entries` resolves a `result` item that is a dict with
+        a `filename`, so what is left under that key is a bare PreviewUI3D path
+        string: unreadable here, and still a report. Counting it toward the
+        entry total is what keeps the rule that a run which reported something
+        is never told it reported nothing.
+
+        Neither listing counts `result`, so there is no count to reconcile; and
+        `None` there means "no background image was supplied", which is not a
+        dropped output and must not be counted as one."""
+        note = jobs_mod._nothing_to_show_note("completed", {"5": {"result": ["mesh.glb", "bg.png"]}})
+        assert note is not None
+        assert "2 output entries" in note
+        assert "key: result" in note
+        assert "jobs ls" not in note
+        assert "null entry" not in note
+        assert note != jobs_mod._EMPTY_COMPLETION_NOTE
+
+        # `None` alone under `result` is an absent background, not a report.
+        assert jobs_mod._nothing_to_show_note("completed", {"5": {"result": [None]}}) == (
+            jobs_mod._EMPTY_COMPLETION_NOTE
+        )
+
+    def test_a_present_but_falsy_payload_is_a_report(self):
+        """`{"text": ""}` is a node that reported, badly. Testing truthiness
+        instead of absence would send it to "reported no outputs … change the
+        seed", which is advice for a run that produced nothing."""
+        note = jobs_mod._nothing_to_show_note("completed", {"7": {"text": ""}})
+        assert note is not None
+        assert "1 output entry" in note
+        assert note != jobs_mod._EMPTY_COMPLETION_NOTE
+
+    def test_a_null_output_entry_is_named_as_a_dropped_upload(self, monkeypatch):
+        """The one shape where silence is worst: a hosted deployment persists
+        `null` in a node's array for an output it recorded and then could not
+        upload. By cloud's rule both counts then read zero — so there is no
+        numeric disagreement to notice — and the run still arrives as a bare
+        `completed` with `outputs: []` and no error anywhere.
+
+        It gets its OWN note, because this is the one case where something went
+        wrong rather than merely being unreadable here. So it does not say
+        flatly that this is not a service outage (an output that never stored
+        IS a failure of the run), and it does not claim another read cannot
+        help, since this payload cannot prove the record had settled.
+
+        Driven through the LOCAL snapshot because that path runs the real
+        extractors (the cloud fake in this file indexes `item["filename"]`)."""
+
+        def fake_get(url, timeout=10.0):
+            if url.endswith("/queue"):
+                return {"queue_running": [], "queue_pending": []}
+            if url.endswith("/history/pid-null-entry"):
+                return {
+                    "pid-null-entry": {
+                        "status": {"completed": True, "messages": []},
+                        "outputs": {"9": {"images": [None]}},
+                    }
+                }
+            raise AssertionError(url)
+
+        monkeypatch.setattr(jobs_mod, "_http_get_json", fake_get)
+        snap = jobs_mod._snapshot("h", 8188, "pid-null-entry")
+        assert snap is not None
+        assert snap["status"] == "completed"
+        assert snap["outputs"] == []
+        note = snap["note"]
+        assert "no file reference at all (a null entry)" in note
+        assert "Nothing in this record can be downloaded" in note
+        assert "Re-read the job once in case its record had not settled" in note
+        assert "a failure of this run rather than a service outage" in note
+        # It must not claim the run reported nothing: it reported an entry.
+        assert "reported no outputs" not in note
+        # Nor that waiting or another read is pointless, which the unresolved
+        # note does say and this one must not.
+        assert "waiting will not change that" not in note
+        # The upload explanation is hosted behaviour. On a local record it
+        # would be inventing a cause for a shape local ComfyUI does not write.
+        assert "upload did not land" not in note
+        assert "upload did not land" in jobs_mod._nothing_to_show_note(
+            "completed", {"9": {"images": [None]}}, where="cloud"
+        )
+
+    def test_an_output_this_tool_can_show_gets_no_note(self, monkeypatch):
+        """The gate is "is there anything to show", so a resolvable file or
+        node text keeps both notes off — including for a record whose other
+        nodes reported unusable entries."""
+
+        def fake_get(url, timeout=10.0):
+            if url.endswith("/queue"):
+                return {"queue_running": [], "queue_pending": []}
+            if url.endswith("/history/pid-mixed"):
+                return {
+                    "pid-mixed": {
+                        "status": {"completed": True, "messages": []},
+                        "outputs": {
+                            "9": {"images": [{"filename": "a.png", "subfolder": "", "type": "output"}]},
+                            "4": {"tags": ["1girl"]},
+                        },
+                    }
+                }
+            raise AssertionError(url)
+
+        monkeypatch.setattr(jobs_mod, "_http_get_json", fake_get)
+        snap = jobs_mod._snapshot("h", 8188, "pid-mixed")
+        assert snap is not None
+        assert len(snap["outputs"]) == 1
         assert "note" not in snap
+
+    def test_the_unresolved_note_bounds_and_sanitizes_server_supplied_keys(self):
+        """Output keys come from whatever node produced them, and the note is
+        prose a consumer may print raw — `rich.Text` forwards `\\x1b`, which is
+        why the text preview sanitizes too. Keys are capped in count and in
+        length so one node cannot turn this sentence into a wall."""
+        note = jobs_mod._nothing_to_show_note(
+            "completed",
+            {"1": {"ta\x1b]0;pwned\x07gs": ["x"], "b" * 500: ["y"], "c": ["z"], "d": ["w"], "e": ["v"]}},
+        )
+        assert note is not None
+        assert "\x1b" not in note
+        # Four keys at most, each bounded, and the truncation is visible.
+        assert ", …)" in note
+        assert "b" * 500 not in note
+        assert len(note) < 800
+
+    def test_key_collection_sanitizes_then_dedupes_then_caps_in_that_order(self):
+        """Order matters three ways, and getting any of them wrong is visible
+        in the output:
+
+        * a key that sanitizes to nothing must not occupy one of the four
+          slots, and must not be what triggers the overflow marker;
+        * two keys differing only in stripped bytes must not render as
+          `a, a` — dedupe runs on the sanitized name;
+        * collection must stay bounded, so a record with very many distinct
+          unresolvable keys cannot make note generation quadratic. Capping
+          after an unbounded linear-scan dedupe did exactly that."""
+        # One printable key plus one that is pure control bytes: one key named,
+        # and no spurious ellipsis for the one that vanished.
+        note = jobs_mod._nothing_to_show_note("completed", {"1": {"\x1b[31m": ["x"], "ok": ["y"]}})
+        assert "(key: ok)" in note
+        assert "…" not in note
+
+        # Same sanitized name twice: named once.
+        note = jobs_mod._nothing_to_show_note("completed", {"1": {"tags": ["x"], "tags\x07": ["y"]}})
+        assert "(key: tags)" in note
+
+        # Many distinct keys: four named, the rest marked, and the note stays
+        # small regardless of how many there were.
+        note = jobs_mod._nothing_to_show_note("completed", {"1": {f"k{i:04d}": ["x"] for i in range(2000)}})
+        named = note.split("(keys: ", 1)[1].split(")", 1)[0]
+        assert named == "k0000, k0001, k0002, k0003, …"
+        assert len(note) < 800
+
+    def test_a_non_dict_node_entry_is_reported_rather_than_dropped(self):
+        """A node entry that is not a map at all is unusable and is still a
+        report. There is no key to name for it, so the note carries the count
+        without a key list rather than inventing one."""
+        note = jobs_mod._nothing_to_show_note("completed", {"9": "something unexpected"})
+        assert note is not None
+        assert "1 output entry" in note
+        assert "key" not in note
+        assert "not a service outage" in note
 
     # ---- the note reaches the surface that waited for it ----
 
@@ -2640,6 +3031,64 @@ class TestFinishedRunWithNothingToDownload:
         env = json.loads(lines[-1])
         assert env["data"]["jobs"][0]["status"] == "completed"
         assert env["data"]["jobs"][0]["note"] == jobs_mod._EMPTY_COMPLETION_NOTE
+
+    def test_jobs_wait_row_carries_the_unresolved_note_too(self, monkeypatch, capsys):
+        """`wait_for_job` is the tool the agent calls first, so the second note
+        has to survive the same row projection the first one was dropped by."""
+        from comfy_cli.output import Renderer, set_renderer
+        from comfy_cli.output.renderer import OutputMode
+
+        note = jobs_mod._nothing_to_show_note("completed", {"7": {"tags": ["1girl"]}})
+        assert note is not None
+        snap = {"prompt_id": "pid-wait-unresolved", "status": "completed", "outputs": [], "note": note}
+        monkeypatch.setattr(jobs_mod, "_server_or_error", lambda *a, **k: True)
+        monkeypatch.setattr(jobs_mod, "_resolve_host_port", lambda h, p: ("h", 8188))
+        monkeypatch.setattr(jobs_mod, "_wait_fetch_snapshot", lambda pid, **kw: snap)
+
+        set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs wait"))
+        jobs_mod.wait_cmd(["pid-wait-unresolved"], poll_interval=0.01, timeout=5)
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+        env = json.loads(lines[-1])
+        assert env["data"]["jobs"][0]["note"] == note
+
+    def test_cloud_envelope_carries_the_unresolved_note(self, monkeypatch, capsys):
+        """End to end through `jobs status --where cloud` — what the agent's
+        get_job tool reads on the target the hosted agent runs on."""
+        from comfy_cli.output import Renderer, set_renderer
+        from comfy_cli.output.renderer import OutputMode
+
+        record = {
+            "status": {"completed": True, "status_str": "success"},
+            "outputs": {"7": {"tags": ["1girl"]}},
+        }
+        monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+        monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _CompletedCloudClient(record))
+
+        set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs status"))
+        jobs_mod._cloud_status("pid-env-unresolved")
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+        env = json.loads(lines[-1])
+        assert env["type"] == "envelope" and env["ok"] is True
+        assert env["data"]["status"] == "completed"
+        assert env["data"]["outputs"] == []
+        assert "cannot resolve to a file or to text" in env["data"]["note"]
+
+    def test_a_failed_run_never_gets_the_unresolved_note(self, monkeypatch):
+        """Terminal classification is preserved for the second note as well: a
+        failed run keeps its own cause and is not handed an explanation about
+        output shapes."""
+
+        class _FailedClient(_CompletedCloudClient):
+            def get_job_status(self, prompt_id):
+                return {"status": "error", "error_message": "boom"}
+
+        record = {"status": {"completed": False, "status_str": "error"}, "outputs": {"7": {"tags": ["x"]}}}
+        monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _FailedClient(record))
+
+        snap = jobs_mod._cloud_status_snapshot("pid-failed-unresolved")
+        assert snap is not None
+        assert snap["status"] == "error"
+        assert "note" not in snap
 
     # ---- the pretty text preview is server-supplied, so it is sanitized ----
 
@@ -3523,7 +3972,58 @@ def test_watch_execution_cached_accumulates_completed_nodes():
     st, r = _watch_state()
     jobs_mod._watch_execution_cached(st, {"nodes": [1, 2]})
     assert st.completed_nodes == {"1", "2"}
-    assert r.events == [("execution_cached", {"nodes": ["1", "2"], "prompt_id": "pid"})]
+    assert r.events == [
+        ("execution_cached", {"node": "1", "prompt_id": "pid"}),
+        ("execution_cached", {"node": "2", "prompt_id": "pid"}),
+    ]
+
+
+def test_watch_execution_cached_emits_one_event_per_node():
+    """`comfy run` emits one `execution_cached` per cached node, and
+    `docs/json-output.md` promises the two streams speak one dialect. A single
+    list-shaped event made a run-dialect consumer undercount every cached node
+    beyond the first."""
+    st, r = _watch_state()
+    jobs_mod._watch_execution_cached(st, {"nodes": ["7", 8, "9"]})
+
+    assert len(r.events) == 3
+    assert [name for name, _ in r.events] == ["execution_cached"] * 3
+    assert [kw["node"] for _, kw in r.events] == ["7", "8", "9"]
+    # The list shape is gone — no event carries `nodes`.
+    assert all("nodes" not in kw for _, kw in r.events)
+    # Accumulation is unchanged: every cached node still lands in the envelope.
+    assert st.completed_nodes == {"7", "8", "9"}
+
+
+def test_watch_execution_cached_events_validate_against_the_run_event_schema():
+    """`comfy jobs watch` publishes the `run_event` schema (discovery.py), so
+    each emitted event must validate against it in the per-node shape."""
+    import jsonschema
+
+    st, r = _watch_state()
+    jobs_mod._watch_execution_cached(st, {"nodes": ["1", "2", "3"]})
+
+    schema_path = Path(jobs_mod.__file__).parent.parent / "schemas" / "run_event.json"
+    validator = jsonschema.Draft202012Validator(json.loads(schema_path.read_text()))
+    for name, kw in r.events:
+        validator.validate({"schema": "event/1", "type": name, **kw})
+
+
+def test_watch_execution_cached_empty_list_emits_nothing():
+    st, r = _watch_state()
+    jobs_mod._watch_execution_cached(st, {"nodes": []})
+    assert r.events == []
+    assert st.completed_nodes == set()
+    jobs_mod._watch_execution_cached(st, {})
+    assert r.events == []
+
+
+def test_watch_execution_cached_ignores_a_non_list_nodes_value():
+    """A string like "34" must not be walked as node ids "3" and "4"."""
+    st, r = _watch_state()
+    jobs_mod._watch_execution_cached(st, {"nodes": "34"})
+    assert r.events == []
+    assert st.completed_nodes == set()
 
 
 def test_watch_progress_uses_throttled_event():
@@ -3770,6 +4270,29 @@ def test_history_completed_nodes_tolerates_junk(monkeypatch):
     assert jobs_mod._history_completed_nodes("127.0.0.1", 8188, "pid-j") == set()
 
 
+def test_history_completed_nodes_skips_nulls_and_non_list_node_fields(monkeypatch):
+    """`/history` feeds the same `completed_nodes` set the live stream does, so
+    it needs the same guards: a null id would seat a fabricated `"None"` node in
+    the terminal envelope, and a non-list `nodes` would be walked per character."""
+
+    def fake_get(url, **kw):
+        return {
+            "pid-n": {
+                "status": {
+                    "messages": [
+                        ["execution_cached", {"nodes": [None, "1"]}],
+                        ["execution_interrupted", {"executed": [None, "2"]}],
+                        ["execution_cached", {"nodes": "34"}],
+                    ],
+                },
+                "outputs": {},
+            }
+        }
+
+    monkeypatch.setattr(jobs_mod, "_http_get_json", fake_get)
+    assert jobs_mod._history_completed_nodes("127.0.0.1", 8188, "pid-n") == {"1", "2"}
+
+
 class _ScriptedWS:
     """A `websocket.WebSocket` stand-in that replays a scripted message list.
 
@@ -3797,8 +4320,8 @@ class _ScriptedWS:
         self.closed = True
 
 
-def _run_local_watch(monkeypatch, capsys, *, messages, prompt_id="pid-w", argv_extra=()):
-    """Drive `jobs watch` (local, NDJSON) over a scripted WS; return the lines."""
+def _run_local_watch(monkeypatch, capsys, *, messages, prompt_id="pid-w", argv_extra=(), pretty=False):
+    """Drive local `jobs watch` over a scripted WS; return any NDJSON lines."""
     from typer.testing import CliRunner
 
     from comfy_cli.output import Renderer, set_renderer
@@ -3807,7 +4330,8 @@ def _run_local_watch(monkeypatch, capsys, *, messages, prompt_id="pid-w", argv_e
     ws = _ScriptedWS(messages)
     monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: True)
     monkeypatch.setattr(jobs_mod, "WebSocket", lambda *a, **k: ws)
-    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs watch"))
+    mode = OutputMode.PRETTY if pretty else OutputMode.NDJSON
+    set_renderer(Renderer(mode=mode, command="jobs watch"))
     result = CliRunner().invoke(
         jobs_mod.app,
         ["watch", prompt_id, "--where", "local", "--timeout", "1", *argv_extra],
@@ -3826,7 +4350,15 @@ def test_watch_streams_events_and_reports_completed_nodes(monkeypatch, capsys):
     from comfy_cli import jobs_state
 
     jobs_state.write(jobs_state.new(prompt_id="pid-w", client_id="cid-sub", workflow="w", where="local"))
-    monkeypatch.setattr(jobs_mod, "_snapshot", lambda h, p, pid: {"prompt_id": pid, "status": "running", "outputs": []})
+    monkeypatch.setattr(
+        jobs_mod,
+        "_snapshot",
+        lambda h, p, pid, *, deadline=None: {
+            "prompt_id": pid,
+            "status": "completed" if deadline is not None else "running",
+            "outputs": [],
+        },
+    )
     monkeypatch.setattr(jobs_mod, "_history_completed_nodes", lambda h, p, pid: {"1"})
 
     messages = [
@@ -3861,6 +4393,118 @@ def test_watch_streams_events_and_reports_completed_nodes(monkeypatch, capsys):
     assert env["data"]["status"] == "completed"
     assert env["data"]["completed_nodes"] == ["1", "3", "9"]
     assert env["data"]["attached"] is True and env["data"]["client_id"] == "cid-sub"
+
+
+def test_watch_live_completion_copies_snapshot_note_without_replacing_stream_payload(monkeypatch, capsys):
+    """A live completion carries the classifier note from /history while its
+    output URLs and attachment metadata remain sourced from the live watch."""
+    from comfy_cli import jobs_state
+
+    jobs_state.write(jobs_state.new(prompt_id="pid-w", client_id="cid-sub", workflow="w", where="local"))
+    note = jobs_mod._nothing_to_show_note("completed", {"7": {"tags": ["1girl"]}}, where="local")
+    snapshots = iter(
+        [
+            {"prompt_id": "pid-w", "status": "running", "outputs": []},
+            {"prompt_id": "pid-w", "status": "running", "outputs": []},
+            {"prompt_id": "pid-w", "status": "completed", "outputs": [], "note": note},
+        ]
+    )
+    monkeypatch.setattr(jobs_mod, "_snapshot", lambda h, p, pid, **kw: next(snapshots))
+    monkeypatch.setattr(jobs_mod, "_history_completed_nodes", lambda h, p, pid: {"7"})
+    messages = [
+        {
+            "type": "executed",
+            "data": {
+                "prompt_id": "pid-w",
+                "node": "7",
+                "output": {"images": [{"filename": "preview.png", "subfolder": "", "type": "output"}]},
+            },
+        },
+        {"type": "execution_success", "data": {"prompt_id": "pid-w"}},
+    ]
+
+    result, ws, lines = _run_local_watch(monkeypatch, capsys, messages=messages)
+
+    assert result.exit_code == 0, result.output
+    payload = lines[-1]["data"]
+    assert payload["note"] == note
+    assert payload["outputs"] == ["http://127.0.0.1:8188/view?filename=preview.png&subfolder=&type=output"]
+    assert payload["completed_nodes"] == ["7"]
+    assert payload["attached"] is True and payload["client_id"] == "cid-sub"
+    assert "clientId=cid-sub" in ws.url
+
+
+def test_watch_live_completion_note_is_visible_in_pretty_mode(monkeypatch, capsys):
+    """Pretty watches print the snapshot note instead of silently discarding it."""
+    from comfy_cli import jobs_state
+
+    jobs_state.write(jobs_state.new(prompt_id="pid-w", client_id="cid-sub", workflow="w", where="local"))
+    note = "reported key [bold]tags[/bold] with no file"
+    snapshots = iter(
+        [
+            {"prompt_id": "pid-w", "status": "running", "outputs": []},
+            {"prompt_id": "pid-w", "status": "completed", "outputs": [], "note": note},
+        ]
+    )
+    monkeypatch.setattr(jobs_mod, "_snapshot", lambda h, p, pid, **kw: next(snapshots))
+    monkeypatch.setattr(jobs_mod, "_history_completed_nodes", lambda h, p, pid: set())
+
+    result, _ws, _lines = _run_local_watch(
+        monkeypatch,
+        capsys,
+        messages=[{"type": "execution_success", "data": {"prompt_id": "pid-w"}}],
+        pretty=True,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert note in result.output
+
+
+def test_watch_live_completion_history_retry_is_bounded(monkeypatch):
+    """A missing terminal history record does not make a completed watch hang."""
+    monkeypatch.setattr(
+        jobs_mod,
+        "_snapshot",
+        lambda h, p, pid, **kw: {"prompt_id": pid, "status": "running", "outputs": []},
+    )
+    clock = iter([0.0, jobs_mod._WATCH_HISTORY_SETTLE_S + 1.0])
+    monkeypatch.setattr(jobs_mod.time, "monotonic", lambda: next(clock))
+
+    snapshot = jobs_mod._settled_terminal_snapshot("127.0.0.1", 8188, "pid-w")
+
+    assert snapshot == {"prompt_id": "pid-w", "status": "running", "outputs": []}
+
+
+def test_snapshot_deadline_bounds_each_http_leg(monkeypatch):
+    """Queue and history reads each receive only the deadline budget left."""
+    calls = []
+
+    def get_json(url, *, timeout):
+        calls.append((url, timeout))
+        if url.endswith("/queue"):
+            return {}
+        return {"pid-w": {"status": {"completed": True}, "outputs": {}}}
+
+    monkeypatch.setattr(jobs_mod, "_http_get_json", get_json)
+    monkeypatch.setattr(jobs_mod.jobs_state, "read", lambda pid: None)
+    clock = iter([10.0, 11.25])
+    monkeypatch.setattr(jobs_mod.time, "monotonic", lambda: next(clock))
+
+    snapshot = jobs_mod._snapshot("127.0.0.1", 8188, "pid-w", deadline=12.0)
+
+    assert snapshot["status"] == "completed"
+    assert [timeout for _url, timeout in calls] == [2.0, 0.75]
+
+
+def test_snapshot_ignores_unavailable_state_directory(monkeypatch):
+    """A state-directory failure cannot suppress a server-backed terminal result."""
+    responses = iter([{}, {"pid-w": {"status": {"completed": True}, "outputs": {}}}])
+    monkeypatch.setattr(jobs_mod, "_http_get_json", lambda url: next(responses))
+    monkeypatch.setattr(jobs_mod.jobs_state, "read", lambda pid: (_ for _ in ()).throw(OSError("read-only")))
+
+    snapshot = jobs_mod._snapshot("127.0.0.1", 8188, "pid-w")
+
+    assert snapshot["status"] == "completed"
 
 
 def test_watch_live_execution_error_is_promoted_to_execution_error(monkeypatch, capsys):
@@ -3947,8 +4591,52 @@ def test_watch_already_terminal_job_still_lists_completed_nodes(monkeypatch, cap
     jsonschema.Draft202012Validator(json.loads(schema_path.read_text())).validate(lines[-1]["data"])
 
 
+def test_watch_stream_fans_execution_cached_out_per_node(monkeypatch, capsys):
+    """End to end: a WS `execution_cached` naming 3 nodes must reach the NDJSON
+    stream as 3 run-dialect events, each validating against the published
+    `run_event` schema."""
+    import jsonschema
+
+    from comfy_cli import jobs_state
+
+    jobs_state.write(jobs_state.new(prompt_id="pid-w", client_id="cid-sub", workflow="w", where="local"))
+    monkeypatch.setattr(
+        jobs_mod,
+        "_snapshot",
+        lambda h, p, pid, *, deadline=None: {"prompt_id": pid, "status": "running", "outputs": []},
+    )
+    monkeypatch.setattr(jobs_mod, "_history_completed_nodes", lambda h, p, pid: set())
+
+    messages = [
+        {"type": "execution_cached", "data": {"prompt_id": "pid-w", "nodes": ["4", "5", "6"]}},
+        {"type": "execution_success", "data": {"prompt_id": "pid-w"}},
+    ]
+    result, _ws, lines = _run_local_watch(monkeypatch, capsys, messages=messages)
+    assert result.exit_code == 0, result.output
+
+    cached = [ln for ln in lines if ln.get("type") == "execution_cached"]
+    assert [ln["node"] for ln in cached] == ["4", "5", "6"]
+    assert all("nodes" not in ln for ln in cached)
+
+    schema_path = Path(jobs_mod.__file__).parent.parent / "schemas" / "run_event.json"
+    validator = jsonschema.Draft202012Validator(json.loads(schema_path.read_text()))
+    for ln in cached:
+        validator.validate(ln)
+
+    # Every cached node still reaches the terminal envelope.
+    assert lines[-1]["data"]["completed_nodes"] == ["4", "5", "6"]
+
+
 def test_watch_client_id_flag_overrides_resolution(monkeypatch, capsys):
-    monkeypatch.setattr(jobs_mod, "_snapshot", lambda h, p, pid: {"prompt_id": pid, "status": "running", "outputs": []})
+    monkeypatch.setattr(
+        jobs_mod,
+        "_snapshot",
+        lambda h, p, pid, *, deadline=None: {
+            "prompt_id": pid,
+            "status": "completed" if deadline is not None else "running",
+            "outputs": [],
+        },
+    )
     monkeypatch.setattr(jobs_mod, "_select_watch_client_id", lambda h, p, pid, req: (req or "resolved", None))
     monkeypatch.setattr(jobs_mod, "_history_completed_nodes", lambda h, p, pid: set())
     messages = [{"type": "execution_success", "data": {"prompt_id": "pid-w"}}]
@@ -3964,7 +4652,15 @@ def test_watch_terminal_envelope_validates_against_the_jobs_schema(monkeypatch, 
     """The additive `client_id`/`attached` keys are a published contract."""
     import jsonschema
 
-    monkeypatch.setattr(jobs_mod, "_snapshot", lambda h, p, pid: {"prompt_id": pid, "status": "running", "outputs": []})
+    monkeypatch.setattr(
+        jobs_mod,
+        "_snapshot",
+        lambda h, p, pid, *, deadline=None: {
+            "prompt_id": pid,
+            "status": "completed" if deadline is not None else "running",
+            "outputs": [],
+        },
+    )
     monkeypatch.setattr(jobs_mod, "_select_watch_client_id", lambda h, p, pid, req: ("cid", None))
     monkeypatch.setattr(jobs_mod, "_history_completed_nodes", lambda h, p, pid: {"1"})
     messages = [{"type": "execution_success", "data": {"prompt_id": "pid-w"}}]
@@ -4994,3 +5690,334 @@ def test_poll_cloud_once_clears_a_recorded_rate_limit_on_the_next_good_poll():
     assert job_watcher._poll_cloud_once(state, client=_Ok()) is False
     assert state.error is None
     assert state.status not in jobs_state.TERMINAL_STATUSES
+
+
+class TestALiveFailureWithoutATracebackIsRedacted:
+    """A live `execution_error` event lands in the payload twice: promoted to
+    `execution_error` (trimmed and redacted) and copied to `details` raw.
+
+    `details` was only rebuilt when it carried a `traceback`, so an event
+    without one reached the envelope with the failing node's `current_inputs`
+    (which can hold an API key) intact.
+    """
+
+    EVENT = {
+        "prompt_id": "p",
+        "node_id": "5",
+        "node_type": "ApiNode",
+        "exception_message": "boom",
+        "exception_type": "RuntimeError",
+        "current_inputs": {"api_key": ["sk-redact-me"]},
+    }
+
+    def _envelope(self, capsys, payload):
+        import typer
+
+        from comfy_cli.command import jobs
+        from comfy_cli.output.renderer import OutputMode, Renderer
+
+        with pytest.raises(typer.Exit):
+            jobs._emit_terminal(Renderer(mode=OutputMode.JSON), payload, command="jobs watch")
+        return capsys.readouterr().out.strip().splitlines()[-1]
+
+    @pytest.mark.parametrize("status", ["error", "cancelled"])
+    def test_raw_details_do_not_carry_current_inputs(self, capsys, status):
+        payload = {"prompt_id": "p", "status": status, "details": dict(self.EVENT)}
+        payload["execution_error"] = dict(self.EVENT)
+        out = self._envelope(capsys, payload)
+        assert "sk-redact-me" not in out
+        assert json.loads(out)["error"]["details"]["details"]["exception_message"] == "boom"
+
+    def test_an_error_dict_does_not_carry_current_inputs(self, capsys):
+        payload = {"prompt_id": "p", "status": "error", "error": {**self.EVENT, "message": "boom"}}
+        assert "sk-redact-me" not in self._envelope(capsys, payload)
+
+
+# ---------------------------------------------------------------------------
+# `jobs status` / `jobs wait` record a finished job when no watcher will
+# (https://github.com/Comfy-Org/comfy-cli/issues/1258)
+# ---------------------------------------------------------------------------
+
+_DONE_OUTPUTS = [{"filename": "out.png", "url": "http://127.0.0.1:8188/view?filename=out.png"}]
+
+
+def _completed_snapshot(h, p, pid):
+    return {"prompt_id": pid, "status": "completed", "outputs": list(_DONE_OUTPUTS), "host": h, "port": p}
+
+
+def _orphaned_record(
+    prompt_id: str, *, watcher_pid: int | None = 2**22 + 12345, submitted_at: str = "2026-05-19T00:00:00+00:00"
+):
+    from comfy_cli import jobs_state
+
+    st = jobs_state.new(
+        prompt_id=prompt_id, client_id="c", workflow="/tmp/wf.json", where="local", host="127.0.0.1", port=8188
+    )
+    st.watcher_pid = watcher_pid
+    # Past the spawn window by default: a just-submitted record with no pid is
+    # presumed to be awaiting its watcher (see `_within_spawn_window`).
+    st.submitted_at = submitted_at
+    jobs_state.write(st)
+    return st
+
+
+def test_jobs_status_records_completion_when_watcher_is_dead(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    monkeypatch.setattr(jobs_mod, "_is_watcher_alive", lambda st: False)
+    _orphaned_record("orphan-status")
+
+    result = _invoke_status("orphan-status", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    assert _last_json(result.stdout)["data"]["status"] == "completed"
+
+    st = jobs_state.read("orphan-status")
+    assert st.status == "completed"
+    assert st.outputs == _DONE_OUTPUTS
+    assert st.completed_at is not None
+    assert st.watcher_pid is None
+
+
+def test_jobs_wait_snapshot_records_completion_when_no_watcher(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    _orphaned_record("orphan-wait", watcher_pid=None)
+
+    snap = jobs_mod._wait_fetch_snapshot("orphan-wait", cloud=False, host="127.0.0.1", port=8188, server_up=True)
+    assert snap["status"] == "completed"
+    st = jobs_state.read("orphan-wait")
+    assert st.status == "completed"
+    assert st.outputs == _DONE_OUTPUTS
+
+
+def test_jobs_status_leaves_record_to_a_live_watcher(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    monkeypatch.setattr(jobs_mod, "_is_watcher_alive", lambda st: True)
+    _orphaned_record("watched")
+
+    result = _invoke_status("watched", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    assert jobs_state.read("watched").status == "queued"
+
+
+def test_jobs_status_never_overwrites_a_terminal_record(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    st = _orphaned_record("already-final", watcher_pid=None)
+    st.status = "error"
+    st.error = {"code": "server_died", "message": "x", "details": {}}
+    jobs_state.write(st)
+
+    result = _invoke_status("already-final", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    after = jobs_state.read("already-final")
+    assert after.status == "error"
+    assert after.error["code"] == "server_died"
+
+
+def test_jobs_status_ignores_a_record_for_another_port(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    _orphaned_record("other-port", watcher_pid=None)
+
+    result = _invoke_status("other-port", "--host", "127.0.0.1", "--port", "8189")
+    assert result.exit_code == 0, result.output
+    assert jobs_state.read("other-port").status == "queued"
+
+
+def test_jobs_wait_leaves_a_just_submitted_record_to_its_watcher(monkeypatch: pytest.MonkeyPatch):
+    """Async `comfy run` writes the record before spawning the watcher; a
+    verdict saved in that gap could be walked back by the watcher's first write."""
+    from datetime import datetime, timezone
+
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    _orphaned_record("just-sent", watcher_pid=None, submitted_at=datetime.now(timezone.utc).isoformat())
+
+    jobs_mod._wait_fetch_snapshot("just-sent", cloud=False, host="127.0.0.1", port=8188, server_up=True)
+    assert jobs_state.read("just-sent").status == "queued"
+
+
+def test_jobs_status_replaces_a_synthetic_watcher_crashed_verdict(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    st = _orphaned_record("reaped", watcher_pid=None)
+    st.status = "error"
+    st.error = {"code": "watcher_crashed", "message": "x", "details": {}}
+    jobs_state.write(st)
+
+    result = _invoke_status("reaped", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    after = jobs_state.read("reaped")
+    assert after.status == "completed"
+    assert after.error is None
+    assert after.outputs == _DONE_OUTPUTS
+
+
+def test_jobs_status_survives_a_corrupt_watcher_pid(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    _orphaned_record("bad-pid", watcher_pid=None)
+    path = jobs_state.state_path("bad-pid")
+    raw = json.loads(path.read_text())
+    raw["watcher_pid"] = "123"
+    path.write_text(json.dumps(raw))
+
+    result = _invoke_status("bad-pid", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    assert _last_json(result.stdout)["data"]["status"] == "completed"
+    # A pid of the wrong shape proves nothing about ownership: the saved record
+    # is left exactly as it was.
+    after = json.loads(path.read_text())
+    assert after["status"] == "queued"
+    assert after["watcher_pid"] == "123"
+
+
+@pytest.mark.parametrize("bad_pid", ["123", 0, -5, True, 1.5])
+def test_jobs_wait_reports_but_leaves_a_record_with_a_malformed_watcher_pid(monkeypatch: pytest.MonkeyPatch, bad_pid):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    _orphaned_record("bad-pid-wait", watcher_pid=None)
+    path = jobs_state.state_path("bad-pid-wait")
+    raw = json.loads(path.read_text())
+    raw["watcher_pid"] = bad_pid
+    path.write_text(json.dumps(raw))
+
+    snap = jobs_mod._wait_fetch_snapshot("bad-pid-wait", cloud=False, host="127.0.0.1", port=8188, server_up=True)
+    assert snap["status"] == "completed"
+    after = json.loads(path.read_text())
+    assert after["status"] == "queued"
+    assert after["watcher_pid"] == bad_pid
+
+
+def test_jobs_wait_records_completion_for_a_valid_dead_watcher_pid(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    monkeypatch.setattr(jobs_mod, "_is_watcher_alive", lambda st: False)
+    _orphaned_record("dead-pid-wait")
+
+    jobs_mod._wait_fetch_snapshot("dead-pid-wait", cloud=False, host="127.0.0.1", port=8188, server_up=True)
+    st = jobs_state.read("dead-pid-wait")
+    assert st.status == "completed"
+    assert st.watcher_pid is None
+
+
+def test_delayed_watcher_start_keeps_a_terminal_record_and_notifies(monkeypatch: pytest.MonkeyPatch):
+    """The watcher read a queued record, stalled past the spawn window, and
+    `jobs wait` saved the server's verdict meanwhile. Its startup write must not
+    walk the record back to `queued`, and the completion is still announced."""
+    from comfy_cli import jobs_state
+    from comfy_cli.command import job_watcher
+
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+    _orphaned_record("late-watcher", watcher_pid=None)
+    stale = jobs_state.read("late-watcher")
+    assert stale.status == "queued"
+
+    jobs_mod._wait_fetch_snapshot("late-watcher", cloud=False, host="127.0.0.1", port=8188, server_up=True)
+    assert jobs_state.read("late-watcher").status == "completed"
+
+    real_read = jobs_state.read
+    calls = {"n": 0}
+
+    def paused_read(pid):
+        calls["n"] += 1
+        return stale if calls["n"] == 1 else real_read(pid)
+
+    monkeypatch.setattr(jobs_state, "read", paused_read)
+    notified = []
+    monkeypatch.setattr(job_watcher, "_notify", lambda st: notified.append(st.status))
+    monkeypatch.setattr(job_watcher, "_poll_local_once", lambda *a, **k: pytest.fail("watcher polled a finished job"))
+
+    job_watcher.watch_job("late-watcher", where="local")
+
+    after = real_read("late-watcher")
+    assert after.status == "completed"
+    assert after.outputs == _DONE_OUTPUTS
+    assert after.watcher_pid is None
+    assert notified == ["completed"]
+
+
+def test_watcher_start_on_a_queued_record_stamps_its_identity(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+    from comfy_cli.command import job_watcher
+
+    _orphaned_record("fresh-watcher", watcher_pid=None)
+    seen = {}
+
+    def stop(state, **kw):
+        seen["pid"] = jobs_state.read("fresh-watcher").watcher_pid
+        state.status = "completed"
+        return True, True
+
+    monkeypatch.setattr(job_watcher, "_probe_local_server", lambda h, p: job_watcher._PROBE_ALIVE)
+    monkeypatch.setattr(job_watcher, "_poll_local_once", stop)
+    monkeypatch.setattr(job_watcher, "_notify", lambda st: None)
+
+    job_watcher.watch_job("fresh-watcher", where="local")
+    assert seen["pid"] == os.getpid()
+
+
+def test_jobs_status_on_an_untracked_prompt_leaves_no_lock_file(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _completed_snapshot)
+
+    result = _invoke_status("never-tracked", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    assert not jobs_state.state_path("never-tracked").with_suffix(".lock").exists()
+
+
+def test_jobs_status_redacts_current_inputs_from_a_recorded_error(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    def _error_snapshot(h, p, pid):
+        return {
+            "prompt_id": pid,
+            "status": "error",
+            "outputs": [],
+            "error": {"node_id": "3", "exception_message": "boom", "current_inputs": {"api_key": "sk-secret"}},
+        }
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", _error_snapshot)
+    monkeypatch.setattr(jobs_mod, "_is_watcher_alive", lambda st: False)
+    _orphaned_record("failed-run")
+
+    _invoke_status("failed-run", "--host", "127.0.0.1", "--port", "8188")
+    after = jobs_state.read("failed-run")
+    assert after.status == "error"
+    assert "sk-secret" not in jobs_state.state_path("failed-run").read_text()
+    assert after.error["details"]["error"]["exception_message"] == "boom"
+
+
+def test_jobs_status_running_snapshot_writes_nothing(monkeypatch: pytest.MonkeyPatch):
+    from comfy_cli import jobs_state
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", lambda h, p, pid: {"prompt_id": pid, "status": "running", "outputs": []})
+    before = _orphaned_record("still-running", watcher_pid=None)
+
+    result = _invoke_status("still-running", "--host", "127.0.0.1", "--port", "8188")
+    assert result.exit_code == 0, result.output
+    after = jobs_state.read("still-running")
+    assert after.status == "queued"
+    assert after.updated_at == before.updated_at

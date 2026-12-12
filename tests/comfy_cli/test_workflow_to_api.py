@@ -9,6 +9,7 @@ import pytest
 
 from comfy_cli.workflow_to_api import (
     WorkflowConversionError,
+    _markers_omit_a_filled_widget,
     convert_ui_to_api,
     is_api_format,
     is_subgraph_uuid,
@@ -329,6 +330,88 @@ class TestSpecialNodes:
         assert "1" not in result  # PrimitiveNode excluded
         # The value flowed from primitive into the consuming node's inputs
         assert result["2"]["inputs"]["width"] == 1024
+
+    @pytest.mark.parametrize("named", [None, {"width": 800, "height": 512, "batch_size": 1}])
+    def test_primitive_value_beats_stale_target_slot(self, object_info, named):
+        target = _node(2, "EmptyLatentImage", inputs=[{"name": "width", "link": 5}], widgets=[640, 512, 1])
+        if named is not None:
+            target["widgets_values_named"] = named
+        workflow = {
+            "nodes": [
+                _node(1, "PrimitiveNode", outputs=[{"links": [5]}], widgets=[1024, "fixed"]),
+                {**target, "outputs": [{"links": [99]}]},
+                _node(3, "PreviewImage", inputs=[{"name": "images", "link": 99}]),
+            ],
+            "links": [[5, 1, 0, 2, 0, "INT"], [99, 2, 0, 3, 0, "LATENT"]],
+        }
+        inputs = convert_ui_to_api(workflow, object_info)["2"]["inputs"]
+        assert (inputs["width"], inputs["height"]) == (1024, 512)
+
+    @pytest.mark.parametrize(
+        ("value", "expected", "properties"),
+        [
+            ("a {red|blue} hat/* comment */", {"a red hat", "a blue hat"}, {}),
+            ("", {""}, {}),
+            (None, {None}, {}),
+            ("%date:yyyy%", {"saved text"}, {"Run widget replace on values": True}),
+        ],
+    )
+    def test_direct_primitive_uses_target_serialization(self, object_info, value, expected, properties):
+        object_info["CLIPTextEncode"]["input"]["required"]["text"][1]["dynamicPrompts"] = True
+        workflow = {
+            "nodes": [
+                {**_node(1, "PrimitiveNode", outputs=[{"links": [5]}], widgets=[value]), "properties": properties},
+                _node(2, "CLIPTextEncode", inputs=[{"name": "text", "link": 5}], widgets=["saved text"]),
+            ],
+            "links": [[5, 1, 0, 2, 0, "STRING"]],
+        }
+        assert convert_ui_to_api(workflow, object_info)["2"]["inputs"]["text"] in expected
+
+    def test_direct_primitive_keeps_saved_dynamic_combo_branch(self):
+        object_info = {
+            "Shape": {
+                "input": {
+                    "required": {
+                        "shape": [
+                            "COMFY_DYNAMICCOMBO_V3",
+                            {
+                                "options": [
+                                    {"key": "circle", "inputs": {"required": {"radius": ["FLOAT"]}}},
+                                    {"key": "square", "inputs": {"required": {"side": ["FLOAT"]}}},
+                                ],
+                            },
+                        ],
+                    },
+                },
+            },
+        }
+        workflow = {
+            "nodes": [
+                _node(1, "PrimitiveNode", widgets=["square"]),
+                _node(2, "Shape", inputs=[{"name": "shape", "link": 5}], widgets=["circle", 2.0]),
+            ],
+            "links": [[5, 1, 0, 2, 0, "COMBO"]],
+        }
+        assert convert_ui_to_api(workflow, object_info)["2"]["inputs"] == {"shape": "circle", "shape.radius": 2.0}
+
+    def test_primitive_behind_reroute_does_not_overwrite_target(self, object_info):
+        # The frontend copies a PrimitiveNode's value only to directly linked widgets.
+        workflow = {
+            "nodes": [
+                _node(1, "PrimitiveNode", outputs=[{"links": [4]}], widgets=[1024, "fixed"]),
+                _node(4, "Reroute", inputs=[{"name": "", "link": 4}], outputs=[{"links": [5]}]),
+                _node(
+                    2,
+                    "EmptyLatentImage",
+                    inputs=[{"name": "width", "link": 5}],
+                    outputs=[{"links": [99]}],
+                    widgets=[640, 512, 1],
+                ),
+                _node(3, "PreviewImage", inputs=[{"name": "images", "link": 99}]),
+            ],
+            "links": [[4, 1, 0, 4, 0, "INT"], [5, 4, 0, 2, 0, "INT"], [99, 2, 0, 3, 0, "LATENT"]],
+        }
+        assert convert_ui_to_api(workflow, object_info)["2"]["inputs"]["width"] == 640
 
     def test_reroute_is_transparent(self, object_info):
         workflow = {
@@ -2228,7 +2311,7 @@ class TestDynamicComboAfterControlMarker:
     HappyHorse*, Tencent*, Quiver*.
     """
 
-    def test_dynamic_combo_selector_reads_from_filtered_slot(self):
+    def test_dynamic_combo_selector_reads_from_filtered_slot(self, caplog):
         object_info = {
             "VulnerableNode": {
                 "input": {
@@ -2259,6 +2342,7 @@ class TestDynamicComboAfterControlMarker:
                     "outputs": [],
                     # seed, control_marker, shape selector, then sub-input
                     "widgets_values": [42, "randomize", "square", 10.0],
+                    "widgets_values_named": {"seed": 42, "shape": "circle", "shape.side": 10.0},
                     "mode": 0,
                 }
             ],
@@ -2270,6 +2354,10 @@ class TestDynamicComboAfterControlMarker:
         assert inputs["shape"] == "square"
         # Without the fix the sub-input was silently dropped.
         assert inputs["shape.side"] == 10.0
+        [message] = [r.getMessage() for r in caplog.records if "widgets_values_named" in r.getMessage()]
+        assert "widget 'shape'" in message
+        assert "uses the positional value" in message
+        assert "circle" not in message and "square" not in message
 
     def test_dynamic_combo_sub_seed_strips_implicit_control_marker(self):
         # An INT ``seed``/``noise_seed`` *sub-input* of a
@@ -2363,7 +2451,11 @@ class TestDynamicComboAfterControlMarker:
         with caplog.at_level(logging.WARNING):
             result = convert_ui_to_api(workflow, object_info)
         assert result["1"]["inputs"]["model"] == "renamed_server_side"
-        assert any("matched no option" in rec.message for rec in caplog.records)
+        matching = [rec for rec in caplog.records if "matched no option" in rec.message]
+        assert matching
+        # At ERROR, so the CLI's default LOG_LEVEL does not drop it; see
+        # ``test_graph_corruption_survives_the_cli_default_log_level``.
+        assert [rec.levelno for rec in matching] == [logging.ERROR]
 
     def test_deeply_nested_dynamic_combos_do_not_recurse_forever(self, caplog):
         # An unbounded chain of nested COMFY_*COMBO* sub-inputs
@@ -2407,7 +2499,74 @@ class TestDynamicComboAfterControlMarker:
         with caplog.at_level(logging.WARNING):
             result = convert_ui_to_api(workflow, object_info)  # must not raise
         assert "1" in result
-        assert any("exceeded depth" in rec.message for rec in caplog.records)
+        matching = [rec for rec in caplog.records if "exceeded depth" in rec.message]
+        assert matching
+        assert [rec.levelno for rec in matching] == [logging.ERROR]
+
+    def test_graph_corruption_survives_the_cli_default_log_level(self, monkeypatch):
+        """The two mismatch reports must reach a handler under the real CLI config.
+
+        ``caplog.at_level`` forces a floor, so the two tests above prove only
+        that the record is *created*. ``comfy_cli.logging.setup_logging`` — run
+        by ``cmdline`` at import on every real invocation — defaults LOG_LEVEL to
+        ERROR, so a WARNING record is dropped before any handler sees it and the
+        caller converts a misaligned graph with nothing printed. This asserts the
+        level the CLI actually runs at, not one the test chose.
+        """
+        import logging
+
+        from comfy_cli.logging import setup_logging
+
+        monkeypatch.delenv("LOG_LEVEL", raising=False)
+        root = logging.getLogger()
+        monkeypatch.setattr(root, "handlers", [])
+        setup_logging()
+        assert root.level == logging.ERROR, "guard: this test is about the ERROR default"
+
+        seen: list[logging.LogRecord] = []
+
+        class Collect(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                seen.append(record)
+
+        handler = Collect(level=root.level)
+        root.addHandler(handler)
+        try:
+            object_info = {
+                "StaleCombo": {
+                    "input": {
+                        "required": {
+                            "model": [
+                                "COMFY_DYNAMICCOMBO_V3",
+                                {"options": [{"key": "known", "inputs": {"required": {"x": ["FLOAT"]}}}]},
+                            ]
+                        }
+                    },
+                    "input_order": {"required": ["model"]},
+                    "output_node": True,
+                    "display_name": "SC",
+                }
+            }
+            workflow = {
+                "nodes": [
+                    {
+                        "id": 1,
+                        "type": "StaleCombo",
+                        "inputs": [],
+                        "outputs": [],
+                        "widgets_values": ["renamed_server_side", 1.5],
+                        "mode": 0,
+                    }
+                ],
+                "links": [],
+            }
+            convert_ui_to_api(workflow, object_info)
+        finally:
+            root.removeHandler(handler)
+
+        assert [rec.getMessage() for rec in seen if "matched no option" in rec.getMessage()], (
+            "the selector-skew report was dropped at the CLI's default log level"
+        )
 
 
 class TestSeedControlMarkerOffByOne:
@@ -2798,7 +2957,7 @@ class TestFixtureParity:
 
 
 class TestSubgraphExpansion:
-    def test_simple_subgraph_expansion(self, object_info):
+    def test_simple_subgraph_expansion(self, object_info, caplog):
         sg_uuid = "11111111-2222-3333-4444-555555555555"
         # Outer workflow: an EmptyLatentImage feeds a subgraph instance whose
         # internal pipeline ends with a PreviewImage. After expansion the
@@ -2824,6 +2983,10 @@ class TestSubgraphExpansion:
                         "inputs": [{"name": "incoming", "linkIds": [301]}],
                         "outputs": [],
                         "nodes": [
+                            {
+                                **_node(51, "EmptyLatentImage", widgets=[512, 512, 1]),
+                                "widgets_values_named": {"width": 768, "height": 512, "batch_size": 1},
+                            },
                             {
                                 "id": 50,
                                 "type": "PreviewImage",
@@ -2852,6 +3015,215 @@ class TestSubgraphExpansion:
         assert "100:50" in result
         # Link from the external EmptyLatentImage was retargeted at the internal node.
         assert result["100:50"]["inputs"]["images"] == ["7", 0]
+        assert result["100:51"]["inputs"]["width"] == 768
+        [message] = [r.getMessage() for r in caplog.records if "widgets_values_named" in r.getMessage()]
+        assert "Node 100/51 (EmptyLatentImage) widget 'width'" in message
+
+
+class TestAbsentOptionalWidgetsAreNotSynthesized:
+    """An optional widget the SAVED NODE never carried is omitted, not defaulted.
+
+    ``graphToPrompt()`` serializes the widgets a node actually has, so a widget
+    the node did not carry is absent from its prompt. The evidence that it did
+    not carry one is the node's own ``inputs[]`` marker list, not the length of
+    ``widgets_values``: a truncated save whose later widgets ran past the end
+    still HAS those widgets, and the frontend sends their defaults.
+
+    Ground truth is the ``03_video_wan2_2_14B_i2v_subgraphed`` oracle fixture in
+    ``comfy-cloud-mcp-server``. Its ``CreateVideo`` saves
+    ``widgets_values: [16]`` AND ``inputs: [images, audio, fps{widget}]`` — one
+    widget-flagged entry naming ``fps`` — and the golden holds exactly
+    ``{"fps": 16, "images": [...]}`` while today's object_info also declares
+    optional ``bit_depth`` / ``color_space`` / ``codec``.
+    """
+
+    @staticmethod
+    def _convert(widget_values, required, optional, marker_names=None, all_markers_linked=False):
+        object_info = {
+            "N": {
+                "input": {"required": required, "optional": optional},
+                "input_order": {"required": list(required), "optional": list(optional)},
+            }
+        }
+        node = {"id": 1, "type": "N", "widgets_values": widget_values}
+        if marker_names is not None:
+            # An UNLINKED marker is what proves the save lists every widget and
+            # not just the converted ones; `all_markers_linked` builds the
+            # ambiguous converted-only shape instead.
+            node["inputs"] = [
+                {"name": n, "widget": {"name": n}, "link": 7 if all_markers_linked else None} for n in marker_names
+            ]
+        return convert_ui_to_api({"nodes": [node], "links": []}, object_info)["1"]["inputs"]
+
+    def test_a_converted_only_marker_list_is_not_an_inventory(self):
+        # Every marker is linked, so this could be an older frontend that wrote
+        # an entry only for a widget converted to a socket. An ordinary
+        # unmarked widget may therefore exist, and its default must stand.
+        inputs = self._convert(
+            [16],
+            {"fps": ["INT", {"default": 30}]},
+            {"codec": [["auto", "h264"], {"default": "auto"}]},
+            marker_names=["fps"],
+            all_markers_linked=True,
+        )
+        assert inputs["codec"] == "auto"
+
+    def test_an_optional_widget_the_markers_do_not_name_is_omitted(self):
+        inputs = self._convert(
+            [16],
+            {"fps": ["INT", {"default": 30}]},
+            {"codec": [["auto", "h264"], {"default": "auto"}]},
+            marker_names=["fps"],
+        )
+        assert inputs == {"fps": 16}
+
+    def test_a_truncated_save_still_defaults_a_widget_the_node_had(self):
+        # The markers name `codec`, so the node HAS that widget and its value
+        # merely ran past the end of a truncated widgets_values. The frontend
+        # sends the default here, so dropping it would diverge.
+        inputs = self._convert(
+            [16],
+            {"fps": ["INT", {"default": 30}]},
+            {"codec": [["auto", "h264"], {"default": "auto"}]},
+            marker_names=["fps", "codec"],
+        )
+        assert inputs == {"fps": 16, "codec": "auto"}
+
+    def test_a_node_recording_no_markers_keeps_the_default(self):
+        # No evidence either way: an older frontend wrote an `inputs[]` entry
+        # only for a widget converted to a socket, so an empty marker set
+        # proves nothing. Behaviour is unchanged from before.
+        inputs = self._convert(
+            [16],
+            {"fps": ["INT", {"default": 30}]},
+            {"codec": [["auto", "h264"], {"default": "auto"}]},
+        )
+        assert inputs == {"fps": 16, "codec": "auto"}
+
+    def test_an_absent_required_widget_still_takes_its_default(self):
+        inputs = self._convert(
+            [16],
+            {"fps": ["INT", {"default": 30}], "quality": ["INT", {"default": 85}]},
+            {},
+            marker_names=["fps"],
+        )
+        assert inputs == {"fps": 16, "quality": 85}
+
+    def test_an_optional_socketless_widget_is_never_dropped(self):
+        # The frontend submits a socketless widget from LIVE widget state even
+        # when it was never serialized, so its absence from the markers is not
+        # evidence that the node lacks it.
+        inputs = self._convert(
+            [16],
+            {"fps": ["INT", {"default": 30}]},
+            {"swatch": ["COLOR", {"default": "#000000", "socketless": True}]},
+            marker_names=["fps"],
+        )
+        assert inputs == {"fps": 16, "swatch": "#000000"}
+
+    def test_a_serialized_optional_widget_keeps_its_saved_value(self):
+        inputs = self._convert(
+            [16, "h264"],
+            {"fps": ["INT", {"default": 30}]},
+            {"codec": [["auto", "h264"], {"default": "auto"}]},
+            marker_names=["fps", "codec"],
+        )
+        assert inputs == {"fps": 16, "codec": "h264"}
+
+    def test_an_unlinked_optional_force_input_with_a_default_is_omitted(self):
+        inputs = self._convert(
+            [16],
+            {"fps": ["INT", {"default": 30}]},
+            {"seed": ["INT", {"forceInput": True, "default": 5}]},
+            marker_names=["fps"],
+        )
+        assert inputs == {"fps": 16}
+
+    def test_an_unlinked_optional_socket_with_a_null_default_is_omitted(self):
+        # The frontend prompts only widgets and links, so a plain socket's
+        # `default: null` is never an input.
+        inputs = self._convert(
+            [16],
+            {"fps": ["INT", {"default": 30}]},
+            {"vae": ["VAE", {"default": None}]},
+            marker_names=["fps"],
+        )
+        assert inputs == {"fps": 16}
+
+    def test_a_legacy_converted_but_unconnected_marker_is_not_an_inventory(self):
+        # Legacy ``convertToInput`` added the socket WITHOUT connecting it, so an
+        # unlinked marker is not by itself proof of the linked-inputs model: this
+        # node's only marker is a converted-and-unconnected ``cfg``, and ``steps``
+        # is an ordinary unmarked widget that the save positionally filled.
+        # Markers that omit a widget the save FILLED cannot be an inventory, so
+        # the optional ``denoise`` default must stand.
+        inputs = self._convert(
+            [None, 20],  # legacy hideWidget leaves the converted slot present but empty
+            {"cfg": ["FLOAT", {"default": 8.0}], "steps": ["INT", {"default": 20}]},
+            {"denoise": ["FLOAT", {"default": 1.0}]},
+            marker_names=["cfg"],
+        )
+        assert inputs == {"cfg": None, "steps": 20, "denoise": 1.0}
+
+    def test_an_inventory_naming_every_filled_widget_is_still_trusted(self):
+        # The same shape with complete markers: both filled widgets are named, so
+        # nothing contradicts the inventory and the unnamed optional is dropped.
+        inputs = self._convert(
+            [8.0, 20],
+            {"cfg": ["FLOAT", {"default": 8.0}], "steps": ["INT", {"default": 20}]},
+            {"denoise": ["FLOAT", {"default": 1.0}]},
+            marker_names=["cfg", "steps"],
+        )
+        assert inputs == {"cfg": 8.0, "steps": 20}
+
+    def test_an_unmarked_filled_input_that_is_not_a_widget_does_not_refuse(self):
+        # ``forceInput`` demotes a widget-type input to a connection-only slot, so
+        # it is not a declared widget and its absence from the markers says
+        # nothing about the inventory. The optional is still dropped.
+        inputs = self._convert(
+            [16],
+            {"fps": ["INT", {"default": 30}], "mask": ["INT", {"default": 1, "forceInput": True}]},
+            {"codec": [["auto", "h264"], {"default": "auto"}]},
+            marker_names=["fps"],
+        )
+        assert inputs == {"fps": 16, "mask": 1}
+
+    def test_a_dict_widget_marked_per_leaf_counts_as_naming_its_declared_input(self):
+        # A dict widget is DECLARED as ``regions`` but MARKED per leaf
+        # (``regions.face_oval``, ``regions.lips``, ...), so the inventory check
+        # compares against flattened names. Without that, every save carrying one
+        # would be refused and lose the fix on the rest of the node. Measured over
+        # the 500 oracle fixtures this is the only shape where the two differ.
+        schema = {
+            "input": {
+                "required": {"regions": ["COMFY_DYNAMICGROUP_V3", {}]},
+                "optional": {"codec": [["auto", "h264"], {"default": "auto"}]},
+            }
+        }
+        assert (
+            _markers_omit_a_filled_widget(
+                {"regions.face_oval", "regions.lips"}, schema, ["regions", "regions.face_oval"]
+            )
+            is False
+        )
+        # ...while a genuinely unnamed declared widget still refuses.
+        assert _markers_omit_a_filled_widget({"regions.face_oval"}, schema, ["codec"]) is True
+
+    def test_a_dict_widget_marked_per_leaf_keeps_its_declared_default(self):
+        # The same flattening on the other reader of the marker list. The save
+        # marks ``regions`` only per leaf (``regions.face_oval``) and its value
+        # ran past the end of a truncated ``widgets_values``, so the node HAS
+        # that widget and the frontend sends its default. Comparing the
+        # declared name against the raw marker strings reads the very marker
+        # that proves the input exists as proof that it does not, and drops the
+        # default.
+        inputs = self._convert(
+            [16],
+            {"fps": ["INT", {"default": 30}]},
+            {"regions": ["STRING", {"default": "all"}]},
+            marker_names=["fps", "regions.face_oval"],
+        )
+        assert inputs == {"fps": 16, "regions": "all"}
 
 
 class TestSeedreamDynamicCombo:
@@ -2886,7 +3258,10 @@ class TestSeedreamDynamicCombo:
         assert inputs["seed"] == 0
         assert isinstance(inputs["seed"], int) and not isinstance(inputs["seed"], bool)
         assert inputs["watermark"] is False
-        # Optional input not in widgets_values is filled from its schema default.
+        # ``thinking`` is optional and this template records no ``inputs[]``
+        # widget markers, so nothing proves the node lacked the widget and the
+        # schema default still stands. See
+        # TestAbsentOptionalWidgetsAreNotSynthesized for the marker rule.
         assert inputs["thinking"] is True
 
         # The connection-only ``images`` sub-input must never become a widget,
@@ -3041,6 +3416,13 @@ class TestLoad3DInjectedButtonSlots:
         ui = self._workflow("Load3DAdvanced", ["motor.fbx", "upload3dmodel", "uploadExtraResources"])
         inputs = convert_ui_to_api(ui, object_info_3d)["13"]["inputs"]
         assert inputs == {"model_file": "motor.fbx", "viewport_state": "", "width": 1024, "height": 1024}
+
+    def test_truncated_legacy_advanced_named_viewport_has_no_positional_disagreement(self, object_info_3d, caplog):
+        ui = self._workflow("Load3DAdvanced", ["motor.fbx", "upload3dmodel", "uploadExtraResources"])
+        ui["nodes"][0]["widgets_values_named"] = {"model_file": "motor.fbx", "viewport_state": "saved"}
+        inputs = convert_ui_to_api(ui, object_info_3d)["13"]["inputs"]
+        assert inputs["viewport_state"] == "saved"
+        assert not [r for r in caplog.records if "widgets_values_named" in r.getMessage()]
 
     def test_link_fed_viewer_has_no_buttons_to_skip(self, object_info_3d):
         # No model_file widget -> no injected buttons. Skipping three slots

@@ -22,6 +22,7 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import execution_errors, jobs_state
+from comfy_cli.cloud_project import CloudProjectNoneOption, CloudProjectOption
 
 app = typer.Typer(hidden=True)
 
@@ -62,6 +63,15 @@ _PROBE_UNRESPONSIVE = "unresponsive"
 _LOST_AFTER_RESTART_S = 60.0
 
 
+# Terminal codes written without the server's answer (the `jobs ls` reap of a
+# dead watcher). A watcher that starts on such a record keeps watching.
+_SYNTHETIC_TERMINAL_CODES = frozenset({"watcher_crashed"})
+
+
+def _is_synthetic_terminal(state: jobs_state.JobState) -> bool:
+    return isinstance(state.error, dict) and state.error.get("code") in _SYNTHETIC_TERMINAL_CODES
+
+
 @app.command("_watch-job")
 def watch_job(
     prompt_id: Annotated[str, typer.Argument()],
@@ -69,6 +79,8 @@ def watch_job(
     host: Annotated[str | None, typer.Option("--host")] = None,
     port: Annotated[int | None, typer.Option("--port")] = None,
     notify: Annotated[bool, typer.Option("--notify/--no-notify")] = True,
+    cloud_project: CloudProjectOption = None,
+    cloud_project_none: CloudProjectNoneOption = False,
 ):
     state = jobs_state.read(prompt_id)
     if state is None:
@@ -79,8 +91,20 @@ def watch_job(
 
     # Pid + create_time recorded together so the reaper can tell *this* watcher
     # from whatever inherits its pid later (see `_is_watcher_alive` in jobs.py).
-    jobs_state.stamp_watcher_identity(state)
-    jobs_state.write(state)
+    # Re-read and stamp under the record's lock: `jobs status` / `jobs wait` may
+    # have saved the server's terminal verdict since the read above (a watcher
+    # can start late), and writing our earlier copy would walk it back.
+    with jobs_state.locked(prompt_id) as fresh:
+        if fresh is not None:
+            state = fresh
+        already_final = state.is_terminal and not _is_synthetic_terminal(state)
+        if not already_final:
+            jobs_state.stamp_watcher_identity(state)
+            jobs_state.write(state)
+    if already_final:
+        if notify:
+            _notify(state)
+        return
 
     cloud_client = None
     if where == "cloud":
@@ -339,28 +363,42 @@ def _poll_local_once(state: jobs_state.JobState, *, host: str | None, port: int 
         # No record yet — keep polling.
         return False, False
 
+    return apply_local_snapshot(state, snap), True
+
+
+def apply_local_snapshot(state: jobs_state.JobState, snap: dict) -> bool:
+    """Copy a local ``/queue``+``/history`` snapshot onto ``state``. Return True if terminal.
+
+    The one place a local snapshot becomes a recorded verdict, shared by the
+    watcher's poll and by ``comfy jobs status`` / ``comfy jobs wait`` when they
+    learn a job finished and no live watcher is left to record it.
+    """
     # Clear any transient poll error from a previous cycle.
     state.error = None
     snap_status = str(snap.get("status") or "queued")
     state.status = snap_status
     if snap_status == "completed":
         state.outputs = list(snap.get("outputs") or [])
-        return True, True
+        return True
     if snap_status == "error":
         state.error = {
             "code": "execution_error",
             "message": "ComfyUI reported an execution error.",
-            "details": snap,
+            # `snap["error"]` is the raw `execution_error` record, whose
+            # `current_inputs` routinely carry API keys; never persist them.
+            "details": {**snap, "error": execution_errors.redact_record(snap.get("error"))}
+            if "error" in snap
+            else snap,
         }
-        return True, True
+        return True
     if snap_status == "cancelled":
         state.error = {
             "code": "cancelled",
             "message": "Job was interrupted/cancelled.",
             "details": {},
         }
-        return True, True
-    return False, True
+        return True
+    return False
 
 
 # Cloud's /api/jobs status enum → the CLI's published vocabulary. Aliased to
@@ -393,10 +431,21 @@ def _cloud_poll_error(prompt_id: str, e: Exception) -> dict[str, Any]:
     A 429 the client already retried to exhaustion is throttling, not a broken
     poll: record the same ``cloud_rate_limited`` shape the foreground commands
     emit (with the prompt id and ``details.retry_after``) so a reader of the
-    state file knows to back off. Anything else stays ``watcher_poll_error``.
+    state file knows to back off. A refused cloud project keeps its
+    ``cloud_project_refused`` shape. Anything else stays ``watcher_poll_error``.
     """
-    from comfy_cli.comfy_client import HTTPError
+    from comfy_cli.comfy_client import CloudProjectRefused, HTTPError
 
+    if isinstance(e, CloudProjectRefused):
+        from comfy_cli.command._cloud_errors import cloud_project_refused_error
+
+        return cloud_project_refused_error(
+            e.project_id,
+            e.reason,
+            e.server_message,
+            {"status": e.status, "prompt_id": prompt_id},
+            submitted_prompt_id=prompt_id,
+        )
     if isinstance(e, HTTPError) and e.status == 429:
         from comfy_cli.command._cloud_errors import rate_limited_error
 

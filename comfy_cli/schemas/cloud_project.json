@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/cloud_project.json",
+  "title": "comfy cloud project use|clear --json data payload",
+  "description": "The saved default cloud project and the one cloud commands now act in. A null cloud_project_id means the workspace's default project.",
+  "type": "object",
+  "required": ["saved_cloud_project_id", "cloud_project_id", "source"],
+  "additionalProperties": true,
+  "properties": {
+    "saved_cloud_project_id": {"type": ["string", "null"], "description": "The `cloud_project_id` config key."},
+    "cloud_project_id": {"type": ["string", "null"], "description": "The project in effect: COMFY_CLOUD_PROJECT_ID, else the saved default."},
+    "source": {"type": ["string", "null"], "enum": ["env", "config", null]}
+  }
+}

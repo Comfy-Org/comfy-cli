@@ -9,6 +9,7 @@ patch surface stays stable.
 
 import json
 import logging
+import shlex
 import sys
 import time
 import uuid
@@ -37,6 +38,7 @@ from comfy_cli.command.run.loader import _load_workflow_file as _load_workflow_f
 from comfy_cli.command.run.loader import _node_errors_to_list as _node_errors_to_list
 from comfy_cli.command.run.loader import is_ui_workflow as is_ui_workflow
 from comfy_cli.command.run.loader import pop_compose_meta as pop_compose_meta
+from comfy_cli.command.run.loader import ui_workflow_extra_data as ui_workflow_extra_data
 from comfy_cli.command.run.preflight import PARTNER_NODE_CATEGORY_PREFIXES as PARTNER_NODE_CATEGORY_PREFIXES
 from comfy_cli.command.run.preflight import _detect_partner_nodes as _detect_partner_nodes
 from comfy_cli.command.run.preflight import _fetch_object_info as _fetch_object_info
@@ -361,8 +363,8 @@ def execute(
     # Spend gate: partner-API nodes spend Comfy credits. Require
     # explicit consent before resolving a credential or submitting. Fires
     # BEFORE _resolve_partner_credential() below so a refusal never triggers a
-    # network OAuth refresh. Detection stays fail-open (object_info == {} → no
-    # partner_nodes → no gate), same posture as run-template.
+    # network OAuth refresh. With object_info == {} detection uses the bundled
+    # partner-node list, so a known paid node still asks first.
     consent_nodes = _consent_partner_nodes(workflow, object_info, partner_nodes, output_node_ids)
     _spend_gate(
         renderer,
@@ -373,13 +375,21 @@ def execute(
     extra_data: dict | None = None
     if api_key:
         extra_data = {"api_key_comfy_org": api_key}
-    if partner_nodes:
+    from comfy_cli.cql._net import is_loopback_host
+
+    loopback = is_loopback_host(host.strip("[]"))
+    # With no catalog, detections come only from the bundled list of names an
+    # untrusted workflow can spell. Gate spend on them (above), but never use
+    # them to send the user's stored credential to a non-loopback host over
+    # plain http -- that host never got one before the bundled fallback existed.
+    credential_nodes = partner_nodes if (object_info or loopback) else []
+    if credential_nodes:
         # Only resolve an injected credential when an explicit --api-key hasn't
         # already satisfied the partner node: the resolver may perform a network
         # OAuth refresh, so skipping it here keeps an explicit-key run network-free.
         # Resolved once — the result feeds both the telemetry prop below and the
         # credential gate that follows.
-        cred = _resolve_partner_credential() if not extra_data else None
+        cred = _resolve_partner_credential(partner_node_token=loopback) if not extra_data else None
         # Fired BEFORE the reject-for-missing-credential branch so runs that are
         # turned away are still counted: that funnel is exactly what the metric
         # is for, and `credential_present: False` marks them. class_types are
@@ -435,6 +445,14 @@ def execute(
                 )
                 raise typer.Exit(code=1)
             extra_data = {cred[0]: cred[1]}
+
+    # Send the canvas graph with the run, as the editor's Queue button does, so
+    # save nodes write `workflow` into the file and it drags back as a workflow.
+    # Merged only after the credential gate above, which reads an
+    # empty `extra_data` as "no explicit key".
+    pnginfo = ui_workflow_extra_data(raw_workflow) if is_ui else None
+    if pnginfo:
+        extra_data = {**(extra_data or {}), **pnginfo}
 
     # Pre-submit validation via pure-Python CQL engine (checks class_types + input shapes).
     _preflight_validate(
@@ -941,7 +959,7 @@ def _load_workflow_or_exit(renderer, workflow, preloaded):
         raise typer.Exit(code=1) from e
 
 
-def _init_queued_state(prompt_id, client_id, workflow_name, *, where, compose_meta, **where_fields):
+def _init_queued_state(prompt_id, client_id, workflow_name, *, where, compose_meta, targets=None, **where_fields):
     """Create + persist the initial ``queued`` job state. Shared by the local
     async path and the cloud non-wait path — the ``--wait`` paths (local and
     cloud) build the state inline instead, since they also stamp their own
@@ -950,6 +968,11 @@ def _init_queued_state(prompt_id, client_id, workflow_name, *, where, compose_me
     ``where_fields`` carries the target-specific locators (``host``/``port`` for
     local, ``base_url`` for cloud). Returns the ``(state, state_file)`` pair,
     whose second element is None when the write could not land.
+
+    ``targets`` is the ``(output_node_ids, run_graph, ids_checked,
+    graph_output_node_ids)`` tuple of
+    a cloud ``--output-node-ids`` run, recorded so ``comfy jobs watch`` can
+    judge the finished job; see :func:`_record_targets`.
 
     The write goes through ``_write_state``, not ``jobs_state.write`` directly,
     and that is load-bearing: both callers run *after* the server accepted the
@@ -970,8 +993,25 @@ def _init_queued_state(prompt_id, client_id, workflow_name, *, where, compose_me
         **where_fields,
     )
     state.item_map = (compose_meta or {}).get("items")
+    if targets is not None:
+        _record_targets(state, *targets)
     state_file = _write_state(state)
     return state, state_file
+
+
+def _record_targets(
+    state, output_node_ids, run_graph: dict, ids_checked: bool, graph_output_node_ids: list[str] | None = None
+) -> None:
+    """Stamp a ``--output-node-ids`` run's targets on its job record. A no-op
+    for an untargeted run, so its record keeps the null defaults.
+    ``graph_output_node_ids`` (output-class nodes of the whole graph) is kept
+    because ``comfy jobs watch`` has no node catalog to tell them apart."""
+    if not output_node_ids:
+        return
+    state.output_node_ids = list(output_node_ids)
+    state.run_graph_node_ids = [str(nid) for nid in run_graph]
+    state.output_node_ids_checked = bool(ids_checked)
+    state.graph_output_node_ids = list(graph_output_node_ids) if graph_output_node_ids is not None else None
 
 
 def _announce_async_queued(
@@ -984,6 +1024,7 @@ def _announce_async_queued(
     state_file,
     watcher_spawned,
     locator_fields,
+    note=None,
 ):
     """Async-submit ``queued`` tail shared by the local async path and the
     cloud non-wait path: the pretty status panel (+ watcher-failure warning),
@@ -1019,6 +1060,8 @@ def _announce_async_queued(
         )
         if not watcher_spawned:
             pprint("[yellow]⚠ Background watcher could not start; poll manually with `comfy jobs status`[/yellow]")
+        if note:
+            pprint(f"  [dim]{sanitize_markup(note)}[/dim]")
     renderer.emit(
         {
             "workflow": workflow_name,
@@ -1032,6 +1075,7 @@ def _announce_async_queued(
             # Lets a consumer know whether something is keeping the state file
             # fresh, or whether it must poll `comfy jobs status` itself.
             "watcher_spawned": watcher_spawned,
+            **({"note": note} if note else {}),
         },
         command="run",
         where=where,
@@ -1057,6 +1101,21 @@ def _count_output_nodes(workflow: dict, object_info: dict) -> int | None:
         if isinstance(spec, dict) and spec.get("output_node") is True:
             count += 1
     return count
+
+
+def _output_class_node_ids(workflow: dict, object_info: dict) -> list[str] | None:
+    """Ids of the nodes in ``workflow`` whose class is an output node, per
+    ``object_info``. None when object_info is empty/unknown, so callers can
+    tell "no output nodes" from "could not check"."""
+    if not object_info:
+        return None
+    ids = []
+    for nid, node in workflow.items():
+        ct = node.get("class_type") if isinstance(node, dict) else None
+        spec = object_info.get(ct) if isinstance(ct, str) else None
+        if isinstance(spec, dict) and spec.get("output_node") is True:
+            ids.append(str(nid))
+    return ids
 
 
 def parse_output_node_ids(raw: str | list[str]) -> list[str]:
@@ -1150,7 +1209,13 @@ def _nodes_with_outputs(record: dict) -> list[str]:
     ]
 
 
-def _targeted_run_warnings(record: dict, output_node_ids: list[str], run_graph: dict, ids_checked: bool) -> list[dict]:
+def _targeted_run_warnings(
+    record: dict,
+    output_node_ids: list[str],
+    run_graph: dict,
+    ids_checked: bool,
+    graph_output_node_ids: list[str] | None = None,
+) -> list[dict]:
     """Warnings for a ``--output-node-ids`` cloud run, judged on its targets.
 
     ``partial_execution`` when a target produced nothing: the rest of the graph
@@ -1162,7 +1227,11 @@ def _targeted_run_warnings(record: dict, output_node_ids: list[str], run_graph: 
     ``partial_execution_targets_ignored`` when a node outside the targets'
     subgraph produced outputs: the server ran more than was asked for (one
     that predates ``partial_execution_targets`` drops it and runs the whole
-    graph, including any branch the user meant to skip)."""
+    graph, including any branch the user meant to skip). Only output-class
+    nodes count when ``graph_output_node_ids`` is known: at the end of a run
+    ComfyUI replays the cached previews of intermediate-output nodes (Crop
+    Image, Painter, ...) outside the targets too, and those alone do not mean
+    the whole graph ran. Without the node catalog every producing node counts."""
     produced = _nodes_with_outputs(record)
     missing = [nid for nid in output_node_ids if nid not in produced]
     warnings: list[dict] = []
@@ -1186,6 +1255,9 @@ def _targeted_run_warnings(record: dict, output_node_ids: list[str], run_graph: 
             }
         )
     untargeted = [nid for nid in produced if nid not in run_graph]
+    if graph_output_node_ids is not None:
+        output_class = set(graph_output_node_ids)
+        untargeted = [nid for nid in untargeted if nid in output_class]
     if untargeted:
         warnings.append(
             {
@@ -1199,6 +1271,46 @@ def _targeted_run_warnings(record: dict, output_node_ids: list[str], run_graph: 
             }
         )
     return warnings
+
+
+def _cloud_ended_record(job_status: dict) -> dict | None:
+    """Final record for a cloud job its /jobs/<id> status shows failed or cancelled, else None.
+
+    A job that fails before it executes (a missing input image, say) may never
+    get a done history record, so the history poll alone waits it out to the
+    silence timeout. Failed and cancelled jobs get a record built from the
+    jobs-endpoint body, carrying its error, in the shape the terminal-status
+    code in ``execute_cloud`` reads.
+
+    A completed job deliberately returns None: its outputs are in the history
+    record, and the jobs endpoint can report ``completed`` while the history
+    fetched in the same poll is still a running one, so success is left to the
+    history poll's own done check.
+    """
+    raw = str(job_status.get("status") or "").lower()
+    state = jobs_state.CLOUD_STATUS_ALIASES.get(raw)
+    if state in ("error", "cancelled"):
+        return {
+            "status": {"status_str": state},
+            "execution_error": job_status.get("execution_error"),
+            "error_message": job_status.get("error_message"),
+            "outputs": {},
+        }
+    return None
+
+
+def _refuse_catalog(renderer, e, *, preview: bool = False) -> None:
+    """End the run with ``cloud_project_refused`` for a refused ``/object_info`` fetch; a preview carries on."""
+    from comfy_cli.command._cloud_errors import cloud_project_refused_error
+
+    if preview:
+        return
+    renderer.error(
+        **cloud_project_refused_error(
+            e.project_id, e.reason, e.server_message, {"status": e.status, "operation": "object_info"}
+        )
+    )
+    raise typer.Exit(code=1) from e
 
 
 def execute_cloud(
@@ -1222,8 +1334,13 @@ def execute_cloud(
     ``preloaded`` short-circuits file loading with an in-memory API-format graph
     (the ``comfy run --prompt`` injected default), mirroring :func:`execute`.
     """
-    from comfy_cli.comfy_client import Client, HTTPError, Unauthenticated, _group_outputs
-    from comfy_cli.command._cloud_errors import emit_status_error
+    from comfy_cli.comfy_client import Client, CloudProjectRefused, HTTPError, Unauthenticated, _group_outputs
+    from comfy_cli.command._cloud_errors import (
+        cloud_project_refused_error,
+        emit_status_error,
+        free_tier_refusal,
+        insufficient_scope_error,
+    )
     from comfy_cli.target import resolve_target
 
     renderer = get_renderer()
@@ -1235,6 +1352,10 @@ def execute_cloud(
     # means "not fetched yet" — distinct from a fetched-but-empty snapshot,
     # which must NOT trigger a second round-trip.
     cloud_object_info: dict | None = None
+
+    # Captured before the conversion below replaces `raw_workflow` with the API
+    # graph: the canvas graph rides the submit as extra_pnginfo.
+    submit_extra_data = ui_workflow_extra_data(raw_workflow) if is_ui else None
 
     if is_ui:
         # Frontend-format workflows (the `nodes`+`links` shape from the canvas
@@ -1250,6 +1371,8 @@ def execute_cloud(
             pprint("[yellow]Detected UI-format workflow, converting to API format…[/yellow]")
         try:
             object_info = cloud_object_info = resilient_load_object_info(mode="cloud")
+        except CloudProjectRefused as e:
+            _refuse_catalog(renderer, e)
         except Exception as e:  # noqa: BLE001
             renderer.error(
                 code="cql_no_graph",
@@ -1311,6 +1434,10 @@ def execute_cloud(
             from comfy_cli.cql.engine import _load_from_target
 
             cloud_object_info = _load_from_target(mode="cloud")
+        except CloudProjectRefused as e:
+            # The preview submits nothing, so it degrades like any other catalog failure.
+            _refuse_catalog(renderer, e, preview=print_prompt)
+            cloud_object_info = {}
         except Exception:  # noqa: BLE001
             cloud_object_info = {}
 
@@ -1342,20 +1469,11 @@ def execute_cloud(
     # Only the targets' subgraph runs on a targeted submit (see `execute`).
     run_graph = target_subgraph(parsed_workflow, output_node_ids) if output_node_ids else parsed_workflow
 
-    # Pre-submit validation via pure-Python CQL engine.
-    _preflight_validate(
-        renderer,
-        run_graph,
-        cloud_object_info,
-        target_label="cloud",
-        where="cloud",
-        submitted_workflow=parsed_workflow,
-    )
-
     # Spend gate: the cloud also bills partner-API nodes, so apply the
     # same consent interlock as the local path before authenticating/submitting.
     # Fail-open on detection (empty cloud object_info → no gate), and fire before
-    # Client() so a refusal never triggers cloud auth.
+    # preflight's library lookup and Client(), so a refusal never resolves a
+    # cloud credential.
     partner_nodes = _consent_partner_nodes(
         parsed_workflow, cloud_object_info, _detect_partner_nodes(run_graph, cloud_object_info), output_node_ids
     )
@@ -1364,6 +1482,22 @@ def execute_cloud(
         partner_nodes,
         allow_spend,
         details={"partner_nodes": partner_nodes, "where": "cloud"},
+    )
+
+    # Pre-submit validation via pure-Python CQL engine. Cloud's object_info never
+    # lists the workspace's uploaded models, so a model value it refuses is first
+    # looked up in the workspace's library; credentials are resolved only then,
+    # after the spend gate above.
+    from comfy_cli import cloud_own_models
+
+    _preflight_validate(
+        renderer,
+        run_graph,
+        cloud_object_info,
+        target_label="cloud",
+        where="cloud",
+        submitted_workflow=parsed_workflow,
+        own_models=cloud_own_models.for_cloud(),
     )
 
     target = resolve_target(where="cloud")
@@ -1391,11 +1525,19 @@ def execute_cloud(
         if not wait and renderer.is_pretty():
             with renderer.console().status("[cyan]Submitting to Comfy Cloud…", spinner="dots"):
                 submit = client.submit_prompt(
-                    parsed_workflow, client_id, workflow_id=workflow_id, output_node_ids=output_node_ids
+                    parsed_workflow,
+                    client_id,
+                    workflow_id=workflow_id,
+                    output_node_ids=output_node_ids,
+                    extra_data=submit_extra_data,
                 )
         else:
             submit = client.submit_prompt(
-                parsed_workflow, client_id, workflow_id=workflow_id, output_node_ids=output_node_ids
+                parsed_workflow,
+                client_id,
+                workflow_id=workflow_id,
+                output_node_ids=output_node_ids,
+                extra_data=submit_extra_data,
             )
     except Unauthenticated as e:
         renderer.error(code="cloud_unauthorized", message=str(e), hint="run: comfy cloud login")
@@ -1409,6 +1551,10 @@ def execute_cloud(
             message=f"Cloud server rejected the workflow (HTTP {e.status}): {e.message}",
             hint="check the workflow is valid and the cloud server has the required nodes",
             details={"status": e.status, "body": e.body[:2000]},
+            # Detection reads the whole body; only the rendered detail is capped.
+            scope_body=e.body,
+            www_authenticate=getattr(e, "www_authenticate", None),
+            is_cloud=target.is_cloud,
             # A 429 alone does not prove the submit had no effect, and the
             # client never repeats a submit on its own. Look for the job before
             # re-running so one that did get through is not queued twice.
@@ -1476,6 +1622,11 @@ def execute_cloud(
             base_url=target.base_url,
         )
 
+    # The CLI's own follow-up commands must ask the project the job went to.
+    watch_command = f"comfy jobs watch {submit.prompt_id} --where cloud" + (
+        f" --cloud-project {shlex.quote(target.project_id)}" if target.project_id else ""
+    )
+
     if not wait:
         _, state_file = _init_queued_state(
             submit.prompt_id,
@@ -1483,6 +1634,12 @@ def execute_cloud(
             workflow_name,
             where="cloud",
             compose_meta=compose_meta,
+            targets=(
+                output_node_ids,
+                run_graph,
+                bool(cloud_object_info),
+                _output_class_node_ids(parsed_workflow, cloud_object_info),
+            ),
             base_url=target.base_url,
         )
         _journal_run(workflow_name, submit.prompt_id, "cloud")
@@ -1490,7 +1647,9 @@ def execute_cloud(
         # watcher inherits COMFY_CLOUD_AUTH_TOKEN / COMFY_CLOUD_API_KEY and
         # outlives us, so launching one that can read no record is a
         # credential-holding orphan for nothing.
-        watcher_spawned = state_file is not None and _spawn_watcher(submit.prompt_id, where="cloud", notify=notify)
+        watcher_spawned = state_file is not None and _spawn_watcher(
+            submit.prompt_id, where="cloud", notify=notify, project_id=target.project_id
+        )
         # Durable record + watcher exist: safe to announce.
         _emit_queued_cloud()
         _announce_async_queued(
@@ -1498,10 +1657,20 @@ def execute_cloud(
             client_id,
             workflow_name,
             where="cloud",
-            watch_command=f"comfy jobs watch {submit.prompt_id} --where cloud",
+            watch_command=watch_command,
             state_file=state_file,
             watcher_spawned=watcher_spawned,
             locator_fields={"base_url": target.base_url},
+            # Nothing judges the returned outputs at submit time, so say
+            # where the --output-node-ids check happens instead.
+            # Only when the targets reached the state file: without it the
+            # watch has nothing to judge against.
+            note=(
+                f"--output-node-ids is checked when the job finishes: run `{watch_command}` "
+                "to see whether the server ran only the targets"
+                if output_node_ids and state_file is not None
+                else None
+            ),
         )
         return
 
@@ -1521,6 +1690,13 @@ def execute_cloud(
         base_url=target.base_url,
     )
     state.item_map = (compose_meta or {}).get("items")
+    _record_targets(
+        state,
+        output_node_ids,
+        run_graph,
+        bool(cloud_object_info),
+        _output_class_node_ids(parsed_workflow, cloud_object_info),
+    )
     jobs_state.stamp_watcher_identity(state)
     state_file = jobs_state.write(state)
     _journal_run(workflow_name, submit.prompt_id, "cloud")
@@ -1547,14 +1723,27 @@ def execute_cloud(
     # `clear_watcher_identity` re-reads under the lock and no-ops on those.
     try:
         try:
+            # The latest /jobs/<id> body, kept so `_ended` can read the status
+            # `_probe` fetched without a second request per poll. A probe that
+            # raises (swallowed by the wait loop) leaves the previous body in
+            # place for one poll; that body is a non-terminal status or the same
+            # terminal one, so acting on it is harmless.
+            last_job: dict = {}
 
             def _probe():
                 st = client.get_job_status(submit.prompt_id)
+                last_job.clear()
                 if not st:
                     return None
+                last_job.update(st)
                 return (st.get("status"), st.get("progress"), st.get("queue_position"))
 
-            record = client.wait_for_completion(submit.prompt_id, timeout=float(timeout), progress_probe=_probe)
+            def _ended(_history):
+                return _cloud_ended_record(last_job)
+
+            record = client.wait_for_completion(
+                submit.prompt_id, timeout=float(timeout), progress_probe=_probe, ended_probe=_ended
+            )
         except TimeoutError as e:
             state.status = "error"
             state.error = {"code": "cloud_timeout", "message": str(e)}
@@ -1562,7 +1751,7 @@ def execute_cloud(
             renderer.error(
                 code="cloud_timeout",
                 message=str(e),
-                hint=f"the cloud job went silent for {timeout}s; raise --timeout or watch via `comfy jobs watch {submit.prompt_id} --where cloud`",
+                hint=f"the cloud job went silent for {timeout}s; raise --timeout or watch via `{watch_command}`",
                 details={"prompt_id": submit.prompt_id},
             )
             raise typer.Exit(code=1) from e
@@ -1574,10 +1763,20 @@ def execute_cloud(
             raise typer.Exit(code=1) from e
         except HTTPError as e:
             follow_up = (
-                f"follow the job already submitted with `comfy jobs watch {submit.prompt_id} --where cloud`;"
+                f"follow the job already submitted with `{watch_command}`;"
                 " do not re-run, that would submit a second job"
             )
-            if e.status == 429:
+            if isinstance(e, CloudProjectRefused):
+                # Like a 429 below: the job was accepted and its outcome is
+                # unknown, so the record stays non-terminal for a later poll.
+                state.error = cloud_project_refused_error(
+                    e.project_id,
+                    e.reason,
+                    e.server_message,
+                    {"status": e.status, "prompt_id": submit.prompt_id},
+                    submitted_prompt_id=submit.prompt_id,
+                )
+            elif e.status == 429:
                 # Throttled polling says nothing about the job, which was
                 # accepted and may still be running. Leave the record
                 # non-terminal, like the detached watcher does, so the next
@@ -1591,8 +1790,23 @@ def execute_cloud(
                 )
             else:
                 state.status = "error"
-                state.error = {"code": "cloud_http_error", "message": str(e)}
+                # Record the same verdict ``emit_status_error`` renders below
+                # (re-login, or the free-tier API-key refusal), so a later
+                # `comfy jobs status` / `comfy jobs ls` keeps the reason.
+                state.error = (
+                    insufficient_scope_error(
+                        e.status,
+                        e.body,
+                        getattr(e, "www_authenticate", None),
+                        details={"status": e.status, "prompt_id": submit.prompt_id},
+                    )
+                    or free_tier_refusal("poll", e.status, e.body, {"status": e.status, "prompt_id": submit.prompt_id})
+                    or {"code": "cloud_http_error", "message": str(e)}
+                )
             jobs_state.write(state)
+            if isinstance(e, CloudProjectRefused):
+                renderer.error(**state.error)
+                raise typer.Exit(code=1) from e
             emit_status_error(
                 renderer,
                 status=e.status,
@@ -1602,6 +1816,9 @@ def execute_cloud(
                 hint=None,
                 details={"status": e.status, "prompt_id": submit.prompt_id},
                 rate_limited_next_step=follow_up,
+                scope_body=e.body,
+                www_authenticate=getattr(e, "www_authenticate", None),
+                is_cloud=target.is_cloud,
             )
             raise typer.Exit(code=1) from e
         except KeyboardInterrupt:
@@ -1619,8 +1836,21 @@ def execute_cloud(
         else:
             status_str = str(exec_status).lower()
 
+        if status_str == "cancelled":
+            state.status = "cancelled"
+            state_file = jobs_state.write(state)
+            renderer.error(
+                code="cancelled",
+                message="Workflow execution was cancelled",
+                details={"prompt_id": submit.prompt_id, "status": status_str},
+                exit_code=130,
+            )
+            raise typer.Exit(code=130)
+
         if status_str in ("error", "failed"):
-            verdict = execution_errors.classify(record.get("error_message") or status_str)
+            verdict = execution_errors.classify(
+                record.get("execution_error") or record.get("error_message") or status_str
+            )
             state.status = "error"
             state.error = {
                 "code": verdict["code"],
@@ -1652,7 +1882,15 @@ def execute_cloud(
         # vanished branch surfaces instead of passing as a clean success.
         warnings: list[dict] = []
         if output_node_ids:
-            warnings.extend(_targeted_run_warnings(record, output_node_ids, run_graph, bool(cloud_object_info)))
+            warnings.extend(
+                _targeted_run_warnings(
+                    record,
+                    output_node_ids,
+                    run_graph,
+                    bool(cloud_object_info),
+                    _output_class_node_ids(parsed_workflow, cloud_object_info),
+                )
+            )
         else:
             submitted_outputs = _count_output_nodes(parsed_workflow, cloud_object_info)
             returned_outputs = _returned_output_node_count(record)

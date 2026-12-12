@@ -33,12 +33,20 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy cloud logout": "auth",
     "comfy cloud whoami": "auth",
     "comfy cloud status": "cloud_status",
+    "comfy cloud project use": "cloud_project",
+    "comfy cloud project clear": "cloud_project",
+    "comfy cloud project list": "cloud_project_list",
+    "comfy cloud project create": "cloud_project_create",
+    "comfy cloud project members": "cloud_project_members",
+    "comfy cloud project set-role": "cloud_project_member",
+    "comfy cloud project remove-member": "cloud_project_member",
     "comfy build init": "build_init",
     "comfy build push": "build_push",
     "comfy build pull": "build_pull",
     "comfy build status": "build_status",
     "comfy build ls": "build_ls",
     "comfy build show": "build_show",
+    "comfy build quota": "build_quota",
     "comfy build release create": "build_release_create",
     "comfy build release ls": "build_release_ls",
     "comfy build release show": "build_release_show",
@@ -70,6 +78,9 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy deploy delete": "deploy_delete",
     "comfy deploy run": "deploy_run",
     "comfy deploy refs compute": "deploy_refs_compute",
+    "comfy deploy models add": "deploy_models",
+    "comfy deploy models ls": "deploy_models",
+    "comfy deploy models rm": "deploy_models",
     "comfy jobs ls": "jobs",
     "comfy jobs status": "jobs",
     "comfy jobs watch": "jobs",
@@ -112,6 +123,7 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy workflow delete-node": "workflow",
     "comfy workflow delete-nodes": "workflow",
     "comfy workflow ls-nodes": "workflow",
+    "comfy workflow define-subgraph": "workflow",
     # Whole-document edits: same `_finish` op envelope as the primitives above.
     "comfy workflow clear": "workflow",
     "comfy workflow reset-doc": "workflow",
@@ -129,6 +141,10 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy workflow fragment ls": "workflow",
     "comfy workflow fragment show": "workflow",
     "comfy workflow fragment validate": "workflow",
+    # Comfy Cloud coverage: its own payload (verdict, blocking[], models[]).
+    "comfy workflow check": "workflow_check",
+    # Local model coverage: missing[] with each file's folder and download link.
+    "comfy workflow models": "workflow_models",
     # the local comfy agent's approvals
     "comfy agent permissions": "agent",
     "comfy agent allow": "agent",
@@ -164,6 +180,8 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy model download-status": "download_status",
     "comfy model download-cancel": "download_status",
     "comfy model downloads": "downloads",
+    # one local model file into the Comfy Cloud model library
+    "comfy model upload": "model_upload",
     # partner-model discovery (`comfy generate`'s two read-only sub-actions —
     # they are argv-tail actions, not Typer subcommands, so they have no node in
     # the help tree; agents resolve them through `command_schemas`).
@@ -179,6 +197,7 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy knowledge resolve": "knowledge",
     "comfy knowledge pick": "knowledge",
     "comfy knowledge authoring": "knowledge",
+    "comfy knowledge playbook": "knowledge",
     # template gallery
     "comfy templates ls": "templates",
     "comfy templates show": "templates",
@@ -198,6 +217,7 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy assets push": "assets",
     "comfy assets library ls": "assets_library",
     "comfy assets library ensure": "assets_library",
+    "comfy assets library upload": "assets_library",
     # config
     "comfy set-default": "set_default",
     # Not a subcommand: the root `--version` flag emits `command="version"`,
@@ -208,11 +228,17 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy outdated": "outdated",
     # per-pack declared-vs-installed Python dependency report
     "comfy node deps": "node_deps",
+    # independent Local validation and advisory Cloud route verdicts for a staged pack
+    "comfy node check-compatibility": "node_check_compatibility",
     # background server logs
     "comfy logs": "logs",
     # resource management (ComfyUI /system_stats + /free passthrough)
     "comfy system-stats": "system_stats",
     "comfy free": "free",
+    # frontend code of custom node folders (Comfy.Extension.DisabledPacks)
+    "comfy extension list": "extension_list",
+    "comfy extension disable": "extension_toggle",
+    "comfy extension enable": "extension_toggle",
 }
 
 
@@ -227,6 +253,9 @@ STREAM_EVENT_SCHEMAS: dict[str, str] = {
     "comfy jobs watch": "run_event",
     # upload progress; under plain --json the same lines go to stderr
     "comfy build push": "build_push_event",
+    "comfy assets library upload": "build_push_event",
+    "comfy model upload": "build_push_event",
+    "comfy deploy models add": "build_push_event",
     # the deployment coming up; same rule about stderr
     "comfy deploy up": "deploy_progress_event",
     "comfy deploy status": "deploy_progress_event",

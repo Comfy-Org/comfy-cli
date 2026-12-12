@@ -1,19 +1,23 @@
 import contextlib
+import json
 import os
 import pathlib
 import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from enum import Enum
 from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.table import Table
 
 from comfy_cli import constants, logging, tracking, ui, utils
 from comfy_cli._safe_exec import BinaryNotFoundError
+from comfy_cli.command.custom_nodes.agent_packs import find_agent_packs
 from comfy_cli.command.custom_nodes.bisect_custom_nodes import bisect_app
 from comfy_cli.command.custom_nodes.cm_cli_util import (
     execute_cm_cli,
@@ -31,6 +35,7 @@ from comfy_cli.file_utils import (
 )
 from comfy_cli.output import get_renderer
 from comfy_cli.output import rprint as print  # context-aware: stderr in JSON mode
+from comfy_cli.output.sanitize import sanitize_markup
 from comfy_cli.registry import (
     RegistryAPI,
     RegistryAPIError,
@@ -57,6 +62,46 @@ class ShowTarget(str, Enum):
     ALL = "all"
     SNAPSHOT = "snapshot"
     SNAPSHOT_LIST = "snapshot-list"
+    AGENT_CREATED = "agent-created"
+
+
+def _show_agent_created(simple: bool) -> None:
+    """List the packs the local Comfy agent says it created. Read from disk, not cm-cli."""
+    renderer = get_renderer()
+    workspace = workspace_manager.workspace_path
+    custom_nodes = pathlib.Path(workspace) / "custom_nodes" if workspace else None
+    if custom_nodes is None or not custom_nodes.is_dir():
+        renderer.error(
+            code="not_in_workspace",
+            message=f"No custom_nodes folder found in {sanitize_markup(workspace or 'any ComfyUI workspace')}.",
+            hint="run `comfy install`, or pass `--workspace`",
+            command="node show",
+        )
+        raise typer.Exit(code=1)
+    packs = find_agent_packs(custom_nodes)
+    if renderer.is_pretty():
+        if not packs:
+            print("No agent-created packs found.")
+        elif simple:
+            for pack in packs:
+                print(f"{sanitize_markup(pack.pack)} ({pack.state})")
+        else:
+            table = Table(title="Agent-created packs (record found, not verified)")
+            for column in ("Pack", "State", "Folder", "Created", "Route"):
+                table.add_column(column)
+            for pack in packs:
+                table.add_row(
+                    *(
+                        sanitize_markup(value)
+                        for value in (pack.pack, pack.state, pack.folder, pack.created_at, pack.route)
+                    )
+                )
+            console.print(table)
+            print(
+                "These packs carry the local agent's install record. comfy-cli cannot verify its signature; "
+                "ask the agent to confirm."
+            )
+    renderer.emit({"packs": [pack.to_dict() for pack in packs], "verified": False})
 
 
 def _resolve_uv_compile(uv_compile: bool | None, fast_deps: bool = False, no_deps: bool = False) -> bool:
@@ -557,6 +602,10 @@ def show(
 ):
     validate_mode(mode)
 
+    if arg is ShowTarget.AGENT_CREATED:
+        _show_agent_created(simple=False)
+        return
+
     execute_cm_cli(["show", arg.value], channel=channel, mode=mode)
 
 
@@ -581,6 +630,10 @@ def simple_show(
     ),
 ):
     validate_mode(mode)
+
+    if arg is ShowTarget.AGENT_CREATED:
+        _show_agent_created(simple=True)
+        return
 
     execute_cm_cli(["simple-show", arg.value], channel=channel, mode=mode)
 
@@ -1098,14 +1151,72 @@ def deps(
     )
 
 
-def validate_node_for_publishing():
+SECURITY_RULES = ("S102", "S307", "E702")
+
+
+def _require_complete_security_check(pack: pathlib.Path) -> None:
+    """Run the publishing security rules on untrusted staged bytes.
+
+    Raises ``typer.Exit(2)`` when Ruff cannot give a complete answer. Findings
+    stay warnings, as in ``comfy node validate``.
+    """
+    from comfy_cli.command.custom_nodes.compatibility import has_directory_symlink
+
+    if has_directory_symlink(pack):
+        print("[yellow]Ruff does not follow directory symlinks, so some staged files were not checked.[/yellow]")
+        raise typer.Exit(code=2)
+
+    # Neutral cwd so `python -m` cannot import a pack-supplied `ruff`;
+    # --isolated ignores pack config; --no-cache leaves the staged bytes alone.
+    # Replacing the default excludes and ignoring .gitignore makes Ruff see
+    # every staged file, and E902 reports files it could not read.
+    cmd = [sys.executable, "-m", "ruff", "check", str(pack), "--isolated", "--no-cache", "-q"]
+    cmd += ["--no-respect-gitignore", "--exclude", ""]
+    cmd += ["--select", ",".join((*SECURITY_RULES, "E902")), "--output-format", "json"]
+    try:
+        with tempfile.TemporaryDirectory() as neutral_cwd:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, cwd=neutral_cwd
+            )
+        diagnostics = json.loads(result.stdout) if result.returncode in (0, 1) else None
+    except Exception as e:  # noqa: BLE001 - any failure leaves the check incomplete
+        print(f"[yellow]Ruff could not complete the security check: {sanitize_markup(str(e))}[/yellow]")
+        raise typer.Exit(code=2)
+
+    if not isinstance(diagnostics, list) or not all(isinstance(d, dict) for d in diagnostics):
+        print("[yellow]Ruff could not complete the security check.[/yellow]")
+        if result.stderr:
+            print(sanitize_markup(result.stderr))
+        raise typer.Exit(code=2)
+
+    for diagnostic in diagnostics:
+        print(
+            "[yellow]"
+            + sanitize_markup(
+                f"{diagnostic.get('filename')}:{(diagnostic.get('location') or {}).get('row')} "
+                f"{diagnostic.get('code')} {diagnostic.get('message')}"
+            )
+            + "[/yellow]"
+        )
+    # Syntax errors and anything outside the selected rules mean some files
+    # were not checked.
+    if any(d.get("code") not in SECURITY_RULES for d in diagnostics):
+        print("[yellow]Ruff could not check every file.[/yellow]")
+        raise typer.Exit(code=2)
+
+
+def validate_node_for_publishing(*, require_security_result: bool = False):
     """
     Validates node configuration and runs security checks.
     Returns the validated config if successful, raises typer.Exit if validation fails.
     """
     # Perform some validation logic here
     typer.echo("Validating node configuration...")
-    config = extract_node_configuration()
+    config = (
+        extract_node_configuration("pyproject.toml", raise_io_errors=True)
+        if require_security_result
+        else extract_node_configuration()
+    )
     if config is None:
         raise typer.Exit(code=1)
 
@@ -1120,37 +1231,242 @@ def validate_node_for_publishing():
 
     # Run security checks first
     typer.echo("Running security checks...")
-    try:
-        # Run ruff check with security rules and --exit-zero to only warn
-        cmd = [sys.executable, "-m", "ruff", "check", ".", "-q", "--select", "S102,S307,E702", "--exit-zero"]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+    if require_security_result:
+        _require_complete_security_check(pathlib.Path.cwd().resolve())
+        return config
 
-        if result.stdout:
-            print("[yellow]Security warnings found:[/yellow]")
-            print(result.stdout)
-            print(
-                "[bold yellow]We will soon disable exec and eval, and multiple statements in a single line, so this will be an error soon.[/bold yellow]"
-            )
-        else:
-            print("[green]✓ All validation checks passed successfully[/green]")
+    try:
+        # Run ruff check with security rules and --exit-zero to only warn.
+        # Run from a neutral directory: `python -m` puts the working directory
+        # first on sys.path, so a `ruff.py` in the pack would otherwise run.
+        cmd = [sys.executable, "-m", "ruff", "check", str(pathlib.Path.cwd().resolve()), "-q"]
+        cmd += ["--select", ",".join(SECURITY_RULES), "--exit-zero"]
+        with tempfile.TemporaryDirectory() as neutral_cwd:
+            result = subprocess.run(cmd, capture_output=True, text=True, cwd=neutral_cwd)
 
     except FileNotFoundError:
         print("[red]Ruff is not installed. Please install it with 'pip install ruff'[/red]")
         raise typer.Exit(code=1)
     except Exception as e:
-        print(f"[red]Error running security check: {e}[/red]")
+        print(f"[red]Error running security check: {sanitize_markup(str(e))}[/red]")
         raise typer.Exit(code=1)
+
+    if result.stdout:
+        print("[yellow]Security warnings found:[/yellow]")
+        print(sanitize_markup(result.stdout))
+        print(
+            "[bold yellow]We will soon disable exec and eval, and multiple statements in a single line, so this will be an error soon.[/bold yellow]"
+        )
+    else:
+        print("[green]✓ All validation checks passed successfully[/green]")
 
     return config
 
 
+MAX_HYGIENE_FINDINGS_SHOWN = 50
+
+
+def _report_agent_pack_hygiene(force: bool) -> dict:
+    """Advisory: what Settings > Extensions cannot turn off in an agent pack. Never fails.
+
+    Returns the outcome for ``node:validate_advisory`` telemetry (see ``_track_validate_advisory``).
+    """
+    from comfy_cli.command.custom_nodes import agent_pack_hygiene
+    from comfy_cli.output.sanitize import sanitize_markup
+
+    pack = pathlib.Path.cwd()
+    notes: list[str] = []
+    gate_passed = force
+    try:
+        if not (force or agent_pack_hygiene.is_agent_pack(pack)):
+            return {"hygiene": "skipped"}
+        gate_passed = True
+        findings = agent_pack_hygiene.check_pack(pack, notes)
+    except Exception as e:  # noqa: BLE001 - advisory only: never block the publishing checks
+        print(f"[yellow]Agent pack hygiene check could not run: {sanitize_markup(str(e))}[/yellow]")
+        # A failing agent-pack gate is not evidence this is an agent pack: report it skipped.
+        if not gate_passed:
+            return {"hygiene": "skipped"}
+        return {"hygiene": "error", "hygiene_error_type": type(e).__name__}
+    outcome = {
+        "hygiene": "findings" if findings else ("incomplete" if notes else "clean"),
+        "hygiene_findings": len(findings),
+        "hygiene_notes": len(notes),
+    }
+    if not findings and not notes:
+        print("[green]Agent pack hygiene: no findings.[/green]")
+        return outcome
+    if findings:
+        print(
+            f"[yellow]Agent pack hygiene: {len(findings)} advisory finding(s) "
+            "(validation does not fail on these):[/yellow]"
+        )
+    for finding in findings[:MAX_HYGIENE_FINDINGS_SHOWN]:
+        print(
+            f"[yellow]  {sanitize_markup(finding.file)}:{finding.line} {finding.kind}: "
+            f"{sanitize_markup(finding.message)}[/yellow]"
+        )
+    if len(findings) > MAX_HYGIENE_FINDINGS_SHOWN:
+        print(f"[yellow]  ... and {len(findings) - MAX_HYGIENE_FINDINGS_SHOWN} more[/yellow]")
+    for note in notes:
+        print(f"[yellow]Agent pack hygiene: not checked: {sanitize_markup(note)}[/yellow]")
+    return outcome
+
+
+MAX_CATALOG_CHANGES_SHOWN = 20
+
+
+def _report_catalog_changes(force: bool) -> dict:
+    """Advisory: installed classes this pack redefines whose inputs move. Never fails.
+
+    Returns the outcome for ``node:validate_advisory`` telemetry (see ``_track_validate_advisory``).
+    """
+    from comfy_cli.command.custom_nodes import agent_pack_hygiene, catalog_advisory
+    from comfy_cli.host_port import resolve_host_port
+    from comfy_cli.output.sanitize import sanitize_markup
+
+    pack = pathlib.Path.cwd()
+    notes: list[str] = []
+    gate_passed = force
+    try:
+        # Loading the classes imports the pack, so it runs for agent packs (or
+        # on request), the same gate as the hygiene check.
+        if not (force or agent_pack_hygiene.is_agent_pack(pack)):
+            return {"catalog": "skipped"}
+        gate_passed = True
+        agent = catalog_advisory.find_local_agent()
+        if agent is None:
+            notes.append("no local agent is running, so nothing judged input-order changes")
+            changes = []
+        else:
+            workspace = workspace_manager.workspace_path
+            host, port = resolve_host_port(None, None)
+            changes = catalog_advisory.check_pack(
+                pack, agent, workspace, resolve_workspace_python(workspace), host, port, notes
+            )
+    except Exception as e:  # noqa: BLE001 - advisory only: never block the publishing checks
+        print(f"[yellow]Input order check could not run: {sanitize_markup(str(e))}[/yellow]")
+        if not gate_passed:
+            return {"catalog": "skipped"}
+        return {"catalog": "error", "catalog_error_type": type(e).__name__}
+    if agent is None:
+        status = "no_agent"
+    elif changes:
+        status = "changes"
+    else:
+        status = "incomplete" if notes else "clean"
+    outcome: dict = {"catalog": status, "catalog_changes": len(changes), "catalog_notes": len(notes)}
+    for kind in _CATALOG_COMPATIBILITY_KINDS:
+        outcome[f"catalog_{kind}"] = sum(1 for c in changes if c.compatibility == kind)
+    # The agent's verdict is an unvalidated string: count anything new so the buckets sum to the total.
+    outcome["catalog_other"] = sum(1 for c in changes if c.compatibility not in _CATALOG_COMPATIBILITY_KINDS)
+    if not changes and not notes:
+        print("[green]Input order check: no installed node class changes its inputs.[/green]")
+        return outcome
+    if changes:
+        print(
+            f"[yellow]Input order check: {len(changes)} installed node class(es) change their inputs "
+            "(validation does not fail on these):[/yellow]"
+        )
+    for change in changes[:MAX_CATALOG_CHANGES_SHOWN]:
+        meaning = {
+            "breaking": "saved workflows using it would load values into the wrong inputs",
+            "migrates": "saved workflows are migrated to the new order",
+            "compatible": "inputs only appended, saved workflows are unaffected",
+        }.get(change.compatibility, change.compatibility)
+        print(
+            f"[yellow]  {sanitize_markup(change.class_type)} ({sanitize_markup(change.compatibility)}): "
+            f"{sanitize_markup(catalog_advisory.describe(change))}. {sanitize_markup(meaning)}[/yellow]"
+        )
+    if len(changes) > MAX_CATALOG_CHANGES_SHOWN:
+        print(f"[yellow]  ... and {len(changes) - MAX_CATALOG_CHANGES_SHOWN} more[/yellow]")
+    for note in notes:
+        print(f"[yellow]Input order check: not checked: {sanitize_markup(note)}[/yellow]")
+    return outcome
+
+
+_CATALOG_COMPATIBILITY_KINDS = ("breaking", "migrates", "compatible")
+
+
+def _track_validate_advisory(forced: bool, hygiene: object, catalog: object) -> None:
+    """Send ``node:validate_advisory`` when either advisory agent-pack check ran.
+
+    ``comfy node validate``'s own ``command_finished`` row cannot tell whether the
+    advisories ran, were skipped, found something or errored, so the local
+    agent's ``--agent-pack`` install path was unmeasured. Nothing is sent when
+    both checks were skipped (an ordinary registry pack), so publishing
+    validation does not gain a row. Only statuses, counts and exception class
+    names go out: never a path, class name, finding text or note text.
+    Telemetry must never change the validation result, so failures are swallowed.
+    """
+    h = hygiene if isinstance(hygiene, dict) else {}
+    c = catalog if isinstance(catalog, dict) else {}
+    if h.get("hygiene", "skipped") == "skipped" and c.get("catalog", "skipped") == "skipped":
+        return
+    props = {"forced": bool(forced), "hygiene": "skipped", "catalog": "skipped", **h, **c}
+    with contextlib.suppress(Exception):
+        tracking.track_event("node:validate_advisory", props)
+
+
 @app.command("validate", help="Validate this custom node for registry publishing")
 @tracking.track_command("publish")
-def validate():
+def validate(
+    agent_pack: Annotated[
+        bool,
+        typer.Option(
+            "--agent-pack",
+            help="Also run the advisory agent-pack checks: hygiene, and whether the pack changes the "
+            "inputs of node classes already installed (asks the running local agent). They run on their "
+            "own when the pack carries the local agent's install record or an `agent.` extension name.",
+        ),
+    ] = False,
+):
     """
     Run validation checks that would be performed during publishing.
     """
+    hygiene = _report_agent_pack_hygiene(agent_pack)
+    catalog = _report_catalog_changes(agent_pack)
+    _track_validate_advisory(agent_pack, hygiene, catalog)
     validate_node_for_publishing()
+
+
+@app.command("check-compatibility", help="Report Local validation and advisory Cloud route compatibility as JSON.")
+def check_compatibility(
+    routeguard: Annotated[
+        pathlib.Path | None,
+        typer.Option(help="Absolute path to a trusted, pinned Cloud RouteGuard executable outside the pack."),
+    ] = None,
+) -> None:
+    from comfy_cli.command.custom_nodes.compatibility import check_cloud_routes
+
+    renderer = get_renderer()
+    # The result is machine-readable in every mode.
+    renderer.force_json()
+    pack = pathlib.Path.cwd()
+
+    # Decide the Cloud verdict first, so nothing in local validation can hide it.
+    cloud_compatibility = check_cloud_routes(pack, routeguard)
+
+    # Keep package diagnostics off the machine-readable stream. This command
+    # intentionally skips the publishing advisories that can import pack code.
+    with contextlib.redirect_stdout(sys.stderr):
+        try:
+            validate_node_for_publishing(require_security_result=True)
+            local_validation = "passed"
+        except typer.Exit as exc:
+            local_validation = "failed" if exc.exit_code == 1 else "unknown"
+        except Exception as e:  # noqa: BLE001 - malformed or unreadable input leaves validation incomplete
+            print(f"[yellow]Local validation could not complete: {sanitize_markup(repr(e))}[/yellow]")
+            local_validation = "unknown"
+
+    renderer.emit(
+        {
+            "local_validation": local_validation,
+            "cloud_compatibility": cloud_compatibility,
+            "cloud_check": "routeguard",
+        },
+        command="node check-compatibility",
+    )
 
 
 def resolve_publish_changelog(changelog: str | None, changelog_file: str | None) -> str:

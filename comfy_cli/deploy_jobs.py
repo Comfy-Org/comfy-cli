@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import socket
 import time
 import urllib.error
+import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Protocol
@@ -13,6 +15,7 @@ from comfy_cli.command.build_spec import JsonObject
 from comfy_cli.deploy_api_errors import DeployAPIError, assert_safe_deploy_url
 from comfy_cli.http import ResponseTooLarge, encode_json_body, read_capped, request_json
 from comfy_cli.target import Target
+from comfy_cli.workflow_source import workflow_source_headers
 
 _MAX_JSON: Final = 5 * 1024 * 1024
 # Ceiling on the server sentence carried into the envelope: far above the
@@ -58,6 +61,14 @@ _SUBMIT_ERRORS: Final = {
     (422, "invalid_workflow"): {
         "code": "deploy_workflow_invalid",
         "message": "the workflow is invalid",
+    },
+    (422, "model_not_ready"): {
+        "code": "deploy_model_not_ready",
+        "message": "a model file the workflow names is still being added to the deployment",
+    },
+    (422, "model_failed"): {
+        "code": "deploy_model_failed",
+        "message": "a model file the workflow names was not added to the deployment",
     },
     (422, "workflow_format_ui"): {
         "code": "deploy_workflow_invalid",
@@ -215,7 +226,7 @@ class DeployJobClient:
         if size > _MAX_REQUEST_BODY:
             raise self._too_large(request.deployment_id, size)
         url = self.target.url("jobs")
-        headers = {"Idempotency-Key": request.idempotency_key}
+        headers = {"Idempotency-Key": request.idempotency_key, **workflow_source_headers()}
 
         for attempt in range(_MAX_ATTEMPTS):
             try:
@@ -238,6 +249,8 @@ class DeployJobClient:
                         continue
                 raise self._mapped(error.code, server, request, control_plane) from error
             except (TimeoutError, urllib.error.URLError) as error:
+                if _never_sent(error):
+                    raise _unreachable(url, request.deployment_id, error) from error
                 raise self._unknown(request) from error
 
             if status == 201 and isinstance(parsed, dict):
@@ -300,3 +313,26 @@ class DeployJobClient:
         if not isinstance(code, str) or not isinstance(message, str):
             raise AssertionError("invalid job-submission error rule")
         return DeployAPIError(code, server.message or message, status=status, details=details)
+
+
+def _never_sent(error: BaseException) -> bool:
+    """True when the submit provably never reached the data plane.
+
+    A refused TCP connection, a name that does not resolve, or a proxy that
+    refuses the CONNECT tunnel all fail before a byte of the request is sent,
+    so no job can exist and a retry is safe. Anything else (a timeout, a reset
+    after sending) stays ambiguous.
+    """
+    reason = getattr(error, "reason", None)
+    if isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
+        return True
+    return isinstance(reason, OSError) and str(reason).startswith("Tunnel connection failed")
+
+
+def _unreachable(url: str, deployment_id: str, error: BaseException) -> DeployAPIError:
+    host = urllib.parse.urlsplit(url).hostname or url
+    return DeployAPIError(
+        code="deploy_endpoint_unreachable",
+        message=f"could not reach the deployment endpoint {host}: {getattr(error, 'reason', error)}; the job was not submitted",
+        details={"deployment_id": deployment_id, "host": host},
+    )

@@ -88,7 +88,12 @@ def _request(partner_credential: tuple[str, str] | None = None) -> JobSubmitRequ
     )
 
 
-def test_success_issues_exactly_one_post_without_empty_extra_data(monkeypatch):
+@pytest.mark.parametrize("source", [None, "run_on_cloud"])
+def test_success_issues_exactly_one_post_without_empty_extra_data(monkeypatch, source):
+    if source:
+        monkeypatch.setenv("COMFY_WORKFLOW_SOURCE", source)
+    else:
+        monkeypatch.delenv("COMFY_WORKFLOW_SOURCE", raising=False)
     # Given
     transport = _Transport((201, _JOB))
     monkeypatch.setattr("comfy_cli.deploy_jobs.request_json", transport)
@@ -103,7 +108,10 @@ def test_success_issues_exactly_one_post_without_empty_extra_data(monkeypatch):
     assert transport.calls[0]["method"] == "POST"
     assert transport.calls[0]["url"] == f"{_BASE_URL}/api/v2/jobs"
     assert transport.calls[0]["body"] == {"workflow": _WORKFLOW}
-    assert transport.calls[0]["headers"] == {"Idempotency-Key": _KEY}
+    assert transport.calls[0]["headers"] == {
+        "Idempotency-Key": _KEY,
+        **({"Comfy-Workflow-Source": source} if source else {}),
+    }
     assert transport.calls[0]["target"].auth_token == "jwt-token"
 
 
@@ -129,12 +137,8 @@ def test_the_resolved_credential_is_forwarded_under_its_own_field(monkeypatch, f
 
 @pytest.mark.parametrize(
     "failure",
-    [
-        TimeoutError("timed out"),
-        urllib.error.URLError("connection refused"),
-        urllib.error.URLError(socket.gaierror(8, "nodename nor servname provided, or not known")),
-    ],
-    ids=["timeout", "connection-error", "dns-failure"],
+    [TimeoutError("timed out"), urllib.error.URLError("connection reset by peer")],
+    ids=["timeout", "connection-error"],
 )
 def test_unknown_transport_outcome_is_never_retried(monkeypatch, failure):
     # Given
@@ -150,10 +154,36 @@ def test_unknown_transport_outcome_is_never_retried(monkeypatch, failure):
     assert len(transport.calls) == 1
     message = str(exc_info.value).lower()
     assert "job may exist" in message and "outcome is unknown" in message and "cannot look the job up" in message
-    # A DNS failure never sent anything and a 5xx is an answer: the message claims neither.
+    # A reset may follow a sent request and a 5xx is an answer: the message claims neither.
+    # A submit that provably never left (DNS, refused connect) is deploy_endpoint_unreachable, below.
     assert "was sent" not in message and "no answer" not in message
     assert "poll your" not in message and "list your" not in message
     assert exc_info.value.details == {"deployment_id": "dep-1", "idempotency_key": _KEY}
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        OSError("Tunnel connection failed: 403 Forbidden"),
+        ConnectionRefusedError(10061, "refused"),
+        socket.gaierror(11001, "getaddrinfo failed"),
+    ],
+    ids=["proxy-refused-tunnel", "connection-refused", "dns"],
+)
+def test_a_submit_that_never_left_the_machine_is_definite_not_unknown(monkeypatch, reason):
+    """A local agent's egress proxy refusing the endpoint must not read as 'the job may exist'."""
+    # Given
+    transport = _Transport(urllib.error.URLError(reason))
+    monkeypatch.setattr("comfy_cli.deploy_jobs.request_json", transport)
+
+    # When
+    with pytest.raises(DeployAPIError) as exc_info:
+        DeployJobClient(_BASE_URL, "jwt-token").submit_job(_request(), _ControlPlane())
+
+    # Then
+    assert exc_info.value.code == "deploy_endpoint_unreachable"
+    assert "not submitted" in str(exc_info.value)
+    assert len(transport.calls) == 1
 
 
 def test_5xx_is_the_same_single_attempt_unknown_outcome(monkeypatch):
@@ -258,6 +288,8 @@ def test_429_without_retry_after_is_terminal(monkeypatch, server_code, client_co
         # reader the workflow was invalid, when the workflow is fine and an
         # input it names is not reachable.
         ("missing_asset", "deploy_asset_missing"),
+        ("model_not_ready", "deploy_model_not_ready"),
+        ("model_failed", "deploy_model_failed"),
     ],
 )
 def test_terminal_422_is_never_retried(monkeypatch, server_code, client_code):

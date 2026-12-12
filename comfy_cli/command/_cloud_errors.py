@@ -21,6 +21,7 @@ with their own vocabulary.
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 
 import typer
@@ -29,6 +30,10 @@ import typer
 # env-configurable, so a hostile or misbehaving endpoint must not be able to
 # OOM the CLI with an unbounded error response.
 _MAX_ERROR_BODY_BYTES = 1000
+# Cap on the 403 body read for ``insufficient_scope`` detection. A JSON body
+# cut at ``_MAX_ERROR_BODY_BYTES`` no longer parses, so detection reads more
+# than ``details.body`` shows — but still a bounded amount.
+_MAX_SCOPE_BODY_BYTES = 64 * 1024
 
 # A 401 is unambiguously an authentication failure. A 403 is not — it is also
 # how the server denies a forbidden resource, a quota, or an already-finished
@@ -38,6 +43,134 @@ _UNAUTHORIZED_HINTS = {
     401: "re-run `comfy cloud login`",
     403: "re-run `comfy cloud login` if your session expired; otherwise check `details.body` — the server may be denying access to this resource",
 }
+
+
+_INSUFFICIENT_SCOPE_MESSAGE = (
+    "Your Comfy Cloud login predates a permission change; run `comfy cloud login` to re-authorize"
+)
+# One piece of a WWW-Authenticate field (RFC 7235 §2.1): an auth-param
+# ``name = "quoted"`` / ``name = token``, or else a bare token, which starts a
+# new challenge. Quoted values are consumed whole, so the scan never reads
+# inside one such as ``error_description``.
+_CHALLENGE_PART = re.compile(
+    r"([!#$%&'*+\-.^_`|~0-9A-Za-z]+)"
+    r'(?P<param>\s*=\s*(?:"(?P<quoted>(?:[^"\\]|\\.)*)"|(?P<token>[^\s,"]*)))?'
+)
+# The plain-text body the scope middleware writes: ``insufficient_scope`` or
+# ``insufficient_scope: <scope>`` and nothing else. Anchored at both ends so a
+# body that merely mentions the token in prose is not mistaken for one.
+_BODY_SCOPE = re.compile(r"\s*insufficient_scope(?:\s*:\s*(?P<scope>[^\r\n]*?))?\s*\Z")
+# Structured fields a JSON error body may carry the error in.
+_BODY_SCOPE_FIELDS = ("message", "error", "code", "type")
+# ``required_scope`` comes from the server, and ``base_url`` is configurable,
+# so bound it and keep only RFC 6749 §3.3 scope-token characters.
+_SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5B\x5D-\x7E]+")
+_MAX_REQUIRED_SCOPE_CHARS = 200
+
+
+def _www_authenticate_values(headers) -> list[str]:
+    """Every ``WWW-Authenticate`` value as ``str``; ``[]`` on any odd headers object.
+
+    ``headers`` may also be the values themselves (``HTTPError.www_authenticate``).
+    """
+    if headers is None:
+        return []
+    if isinstance(headers, (list, tuple)):
+        return [v for v in headers if isinstance(v, str) and v]
+    try:
+        get_all = getattr(headers, "get_all", None)
+        values = get_all("WWW-Authenticate") if callable(get_all) else [headers.get("WWW-Authenticate")]
+    except Exception:  # noqa: BLE001
+        return []
+    return [v for v in (values or []) if isinstance(v, str) and v]
+
+
+def _challenges(value: str) -> list[tuple[str, dict[str, str]]]:
+    """Split one ``WWW-Authenticate`` value into ``(scheme, params)`` challenges."""
+    challenges: list[tuple[str, dict[str, str]]] = []
+    for m in _CHALLENGE_PART.finditer(value):
+        if m.group("param") is None:
+            challenges.append((m.group(1).lower(), {}))
+        elif challenges:
+            raw = m.group("quoted")
+            param = re.sub(r"\\(.)", r"\1", raw) if raw is not None else m.group("token")
+            challenges[-1][1].setdefault(m.group(1).lower(), param)
+    return challenges
+
+
+def _bearer_scope_challenge(values: list[str]) -> tuple[bool, str | None]:
+    """Whether a Bearer challenge says ``error=insufficient_scope``, and the ``scope`` that challenge names."""
+    for value in values:
+        for scheme, params in _challenges(value):
+            if scheme == "bearer" and params.get("error") == "insufficient_scope":
+                return True, params.get("scope")
+    return False, None
+
+
+def _body_scope_error(body: str) -> tuple[bool, str | None]:
+    """Whether the body is an ``insufficient_scope`` error, and the scope it names.
+
+    A JSON body is judged by its structured fields only; a plain body must be
+    exactly the documented ``insufficient_scope[: <scope>]`` form.
+    """
+    candidates = [body]
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        candidates = [parsed[k] for k in _BODY_SCOPE_FIELDS if isinstance(parsed.get(k), str)]
+        nested = parsed.get("error")
+        if isinstance(nested, dict):
+            candidates += [nested[k] for k in _BODY_SCOPE_FIELDS if isinstance(nested.get(k), str)]
+    elif parsed is not None:
+        candidates = [parsed] if isinstance(parsed, str) else []
+    for text in candidates:
+        m = _BODY_SCOPE.match(text)
+        if m:
+            return True, m.group("scope")
+    return False, None
+
+
+def _clean_scope(scope: str | None) -> str | None:
+    if not scope:
+        return None
+    tokens = _SCOPE_TOKEN.findall(scope)
+    if not tokens or " ".join(tokens) != " ".join(scope.split()):
+        return None
+    cleaned = " ".join(tokens)
+    return cleaned if len(cleaned) <= _MAX_REQUIRED_SCOPE_CHARS else None
+
+
+def insufficient_scope_error(status: int, body: str | None, headers=None, details: dict | None = None) -> dict | None:
+    """The envelope fields for a 403 ``insufficient_scope``, or ``None`` for any other response.
+
+    Comfy Cloud answers a token whose grant lacks a route's scope with
+    ``403`` + ``WWW-Authenticate: Bearer error="insufficient_scope", scope="…"``
+    (RFC 6750 §3.1) and an ``insufficient_scope: <scope>`` body. Refreshing
+    cannot widen a grant, so the only fix is a new authorize flow — the
+    envelope says so instead of the generic 403 hint. It never opens a
+    browser: the caller may be non-interactive.
+    """
+    if status != 403:
+        return None
+    header_hit, header_scope = _bearer_scope_challenge(_www_authenticate_values(headers))
+    body_hit, body_scope = _body_scope_error(body if isinstance(body, str) else "")
+    if not header_hit and not body_hit:
+        return None
+    out_details = {**(details or {}), "status": 403, "reason": "insufficient_scope"}
+    required_scope = _clean_scope(header_scope) or _clean_scope(body_scope)
+    if required_scope:
+        out_details["required_scope"] = required_scope
+    return {
+        "code": "cloud_unauthorized",
+        "message": _INSUFFICIENT_SCOPE_MESSAGE,
+        "hint": (
+            "run `comfy cloud login` to re-authorize; refreshing the existing session cannot add the permission."
+            " If you set COMFY_CLOUD_SCOPES or the `cloud_scopes` config, add the required scope to it first"
+        ),
+        "details": out_details,
+    }
 
 
 def _read_error_body(e: urllib.error.HTTPError) -> str:
@@ -51,6 +184,21 @@ def _read_error_body(e: urllib.error.HTTPError) -> str:
         return (e.read(_MAX_ERROR_BODY_BYTES) or b"").decode("utf-8", "replace")
     except Exception:
         return ""
+
+
+def read_unauthorized_body(e: urllib.error.HTTPError) -> tuple[str, str]:
+    """``(detection_body, display_body)`` for a 401/403, from one bounded read.
+
+    Scope detection gets up to ``_MAX_SCOPE_BODY_BYTES`` so a structured
+    ``insufficient_scope`` field past the display cap is still seen; only the
+    ``details.body`` slice is capped at ``_MAX_ERROR_BODY_BYTES``. Read
+    failures degrade to empty bodies, as in ``_read_error_body``.
+    """
+    try:
+        raw = e.read(_MAX_SCOPE_BODY_BYTES) or b""
+    except Exception:
+        raw = b""
+    return raw.decode("utf-8", "replace"), raw[:_MAX_ERROR_BODY_BYTES].decode("utf-8", "replace")
 
 
 def retry_after_from_headers(headers) -> float | None:
@@ -134,6 +282,117 @@ def payment_required_error(
     }
 
 
+def free_tier_api_key_error(operation: str, server_message: str | None, details: dict) -> dict:
+    """The envelope for a 403 ``FREE_TIER_NOT_ALLOWED``: a FREE-tier account sent an API key.
+
+    Cloud refuses API-key runs on the free tier before its free-allowance gate,
+    while a signed-in run on the same account can still use the allowance. The
+    caller's generic hint ("check the workflow is valid") would send an agent to
+    rewrite a workflow that is fine, so this names the credential instead. An
+    env ``COMFY_CLOUD_API_KEY`` outranks a stored sign-in, hence the unset step.
+    """
+    out_details = {**details, "status": 403, "reason": "FREE_TIER_NOT_ALLOWED"}
+    return {
+        # Its own code, not ``cloud_payment_required``: that code promises
+        # nothing was queued, which a poll-time refusal cannot (ADR-AUTOMATION-0003
+        # forbids widening a registered code's meaning).
+        "code": "cloud_api_key_not_allowed",
+        "message": (
+            f"Comfy Cloud refused the {operation} (HTTP 403, FREE_TIER_NOT_ALLOWED): "
+            f"{server_message or 'free-tier accounts cannot use an API key'}"
+        ),
+        "hint": (
+            f"Comfy Cloud refused this {operation} because free-tier accounts cannot use an API key, so retrying "
+            "will not help: sign in with `comfy cloud login` instead of the key (unset COMFY_CLOUD_API_KEY if it is "
+            "set, since it outranks a sign-in) to use the free allowance, or move the workspace to a paid plan"
+        ),
+        "details": out_details,
+    }
+
+
+def free_tier_refusal(operation: str, status: int, body: str | None, details: dict) -> dict | None:
+    """The ``FREE_TIER_NOT_ALLOWED`` envelope for a typed 403, else ``None``.
+
+    One classification for every caller, so ``run``'s poll persists the same
+    code in the job record that it renders. Any other 403 stays generic.
+    """
+    if status != 403:
+        return None
+    reason, server_message = _typed_error({"body": body})
+    if reason != "FREE_TIER_NOT_ALLOWED":
+        return None
+    return free_tier_api_key_error(operation, server_message, details)
+
+
+def project_refusal_error(status: int, body: str | None, details: dict, *, is_cloud: bool, redact=None) -> dict | None:
+    """The ``cloud_project_refused`` envelope fields when a Cloud ``body`` refuses the selected project, else None.
+
+    ``redact`` scrubs the decoded server message (see :func:`comfy_cli.cloud_project.refusal`).
+    """
+    from comfy_cli.cloud_project import get_project_id, refusal
+
+    project_id = get_project_id() if is_cloud else None
+    refused = refusal(status, body, redact) if project_id else None
+    if refused is None:
+        return None
+    return cloud_project_refused_error(project_id, *refused, details)
+
+
+def peek_project_refusal(
+    e: urllib.error.HTTPError, details: dict, *, is_cloud: bool
+) -> tuple[dict | None, urllib.error.HTTPError]:
+    """``(cloud_project_refused fields or None, e)`` for a caller that would read ``e`` as its own answer.
+
+    The body is read only while a project is selected and the status can carry a
+    project refusal; then the returned error is a copy whose body can still be read.
+    """
+    import io
+
+    from comfy_cli.cloud_project import _REFUSALS, get_project_id
+
+    if e.code not in _REFUSALS or not (is_cloud and get_project_id()):
+        return None, e
+    try:
+        raw = e.read(_MAX_SCOPE_BODY_BYTES) or b""
+    except Exception:  # noqa: BLE001 — a failed read must not pre-empt the caller's envelope
+        raw = b""
+    fresh = urllib.error.HTTPError(e.url, e.code, e.msg, e.headers, io.BytesIO(raw))
+    return project_refusal_error(e.code, raw.decode("utf-8", "replace"), details, is_cloud=True), fresh
+
+
+_PROJECT_REFUSAL_HINTS = {
+    "permission_denied": "your role in the project or in the workspace does not allow this; ask an admin",
+    "project_frozen": "the project takes no changes while the workspace's plan does not include Projects",
+}
+
+
+def cloud_project_refused_error(
+    project_id: str, reason: str, server_message: str, details: dict, *, submitted_prompt_id: str | None = None
+) -> dict:
+    """``submitted_prompt_id`` names a job already accepted in this project, which only this project can follow."""
+    first = _PROJECT_REFUSAL_HINTS.get(reason, "check the project id and that you are a member of it")
+    if submitted_prompt_id:
+        import shlex
+
+        second = (
+            f"job {submitted_prompt_id} was already submitted in this project, so do not drop the project or re-run; "
+            "restore your access to the project, then check the job with "
+            f"`comfy jobs status {shlex.quote(submitted_prompt_id)} --where cloud --cloud-project {shlex.quote(project_id)}`"
+        )
+    else:
+        second = (
+            "to use the workspace's default project, drop `--cloud-project`, "
+            "unset `COMFY_CLOUD_PROJECT_ID` or run `comfy cloud project clear`"
+        )
+    return dict(
+        code="cloud_project_refused",
+        message=f"Comfy Cloud refused cloud project {project_id!r} ({reason})"
+        + (f": {server_message}" if server_message else ""),
+        hint=f"{first}; {second}",
+        details={**details, "cloud_project": project_id, "reason": reason},
+    )
+
+
 def emit_status_error(
     renderer,
     *,
@@ -144,6 +403,9 @@ def emit_status_error(
     hint: str | None,
     details: dict,
     rate_limited_next_step: str = _DEFAULT_RATE_LIMITED_NEXT_STEP,
+    scope_body: str | None = None,
+    www_authenticate: tuple[str, ...] | str | None = None,
+    is_cloud: bool,
 ) -> None:
     """Emit the envelope for a cloud HTTP status that has no caller-specific code.
 
@@ -160,10 +422,36 @@ def emit_status_error(
     ``rate_limited_next_step`` finishes the 429 hint for a caller that knows
     more (``run``'s submit: check the job list before re-running; its poll: the
     job exists, so follow it rather than re-running).
+    ``scope_body`` / ``www_authenticate`` let a caller whose ``details`` omit
+    the body (``run``'s poll) still have a 403 ``insufficient_scope`` detected.
     """
+    project_error = project_refusal_error(
+        status, scope_body if scope_body is not None else details.get("body"), details, is_cloud=is_cloud
+    )
+    if project_error is not None:
+        renderer.error(**project_error)
+        return
+    scope_error = insufficient_scope_error(
+        status,
+        scope_body if scope_body is not None else details.get("body"),
+        (www_authenticate,) if isinstance(www_authenticate, str) else www_authenticate,
+        details=details,
+    )
+    if scope_error is not None:
+        renderer.error(**scope_error)
+        return
     if status == 402:
         renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details))
         return
+    if status == 403:
+        # Same body source as the scope check: ``run``'s poll puts the body only
+        # in ``scope_body``, and its submit truncates ``details.body``.
+        free_tier = free_tier_refusal(
+            operation, status, scope_body if scope_body is not None else details.get("body"), details
+        )
+        if free_tier is not None:
+            renderer.error(**free_tier)
+            return
     if status != 429:
         renderer.error(code="cloud_http_error", message=message, hint=hint, details=details)
         return
@@ -213,6 +501,7 @@ def handle_cloud_http_error(
     id_label: str,
     resource_id: str | None = None,
     not_found_details: dict | None = None,
+    is_cloud: bool,
 ) -> typer.Exit:
     """Map a cloud HTTP/URL failure to a structured error envelope.
 
@@ -230,9 +519,17 @@ def handle_cloud_http_error(
         resource_id: the id being operated on, or ``None`` for id-less
             operations (e.g. ``list``).
         not_found_details: extra ``details`` keys for the 404 envelope only.
+        is_cloud: False for a local target, whose errors are never project refusals.
     """
     id_detail = {id_label: resource_id}
+    project_error = None
     if isinstance(e, urllib.error.HTTPError):
+        project_error, e = peek_project_refusal(
+            e, {"status": e.code, "operation": operation, **id_detail}, is_cloud=is_cloud
+        )
+    if project_error is not None:
+        renderer.error(**project_error)
+    elif isinstance(e, urllib.error.HTTPError):
         if e.code == 404:
             renderer.error(
                 code=not_found_code,
@@ -241,12 +538,18 @@ def handle_cloud_http_error(
                 details={**id_detail, "operation": operation, **(not_found_details or {})},
             )
         elif e.code in (401, 403):
-            renderer.error(
-                code="cloud_unauthorized",
-                message=f"HTTP {e.code} during {operation}",
-                hint=_UNAUTHORIZED_HINTS[e.code],
-                details={"status": e.code, "body": _read_error_body(e), "operation": operation, **id_detail},
-            )
+            scope_body, body = read_unauthorized_body(e)
+            details = {"status": e.code, "body": body, "operation": operation, **id_detail}
+            scope_error = insufficient_scope_error(e.code, scope_body, getattr(e, "headers", None), details=details)
+            if scope_error is not None:
+                renderer.error(**scope_error)
+            else:
+                renderer.error(
+                    code="cloud_unauthorized",
+                    message=f"HTTP {e.code} during {operation}",
+                    hint=_UNAUTHORIZED_HINTS[e.code],
+                    details=details,
+                )
         else:
             emit_status_error(
                 renderer,
@@ -256,6 +559,7 @@ def handle_cloud_http_error(
                 message=f"HTTP {e.code} during {operation}",
                 hint="check `details.body` for the server's message",
                 details={"status": e.code, "body": _read_error_body(e), "operation": operation, **id_detail},
+                is_cloud=is_cloud,
             )
     else:
         renderer.error(

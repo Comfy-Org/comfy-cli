@@ -21,6 +21,7 @@ import math
 import os
 import re
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
@@ -49,6 +50,9 @@ MAX_MODELS = 3
 MAX_MODELS_BRIEF = 20
 MAX_PICKS = 8
 MAX_LIST_ITEMS = 8
+# Suggestions offered when a capability query matches nothing outright. Small on
+# purpose: the point of the miss payload is to stop being a catalog dump.
+MAX_CANDIDATES = 5
 # best_for items per pick. Bounds item count, not bytes: with today's bundle, 1
 # keeps every capability's `knowledge pick` envelope under the 4096 bytes the
 # cloud agent admits verbatim (2, or not_for alongside, sends image-edit over),
@@ -56,6 +60,11 @@ MAX_LIST_ITEMS = 8
 # under that.
 MAX_PICK_BEST_FOR = 1
 MAX_BLOCK_BYTES = 8192
+MAX_DISCOVERY_ROUTES = 8
+MAX_DISCOVERY_ITEMS = 8
+MAX_DISCOVERY_TEXT_CHARS = 1024
+MAX_DISCOVERY_ID_CHARS = 256
+MAX_DISCOVERY_BYTES = 8192
 MAX_QUERY_CHARS = 200  # CLI text is unbounded; the clip bounds the lookup key and the nudge echo
 MAX_VERSION_CHARS = 64
 MAX_AUTHORING_SLICE_BYTES = 8192
@@ -135,6 +144,7 @@ class Bundle:
     nodes: dict[str, list[str]]  # node class -> model ids
     model_capabilities: dict[str, list[str]]  # model id -> capability ids that rank it
     custom_node_authoring: tuple[dict[str, Any], ...]
+    playbook_slices: dict[str, tuple[dict[str, str], ...]]
     # _normalize(alias) -> id. A key two ids would share is left out, so only the
     # exact path decides it; a real id always keeps its own key.
     normalized_aliases: dict[str, str] = field(default_factory=dict)
@@ -145,8 +155,9 @@ class Bundle:
     # :func:`_resolve_tokens`.
     capability_tokens: tuple[tuple[tuple[tuple[str, int], ...], str, str], ...] = ()
     capability_context: dict[str, frozenset[str]] = field(default_factory=dict)
-    # Lowercase lookup keys whose raw spelling is eligible for suggestions.
-    # Kept separate because lower() can hide non-ASCII alphanumerics (e.g. K).
+    # Raw lookup spellings whose final resolution has the same target and whose
+    # spelling is eligible for suggestions. Kept raw because lower() can hide
+    # non-ASCII characters (e.g. K) and merge case-distinct canonical ids.
     candidate_aliases: dict[str, str] = field(default_factory=dict)
 
 
@@ -330,7 +341,10 @@ def _normalized_map(keys: dict[str, str], *, ids: Collection[str] = ()) -> dict[
 
 def resolve_id(bundle: Bundle, query: str) -> str | None:
     """Model id for an alias or id; ``None`` unless that id has a row."""
-    q = query.strip().lower()
+    raw = query.strip()
+    if raw in bundle.models:
+        return raw
+    q = raw.lower()
     model_id = bundle.aliases.get(q)
     if model_id is None:
         model_id = bundle.normalized_aliases.get(_normalize(q))
@@ -343,10 +357,13 @@ def resolve(bundle: Bundle, query: str) -> dict | None:
 
 
 def _candidate_tokens(value: str) -> list[str]:
-    # Suggestions support ASCII names only. Never discard a Unicode qualifier
-    # or digit, or normalize it into a different family/version spelling.
-    if any(char.isalnum() and not char.isascii() for char in value):
-        return []
+    # Token text stays ASCII: discarding a Unicode letter, number, mark, or
+    # control could turn a different spelling into a misleading suggestion.
+    # Unicode punctuation, symbols, and separators are safe token boundaries.
+    for char in value:
+        category = unicodedata.category(char)[0]
+        if category == "C" or (not char.isascii() and category not in {"P", "S", "Z"}):
+            return []
     return re.findall(r"[a-z]+|[0-9]+", value.lower())
 
 
@@ -681,21 +698,77 @@ def _index_custom_node_authoring(data: dict) -> tuple[dict[str, Any], ...]:
     return tuple(indexed)
 
 
+MAX_PLAYBOOK_SLICES = 256
+
+
+def _index_playbook_slices(data: dict) -> dict[str, tuple[dict[str, str], ...]]:
+    """Index every playbook that declares ``slices``, keyed by playbook name.
+
+    Only ``id`` and ``heading`` are required; routing metadata a slice also
+    carries belongs to its own reader. A malformed, duplicate or oversized
+    slice is skipped, and a playbook with no usable slice is left out. At most
+    ``MAX_PLAYBOOK_SLICES`` entries are read across the bundle.
+    ``custom-node-authoring`` is served only by ``knowledge authoring``.
+    """
+    playbooks = data.get("playbooks")
+    if not isinstance(playbooks, dict):
+        return {}
+    indexed: dict[str, tuple[dict[str, str], ...]] = {}
+    budget = MAX_PLAYBOOK_SLICES
+    for name, playbook in playbooks.items():
+        if (
+            name == "custom-node-authoring"
+            or not isinstance(playbook, dict)
+            or not isinstance(playbook.get("content"), str)
+        ):
+            continue
+        slices = playbook.get("slices")
+        if not isinstance(slices, list):
+            continue
+        rows: dict[str, dict[str, str]] = {}
+        for item in slices[:budget]:
+            budget -= 1
+            if not isinstance(item, dict):
+                continue
+            slice_id, heading = item.get("id"), item.get("heading")
+            if not isinstance(slice_id, str) or not isinstance(heading, str) or not slice_id or slice_id in rows:
+                continue
+            metadata_size = _utf8_size(slice_id + heading)
+            if metadata_size is None or metadata_size > MAX_AUTHORING_METADATA_BYTES:
+                continue
+            content = _heading_section(playbook["content"], heading)
+            content_size = _utf8_size(content) if content is not None else None
+            if (
+                content is None
+                or not content.strip()
+                or content_size is None
+                or content_size > MAX_AUTHORING_SLICE_BYTES
+            ):
+                continue
+            rows[slice_id] = {"id": slice_id, "heading": heading, "content": content}
+        if rows:
+            indexed[name] = tuple(rows.values())
+    return indexed
+
+
 def _index(data: dict, manifest: dict | None, *, source: str, stale: bool, path: str, mtime: float) -> Bundle:
     models = {mid: row for mid, row in data["models"].items() if isinstance(mid, str) and isinstance(row, dict)}
 
     # Exact ids first so no alias can shadow a model's own id; then the compiled
-    # alias map, which wins over row-level aliases.
+    # alias map, which wins over row-level aliases. Case-distinct ids have no
+    # folded owner: exact spelling is the only safe way to choose between them.
     aliases: dict[str, str] = {}
-    candidate_aliases: dict[str, str] = {}
+    candidate_sources: list[tuple[str, str]] = []
+    id_targets: dict[str, set[str]] = defaultdict(set)
+    for mid in models:
+        id_targets[mid.lower()].add(mid)
+    ambiguous_id_keys = {key for key, targets in id_targets.items() if len(targets) > 1}
 
     def index_alias(alias: str, mid: str) -> None:
+        candidate_sources.append((alias, mid))
         key = alias.lower()
-        owner = aliases.setdefault(key, mid)
-        # Check before casing loses information, and retain resolution precedence.
-        # A valid ASCII spelling may still support the same winning target.
-        if owner == mid and _candidate_tokens(alias):
-            candidate_aliases.setdefault(key, mid)
+        if key not in ambiguous_id_keys:
+            aliases.setdefault(key, mid)
 
     for mid in models:
         index_alias(mid, mid)
@@ -715,6 +788,7 @@ def _index(data: dict, manifest: dict | None, *, source: str, stale: bool, path:
         else {}
     )
     custom_node_authoring = _index_custom_node_authoring(data)
+    playbook_slices = _index_playbook_slices(data)
     deps_raw = data.get("deprecations")
     deprecations = (
         {d["id"]: d for d in deps_raw if isinstance(d, dict) and isinstance(d.get("id"), str)}
@@ -773,6 +847,31 @@ def _index(data: dict, manifest: dict | None, *, source: str, stale: bool, path:
         if isinstance(desc := cap.get("description"), str)
     }
 
+    normalized_aliases = _normalized_map(aliases, ids=models)
+
+    def indexed_target(alias: str) -> str | None:
+        raw = alias.strip()
+        if raw in models:
+            return raw
+        model_id = aliases.get(raw.lower())
+        if model_id is None:
+            model_id = normalized_aliases.get(_normalize(raw))
+        return model_id if model_id in models else None
+
+    candidate_aliases: dict[str, str] = {}
+    for alias, mid in candidate_sources:
+        # Eligibility is checked on the raw spelling before lowercasing, and a
+        # candidate source and the id it offers must both observe the same
+        # precedence as resolve_id. Padded ids remain loaded but are never safe
+        # suggestion targets: trimming can select a different row now or later.
+        if (
+            mid == mid.strip()
+            and _candidate_tokens(alias)
+            and indexed_target(alias) == mid
+            and indexed_target(mid) == mid
+        ):
+            candidate_aliases.setdefault(alias, mid)
+
     version = manifest.get("version") if manifest is not None else None
     compiled_at = manifest.get("compiled_at") if manifest is not None else None
     return Bundle(
@@ -791,7 +890,8 @@ def _index(data: dict, manifest: dict | None, *, source: str, stale: bool, path:
         nodes=nodes,
         model_capabilities=model_capabilities,
         custom_node_authoring=custom_node_authoring,
-        normalized_aliases=_normalized_map(aliases, ids=models),
+        playbook_slices=playbook_slices,
+        normalized_aliases=normalized_aliases,
         normalized_capabilities=_normalized_map(capability_keys, ids=capabilities),
         capability_tokens=capability_tokens,
         capability_context=capability_context,
@@ -843,12 +943,13 @@ def _key_counter(count_items: tuple[tuple[str, int], ...]) -> Counter:
     return Counter(dict(count_items))
 
 
-def _resolve_tokens(bundle: Bundle, query: str) -> str | None:
-    """Capability whose id or alias is worded inside ``query``; ``None`` if none is.
+def _score_capabilities(bundle: Bundle, query: str) -> dict[str, tuple[float, int, int, int]]:
+    """Every capability ``query`` touches at all, keyed to its match score.
 
-    Callers ask in sentences ("image to 3d model mesh") while the bundle is keyed
-    on tags and ids ("Image to Model", "image-to-3d"), and :func:`_normalize`
-    only strips punctuation, so the exact path misses everything phrased.
+    Split out of :func:`_resolve_tokens` so the ranking has exactly one
+    implementation. That function needs only the unambiguous winner and throws
+    the rest away; :func:`capability_candidates` needs the runners-up, and a
+    second scoring loop would be free to drift from this one.
 
     Each key scores by the share of its words the query contains. A full match
     always counts. A partial one counts only when the query shares more words
@@ -861,13 +962,15 @@ def _resolve_tokens(bundle: Bundle, query: str) -> str | None:
     Repeated words in a key count only when that key is literally present in the
     query. Otherwise each query word contributes at most once, so a phrase that
     happens to repeat a generic noun cannot satisfy a repeated-word alias.
-
-    Ambiguity resolves to nothing rather than to a guess, matching
-    :func:`_normalized_map`: a tie between two capabilities is not an answer.
     """
     counts = _query_counts(query)
     if not counts:
-        return None
+        # Empty mapping, never None: this used to be `_resolve_tokens`'s own
+        # early return, where the later `if not scored` guard absorbed it. A
+        # second caller does not have that guard, so a query with no scoring
+        # tokens ("generate", "???", non-Latin text) would crash the miss path
+        # instead of answering it.
+        return {}
     words = frozenset(counts)
     literal = _normalize(query)
     scored: dict[str, tuple[float, int, int, int]] = {}
@@ -894,11 +997,42 @@ def _resolve_tokens(bundle: Bundle, query: str) -> str | None:
         score = (hit / (hit + missing), len(overlap), len(key_norm) if literal_hit else 0, context)
         if score > scored.get(cid, (0.0, 0, 0, 0)):
             scored[cid] = score
+    return scored
+
+
+def _resolve_tokens(bundle: Bundle, query: str) -> str | None:
+    """Capability whose id or alias is worded inside ``query``; ``None`` if none is.
+
+    Callers ask in sentences ("image to 3d model mesh") while the bundle is keyed
+    on tags and ids ("Image to Model", "image-to-3d"), and :func:`_normalize`
+    only strips punctuation, so the exact path misses everything phrased.
+
+    Ambiguity resolves to nothing rather than to a guess, matching
+    :func:`_normalized_map`: a tie between two capabilities is not an answer.
+    """
+    scored = _score_capabilities(bundle, query)
     if not scored:
         return None
     best = max(scored.values())
     winners = [cid for cid, score in scored.items() if score == best]
     return winners[0] if len(winners) == 1 else None
+
+
+def capability_candidates(bundle: Bundle, query: str, limit: int = MAX_CANDIDATES) -> list[str]:
+    """Best-scoring capability ids for ``query``, most likely first.
+
+    :func:`_resolve_tokens` answers only when one capability wins outright, which
+    is right for routing: a tie must not become a guess. But a caller that got no
+    answer still has to be told something, and "here is the whole catalog" is not
+    it. These are the rows that scored at all, so a tie becomes two suggestions
+    instead of silence.
+
+    Ordering is the full score tuple descending, then id ascending so the list is
+    stable for the same bundle and query.
+    """
+    scored = _score_capabilities(bundle, query)
+    ranked = sorted(scored.items(), key=lambda kv: (tuple(-part for part in kv[1]), kv[0]))
+    return [cid for cid, _ in ranked[: max(0, limit)]]
 
 
 def _text(value: Any) -> str | None:
@@ -975,6 +1109,60 @@ def pick_entry(bundle: Bundle, p: dict) -> dict:
     if best_for := [x for x in _str_list(row.get("best_for")) if x][:MAX_PICK_BEST_FOR]:
         entry["best_for"] = best_for
     return entry
+
+
+def discovery_entries(capability: dict) -> list[dict]:
+    """Project authored discovery routes into a bounded, explicitly unranked contract."""
+    raw_routes = capability.get("discovery")
+    if not isinstance(raw_routes, list):
+        return []
+    out: list[dict] = []
+    for raw in raw_routes[:MAX_DISCOVERY_ROUTES]:
+        if not isinstance(raw, dict):
+            continue
+        route = _text(raw.get("route"))
+        if not route:
+            continue
+        entry: dict[str, Any] = {"route": route[:MAX_DISCOVERY_ID_CHARS], "ranking": "unranked"}
+        if description := _text(raw.get("description")):
+            entry["description"] = description[:MAX_DISCOVERY_TEXT_CHARS]
+        templates = [x[:MAX_DISCOVERY_ID_CHARS] for x in _str_list(raw.get("templates"))[:MAX_DISCOVERY_ITEMS]]
+        if templates:
+            entry["templates"] = templates
+        nodes = []
+        raw_nodes = raw.get("nodes")
+        if isinstance(raw_nodes, list):
+            for raw_node in raw_nodes[:MAX_DISCOVERY_ITEMS]:
+                if not isinstance(raw_node, dict) or not (node_id := _text(raw_node.get("id"))):
+                    continue
+                node = {"id": node_id[:MAX_DISCOVERY_ID_CHARS]}
+                if description := _text(raw_node.get("description")):
+                    node["description"] = description[:MAX_DISCOVERY_TEXT_CHARS]
+                nodes.append(node)
+        if nodes:
+            entry["nodes"] = nodes
+        raw_requires = raw.get("requires")
+        if isinstance(raw_requires, dict):
+            requires: dict[str, Any] = {}
+            if comfyui := _text(raw_requires.get("comfyui")):
+                requires["comfyui"] = comfyui[:MAX_VERSION_CHARS]
+            distributions = [
+                x[:MAX_VERSION_CHARS] for x in _str_list(raw_requires.get("distributions"))[:MAX_DISCOVERY_ITEMS]
+            ]
+            if distributions:
+                requires["distributions"] = distributions
+            if requires:
+                entry["requires"] = requires
+        out.append(entry)
+    while out and len(json.dumps(out, ensure_ascii=False).encode()) > MAX_DISCOVERY_BYTES:
+        out.pop()
+    return out
+
+
+def discovery_failure_policy(capability: dict) -> str | None:
+    """Return the bounded authored reporting policy for a capability, when present."""
+    policy = _text(capability.get("failure_policy"))
+    return policy[:MAX_DISCOVERY_TEXT_CHARS] if policy else None
 
 
 def _pick_entries(bundle: Bundle, capability_id: str, *, catalog_templates: Collection[str] | None) -> list[dict]:

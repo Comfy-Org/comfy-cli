@@ -34,6 +34,7 @@ from comfy_cli.http import (
 )
 from comfy_cli.http import assert_safe_url as _assert_safe_url
 from comfy_cli.target import Target
+from comfy_cli.workflow_source import workflow_source_headers
 
 # Transient HTTP failures during polling should back off and retry, not abort.
 # Only idempotent requests are retried in-request, for 429 and transient 5xx
@@ -101,15 +102,36 @@ def _parse_retry_after(headers: Any) -> float | None:
     return float(max(0, round((when - datetime.now(timezone.utc)).total_seconds())))
 
 
+def _www_authenticate(headers: Any) -> tuple[str, ...]:
+    """Every ``WWW-Authenticate`` value: a server may send one field per challenge."""
+    if headers is None:
+        return ()
+    try:
+        get_all = getattr(headers, "get_all", None)
+        values = get_all("WWW-Authenticate") if callable(get_all) else [headers.get("WWW-Authenticate")]
+    except Exception:  # noqa: BLE001
+        return ()
+    return tuple(v for v in (values or []) if isinstance(v, str) and v)
+
+
 class HTTPError(Exception):
     """Server returned a non-2xx response.
 
     ``retry_after`` carries the server's ``Retry-After`` header (seconds)
     when one was present, so retry layers above ``_request`` (e.g. the
-    wait_for_completion poll loop) can honor it.
+    wait_for_completion poll loop) can honor it. ``www_authenticate`` carries
+    every ``WWW-Authenticate`` value, which names a missing OAuth scope.
     """
 
-    def __init__(self, status: int, message: str, body: str = "", *, retry_after: float | None = None):
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        body: str = "",
+        *,
+        retry_after: float | None = None,
+        www_authenticate: tuple[str, ...] = (),
+    ):
         # Redact before super().__init__ so str(self) is safe to log.
         message = _redact(message)
         body = _redact(body)
@@ -118,6 +140,19 @@ class HTTPError(Exception):
         self.message = message
         self.body = body
         self.retry_after = retry_after
+        self.www_authenticate = www_authenticate
+
+
+class CloudProjectRefused(HTTPError):
+    """Cloud refused the project the request named in X-Comfy-Project-ID."""
+
+    def __init__(
+        self, status: int, message: str, body: str = "", *, project_id: str, reason: str, server_message: str, **kwargs
+    ):
+        super().__init__(status, message, body, **kwargs)
+        self.project_id = project_id
+        self.reason = reason
+        self.server_message = server_message
 
 
 class Unauthenticated(Exception):
@@ -252,9 +287,10 @@ class Client:
         method: str,
         path_parts: tuple[str, ...],
         *,
-        body: dict | None = None,
+        body: Any = None,
         body_factory: Callable[[], dict] | None = None,
         timeout: float | None = None,
+        headers: dict[str, str] | None = None,
         _retried: bool = False,
         _attempt: int = 0,
     ) -> Any:
@@ -280,6 +316,8 @@ class Client:
         # It also carries the `is_cloud` gate, so a stray auth_token on a
         # local target can't leak credentials to a plaintext server.
         for header, value in target_auth_headers(self.target).items():
+            req.add_header(header, value)
+        for header, value in (headers or {}).items():
             req.add_header(header, value)
         try:
             with _OPENER.open(req, timeout=timeout or self.timeout) as resp:
@@ -320,6 +358,7 @@ class Client:
                     body=body,
                     body_factory=body_factory,
                     timeout=timeout,
+                    headers=headers,
                     _retried=True,
                 )
             # Transient: back off and retry, for idempotent requests only.
@@ -332,15 +371,30 @@ class Client:
                     body=body,
                     body_factory=body_factory,
                     timeout=timeout,
+                    headers=headers,
                     _retried=_retried,
                     _attempt=_attempt + 1,
                 )
-            raise HTTPError(
-                e.code,
-                e.reason or "HTTP error",
-                body_text,
-                retry_after=_parse_retry_after(getattr(e, "headers", None)),
-            ) from e
+            extra: dict[str, Any] = {
+                "retry_after": _parse_retry_after(getattr(e, "headers", None)),
+                "www_authenticate": _www_authenticate(getattr(e, "headers", None)),
+            }
+            refused = None
+            if self.target.is_cloud and self.target.project_id:
+                from comfy_cli.cloud_project import refusal as project_refusal
+
+                refused = project_refusal(e.code, body_text)
+            if refused is not None:
+                raise CloudProjectRefused(
+                    e.code,
+                    e.reason or "HTTP error",
+                    body_text,
+                    project_id=self.target.project_id,
+                    reason=refused[0],
+                    server_message=refused[1],
+                    **extra,
+                ) from e
+            raise HTTPError(e.code, e.reason or "HTTP error", body_text, **extra) from e
 
     # ----- submit -----
 
@@ -398,7 +452,13 @@ class Client:
                 request_payload["partial_execution_targets"] = list(output_node_ids)
             return request_payload
 
-        resp = self._request("POST", ("prompt",), body_factory=payload, timeout=timeout)
+        resp = self._request(
+            "POST",
+            ("prompt",),
+            body_factory=payload,
+            timeout=timeout,
+            headers=(workflow_source_headers() or None) if self.target.is_cloud else None,
+        )
         if not isinstance(resp, dict) or "prompt_id" not in resp:
             raise HTTPError(200, "missing prompt_id in response", json.dumps(resp) if resp else "")
         return SubmitResult(
@@ -418,7 +478,7 @@ class Client:
         try:
             resp = self._request("GET", (self.target.history_path, prompt_id), timeout=timeout)
         except HTTPError as e:
-            if e.status == 404:
+            if e.status == 404 and not isinstance(e, CloudProjectRefused):
                 return None
             raise
         if not isinstance(resp, dict):
@@ -472,7 +532,7 @@ class Client:
         try:
             return self._request("GET", (self.target.jobs_path, encoded_id), timeout=timeout)
         except HTTPError as e:
-            if e.status == 404:
+            if e.status == 404 and not isinstance(e, CloudProjectRefused):
                 return None
             raise
 
@@ -503,6 +563,31 @@ class Client:
             timeout=timeout,
         )
 
+    # ----- frontend extensions and settings -----
+
+    def get_extensions(self, *, timeout: float | None = None) -> Any:
+        """GET {prefix}/extensions: the frontend script URLs ComfyUI serves, core ones included."""
+        return self._request("GET", ("extensions",), timeout=timeout)
+
+    def get_users(self, *, timeout: float | None = None) -> Any:
+        """GET {prefix}/users: carries a ``users`` map only when ComfyUI runs with --multi-user."""
+        return self._request("GET", ("users",), timeout=timeout)
+
+    def get_setting(self, setting_id: str, *, user: str | None = None, timeout: float | None = None) -> Any:
+        """GET {prefix}/settings/{id}: one frontend setting value, or None when it was never set.
+
+        ``user`` is sent as the ``comfy-user`` header, which picks the settings file under --multi-user.
+        """
+        headers = {"comfy-user": user} if user else None
+        return self._request("GET", ("settings", setting_id), timeout=timeout, headers=headers)
+
+    def post_setting(
+        self, setting_id: str, value: Any, *, user: str | None = None, timeout: float | None = None
+    ) -> None:
+        """POST {prefix}/settings/{id}: replace one frontend setting value (``user`` as for get_setting)."""
+        headers = {"comfy-user": user} if user else None
+        self._request("POST", ("settings", setting_id), body=value, timeout=timeout, headers=headers)
+
     # ----- polling helpers -----
 
     def wait_for_completion(
@@ -512,6 +597,7 @@ class Client:
         poll_interval: float = 2.0,
         timeout: float = 600.0,
         progress_probe=None,
+        ended_probe=None,
     ) -> dict:
         """Block until the prompt finishes; return the final history record.
 
@@ -530,6 +616,13 @@ class Client:
         nothing about the job, which is usually still running. A little
         jitter on the interval keeps concurrent waiters from synchronizing
         into request bursts that trip cloud rate limits.
+
+        ``ended_probe(history_record)`` runs after ``progress_probe`` on every
+        poll whose history record is not yet done. A non-None return ends the
+        wait and is returned in place of the history record. Cloud uses it to
+        stop on a job its jobs endpoint already reports as failed or
+        cancelled: such a job may never get a done history record, so without
+        it the wait would only end on the silence timeout.
         """
         sentinel = object()
         last_signal = sentinel
@@ -552,11 +645,18 @@ class Client:
             if progress_probe is not None:
                 try:
                     signal = progress_probe()
+                except CloudProjectRefused:
+                    # A verdict on the request, not a flaky probe: waiting it out ends in a false timeout.
+                    raise
                 except Exception:  # noqa: BLE001 — a flaky probe must not abort the wait
                     signal = last_signal
                 if signal != last_signal:
                     last_signal = signal
                     last_change = time.time()
+            if ended_probe is not None:
+                ended = ended_probe(record)
+                if ended is not None:
+                    return ended
             if time.time() - last_change >= timeout:
                 raise TimeoutError(f"workflow {prompt_id} reported no progress for {timeout}s")
             nap = poll_interval + random.uniform(0, min(poll_interval, 1.0) * 0.5)

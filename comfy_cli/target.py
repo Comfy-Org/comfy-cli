@@ -37,6 +37,7 @@ class Target:
     api_key: str | None = field(default=None, repr=False)
     host: str | None = None  # only for local — preserved for back-compat
     port: int | None = None  # only for local
+    project_id: str | None = None  # cloud only: sent as X-Comfy-Project-ID; None is the default project
 
     @property
     def is_cloud(self) -> bool:
@@ -57,6 +58,7 @@ def resolve_target(
     port: int | None = None,
     config: Any = None,
     allow_clear: bool = True,
+    with_project: bool = True,
 ) -> Target:
     """Pick a Target based on ``--where`` plus host/port (for local).
 
@@ -69,6 +71,9 @@ def resolve_target(
     ``allow_clear=False`` is forwarded to :func:`resolve_cloud_credential` so a
     best-effort background caller cannot wipe the stored session on a failed
     token refresh.
+
+    ``with_project=False`` leaves the cloud project selection unread, so a
+    malformed saved or env selection cannot fail a call that sends no project.
     """
     from comfy_cli import where as where_module
 
@@ -87,6 +92,7 @@ def resolve_target(
 
     if decision.target is where_module.WhereTarget.CLOUD:
         from comfy_cli.cloud import get_base_url
+        from comfy_cli.cloud_project import get_project_id
         from comfy_cli.credentials import resolve_cloud_credential
 
         # Precedence: a credential handed in by env (COMFY_CLOUD_AUTH_TOKEN,
@@ -114,6 +120,7 @@ def resolve_target(
             jobs_path="jobs",
             auth_token=token,
             api_key=api_key,
+            project_id=get_project_id() if with_project else None,
         )
 
     # Local — resolve host/port by precedence: explicit flag > COMFY_LOCAL_URL

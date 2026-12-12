@@ -17,6 +17,18 @@ def _neutralize_forced_color(monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _no_cloud_model_asset_lookup():
+    """Keep the suite offline and deterministic: a model value the catalog
+    lacks is NOT looked up in a Cloud asset library unless a test installs a
+    lookup itself (``comfy_cli.cql.model_assets.set_lookup``)."""
+    from comfy_cli.cql import model_assets
+
+    model_assets.set_lookup(None)
+    yield
+    model_assets.reset()
+
+
 #: Env vars ``comfy_cli.caller.detect_caller`` reads to decide the caller is an
 #: agent rather than a person (``caller.py`` branches 1-3).
 _AGENT_ATTRIBUTION_ENV_VARS = ("COMFY_USER_AGENT", "AI_AGENT", "CLAUDECODE")
@@ -49,3 +61,16 @@ def _neutralize_agent_attribution(monkeypatch):
     """
     for var in _AGENT_ATTRIBUTION_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_download_claims(tmp_path, monkeypatch):
+    """Point the host-global download claims directory at this test's tmp_path.
+
+    Claims are shared by every workspace on a host (comfy-cli#1095), so without
+    this every case would lock files in the developer's real config directory,
+    and two cases aimed at one destination would share a claim. Set through the
+    environment, not a monkeypatched function, so a helper process or a spawned
+    worker the test starts resolves the same directory.
+    """
+    monkeypatch.setenv("COMFY_DOWNLOAD_CLAIMS_DIR", str(tmp_path / "download-claims"))

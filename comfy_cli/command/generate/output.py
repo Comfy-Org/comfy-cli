@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import re
 from pathlib import Path
 
 import httpx
@@ -29,9 +30,27 @@ _EXT_FROM_MIME = {
 }
 
 
+# The job id and the URL's extension come from the partner's response, so they
+# are file-name text, never path text: anything outside this set becomes ``_``
+# and leading dots go, so ``..`` or ``/etc/x`` cannot leave the download dir.
+_UNSAFE_NAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+_SAFE_EXT = re.compile(r"[a-z0-9]{1,10}")
+_MAX_NAME_LEN = 128
+
+
+def _safe_name(value: str) -> str:
+    name = _UNSAFE_NAME_CHARS.sub("_", str(value)).lstrip(".")[:_MAX_NAME_LEN]
+    return name or "output"
+
+
+def _safe_ext(ext: str, default: str = "png") -> str:
+    ext = ext.lower()
+    return ext if _SAFE_EXT.fullmatch(ext) else default
+
+
 def _ext_from_url(url: str) -> str:
     suffix = Path(url.split("?", 1)[0]).suffix.lstrip(".").lower()
-    return suffix or "png"
+    return _safe_ext(suffix) if suffix else "png"
 
 
 def _ext_from_response(resp: httpx.Response) -> str:
@@ -43,6 +62,9 @@ def _ext_from_response(resp: httpx.Response) -> str:
 
 
 def _resolve_template(template: str, request_id: str, index: int, ext: str) -> Path:
+    """Fill the user's template. Only ``template`` may name directories: the
+    remote ``request_id`` and ``ext`` are reduced to one safe file-name part."""
+    request_id, ext = _safe_name(request_id), _safe_ext(ext, "bin")
     if template.endswith(("/", "\\")) or Path(template).is_dir():
         # Directory shorthand.
         path = Path(template) / f"{request_id}_{index}.{ext}"
@@ -83,7 +105,7 @@ def save_inline_blobs(blobs: list[tuple[str, bytes]], template: str, request_id:
     saved: list[Path] = []
     auto_index = len(blobs) > 1 and "{index}" not in template and not template.endswith(("/", "\\"))
     for i, (mime, data) in enumerate(blobs):
-        ext = _EXT_FROM_MIME.get(mime) or (mimetypes.guess_extension(mime) or ".png").lstrip(".") or "png"
+        ext = _safe_ext(_EXT_FROM_MIME.get(mime) or (mimetypes.guess_extension(mime) or ".png").lstrip(".") or "png")
         dest = _resolve_template(template, request_id, i, ext)
         if auto_index:
             dest = dest.with_name(f"{dest.stem}_{i}.{ext}")

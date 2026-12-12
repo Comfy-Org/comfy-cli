@@ -10,7 +10,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from typing import Annotated
+from datetime import datetime, timezone
+from typing import Annotated, Any
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit, urlunsplit
 
 import typer
@@ -18,8 +19,10 @@ from rich.markup import escape
 
 from comfy_cli import constants, download_state, tracking, ui
 from comfy_cli.command.models import search as models_search_command
+from comfy_cli.command.models import upload as models_upload_command
 from comfy_cli.config_manager import ConfigManager
 from comfy_cli.constants import DEFAULT_COMFY_MODEL_PATH
+from comfy_cli.detach import popen_detached
 from comfy_cli.file_utils import (
     DownloadCancelled,
     DownloadException,
@@ -370,6 +373,82 @@ def _resolve_civitai_source(fetch, url: str):
     return resolved
 
 
+# Hugging Face's own hosts, each registrable domain plus its `www.` spelling.
+# `hf.co` is HF's documented short domain and redirects to `huggingface.co`;
+# `huggingface.com` was already accepted here. Matched on `hostname` rather than
+# `netloc` on purpose: `netloc` keeps the port and any userinfo and is not
+# lowercased, so `huggingface.co:443`, `HuggingFace.co` and
+# `user@huggingface.co` all compare unequal to the literal while naming the same
+# host. One set, read by both recognizers, so "on Hugging Face" cannot mean two
+# different things two lines apart.
+#
+# DERIVED from `constants.HF_BASE_HOSTS`, not restated: that is the same tuple
+# the bearer-token gate reads, and writing it out twice is what let the
+# recognizer and the token gate disagree about a trailing-dot FQDN. See the
+# comment on `HF_BASE_HOSTS` and `test_hf_host_sets_agree`.
+HUGGINGFACE_HOSTS = frozenset(host for base in constants.HF_BASE_HOSTS for host in (base, f"www.{base}"))
+
+# The path segments after which Hugging Face serves file BYTES rather than a web
+# page: `/<marker>/<branch>/<path>`. `resolve` and `blob` are what
+# `check_huggingface_url` parses; `raw` is the third one HF serves and it reaches
+# the generic direct-URL path, so it must not be mistaken for a page.
+HUGGINGFACE_FILE_MARKERS = frozenset({"resolve", "blob", "raw"})
+
+# Hugging Face's repo-type prefixes. A model repo is addressed bare
+# (`/<org>/<repo>/...`); a dataset or space carries its type first
+# (`/datasets/<org>/<repo>/...`). That one segment is the whole difference
+# between the two grammars, and it is why the marker cannot live at a fixed
+# index.
+HUGGINGFACE_REPO_TYPE_PREFIXES = frozenset({"datasets", "spaces", "models"})
+
+
+def is_huggingface_host(url: str) -> bool:
+    """True when *url*'s host is one of Hugging Face's own."""
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    return host in HUGGINGFACE_HOSTS
+
+
+def _huggingface_file_marker_index(path_parts: list[str]) -> int | None:
+    """Index in *path_parts* of the file marker, or ``None`` for a page URL.
+
+    *path_parts* is the URL path split on ``/`` with empty segments dropped.
+
+    **The marker is found by POSITION, not by scanning for the word.** Hugging
+    Face's file URL is ``<repo-id>/<marker>/<branch>/<path...>``, so the marker
+    sits at a small, known index — and every segment that is not that one is
+    free-form user text. ``resolve``, ``blob`` and ``raw`` are all legal repo
+    names, branch names, directory names and file names, so a left-to-right
+    scan for the word mistakes:
+
+    * a repo named ``blob`` — ``/org/blob/resolve/main/model.safetensors``
+      matches at the repo, so the rewrite below produced
+      ``/org/resolve/resolve/main/...`` and a URL that WORKED stopped working;
+    * a directory named ``blob`` — ``/org/repo/resolve/main/blob/sub/f`` the
+      same way;
+    * a ``tree`` listing under one — ``/org/repo/tree/main/blob/sub/f`` is a
+      web page, and a scan reads the directory's name as a file marker.
+
+    The candidate indices are the two the grammar allows, tried in order:
+    ``3`` then ``2`` after a repo-type prefix, ``2`` then ``1`` without one. The
+    second candidate is the unnamespaced legacy form (``/gpt2/resolve/main/f``,
+    ``/datasets/squad/resolve/main/f``), and having it also makes
+    :data:`HUGGINGFACE_REPO_TYPE_PREFIXES` safe against an *org* that happens to
+    be named ``datasets``: ``/datasets/repo/blob/main/f`` misses at ``3`` and
+    hits at ``2``.
+
+    The ``len > index + 2`` test is what keeps ``/org/repo/resolve/main`` — a
+    branch listing with no file after it — a page.
+    """
+    if not path_parts:
+        return None
+
+    candidates = (3, 2) if path_parts[0] in HUGGINGFACE_REPO_TYPE_PREFIXES else (2, 1)
+    for index in candidates:
+        if index < len(path_parts) and path_parts[index] in HUGGINGFACE_FILE_MARKERS and len(path_parts) > index + 2:
+            return index
+    return None
+
+
 def check_huggingface_url(url: str) -> tuple[bool, str | None, str | None, str | None, str | None]:
     """
     Check if the given URL is a Hugging Face URL and extract relevant information.
@@ -387,7 +466,7 @@ def check_huggingface_url(url: str) -> tuple[bool, str | None, str | None, str |
     """
     parsed_url = urlparse(url)
 
-    if parsed_url.netloc != "huggingface.co" and parsed_url.netloc != "huggingface.com":
+    if not is_huggingface_host(url):
         return False, None, None, None, None
 
     path_parts = [p for p in parsed_url.path.split("/") if p]
@@ -405,6 +484,87 @@ def check_huggingface_url(url: str) -> tuple[bool, str | None, str | None, str |
     filename = unquote(filename)
 
     return True, repo_id, filename, folder_name, branch_name
+
+
+def is_huggingface_page_url(url: str) -> bool:
+    """True when *url* is on Hugging Face but names a web PAGE, not file bytes.
+
+    This exists because Hugging Face answers every page URL ``200 text/html``.
+    Left to the ``else`` branch in :func:`download` ("source is unknown, treat it
+    as a direct file URL") the transfer therefore SUCCEEDS: a model card's HTML
+    lands at the destination under the caller's ``--filename``, the command
+    reports ``Done``, and ``comfy models search`` — which reads filenames and
+    never content — lists it as installed. The defect only surfaces much later,
+    as an opaque parse error inside ComfyUI, far from its cause. A refusal that
+    names the ``/resolve/`` form is worth more than a success that is a lie.
+
+    **A page is identified positively, not as "whatever the file parser
+    rejects".** The first cut of this function was
+    ``not check_huggingface_url(url)[0]``, and that parser accepts exactly
+    ``/<org>/<repo>/{resolve,blob}/<branch>/<path>``. Negating it refuses four
+    shapes that are real files and used to download through the generic
+    direct-URL branch:
+
+    * dataset and space files — ``/datasets/<org>/<repo>/resolve/<branch>/<file>``
+      (ReActor's ``inswapper_128.onnx`` is one), ``/spaces/...``;
+    * legacy unnamespaced repos — ``/gpt2/resolve/main/model.safetensors``;
+    * ``/raw/<branch>/<file>``, which HF serves as bytes;
+    * anything HF adds a namespace for later.
+
+    Refusing those with ``hf_not_a_file`` and a hint naming the ``/resolve/``
+    form they already used would be a worse bug than the one being fixed, so the
+    rule is instead: a URL on an HF host that carries
+    ``<marker>/<branch>/<path>`` for a marker in :data:`HUGGINGFACE_FILE_MARKERS`
+    names a file, and every other HF URL is a page.
+
+    Note the consequence, which the tests pin: ``is_huggingface_page_url`` and
+    ``check_huggingface_url`` are NOT each other's complement. A dataset
+    ``/resolve/`` URL is neither — not a page, and not a shape the HF-hub
+    downloader can parse — and falls through to the generic path, which is where
+    it worked before and still works.
+    """
+    if not is_huggingface_host(url):
+        return False
+
+    path_parts = [p for p in urlparse(url).path.split("/") if p]
+    return _huggingface_file_marker_index(path_parts) is None
+
+
+def _huggingface_blob_to_resolve(url: str) -> str:
+    """Rewrite a Hugging Face ``/blob/`` file URL to its ``/resolve/`` sibling.
+
+    ``/blob/`` serves the HTML file viewer; ``/resolve/`` serves the bytes. So a
+    ``/blob/`` link downloads a web page and saves it as the model — the same
+    defect ``hf_not_a_file`` refuses a repo page for, and the reason that
+    refusal's hint can honestly name ``/blob/`` as a form that works.
+
+    Only the one segment :func:`_huggingface_file_marker_index` identifies as
+    the marker is touched, and only on an HF host, so a repo, branch, directory
+    or file legitimately NAMED ``blob`` is left alone.
+
+    This runs on **every** HF URL before the download branch is chosen, not
+    inside the HF-hub branch. ``check_huggingface_url`` parses only
+    ``/<org>/<repo>/{resolve,blob}/<branch>/<path>``, so gating the rewrite on it
+    left every other shape of ``/blob/`` link — a dataset's, a space's, a legacy
+    unnamespaced repo's — reaching the generic direct-URL branch unrewritten and
+    saving the viewer page as the model.
+    """
+    if not is_huggingface_host(url):
+        return url
+
+    split = urlsplit(url)
+    raw_parts = split.path.split("/")
+    # `_huggingface_file_marker_index` indexes the NON-empty segments, which is
+    # the only way to state the grammar once for both recognizers. Rewrite
+    # against the raw split anyway, so the rest of the path — a leading slash, a
+    # trailing one, an empty `//` run — comes back out byte-identical.
+    positions = [position for position, part in enumerate(raw_parts) if part]
+    index = _huggingface_file_marker_index([raw_parts[position] for position in positions])
+    if index is None or raw_parts[positions[index]] != "blob":
+        return url
+
+    raw_parts[positions[index]] = "resolve"
+    return urlunsplit(split._replace(path="/".join(raw_parts)))
 
 
 def check_civitai_url(url: str) -> tuple[bool, bool, int | None, int | None]:
@@ -520,7 +680,50 @@ def request_civitai_model_api(model_id: int, version_id: int = None, headers: di
     raise ValueError(f"Version ID {version_id} not found for model ID {model_id}")
 
 
-@app.command(help="Download model file from url")
+def _download_routes_to_cloud(where: str | None) -> bool:
+    """Whether `model download --where` names cloud. Omitted means local, whatever COMFY_WHERE says."""
+    from comfy_cli import where as where_module
+
+    if where is None:
+        return False
+    try:
+        return where_module._parse(where) is where_module.WhereTarget.CLOUD
+    except ValueError as e:
+        raise _download_failure(
+            code="where_invalid", message=str(e), hint="use --where local or --where cloud", details={"where": where}
+        ) from None
+
+
+def _import_to_cloud(url: str, folder: str | None, *, local_only: dict[str, Any]) -> None:
+    """`model download --where cloud`: import ``url`` into the Comfy Cloud model library."""
+    from comfy_cli.command.assets_library import run_import
+
+    renderer = get_renderer()
+    renderer.where = "cloud"
+    given = [name for name, value in local_only.items() if value is not None]
+    if given:
+        raise _download_failure(
+            code="model_download_option_conflict",
+            message=f"{', '.join(given)} {'applies' if len(given) == 1 else 'apply'} only to a local download; "
+            "Comfy Cloud names and stores the file itself.",
+            hint="drop " + ", ".join(given) + ", or pass --where local",
+            details={"options": given, "where": "cloud"},
+        )
+    if not folder or not folder.strip():
+        raise _download_failure(
+            code="model_import_invalid",
+            message="--where cloud needs --type, the model folder to import into (e.g. loras, checkpoints).",
+            hint="`comfy model list-folders --where cloud` lists the folders",
+            details={"reason": "missing_type", "url": _scrub_url(url)},
+        )
+    url = _huggingface_blob_to_resolve(url.strip())
+    run_import(url, folder, shown_url=_scrub_url(url), command="model download")
+
+
+@app.command(
+    help="Download model file from url. With --where cloud, import a Hugging Face or CivitAI model into your "
+    "Comfy Cloud model library instead (needs --type)."
+)
 @tracking.track_command("model")
 def download(
     _ctx: typer.Context,
@@ -528,6 +731,25 @@ def download(
         str,
         typer.Option(help="The URL from which to download the model.", show_default=False),
     ],
+    where: Annotated[
+        str | None,
+        typer.Option(
+            "--where",
+            show_default=False,
+            help="'local' (default) downloads into the local ComfyUI models folder; 'cloud' imports the model "
+            "into your Comfy Cloud model library, server side. Only this flag selects cloud: COMFY_WHERE and "
+            "the saved default do not.",
+        ),
+    ] = None,
+    folder: Annotated[
+        str | None,
+        typer.Option(
+            "--type",
+            show_default=False,
+            help="With --where cloud: the model folder to import into (e.g. loras, checkpoints, vae); "
+            "`comfy model list-folders --where cloud` lists them.",
+        ),
+    ] = None,
     relative_path: Annotated[
         str | None,
         typer.Option(
@@ -587,6 +809,28 @@ def download(
     in-flight scan, the destination claim, foreground vs `--background`) is
     keyed on the resolved destination, so it is settled first.
     """
+    if _download_routes_to_cloud(where):
+        _import_to_cloud(
+            url,
+            folder,
+            local_only={
+                "--relative-path": relative_path,
+                "--filename": filename,
+                "--set-civitai-api-token": set_civitai_api_token,
+                "--set-hf-api-token": set_hf_api_token,
+                "--downloader": downloader,
+                "--background": background or None,
+            },
+        )
+        return
+    if folder is not None:
+        raise _download_failure(
+            code="model_download_option_conflict",
+            message="--type applies only to --where cloud; a local download picks its folder with --relative-path.",
+            hint="drop --type, or pass --where cloud to import the model into Comfy Cloud",
+            details={"options": ["--type"], "where": "local"},
+        )
+
     if relative_path is not None:
         relative_path = os.path.expanduser(relative_path)
 
@@ -601,6 +845,14 @@ def download(
     )
 
     resolved_downloader = downloader or config_manager.get(constants.CONFIG_KEY_DEFAULT_DOWNLOADER) or "httpx"
+
+    # Before the branch is chosen, not inside one: `/blob/` is Hugging Face's
+    # HTML file VIEWER, and every branch below that can receive a `/blob/` URL
+    # would otherwise save that page as the model. Rewriting it here is also
+    # what makes `hf_not_a_file`'s hint ("a `/blob/` link works too") true for
+    # every HF URL shape rather than only the two `check_huggingface_url`
+    # parses. A no-op on every other host.
+    url = _huggingface_blob_to_resolve(url)
 
     is_civitai_model_url, is_civitai_api_url, model_id, version_id = check_civitai_url(url)
     is_huggingface_url, repo_id, hf_filename, hf_folder_name, hf_branch_name = check_huggingface_url(url)
@@ -647,6 +899,26 @@ def download(
             model_path = ui.prompt_input("Enter model type path (e.g. loras, checkpoints, ...)", default="")
             basemodel = ui.prompt_input("Enter base model (e.g. SD1.5, SDXL, ...)", default="")
             relative_path = _default_destination(model_path, basemodel)
+    elif is_huggingface_page_url(url):
+        # A Hugging Face PAGE, not a file. This has to refuse BEFORE the generic
+        # branch below, because that branch's "treat it as a direct file URL" is
+        # exactly what makes this dangerous rather than merely wrong: Hugging
+        # Face returns 200 text/html for a repo page, so the download succeeds
+        # and writes the HTML where a model belongs. See is_huggingface_page_url.
+        raise _download_failure(
+            code="hf_not_a_file",
+            message=(
+                "That Hugging Face URL points at a page, not at a model file, so there is "
+                "nothing to download from it. Hugging Face answers a repo or `tree` URL with "
+                "the web page itself, which would be saved as the model."
+            ),
+            hint=(
+                "open the file on Hugging Face and use its download link — "
+                "`https://huggingface.co/<org>/<repo>/resolve/<branch>/<file>` "
+                "(a `/blob/` link works too)"
+            ),
+            details={"url": _scrub_url(url)},
+        )
     else:
         # Neither CivitAI nor Hugging Face — a plain file URL, which IS a supported
         # source: the download proceeds via download_file() below. This is a note,
@@ -888,6 +1160,11 @@ def download(
                     # finished run from a killed-mid-flight one. See
                     # `_foreground_progress`.
                     progress_callback=_foreground_progress(claim) if claim is not None else None,
+                    # Tag the `.part` with the claim record's id, the same way a
+                    # background worker tags its own, so `download-cancel` of some
+                    # other (dead) record for this destination can't sweep the temp
+                    # this run is streaming into.
+                    part_tag=claim.id if claim is not None else None,
                 )
             except DownloadException as e:
                 # `message` is rendered through `Text` (see `_download_failure`), which
@@ -985,9 +1262,23 @@ def _hf_headers() -> dict | None:
 
 
 def _host_allowed(url: str, hosts: tuple[str, ...]) -> bool:
-    """True when ``url``'s host is one of ``hosts`` or a subdomain of one."""
+    """True when ``url``'s host is one of ``hosts`` or a subdomain of one.
+
+    The trailing dot is stripped, exactly as :func:`is_huggingface_host` strips
+    it: ``huggingface.co.`` is the fully-qualified spelling of
+    ``huggingface.co`` and resolves to it, so leaving it in made the two
+    predicates disagree about one real URL. The consequence was not a refusal a
+    user could read -- it was a ``--background`` transfer that dropped the
+    ``Authorization`` header the foreground had already established was
+    required, and then failed unauthorized against a repo the token could read.
+
+    Stripping it cannot widen the match to a lookalike domain: the dot is
+    removed from the END of the host, and both tests below it are anchored
+    there (equality, or a ``.<host>`` suffix), so ``huggingface.co.evil.example``
+    is refused before and after.
+    """
     try:
-        host = (urlparse(url).hostname or "").lower()
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
     except ValueError:
         return False
     if not host:
@@ -1027,28 +1318,20 @@ def _spawn_download_worker(state_file: pathlib.Path, log_file: pathlib.Path) -> 
     stdin is /dev/null and stdout/stderr are *appended* to the download's log so
     a crashed worker leaves a trace. POSIX gets its own session (so the worker
     outlives the terminal and `download-cancel` can signal one process group);
-    Windows gets DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP for the equivalent.
+    Windows gets DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP for the equivalent,
+    plus CREATE_BREAKAWAY_FROM_JOB so a parent Job Object closing doesn't take
+    the worker down with it (see :mod:`comfy_cli.detach`).
     """
     argv = [sys.executable, "-m", "comfy_cli", "model", "_download-worker", "--state", str(state_file)]
 
-    kwargs: dict = {}
-    if sys.platform == "win32":
-        # Not module-level attributes on POSIX, hence the getattr lookups.
-        detached = getattr(subprocess, "DETACHED_PROCESS", 0)
-        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        kwargs["creationflags"] = detached | new_group
-    else:
-        kwargs["start_new_session"] = True
-
     logfh = open(log_file, "ab")
     try:
-        proc = subprocess.Popen(
+        proc = popen_detached(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=logfh,
             stderr=subprocess.STDOUT,
             close_fds=True,
-            **kwargs,
         )
     finally:
         logfh.close()
@@ -1120,9 +1403,10 @@ def _submit_background_download(
     # it pointing at a record of ours that does not exist yet — it would read as
     # stale and be stolen out from under us.
     #
-    # Unchanged non-goal: the claim lives under `get_workspace()`, so two
-    # invocations run from different workspaces at one destination still consult
-    # different claim directories (the documented cross-workspace residual).
+    # The claim lives in one host-global directory, not under `get_workspace()`
+    # (comfy-cli#1095), so two invocations run from different workspaces at one
+    # destination contend for the same lock. The advisory re-scan below is still
+    # per-workspace; it only matters when the claim degraded.
     #
     # Which is why the advisory re-scan survives, and runs *first*, before the
     # claim. It is the only thing that sees a competitor holding no claim lock —
@@ -1189,6 +1473,67 @@ def _submit_background_download(
     )
 
 
+def _source_kind(url: str) -> str:
+    """Which host family a download came from, for telemetry: never the URL itself."""
+    try:
+        if _host_allowed(url, constants.HF_ALLOWED_HOSTS):
+            return "huggingface"
+        if _host_allowed(url, constants.CIVITAI_ALLOWED_HOSTS):
+            return "civitai"
+    except Exception:  # noqa: BLE001 — a malformed URL is just "other"
+        pass
+    return "other"
+
+
+_KNOWN_DOWNLOADERS = frozenset({"httpx", "aria2"})
+
+
+def _track_download_result(
+    state: download_state.DownloadState,
+    *,
+    seconds: float | None,
+    completed_bytes: int | None = None,
+    reason: str | None = None,
+    error_type: str | None = None,
+) -> None:
+    """Send ``model:download_finished`` once a background transfer reaches a terminal status.
+
+    `model download --background` returns as soon as the worker is spawned, so its
+    ``command_finished`` row says only that the submit worked; and
+    ``download-status`` reports the status without telemetry seeing it. This event
+    is where the transfer's result is recorded. Who sends it:
+
+    - the worker, for ``completed`` and ``failed`` (including ``claim_lost``);
+    - ``download-cancel``, for ``cancelled``. Cancel writes the sentinel and then
+      SIGTERMs the worker, which usually dies before it could report, so the
+      worker never reports a cancel and the cancel command always does: one
+      event per cancel, whichever side wins the race.
+
+    Not covered: a worker that dies on its own (``reconcile`` later marks it
+    ``failed`` without telemetry), and a worker killed between the final rename
+    and persisting ``completed``.
+
+    Only the status, the host family, the downloader (from a fixed set), sizes,
+    duration and an exception class name go out: never the URL, the destination
+    or the error message (either can carry a path or a token). Telemetry must
+    never change how a download ends, so any failure here is swallowed.
+    """
+    props: dict[str, Any] = {
+        "status": state.status,
+        "source": _source_kind(state.url),
+        "downloader": state.downloader if state.downloader in _KNOWN_DOWNLOADERS else "other",
+        "seconds": None if seconds is None else round(seconds, 3),
+        "completed_bytes": state.completed_bytes if completed_bytes is None else completed_bytes,
+        "total_bytes": state.total_bytes,
+    }
+    if reason is not None:
+        props["reason"] = reason
+    if error_type is not None:
+        props["error_type"] = error_type
+    with contextlib.suppress(Exception):
+        tracking.track_event("model:download_finished", props)
+
+
 @app.command("_download-worker", hidden=True)
 def _download_worker(
     state_file: Annotated[str, typer.Option("--state", help="Path to the download state file.")],
@@ -1198,6 +1543,7 @@ def _download_worker(
     Hidden: agents address downloads through `comfy model download-status` /
     `downloads` / `download-cancel`, never by invoking this directly.
     """
+    started = time.monotonic()
     path = pathlib.Path(state_file)
     state = download_state.read_path(path)
     if state is None:
@@ -1221,14 +1567,16 @@ def _download_worker(
     # and losing the destination to that would be a spurious refusal.
     #
     # Derived defensively, never carried in the record — the claim is addressed
-    # by destination, not by download. `state.dest` is read back off disk, so
+    # by destination, not by download, through the same resolver the submitter
+    # used (`download_state.claim_path`), so the two cannot disagree.
+    # `state.dest` is read back off disk, so
     # `_dest_key` (`realpath`) is being handed untrusted text and can raise on a
     # shape the submitter's own `dest` never had. Bookkeeping must never be what
     # stops a transfer from recording its result, so a claim we cannot address is
     # a claim we proceed without.
     claim_file: pathlib.Path | None
     try:
-        claim_file = download_state.claim_marker_for(path, _dest_key(state.dest))
+        claim_file = download_state.claim_path(_dest_key(state.dest), path.parent)
     except (OSError, ValueError):
         claim_file = None
 
@@ -1262,12 +1610,15 @@ def _download_worker(
             # competitor. Anything else is adopted.
             payload = claim_lock.read_payload() if claim_lock is not None else None
             owner = payload.get("download_id") if payload is not None else None
-            if owner is not None and owner != state.id and not _claim_owner_live(path, owner):
-                owner = None
+            if owner is not None and owner != state.id and not _claim_owner_live(path, payload):
+                # Adopting another download's finished claim. If that download
+                # already produced the file, we started too late: writing now
+                # would replace a file someone else just finished.
+                owner = None if not _dest_exists(state.dest) else owner
             claim_lost = claim_lock is None or (owner is not None and owner != state.id)
             if claim_lock is not None and owner is None:
                 with contextlib.suppress(OSError):
-                    claim_lock.write_payload(state.id, state.dest)
+                    claim_lock.write_payload(state.id, state.dest, path.absolute())
 
     def release() -> None:
         nonlocal claim_lock
@@ -1288,6 +1639,8 @@ def _download_worker(
             state.error = None
             with contextlib.suppress(OSError):
                 download_state.write_path(path, state)
+        # No telemetry here: a cancel is reported by `download-cancel` itself
+        # (see `_track_download_result`).
         # This is the `download-cancel`-before-the-worker-starts path: cancel
         # itself never touches the claim, the worker boots, sees the sentinel and
         # releases it here on the way out.
@@ -1305,8 +1658,10 @@ def _download_worker(
         state.error = "another download claimed this destination first"
         with contextlib.suppress(OSError):
             download_state.write_path(path, state)
+        _track_download_result(state, seconds=time.monotonic() - started, reason="claim_lost")
         raise typer.Exit(code=1)
 
+    result: dict[str, str] | None = None
     try:
         state.pid = os.getpid()
         state.pid_create_time = download_state.process_create_time(os.getpid())
@@ -1339,6 +1694,12 @@ def _download_worker(
                 _worker_headers(state),
                 downloader=state.downloader,
                 progress_callback=on_progress,
+                # Tag the `.part` temp with this download's id so a cancel of a
+                # sibling download targeting the same destination can't unlink the
+                # temp this worker is streaming into. `download_file` refuses an
+                # id outside the download-id grammar (a tampered record) rather
+                # than let it steer the temp's path.
+                part_tag=state.id,
             )
         except DownloadCancelled:
             state.status = "cancelled"
@@ -1360,6 +1721,7 @@ def _download_worker(
             state.error = _friendly_network_error(e) if isinstance(e, Exception) else f"{type(e).__name__}"
             with contextlib.suppress(OSError):
                 download_state.write_path(path, state)
+            result = {"error_type": type(e).__name__}
             raise typer.Exit(code=1) from None
 
         # A transfer that beat the cancel to the finish line stays `completed` and
@@ -1377,8 +1739,14 @@ def _download_worker(
             state.total_bytes = state.completed_bytes
         with contextlib.suppress(OSError):
             download_state.write_path(path, state)
+        result = {}
     finally:
         release()
+        # After `release()`: the terminal status is already on disk, and the
+        # first event lazily starts the providers, which must not hold the
+        # destination claim against an immediate resubmit.
+        if result is not None:
+            _track_download_result(state, seconds=time.monotonic() - started, **result)
 
 
 def _render_download_rows(rows: list[dict]) -> None:
@@ -1513,17 +1881,12 @@ def _active_download_for(
     ``exclude_id`` skips one record: :func:`_submit_background_download` re-runs
     this scan *after* writing its own claim and must not find itself.
 
-    The scan is scoped to ``get_workspace()``'s state directory, and that is the
-    residual neither this nor the claim lock closes — the claim lives in
-    the same per-workspace state directory. A destination can sit outside the
-    workspace (``--relative-path`` is only ``expanduser``-ed, so it accepts
-    ``..`` and absolute paths), so two invocations run against *different*
-    workspaces but aimed at the same file consult disjoint
-    ``<workspace>/.comfy-downloads`` directories and are invisible to each other
-    — both claim, both win, both write. Closing it needs a claim that lives next
-    to the destination rather than next to the workspace, or a refusal of
-    workspace-escaping ``--relative-path``; both are design calls with their own
-    tradeoffs and neither is made here.
+    The scan is scoped to ``get_workspace()``'s state directory. Two invocations
+    run against *different* workspaces but aimed at one file (a shared Comfy
+    Desktop model library, or a ``--relative-path`` outside the workspace) do not
+    see each other's records here. The claim lock is what refuses them: it lives
+    in one host-global directory (comfy-cli#1095). This scan only stands alone
+    when the claim degraded, and then the cross-workspace case is open again.
     """
     wanted = _dest_key(dest)
     winner: download_state.DownloadState | None = None
@@ -1550,7 +1913,11 @@ def _active_download_for(
     return winner
 
 
-def _in_flight_failure(competitor: download_state.DownloadState, dest: pathlib.Path) -> typer.Exit:
+def _in_flight_failure(
+    competitor: download_state.DownloadState,
+    dest: pathlib.Path,
+    workspace: pathlib.Path | None = None,
+) -> typer.Exit:
     """The ``model_download_in_flight`` refusal, worded for the claim we hit.
 
     Both halves vary by ``kind``. A background download really can be cancelled
@@ -1558,62 +1925,167 @@ def _in_flight_failure(competitor: download_state.DownloadState, dest: pathlib.P
     refuses it, because the recorded pid is a user CLI process sharing the
     terminal's foreground process group — so pointing at it would be advice that
     fails. Ctrl-C in the owning terminal is the honest instruction.
+
+    ``workspace`` is the competitor's workspace when it is not ours
+    (comfy-cli#1095). `download-status` and `download-cancel` look an id up in
+    the selected workspace, so the hint has to select the competitor's.
     """
     kind = "foreground" if competitor.is_foreground else "background"
+    comfy = f'comfy --workspace "{workspace}"' if workspace is not None else "comfy"
     stop = (
         "interrupt it with Ctrl-C in the terminal running it"
         if competitor.is_foreground
-        else f"cancel it with `comfy model download-cancel {competitor.id}`"
+        else f"cancel it with `{comfy} model download-cancel {competitor.id}`"
     )
+    details = {
+        "path": str(dest),
+        "download_id": competitor.id,
+        "status": competitor.status,
+        "kind": competitor.kind,
+    }
+    if workspace is not None:
+        details["workspace"] = str(workspace)
     return _download_failure(
         code="model_download_in_flight",
         message=f"A {kind} download ({competitor.id}) is already writing to {dest}.",
-        hint=f"track it with `comfy model download-status {competitor.id}`, or {stop}",
-        details={
-            "path": str(dest),
-            "download_id": competitor.id,
-            "status": competitor.status,
-            "kind": competitor.kind,
-        },
+        hint=f"track it with `{comfy} model download-status {competitor.id}`, or {stop}",
+        details=details,
     )
+
+
+def _holder_workspace(payload: dict | None) -> pathlib.Path | None:
+    """The workspace a claim payload's record lives in, when it is not the selected one."""
+    if payload is None:
+        return None
+    try:
+        own = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        record_file = download_state.claim_holder_state_file(payload, own)
+    except (OSError, ValueError, KeyError):
+        return None
+    if record_file is None or record_file.parent == own:
+        return None
+    return record_file.parent.parent
 
 
 def _dest_claim_path(dest: pathlib.Path) -> pathlib.Path | None:
     """Where ``dest``'s claim file lives, or None when claims are unavailable.
 
-    Inside the state directory rather than next to the model file: the state dir
-    is already owner-only, and a sidecar in `models/loras` would be something
-    users (and `comfy model downloads`) trip over. Keyed by :func:`_dest_key`,
-    the same canonical spelling `_active_download_for` compares on, so a symlink
-    and its target hash to one claim.
+    In the host-global claims directory (:func:`download_state.claims_dir`),
+    which every workspace shares, rather than next to the model file: it is
+    owner-only, and a sidecar in `models/loras` would be something users (and
+    `comfy model downloads`) trip over. Keyed by :func:`_dest_key`, the same
+    canonical spelling `_active_download_for` compares on, so a symlink and its
+    target hash to one claim.
 
     None rather than a raise when the directory cannot be made: claims are
     bookkeeping, and the caller degrades to the advisory guard.
     """
     try:
-        return download_state.claim_path(get_workspace(), _dest_key(dest))
+        state_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        key = _dest_key(dest)
     except (OSError, ValueError):
-        return None
-
-
-def _record_or_none(download_id: str | None) -> download_state.DownloadState | None:
-    """``download_id``'s record, or None for every way the lookup can fail.
-
-    :func:`download_state.read` resolves (and creates) the state directory, so it
-    can raise ``OSError`` as well as ``ValueError`` on a malformed id. Both are
-    tolerated here because every caller is on a *refusal* path, where the record
-    is only wanted to word a message: a lookup that fails must not turn a clean
-    refusal into a traceback.
-    """
-    if not download_id:
         return None
     try:
-        return download_state.read(get_workspace(), download_id)
+        return download_state.claim_path(key)
+    except OSError as e:
+        _report_shared_claims_unavailable(e)
+    try:
+        return download_state.claim_path(key, state_dir)
     except (OSError, ValueError):
         return None
 
 
-def _spawn_gap_holder(holder_id: str) -> download_state.DownloadState | None:
+_shared_claims_unavailable_reported = False
+
+
+def _report_shared_claims_unavailable(exc: OSError) -> None:
+    """Warn once per process that claims fell back to this workspace's directory.
+
+    Downloads in this workspace still refuse each other; a download from another
+    workspace into the same file is not seen (comfy-cli#1095).
+    """
+    global _shared_claims_unavailable_reported
+    if _shared_claims_unavailable_reported:
+        return
+    _shared_claims_unavailable_reported = True
+    logger.warning(
+        "the shared download claims directory is unavailable (%s); using this workspace's own, "
+        "which does not see downloads started from other workspaces. Set %s to an absolute, "
+        "writable directory to share claims.",
+        exc,
+        download_state.CLAIMS_DIR_ENV,
+    )
+
+
+def _own_state_file(state: download_state.DownloadState) -> pathlib.Path | None:
+    """The state file ``state`` was written to, for a claim payload to point at.
+
+    None when it cannot be named. The payload is then written without a pointer,
+    and a reader in this workspace still finds the record by id.
+    """
+    try:
+        return download_state.state_path(get_workspace(), state.id).absolute()
+    except (OSError, ValueError):
+        return None
+
+
+# What a claim holder lookup returns when the payload names a record it cannot
+# resolve: a pointer that fails validation, or a state directory it cannot stat.
+# Not "no record" (which reads as stale), because a download in another
+# workspace may sit behind it. See :func:`_spawn_gap_holder`.
+_UNRESOLVED_HOLDER: Any = object()
+
+
+def _claim_holder(payload: dict | None, default_dir: pathlib.Path) -> tuple[Any, pathlib.Path | None]:
+    """The record a claim payload names, unreconciled, and the file it came from.
+
+    The record is a ``DownloadState``, None, or ``_UNRESOLVED_HOLDER``. None for
+    no payload, a record that is not there, or one that will not parse; every
+    reader has always treated those as stale. Never raises.
+    """
+    if payload is None:
+        return None, None
+    record_file = download_state.claim_holder_state_file(payload, default_dir)
+    if record_file is None:
+        return _UNRESOLVED_HOLDER, None
+    try:
+        return download_state.read_path_strict(record_file), record_file
+    except FileNotFoundError:
+        return None, record_file
+    except (OSError, ValueError):
+        # Unreadable is not gone (EACCES, EIO): it proves nothing about the holder.
+        return _UNRESOLVED_HOLDER, record_file
+
+
+def _payload_in_spawn_gap(payload: dict) -> bool:
+    """Whether an unresolvable holder's payload was stamped within the startup grace.
+
+    The payload's own ``created_at`` stands in for the record we could not read.
+    Bounded by the same grace as :func:`_in_spawn_gap`, so an unresolvable claim
+    can refuse a destination for a minute at most, never forever.
+    """
+    age = download_state.claim_payload_age_s(payload)
+    return age is not None and 0.0 <= age < download_state.STARTUP_GRACE_S
+
+
+def _holder_record_or_none(payload: dict | None) -> download_state.DownloadState | None:
+    """The record a claim payload names, wherever it lives, or None. Never raises.
+
+    Every caller is on a *refusal* path, where the record is only wanted to word
+    a message, so a lookup that fails must not turn a clean refusal into a
+    traceback. The payload may name a download in another workspace
+    (comfy-cli#1095), and the refusal should still say what kind it is and how
+    to stop it. Not reconciled, as before: wording a refusal rewrites nothing.
+    """
+    try:
+        default_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        holder, _ = _claim_holder(payload, default_dir)
+    except (OSError, ValueError):
+        return None
+    return None if holder is _UNRESOLVED_HOLDER else holder
+
+
+def _spawn_gap_holder(holder_id: str, payload: dict | None = None) -> Any:
     """The record ``holder_id`` names, when it is a submit still inside its spawn gap.
 
     The one case a held lock cannot arbitrate on its own. Between a submitter's
@@ -1634,30 +2106,58 @@ def _spawn_gap_holder(holder_id: str) -> download_state.DownloadState | None:
     replaced. The residual is the same one the grace has always had: a submitter
     that dies between writing its record and spawning its worker wedges its
     destination for up to a minute.
+
+    The record is found through the payload's state-file pointer, because the
+    holder can be a submit in another workspace (comfy-cli#1095). A payload
+    whose record cannot be resolved at all is judged on its own ``created_at``:
+    inside the grace it returns ``_UNRESOLVED_HOLDER`` (refuse), after it None
+    (stale). Reading it as stale outright would steal a destination from another
+    workspace's submit whose worker has not come up yet.
     """
-    record = _record_or_none(holder_id)
+    if payload is None:
+        payload = {"download_id": holder_id}
+    try:
+        default_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+    except (OSError, ValueError):
+        return None
+    record, record_file = _claim_holder(payload, default_dir)
+    if record is _UNRESOLVED_HOLDER:
+        return _UNRESOLVED_HOLDER if _payload_in_spawn_gap(payload) else None
     if record is None:
         return None
-    fresh, _ = _reconciled(record)
+    if record_file is not None and record_file.parent == default_dir:
+        fresh, _ = _reconciled(record)
+    else:
+        # Another workspace's record is that workspace's to rewrite.
+        fresh = download_state.reconcile(record)
     return fresh if _in_spawn_gap(fresh) else None
 
 
-def _claim_owner_live(state_file: pathlib.Path, owner_id: str) -> bool:
-    """Whether ``owner_id``, found in a claim a worker just locked, is a live competitor.
+def _claim_owner_live(state_file: pathlib.Path, payload: dict) -> bool:
+    """Whether the payload's owner, found in a claim a worker just locked, is a live competitor.
 
-    The worker-side twin of :func:`_spawn_gap_holder`. Resolved next to the
-    worker's own state file rather than through :func:`get_workspace`, for the
-    same reason the claim itself is (see :func:`download_state.claim_marker_for`),
-    and reconciled without persisting: the worker writes only its own record.
-    An unreadable record is not live.
+    The worker-side twin of :func:`_spawn_gap_holder`, with the same rules. A
+    payload naming no state file is resolved next to the worker's own state
+    file, because the worker is handed ``--state <file>`` and never re-resolves a
+    workspace. The record is reconciled without persisting: the worker writes
+    only its own record. A record that is not there, or will not parse, is not
+    live; one that cannot be resolved at all is live while its payload is
+    inside the startup grace.
     """
-    try:
-        record = download_state.read_path(pathlib.Path(state_file).parent / f"{owner_id}.json")
-    except (OSError, ValueError):
-        return False
+    record, _ = _claim_holder(payload, pathlib.Path(state_file).parent)
+    if record is _UNRESOLVED_HOLDER:
+        return _payload_in_spawn_gap(payload)
     if record is None:
         return False
     return _in_spawn_gap(download_state.reconcile(record))
+
+
+def _dest_exists(dest: str) -> bool:
+    """Whether a file is already at ``dest``. An unreadable path reads as absent."""
+    try:
+        return pathlib.Path(dest).exists()
+    except (OSError, ValueError):
+        return False
 
 
 def _in_spawn_gap(fresh: download_state.DownloadState) -> bool:
@@ -1699,11 +2199,12 @@ def _refuse_held_claim(
     when it failed to stop the worker, and a held lock is that worker still
     writing.
     """
-    holder_id = download_state.read_claim(claim_file)
-    holder = _record_or_none(holder_id)
+    payload = download_state.read_claim_payload(claim_file)
+    holder_id = payload["download_id"] if payload is not None else None
+    holder = _holder_record_or_none(payload)
     _withdraw_record(state, dest, holder_id)
     if holder is not None and holder.status not in _HOLDER_FINISHED_STATUSES:
-        return _in_flight_failure(holder, dest)
+        return _in_flight_failure(holder, dest, _holder_workspace(payload))
     named = f" ({holder_id})" if holder_id else ""
     return _download_failure(
         code="model_download_claim_contested",
@@ -1888,7 +2389,7 @@ def _acquire_dest_claim(
             holder_id = payload.get("download_id") if payload is not None else None
             if holder_id is None or holder_id == state.id or holder_id == judged_stale:
                 try:
-                    lock.write_payload(state.id, str(dest))
+                    lock.write_payload(state.id, str(dest), _own_state_file(state))
                 except OSError as e:
                     write_error = e
                 else:
@@ -1903,10 +2404,14 @@ def _acquire_dest_claim(
         # and psutil query behind `_spawn_gap_holder` are slow next to a payload
         # read, and a worker that legitimately owns this destination may be
         # waiting on the lock to start its transfer.
-        holder = _spawn_gap_holder(holder_id)
+        holder = _spawn_gap_holder(holder_id, payload)
+        if holder is _UNRESOLVED_HOLDER:
+            # Stamped moments ago by a download whose record we cannot read. Not
+            # ours to take, and not one we can describe beyond its id.
+            raise _refuse_held_claim(state, dest, claim_file)
         if holder is not None:
             _withdraw_record(state, dest, holder.id)
-            raise _in_flight_failure(holder, dest)
+            raise _in_flight_failure(holder, dest, _holder_workspace(payload))
         judged_stale = holder_id
     else:
         # The payload changed under us on every round: somebody keeps stamping
@@ -2219,7 +2724,10 @@ def download_cancel(
         # find the temp it is streaming into deleted underneath it.
         reclaimed = 0
         if state.status != "completed" and not download_state.worker_alive(state):
-            reclaimed = cleanup_partials(pathlib.Path(state.dest))
+            # Scope the sweep to this download's tagged temps (plus the legacy
+            # untagged shape a pre-change binary left) so it can't reclaim a
+            # sibling download's live temp.
+            reclaimed = cleanup_partials(pathlib.Path(state.dest), tag=state.id)
             if reclaimed:
                 state.completed_bytes = 0
                 with contextlib.suppress(OSError, ValueError):
@@ -2277,6 +2785,12 @@ def download_cancel(
     # from the response headers — and that total is the only thing that tells a
     # finished file from a partial one.
     state = download_state.read(workspace, download_id) or state
+    # Whether this cancel is the one that ends the download. A worker that
+    # finished or failed in the race already reported that; a foreground record
+    # has no worker telemetry contract at all. `cancelled` here is the worker
+    # acknowledging *this* invocation's sentinel (a record cancelled earlier
+    # returned above), and the worker never reports a cancel, so it is ours.
+    report_cancel = not state.is_foreground and state.status not in ("completed", "failed")
 
     removed = False
     partial = pathlib.Path(state.dest)
@@ -2314,16 +2828,28 @@ def download_cancel(
             # onto the destination once the transfer completes, so a worker killed
             # mid-flight leaves its gigabytes *there*, not at `dest`. Without this
             # sweep the cancel would report success and reclaim nothing — the exact
-            # hand-cleanup this command exists to spare the user.
-            if cleanup_partials(partial):
+            # hand-cleanup this command exists to spare the user. Scope it to this
+            # download's id so a sibling download to the same destination keeps its
+            # own live temp.
+            if cleanup_partials(partial, tag=state.id):
                 removed = True
         state.status = "cancelled"
         state.error = None if stopped else "worker may still be running; partial file left in place"
+        progress = state.completed_bytes
         if removed:
             state.completed_bytes = 0
 
     with contextlib.suppress(OSError, ValueError):
         download_state.write(workspace, state)
+
+    if report_cancel and not finished:
+        started_at = download_state._parse_iso(state.started_at)
+        _track_download_result(
+            state,
+            seconds=(datetime.now(timezone.utc) - started_at).total_seconds() if started_at else None,
+            completed_bytes=progress,
+            reason="cancelled",
+        )
 
     payload = download_state.status_payload(state)
     if finished:
@@ -2459,3 +2985,7 @@ def list_command(
 # setup on the whole noun would leak it onto those.
 app.registered_commands.extend(models_search_command.app.registered_commands)
 app.registered_groups.extend(models_search_command.app.registered_groups)
+# `comfy model upload` (the Comfy Cloud model library) lives in its own module
+# and is carried over the same way. It is not on the `comfy models` alias,
+# which covers the discovery leaves only.
+app.registered_commands.extend(models_upload_command.app.registered_commands)
