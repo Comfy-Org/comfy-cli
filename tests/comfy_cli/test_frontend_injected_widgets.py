@@ -72,14 +72,15 @@ def test_a_declared_widget_value_is_not_overwritten():
     assert convert_ui_to_api({"nodes": [node], "links": []}, info)["1"]["inputs"] == {"audioUI": "kept"}
 
 
-def test_audio_ui_follows_the_promoted_host_value():
+@pytest.mark.parametrize("interior_audio", ["old.wav", ""])
+def test_audio_ui_follows_the_promoted_host_value(interior_audio):
     sg_id = "0ad975d5-0000-4000-8000-0000000000aa"
     marker = {"name": "audio", "type": "COMBO", "widget": {"name": "audio"}}
     interior = {
         "id": 1,
         "type": "LoadAudio",
         "inputs": [dict(marker, link=100), {"name": "audioUI", "widget": {"name": "audioUI"}, "link": None}],
-        "widgets_values": ["old.wav", None],
+        "widgets_values": [interior_audio, None],
     }
     sg = {
         "id": sg_id,
