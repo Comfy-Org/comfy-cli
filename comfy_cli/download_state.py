@@ -409,27 +409,7 @@ def global_state_dir() -> Path:
         # the directory may predate this code.
         with contextlib.suppress(OSError):
             base.chmod(STATE_DIR_MODE)
-        if state_override() is not None:
-            _refuse_foreign_state_dir(base)
     return base
-
-
-def _refuse_foreign_state_dir(base: Path) -> None:
-    """Refuse an override leaf another user could read or rewrite.
-
-    The override parent is the user's choice and may be shared (``/tmp``), so a
-    ``.comfy-downloads`` already there may be someone else's directory or a
-    symlink to one. Its records hold presigned URLs, and a forged record would
-    steer the worker's ``dest`` and ``download-cancel``'s pid. The in-workspace
-    default is not checked: a service-owned workspace is the normal case there.
-    """
-    st = os.lstat(base)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-        raise PermissionError(
-            errno.EACCES,
-            f"{STATE_DIR_ENV} state directory is not a private directory owned by the current user",
-            str(base),
-        )
 
 
 def claims_dir(fallback_state_dir: Path | None = None) -> Path:
@@ -456,24 +436,6 @@ def claims_dir(fallback_state_dir: Path | None = None) -> Path:
         if state_override() is not None:
             _refuse_foreign_state_dir(base)
     return base
-
-
-def _refuse_foreign_state_dir(base: Path) -> None:
-    """Refuse an override leaf another user could read or rewrite.
-
-    The override parent is the user's choice and may be shared (``/tmp``), so a
-    ``.comfy-downloads`` already there may be someone else's directory or a
-    symlink to one. Its records hold presigned URLs, and a forged record would
-    steer the worker's ``dest`` and ``download-cancel``'s pid. The in-workspace
-    default is not checked: a service-owned workspace is the normal case there.
-    """
-    st = os.lstat(base)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-        raise PermissionError(
-            errno.EACCES,
-            f"{STATE_DIR_ENV} state directory is not a private directory owned by the current user",
-            str(base),
-        )
 
 
 def workspace_claims_dir(workspace: Path) -> Path:
@@ -1241,13 +1203,21 @@ def prune(workspace: Path) -> int:
     # `mkdir`, and the sweep's record and lock calls can raise too. That `OSError`
     # would escape `prune` and land in a download, which is exactly what the
     # contract above promises never happens.
-    default_dir = state_base(workspace)
-    with contextlib.suppress(OSError):
-        _sweep_claims(workspace_claims_dir(workspace), default_dir, sweep_tmp=True)
-    with contextlib.suppress(OSError):
-        _sweep_claims(global_state_dir(), default_dir)
+    # The override leaf is validated before any sweep: the sweep resolves claim
+    # payloads against it, and a foreign leaf is left entirely alone.
     try:
         base = _checked_state_base(workspace)
+    except OSError:
+        return 0
+    with contextlib.suppress(OSError):
+        _sweep_claims(workspace_claims_dir(workspace), base, sweep_tmp=True)
+    with contextlib.suppress(OSError):
+        _sweep_claims(global_state_dir(), base)
+    if state_override() is not None:
+        # `claims_dir`'s fallback when the global directory is unavailable.
+        with contextlib.suppress(OSError):
+            _sweep_claims(base / CLAIMS_DIRNAME, base)
+    try:
         if not base.is_dir():
             return 0
         paths = sorted(base.glob("*.json"))

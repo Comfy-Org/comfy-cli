@@ -151,3 +151,48 @@ def test_readers_do_not_create_a_missing_override_leaf(tmp_path, monkeypatch):
     monkeypatch.setenv(download_state.STATE_DIR_ENV, str(tmp_path / "state"))
     assert download_state.list_all(tmp_path / "ws") == []
     assert not (tmp_path / "state").exists()
+
+
+@posix_only
+def test_global_claims_acceptance_does_not_depend_on_the_override(tmp_path, monkeypatch):
+    # A symlinked `download-claims` the user owns is the same global claims
+    # directory with or without the record override, so both downloads share it.
+    private = tmp_path / "private-claims"
+    private.mkdir(mode=0o700)
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / download_state.GLOBAL_CLAIMS_DIRNAME).symlink_to(private)
+    monkeypatch.setenv(download_state.CLAIMS_DIR_ENV, str(config))
+    without = download_state.claims_dir(tmp_path / "ws" / ".comfy-downloads")
+    monkeypatch.setenv(download_state.STATE_DIR_ENV, str(tmp_path / "state"))
+    leaf = download_state.state_dir(tmp_path / "ws")
+    assert download_state.claims_dir(leaf) == without == config / download_state.GLOBAL_CLAIMS_DIRNAME
+
+
+@posix_only
+def test_prune_sweeps_fallback_claims_under_the_override(tmp_path, monkeypatch):
+    monkeypatch.setenv(download_state.CLAIMS_DIR_ENV, "relative")  # global claims unavailable
+    monkeypatch.setenv(download_state.STATE_DIR_ENV, str(tmp_path / "state"))
+    leaf = download_state.state_dir(tmp_path / "ws")
+    claims = download_state.claims_dir(leaf)
+    assert claims == leaf / download_state.CLAIMS_DIRNAME
+    orphan = claims / download_state.claim_filename("/models/a.safetensors")
+    orphan.write_text("")
+    download_state.prune(tmp_path / "ws")
+    assert not orphan.exists()
+
+
+@posix_only
+def test_prune_validates_the_override_before_sweeping_claims(tmp_path, monkeypatch):
+    legacy = tmp_path / "ws" / ".comfy-downloads" / download_state.CLAIMS_DIRNAME
+    legacy.mkdir(parents=True)
+    orphan = legacy / download_state.claim_filename("/models/a.safetensors")
+    orphan.write_text("")
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    target = tmp_path / "someone-elses"
+    target.mkdir(mode=0o700)
+    (parent / ".comfy-downloads").symlink_to(target)
+    monkeypatch.setenv(download_state.STATE_DIR_ENV, str(parent))
+    assert download_state.prune(tmp_path / "ws") == 0
+    assert orphan.exists()
