@@ -86,8 +86,12 @@ def missing_downloads(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 else {"url": url, "relative_path": f"models/{folder}", "filename": model["filename"]},
                 "reason": reason,
             }
-            if model.get("candidates"):
-                row["candidates"] = list(model["candidates"])
+        if model.get("candidates"):
+            # Any use of this file that several installed files fit makes the
+            # whole row ambiguous, whichever use came first.
+            merged = row.setdefault("candidates", [])
+            merged.extend(c for c in model["candidates"] if c not in merged)
+            row.update(reason="ambiguous", download=None)
         if model["value"] not in row["values"]:
             row["values"].append(model["value"])
         if model["node_id"] not in row["node_ids"]:

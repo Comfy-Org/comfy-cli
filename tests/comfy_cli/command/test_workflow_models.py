@@ -176,6 +176,20 @@ def test_a_file_one_widget_lists_is_not_installed_for_another_widget(monkeypatch
     assert data["ready"] is False
 
 
+@pytest.mark.parametrize("order", [("clip_name1", "clip_name2"), ("clip_name2", "clip_name1")])
+def test_one_ambiguous_use_makes_the_merged_row_ambiguous_in_any_order(monkeypatch, tmp_path, capsys, order):
+    # One file, two widgets: one dropdown is empty, the other lists the name under
+    # two subfolders. The merged row is ambiguous whichever widget is read first.
+    dropdowns = {"clip_name1": [[], {}], "clip_name2": [["a/x.safetensors", "b/x.safetensors"], {}]}
+    info = {"DualCLIPLoader": {"input": {"required": {name: dropdowns[name] for name in order}}}}
+    monkeypatch.setattr("comfy_cli.cql.loader.resilient_load_object_info", lambda **kw: info)
+    inputs = {name: "x.safetensors" for name in order}
+    wf = _write(tmp_path, {"1": {"class_type": "DualCLIPLoader", "inputs": inputs}})
+    [missing] = _ok(_run([str(wf)], capsys))["missing"]
+    assert missing["reason"] == "ambiguous" and missing["download"] is None
+    assert sorted(missing["candidates"]) == ["a/x.safetensors", "b/x.safetensors"]
+
+
 def test_a_file_installed_under_another_subfolder_is_a_remap_not_a_download(local, tmp_path, capsys):
     wf = _write(tmp_path, _ui((1, "UNETLoader", ["flux1-dev.safetensors", "default"])))
     data = _ok(_run([str(wf)], capsys))
