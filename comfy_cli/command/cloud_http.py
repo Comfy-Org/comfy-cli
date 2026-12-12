@@ -40,9 +40,9 @@ def _authed_request(
     loosely to keep urllib out of the module's top-level imports."""
     import urllib.request
 
-    from comfy_cli.http import target_auth_headers
+    from comfy_cli.http import USAGE_SOURCE_HEADERS, target_auth_headers
 
-    req = urllib.request.Request(url, data=data, method=method)
+    req = urllib.request.Request(url, data=data, method=method, headers=USAGE_SOURCE_HEADERS)
     # Unredirected: urllib copies only ``req.headers`` onto a followed redirect;
     # ``_SameOriginRedirectHandler`` puts them back only on a same-origin hop.
     for name, value in target_auth_headers(target).items():
