@@ -68,6 +68,8 @@ def _validator_for(name: str) -> jsonschema.Validator:
         "deploy_progress_event.json",
         # Enums on verdict / status / identity and a oneOf for blocking rows.
         "workflow_check.json",
+        # missing[] rows carry a nullable download object and a reason enum.
+        "workflow_models.json",
     ],
 )
 def test_schemas_are_well_formed(schema_name):

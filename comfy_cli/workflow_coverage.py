@@ -320,12 +320,28 @@ def find_uses(workflow: Mapping[str, Any], object_info: Mapping[str, Any]) -> di
     return {"format": fmt, "nodes": nodes, "models": models, "skipped": skipped}
 
 
-def combo_choices(class_info: Any) -> dict[str, str]:
+def combo_choices(class_info: Any, widget: str | None = None) -> dict[str, str]:
     """Every string a node type's dropdowns accept, mapped to the input that accepts it.
+
+    With ``widget`` naming one of the node type's dropdowns, only that dropdown
+    (even when it is empty): a file another widget of the same node lists is not
+    installed for this one. An unknown ``widget`` falls back to every dropdown.
 
     Reads both object_info forms: ``[["a", "b"], {...}]`` and ``["COMBO", {"options": [...]}]``.
     """
+    dropdowns = _dropdowns(class_info)
+    if widget is not None and widget in dropdowns:
+        return dict.fromkeys(dropdowns[widget], widget)
     choices: dict[str, str] = {}
+    for name, options in dropdowns.items():
+        for option in options:
+            choices.setdefault(option, name)
+    return choices
+
+
+def _dropdowns(class_info: Any) -> dict[str, list[str]]:
+    """Each dropdown input's name -> its string options, in declaration order."""
+    found: dict[str, list[str]] = {}
     inputs = class_info.get("input") if isinstance(class_info, dict) else None
     for section in ("required", "optional"):
         group = inputs.get(section) if isinstance(inputs, dict) else None
@@ -335,10 +351,9 @@ def combo_choices(class_info: Any) -> dict[str, str]:
             options = spec[0]
             if not isinstance(options, list) and len(spec) > 1 and isinstance(spec[1], dict):
                 options = spec[1].get("options")
-            for option in options if isinstance(options, list) else []:
-                if isinstance(option, str):
-                    choices.setdefault(option, name)
-    return choices
+            if isinstance(options, list):
+                found.setdefault(name, []).extend(o for o in options if isinstance(o, str))
+    return found
 
 
 def content_hash(value: Any) -> str | None:
@@ -412,7 +427,7 @@ def resolve_models(
         if class_type not in object_info:
             row["status"] = "not_checked"
             continue
-        choices = combo_choices(object_info[class_type])
+        choices = combo_choices(object_info[class_type], use["widget"])
         name = _basename(value)
         same_name = sorted(c for c in choices if _basename(c) == name)
         if value in choices:

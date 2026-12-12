@@ -143,6 +143,8 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy workflow fragment validate": "workflow",
     # Comfy Cloud coverage: its own payload (verdict, blocking[], models[]).
     "comfy workflow check": "workflow_check",
+    # Local model coverage: missing[] with each file's folder and download link.
+    "comfy workflow models": "workflow_models",
     # the local comfy agent's approvals
     "comfy agent permissions": "agent",
     "comfy agent allow": "agent",
