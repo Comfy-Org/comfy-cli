@@ -670,3 +670,16 @@ def test_a_write_that_fails_after_issuing_names_the_credential_to_revoke_and_sho
     assert f"comfy storage daemon-credential revoke {_ID}" in error["message"]
     assert _SECRET not in result.output
     assert not secret_file.exists()
+
+
+def test_a_file_created_after_the_existence_check_is_still_refused_and_kept(admin_api, tmp_path, monkeypatch) -> None:
+    secret_file = tmp_path / "daemon.token"
+    secret_file.write_text("a running daemon's token", encoding="utf-8")
+    # The file appears between the check and the create, as a second issue racing this one would make it.
+    monkeypatch.setattr("comfy_cli.command.storage.command.os.path.lexists", lambda _path: False)
+
+    result = _invoke("issue", "--secret-file", str(secret_file))
+
+    assert _envelope(result)["error"]["code"] == "storage_secret_file_exists"
+    assert secret_file.read_text(encoding="utf-8") == "a running daemon's token"
+    assert admin_api.received == []
