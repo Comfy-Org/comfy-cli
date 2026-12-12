@@ -16,7 +16,9 @@ now lists is installed, whatever the transfer reported.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 
 import typer
 
@@ -31,16 +33,21 @@ _FOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 def _safe_folder(folder: Any) -> str | None:
-    if isinstance(folder, str) and _FOLDER_RE.match(folder) and ".." not in folder:
+    if isinstance(folder, str) and _FOLDER_RE.fullmatch(folder) and ".." not in folder:
         return folder
     return None
 
 
 def _download_url(url: Any) -> str | None:
-    """Only an https link from the download notes is offered as a source."""
-    if isinstance(url, str) and url.startswith("https://") and not any(c in url for c in "\r\n\t "):
-        return url
-    return None
+    """Only an https link with a host, from the download notes, is offered as a source."""
+    if not isinstance(url, str) or any(c in url for c in "\r\n\t "):
+        return None
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return None
+    return url if parts.scheme == "https" and host else None
 
 
 def missing_downloads(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -99,8 +106,10 @@ def models_cmd(
         typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port."),
     ] = None,
     port: Annotated[int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port.")] = None,
+    # Typed `Path`, not `str`: telemetry drops a Path value, so the user's local
+    # path never ships (tests/comfy_cli/test_tracking_path_redaction.py).
     input_path: Annotated[
-        str | None,
+        Path | None,
         typer.Option(
             "--input",
             show_default=False,
@@ -126,7 +135,7 @@ def models_cmd(
             mode="local",
             host=target.host,
             port=target.port,
-            input_path=input_path,
+            input_path=str(input_path) if input_path is not None else None,
             on_stale=lambda source, reason: stale.update(source=source, reason=reason),
         )
     except LoadError as e:

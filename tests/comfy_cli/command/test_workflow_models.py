@@ -135,6 +135,9 @@ def test_node_level_download_notes_are_read(local, tmp_path, capsys):
         ("vae/../..", VAE_URL, "no_folder"),
         ("vae", "http://example.com/ae.safetensors", "no_url"),
         ("vae", "file:///etc/passwd", "no_url"),
+        ("vae\n", VAE_URL, "no_folder"),
+        ("vae", "https://", "no_url"),
+        ("vae", "https:///ae.safetensors", "no_url"),
     ],
 )
 def test_unsafe_notes_are_never_offered_as_a_download(local, tmp_path, capsys, directory, url, reason):
@@ -149,6 +152,28 @@ def test_unsafe_notes_are_never_offered_as_a_download(local, tmp_path, capsys, d
     [missing] = _ok(_run([str(wf)], capsys))["missing"]
     assert missing["download"] is None
     assert missing["reason"] == reason
+
+
+def test_a_file_one_widget_lists_is_not_installed_for_another_widget(monkeypatch, tmp_path, capsys):
+    # One node, two dropdowns: the file sits in the checkpoint list only, so the
+    # VAE that names it is still missing (its own dropdown is empty).
+    info = {
+        "CheckpointVAELoader": {"input": {"required": {"ckpt_name": [["x.safetensors"], {}], "vae_name": [[], {}]}}}
+    }
+    monkeypatch.setattr("comfy_cli.cql.loader.resilient_load_object_info", lambda **kw: info)
+    wf = _write(
+        tmp_path,
+        {
+            "1": {
+                "class_type": "CheckpointVAELoader",
+                "inputs": {"ckpt_name": "x.safetensors", "vae_name": "x.safetensors"},
+            }
+        },
+    )
+    data = _ok(_run([str(wf)], capsys))
+    statuses = {r["widget"]: r["status"] for r in data["models"]}
+    assert statuses == {"ckpt_name": "present", "vae_name": "missing"}
+    assert data["ready"] is False
 
 
 def test_a_file_installed_under_another_subfolder_is_a_remap_not_a_download(local, tmp_path, capsys):
