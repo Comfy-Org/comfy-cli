@@ -15,6 +15,10 @@ history.
 
 ## [Unreleased]
 
+### Added
+
+- `COMFY_DOWNLOAD_STATE_DIR` moves `comfy model download`'s records, logs and duplicate-download guard out of the workspace, so `--background` works where the ComfyUI install is read-only (a system-wide package, say). Set it to an absolute directory you can write; records go in `.comfy-downloads` inside it. A relative or empty value is ignored. Unset, nothing changes. (#1285)
+
 ### Fixed
 
 - Reverts the 1.31.0 change that made a `NUMBER` input without a `widgetType` override a socket. The widget catalog listed those inputs as widgets before, and documents the cloud agent already stores depend on that layout, so the change is held back until the agent can migrate them. Setting a value on one (for example `Number to String.number`) is accepted again, as in 1.30.0.

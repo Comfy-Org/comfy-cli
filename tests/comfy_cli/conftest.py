@@ -87,6 +87,9 @@ def _isolate_ambient_api_keys(monkeypatch):
     # A selected cloud project would add a header to every cloud request.
     monkeypatch.delenv("COMFY_CLOUD_PROJECT_ID", raising=False)
     monkeypatch.setattr("comfy_cli.cloud_project._flag_value", None)
+    # A download state directory left in the shell would move every test's
+    # `.comfy-downloads` out of its tmp workspace.
+    monkeypatch.delenv("COMFY_DOWNLOAD_STATE_DIR", raising=False)
 
 
 @pytest.fixture(autouse=True)
