@@ -61,6 +61,9 @@ The default branch is **`main`** — branch off `main` and open PRs against it.
 - New commands are registered in `comfy_cli/cmdline.py`; subcommands live under
   `comfy_cli/command/<name>/`. See [`CONTRIBUTING.md`](CONTRIBUTING.md#adding-a-new-command)
   for the boilerplate.
+- A bug fix's test drives the wiring that broke (the call site, default or flag
+  named in the report), not only the helper it calls. In the PR, name the line
+  whose reversion the new test catches. Examples: `tests/comfy_cli/test_bugfix_wiring.py`.
 - End-to-end tests are disabled by default; enable them with `TEST_E2E=true pytest
   tests/e2e/` (see [`docs/TESTING-e2e.md`](docs/TESTING-e2e.md)).
 
