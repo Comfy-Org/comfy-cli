@@ -58,6 +58,19 @@ def _renderer_lifecycle():
     reset_renderer_for_testing()
 
 
+@pytest.fixture(autouse=True)
+def _argv0_is_a_test_runner(monkeypatch):
+    """Grant hints name the CLI from ``sys.argv[0]`` (``_cli_invocation``).
+
+    Under ``python -m pytest`` that is pytest's ``__main__.py``, which reads as
+    "started as a module" and turns every ``comfy agent ...`` hint into
+    ``python -m comfy_cli agent ...``. Pin a plain test-runner name so the
+    expected hints do not depend on how pytest was launched; the test that
+    covers ``argv[0]`` itself still sets its own.
+    """
+    monkeypatch.setattr(sys, "argv", ["/usr/bin/pytest", *sys.argv[1:]])
+
+
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch) -> Path:
     """A fake home with no credential store in it, and the data dir outside it."""
