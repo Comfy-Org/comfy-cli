@@ -1,8 +1,7 @@
 """`comfy storage daemon-credential issue|ls|revoke` against a stub of Asset Manager's admin API.
 
-The stub is a real HTTP server on loopback answering as the merged admin API
-does (Comfy-Org/cloud services/asset-manager/api/admin.yaml): its routes, its
-`{code, message}` refusals and its page tokens. Each test reads what the stub
+The stub is a real HTTP server on loopback answering as Asset Manager's admin
+API does: its routes, its `{code, message}` refusals and its page tokens. Each test reads what the stub
 received, so a resend or a request that should never have gone out shows.
 """
 
