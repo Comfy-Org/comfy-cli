@@ -68,6 +68,12 @@ jobs:
         run: |
           uv run --locked --extra dev pytest tests/comfy_cli/command/test_assets_library.py tests/comfy_cli/command/test_model_upload_resume.py
 
+      - name: Test storage daemon credentials
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          uv run --locked --extra dev pytest tests/comfy_cli/command/test_storage_daemon_credential.py -v
+
       - name: Test e2e
         env:
           PYTHONPATH: ${{ github.workspace }}

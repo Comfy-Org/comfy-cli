@@ -2302,6 +2302,85 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "slice ids.",
         "use one of `details.slices`",
     ),
+    # --- storage daemon credentials (`comfy storage daemon-credential`) -------
+    ErrorCode(
+        "storage_not_signed_in",
+        "No Cloud token was found (COMFY_CLOUD_AUTH_TOKEN, else the `comfy cloud login` sign-in), or Asset "
+        "Manager refused the one sent with HTTP 401 `invalid_token`, after one refresh of a stored sign-in. A "
+        "workspace API key is never sent. Nothing changed.",
+        "if COMFY_CLOUD_AUTH_TOKEN is set, replace or unset it, since it is sent first; otherwise run "
+        "`comfy cloud login` against the environment COMFY_ASSET_MANAGER_URL names, then retry",
+    ),
+    ErrorCode(
+        "storage_not_permitted",
+        "Asset Manager answered HTTP 403 `not_permitted`: the token's person is not on the environment's list of "
+        "Comfy's admins, is not signed in to Comfy's workspace, or the token is not from `comfy cloud login` "
+        "(another client's token is refused). Nothing changed.",
+        "if COMFY_CLOUD_AUTH_TOKEN is set, replace or unset it, since it is sent first; otherwise sign in with "
+        "`comfy cloud login` as one of Comfy's admins, in Comfy's workspace",
+    ),
+    ErrorCode(
+        "storage_credential_not_found",
+        "Asset Manager answered HTTP 404 `missing`: Comfy holds no storage daemon credential with that id.",
+        "check the id with `comfy storage daemon-credential ls`",
+    ),
+    ErrorCode(
+        "storage_endpoint_not_found",
+        "The URL answered HTTP 404 naming no credential, so Asset Manager's admin API is not served there. "
+        "Production's platform API, the default, does not serve it yet.",
+        "for dev, set COMFY_ASSET_MANAGER_URL=https://testplatformapi.comfy.org/asset-manager",
+    ),
+    ErrorCode(
+        "storage_invalid_credential_id",
+        "`comfy storage daemon-credential revoke` was given an empty id or one holding a dot, which Asset Manager "
+        "never issues; a dot usually means a secret was pasted. Nothing was sent, and the id is not echoed.",
+        "pass the credential id `comfy storage daemon-credential ls` shows",
+    ),
+    ErrorCode(
+        "storage_unavailable",
+        "Asset Manager answered HTTP 503 `unavailable`: it could not check the token yet and nothing changed, or, "
+        "for a revoke, the credential is revoked but claims begun before it were still running 10 seconds later.",
+        "run the same command again",
+    ),
+    ErrorCode(
+        "storage_bad_request",
+        "Asset Manager answered HTTP 400 `invalid_request` to a request this CLI built.",
+        "report the message as a comfy-cli bug",
+    ),
+    ErrorCode(
+        "storage_server_error",
+        "An Asset Manager admin request failed in transport, answered another HTTP 5xx or status, or answered in "
+        "a shape this CLI cannot read. An issue is never sent again, so one that failed this way may have issued "
+        "a credential nobody holds.",
+        "check network access and COMFY_ASSET_MANAGER_URL; after a failed issue, run "
+        "`comfy storage daemon-credential ls`: a credential issued at the failed attempt's time with no last "
+        "poll may be the lost one; the list is shared, so confirm no other admin issued it before revoking it, "
+        "then issue again",
+    ),
+    ErrorCode(
+        "storage_insecure_url",
+        "COMFY_ASSET_MANAGER_URL is neither https nor loopback, so no token was sent to it.",
+        "set COMFY_ASSET_MANAGER_URL to an https:// URL, or unset it for production's",
+    ),
+    ErrorCode(
+        "storage_secret_file_exists",
+        "`comfy storage daemon-credential issue --secret-file` named a path that already exists, so nothing was "
+        "issued; an existing file could hold a running storage daemon's secret.",
+        "name a new file",
+    ),
+    ErrorCode(
+        "storage_secret_file_unwritable",
+        "The --secret-file could not be created, so nothing was issued; or the credential was issued and its "
+        "secret could not be written, in which case `details.credential_id` names it and no copy of the secret "
+        "is left.",
+        "fix the path; where `details.credential_id` is set, revoke that credential and issue another",
+    ),
+    ErrorCode(
+        "storage_revoke_needs_confirm",
+        "`comfy storage daemon-credential revoke` needs confirmation, and nothing could answer the prompt. "
+        "Nothing was revoked.",
+        "pass --yes to revoke without prompting",
+    ),
 )
 
 
