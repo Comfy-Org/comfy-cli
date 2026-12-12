@@ -165,14 +165,29 @@ def state_base(workspace: Path) -> Path:
 def state_dir(workspace: Path) -> Path:
     """Return :func:`state_base` and ensure it exists, owner-only."""
     base = state_base(workspace)
+    override = state_override() is not None and sys.platform != "win32"
+    if override and os.path.lexists(base):
+        # Check an existing override leaf before touching it: chmod follows a
+        # symlink, and tightening a shared leaf would accept records another
+        # user could already have planted.
+        _refuse_foreign_state_dir(base)
+        return base
     base.mkdir(parents=True, exist_ok=True, mode=STATE_DIR_MODE)
     if sys.platform != "win32":
         # mkdir's mode is masked by the umask, and the directory may predate
         # this code, so tighten it explicitly.
         with contextlib.suppress(OSError):
             base.chmod(STATE_DIR_MODE)
-        if state_override() is not None:
+        if override:
             _refuse_foreign_state_dir(base)
+    return base
+
+
+def _checked_state_base(workspace: Path) -> Path:
+    """:func:`state_base` for readers, refusing a foreign override leaf without creating it."""
+    base = state_base(workspace)
+    if state_override() is not None and sys.platform != "win32" and os.path.lexists(base):
+        _refuse_foreign_state_dir(base)
     return base
 
 
@@ -1020,8 +1035,11 @@ def _sort_key(state: DownloadState) -> tuple[str, str]:
 
 
 def list_all(workspace: Path) -> list[DownloadState]:
-    """Every readable state file, newest ``started_at`` first."""
-    base = state_base(workspace)
+    """Every readable state file, newest ``started_at`` first.
+
+    Raises :class:`PermissionError` when the override leaf is not the user's own.
+    """
+    base = _checked_state_base(workspace)
     if not base.is_dir():
         return []
     states = [s for s in (read_path(p) for p in sorted(base.glob("*.json"))) if s is not None]
@@ -1228,8 +1246,8 @@ def prune(workspace: Path) -> int:
         _sweep_claims(workspace_claims_dir(workspace), default_dir, sweep_tmp=True)
     with contextlib.suppress(OSError):
         _sweep_claims(global_state_dir(), default_dir)
-    base = state_base(workspace)
     try:
+        base = _checked_state_base(workspace)
         if not base.is_dir():
             return 0
         paths = sorted(base.glob("*.json"))
