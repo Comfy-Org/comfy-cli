@@ -35,6 +35,7 @@ history.
 - `comfy workflow check --where cloud` checks a model against its own widget's dropdown: a file one dropdown of a node lists no longer counts as installed for another dropdown of the same node.
 - Converting a UI workflow no longer sends a declared default for an unconnected optional socket input (for example `null` for `WanVideoModelLoader.lora`).
 - A `NUMBER` input with no `widgetType` override is a connection socket, not a widget, matching the frontend and the workflow converter. Setting a value on one (for example `Number to String.number`) is now refused. A `NUMBER` input that declares a `widgetType` (for example `"FLOAT"`) is still an editable widget.
+- `comfy deploy models rm` no longer says a file is deleted from the deployment's disk where the deployment uses its workspace's model storage: there it asks "It is removed from this deployment and stays in your workspace's model storage", as comfy-deploy's `readsWorkspaceModelStore` says. Where comfy-deploy does not send that field, or the read fails, it asks as before.
 
 ## [1.30.0] - 2026-12-10
 

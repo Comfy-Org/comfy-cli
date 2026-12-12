@@ -51,6 +51,12 @@ _REMOVE_TEXT = (
     "Remove lora.safetensors? It is deleted from this deployment's disk, and jobs that name it will fail. A job "
     "already running may still finish, and a worker that already loaded it may keep using it for a few minutes."
 )
+_STORE_REMOVE_TEXT = (
+    "Remove lora.safetensors? It is removed from this deployment and stays in your workspace's model storage, and "
+    "jobs that name it will fail. A job already running may still finish, and a worker that already loaded it may "
+    "keep using it for a few minutes."
+)
+_UNSET = object()
 
 
 def _parts(*numbers: int, sig: str = "a", expires: str = _LATER) -> list[JsonObject]:
@@ -135,9 +141,13 @@ class Control:
         refusal: tuple[int, JsonObject] | None = None,
         statuses: tuple[str, ...] = ("ready",),
         models: list[JsonObject] | None = None,
+        reads_store: object = _UNSET,
+        read_status: int = 200,
     ) -> None:
         self.log = log
         self.refusal = refusal
+        self.reads_store = reads_store
+        self.read_status = read_status
         self.statuses = list(statuses)
         self.models = models
         self.calls: list[tuple[str, str, JsonObject | None]] = []
@@ -164,6 +174,12 @@ class Control:
             return 202, {**_ENTRY, "status": "removing"}
         if (method, path) == ("GET", "/v1/deployments"):
             return 200, {"deployments": [deployment("dep-1", name="production")]}
+        if (method, path) == ("GET", "/v1/deployments/dep-1"):
+            if self.read_status != 200:
+                stream = io.BytesIO(json.dumps({"code": "INTERNAL", "message": "down"}).encode())
+                raise urllib.error.HTTPError(url, self.read_status, "refused", Message(), stream)
+            read = deployment("dep-1", name="production")
+            return 200, read if self.reads_store is _UNSET else {**read, "readsWorkspaceModelStore": self.reads_store}
         pytest.fail(f"unexpected comfy-deploy call: {method} {url}")
 
     def count(self, method: str, path: str) -> int:
@@ -1295,6 +1311,49 @@ def _promptable(monkeypatch, answer: bool, asked: list[str]) -> None:
 
 def test_rm_asks_once_with_the_remove_text_and_deletes_once(tmp_path, monkeypatch) -> None:
     control, asked = Control([], models=_LISTED), []
+    _install(monkeypatch, tmp_path, control)
+    _promptable(monkeypatch, True, asked)
+
+    result = _invoke("rm", "dep-1", "lora.safetensors", pretty=True)
+
+    assert result.exit_code == 0, result.output
+    assert asked == [_REMOVE_TEXT]
+    assert control.count("DELETE", f"{_MODELS}/model-1") == 1
+
+
+@pytest.mark.parametrize(
+    ("reads_store", "question"),
+    [(True, _STORE_REMOVE_TEXT), (False, _REMOVE_TEXT), (_UNSET, _REMOVE_TEXT)],
+    ids=["store", "own-disk", "older-api"],
+)
+def test_rm_words_the_question_by_whether_the_deployment_reads_its_workspace_store(
+    tmp_path, monkeypatch, reads_store, question
+) -> None:
+    control, asked = Control([], models=_LISTED, reads_store=reads_store), []
+    _install(monkeypatch, tmp_path, control)
+    _promptable(monkeypatch, True, asked)
+
+    result = _invoke("rm", "dep-1", "lora.safetensors", pretty=True)
+
+    assert result.exit_code == 0, result.output
+    assert asked == [question]
+    assert control.count("DELETE", f"{_MODELS}/model-1") == 1
+
+
+def test_rm_refused_without_yes_carries_the_store_wording(tmp_path, monkeypatch) -> None:
+    control = Control([], models=_LISTED, reads_store=True)
+    _install(monkeypatch, tmp_path, control)
+
+    result = _invoke("rm", "dep-1", "lora.safetensors")
+
+    error = _envelope(result)["error"]
+    assert error["code"] == "deploy_model_remove_needs_confirm"
+    assert error["details"]["question"] == _STORE_REMOVE_TEXT
+    assert control.count("DELETE", f"{_MODELS}/model-1") == 0
+
+
+def test_rm_whose_deployment_read_fails_asks_as_today_and_still_removes(tmp_path, monkeypatch) -> None:
+    control, asked = Control([], models=_LISTED, read_status=500), []
     _install(monkeypatch, tmp_path, control)
     _promptable(monkeypatch, True, asked)
 
