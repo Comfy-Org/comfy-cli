@@ -6,10 +6,12 @@ on the template means "use a default filename in this directory."
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import re
 from pathlib import Path
+from string import Formatter
 
 import httpx
 
@@ -34,13 +36,32 @@ _EXT_FROM_MIME = {
 # are file-name text, never path text: anything outside this set becomes ``_``
 # and leading dots go, so ``..`` or ``/etc/x`` cannot leave the download dir.
 _UNSAFE_NAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+_WINDOWS_DEVICE = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])", re.IGNORECASE)
 _SAFE_EXT = re.compile(r"[a-z0-9]{1,10}")
 _MAX_NAME_LEN = 128
 
 
 def _safe_name(value: str) -> str:
-    name = _UNSAFE_NAME_CHARS.sub("_", str(value)).lstrip(".")[:_MAX_NAME_LEN]
-    return name or "output"
+    original = str(value)
+    name = _UNSAFE_NAME_CHARS.sub("_", original).lstrip(".")
+    reserved = _WINDOWS_DEVICE.fullmatch(name.partition(".")[0])
+    if (
+        name
+        and name == original
+        and name == name.lower()
+        and len(name) <= _MAX_NAME_LEN
+        and not name.endswith(".")
+        and not reserved
+    ):
+        return name
+    if reserved:
+        name = f"_{name}"
+    # Replacing characters and truncating both lose information. Keep a
+    # digest of the full ID so those jobs still get distinct destinations.
+    digest = hashlib.sha256(original.encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
+    prefix = (name or "output")[: _MAX_NAME_LEN - len(digest) - 1]
+    # The separator cannot appear in an unchanged ID.
+    return f"{prefix}~{digest}"
 
 
 def _safe_ext(ext: str, default: str = "png") -> str:
@@ -61,7 +82,7 @@ def _ext_from_response(resp: httpx.Response) -> str:
     return guess.lstrip(".") or "bin"
 
 
-def _resolve_template(template: str, request_id: str, index: int, ext: str) -> Path:
+def _resolve_template(template: str, request_id: str, index: int, ext: str, *, auto_index: bool = False) -> Path:
     """Fill the user's template. Only ``template`` may name directories: the
     remote ``request_id`` and ``ext`` are reduced to one safe file-name part."""
     request_id, ext = _safe_name(request_id), _safe_ext(ext, "bin")
@@ -69,6 +90,21 @@ def _resolve_template(template: str, request_id: str, index: int, ext: str) -> P
         # Directory shorthand.
         path = Path(template) / f"{request_id}_{index}.{ext}"
     else:
+        if auto_index:
+            # Replace a literal extension or the extension field, leaving format specs intact.
+            literal_tail = ""
+            has_extension_field = False
+            for literal, field, _, _ in Formatter().parse(template):
+                literal_tail += literal
+                if field is not None:
+                    has_extension_field = field == "ext" and literal_tail.endswith(".")
+                    literal_tail = "x.{ext}" if has_extension_field else "x"
+            suffix = Path(literal_tail).suffix
+            if suffix and not (has_extension_field and suffix == ".{ext}"):
+                suffix = suffix.replace("{", "{{").replace("}", "}}")
+            if suffix:
+                template = template.removesuffix(suffix)
+            template += "_{index}.{ext}"
         path = Path(template.format(request_id=request_id, index=index, ext=ext))
     return path.expanduser()
 
@@ -83,12 +119,10 @@ def save_urls(urls: list[str], template: str, request_id: str) -> list[Path]:
     user who typed ``--download out.mp4`` doesn't silently get a thumbnail
     JPEG written into ``out.mp4`` because the model returned two URLs."""
     saved: list[Path] = []
-    auto_index = len(urls) > 1 and "{index}" not in template and not template.endswith(("/", "\\"))
+    auto_index = len(urls) > 1 and "{index}" not in template
     for i, url in enumerate(urls):
         ext = _ext_from_url(url)
-        dest = _resolve_template(template, request_id, i, ext)
-        if auto_index:
-            dest = dest.with_name(f"{dest.stem}_{i}.{ext}")
+        dest = _resolve_template(template, request_id, i, ext, auto_index=auto_index)
         dest.parent.mkdir(parents=True, exist_ok=True)
         data = client.download_bytes(url)
         dest.write_bytes(data)
@@ -103,12 +137,10 @@ def save_inline_blobs(blobs: list[tuple[str, bytes]], template: str, request_id:
     a directory shorthand, multi-blob responses get ``_<i>`` inserted before
     the suffix so the first blob doesn't get silently overwritten."""
     saved: list[Path] = []
-    auto_index = len(blobs) > 1 and "{index}" not in template and not template.endswith(("/", "\\"))
+    auto_index = len(blobs) > 1 and "{index}" not in template
     for i, (mime, data) in enumerate(blobs):
         ext = _safe_ext(_EXT_FROM_MIME.get(mime) or (mimetypes.guess_extension(mime) or ".png").lstrip(".") or "png")
-        dest = _resolve_template(template, request_id, i, ext)
-        if auto_index:
-            dest = dest.with_name(f"{dest.stem}_{i}.{ext}")
+        dest = _resolve_template(template, request_id, i, ext, auto_index=auto_index)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
         saved.append(dest)
