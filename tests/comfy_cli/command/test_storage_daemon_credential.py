@@ -36,6 +36,9 @@ _REVOKE_TEXT = f"Revoke storage daemon credential {_ID}?"
 class Reply:
     status: int
     body: object = None
+    raw: bytes | None = None
+    #: Send half the body as one chunk, then close before the last chunk, as a cut-off answer does.
+    truncated: bool = False
 
 
 @dataclass
@@ -75,6 +78,8 @@ def admin_api(monkeypatch) -> Iterator[AdminAPI]:
     api = AdminAPI()
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def _answer(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             reply = api.answer(
@@ -86,10 +91,19 @@ def admin_api(monkeypatch) -> Iterator[AdminAPI]:
                     api_key=self.headers.get("X-API-Key"),
                 )
             )
-            payload = b"" if reply.body is None else json.dumps(reply.body).encode()
+            payload = (
+                reply.raw if reply.raw is not None else b"" if reply.body is None else json.dumps(reply.body).encode()
+            )
             self.send_response(reply.status)
             if payload:
                 self.send_header("Content-Type", "application/json")
+            if reply.truncated:
+                half = payload[: len(payload) // 2]
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(f"{len(half):x}\r\n".encode() + half + b"\r\n")
+                self.close_connection = True
+                return
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
@@ -653,15 +667,71 @@ def test_the_credential_id_is_redacted_in_tracking() -> None:
     assert filter_command_kwargs({"credential_id": _ID}) == {"credential_id": "<redacted>"}
 
 
-def test_issue_claims_owner_only_reading_only_where_file_modes_apply(admin_api, tmp_path, monkeypatch) -> None:
-    admin_api.replies = [Reply(201, _ISSUED)]
-    monkeypatch.setattr("comfy_cli.command.storage.command._file_modes_apply", lambda: False)
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows access lists")
+def test_on_windows_the_secret_file_grants_access_to_its_owner_alone(admin_api, tmp_path) -> None:
+    import subprocess
 
-    result = _invoke("issue", "--secret-file", str(tmp_path / "daemon.token"), pretty=True)
+    admin_api.replies = [Reply(201, _ISSUED)]
+    secret_file = tmp_path / "daemon.token"
+
+    result = _invoke("issue", "--secret-file", str(secret_file))
 
     assert result.exit_code == 0, result.output
-    assert "readable only by you" not in result.output
-    assert "it was not printed" in result.output
+    listed = subprocess.run(["icacls", str(secret_file)], capture_output=True, text=True, check=True).stdout
+    entries = [line for line in listed.splitlines() if ":(" in line]
+    assert len(entries) == 1, listed
+    assert os.environ["USERNAME"].lower() in entries[0].lower(), listed
+
+
+def test_a_file_whose_access_cannot_be_limited_is_removed_before_any_call(admin_api, tmp_path, monkeypatch) -> None:
+    def refused(_path) -> None:
+        raise OSError("icacls, which sets the file's access, was not found")
+
+    monkeypatch.setattr("comfy_cli.command.storage.command._restrict_to_owner", refused)
+    secret_file = tmp_path / "daemon.token"
+
+    error = _envelope(_invoke("issue", "--secret-file", str(secret_file)))["error"]
+
+    assert error["code"] == "storage_secret_file_unwritable"
+    assert not secret_file.exists()
+    assert admin_api.received == []
+
+
+def test_a_failed_write_whose_file_cannot_be_removed_names_the_file(admin_api, tmp_path, monkeypatch) -> None:
+    admin_api.replies = [Reply(201, _ISSUED)]
+    secret_file = tmp_path / "daemon.token"
+
+    def full_disk(_fd: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("comfy_cli.command.storage.command.os.fsync", full_disk)
+    monkeypatch.setattr("comfy_cli.command.storage.command._remove_quietly", lambda _path: False)
+
+    error = _envelope(_invoke("issue", "--secret-file", str(secret_file)))["error"]
+
+    assert f"{secret_file} may still hold it" in error["message"]
+    assert "no copy of it is left" not in error["message"]
+    assert f"revoke {_ID}" in error["message"]
+
+
+def test_an_error_body_json_cannot_parse_still_maps_by_status(admin_api) -> None:
+    admin_api.default = Reply(503, raw=b'{"code": ' + b"9" * 5000 + b"}")
+
+    error = _envelope(_invoke("ls"))["error"]
+
+    assert error["code"] == "storage_unavailable"
+
+
+@pytest.mark.parametrize("command", list(_COMMANDS))
+def test_a_cut_off_answer_is_a_server_error_and_never_resent(admin_api, command) -> None:
+    args, method = _COMMANDS[command]
+    admin_api.default = Reply(201 if command == "issue" else 200, _ISSUED, truncated=True)
+
+    result = _invoke(*args)
+
+    assert result.exit_code == 1
+    assert _envelope(result)["error"]["code"] == "storage_server_error"
+    assert [request.method for request in admin_api.received] == [method]
 
 
 def test_os_open_creates_the_file_owner_only_even_under_a_permissive_umask(admin_api, tmp_path) -> None:

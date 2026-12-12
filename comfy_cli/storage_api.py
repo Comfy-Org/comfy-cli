@@ -105,7 +105,8 @@ def _error_body(error: urllib.error.HTTPError, url: str) -> tuple[str | None, st
         return None, None
     try:
         parsed = json.loads(raw) if raw else None
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+    # Any ValueError: json.loads also raises a plain one, e.g. for an integer past the digit limit.
+    except (ValueError, RecursionError):
         return None, None
     if not isinstance(parsed, dict):
         return None, None
@@ -204,6 +205,13 @@ class StorageClient:
             raise _http_error(operation, error, url) from error
         except (TimeoutError, urllib.error.URLError) as error:
             raise _transport_error(operation, error) from error
+        except (OSError, http.client.HTTPException) as error:
+            # The answer was cut off after its status line, so an issue may have made a credential: never resent.
+            raise StorageAPIError(
+                code="storage_server_error",
+                message=f"Asset Manager's answer was cut off: {error!r}",
+                details={"operation": operation},
+            ) from error
         except ResponseTooLarge as error:
             raise StorageAPIError(
                 code="storage_server_error", message=str(error), details={"operation": operation}

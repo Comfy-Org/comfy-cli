@@ -5,7 +5,9 @@ Asset Manager answers only Comfy's admins, signed in with ``comfy cloud login``.
 
 from __future__ import annotations
 
+import getpass
 import os
+import subprocess
 from pathlib import Path
 from typing import Annotated
 
@@ -78,7 +80,7 @@ def _claim_secret_file(path: Path) -> int:
     """
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     try:
-        return os.open(path, flags, 0o600)
+        fd = os.open(path, flags, 0o600)
     except FileExistsError as error:
         raise SecretFileError(
             code="storage_secret_file_exists",
@@ -91,6 +93,39 @@ def _claim_secret_file(path: Path) -> int:
             message=f"cannot create {path}: {error.strerror or error}",
             details={"secret_file": str(path)},
         ) from error
+    try:
+        _restrict_to_owner(path)
+    except (OSError, subprocess.SubprocessError) as error:
+        os.close(fd)
+        _remove_quietly(path)
+        raise SecretFileError(
+            code="storage_secret_file_unwritable",
+            message=f"cannot make {path} readable only by you: {error}",
+            details={"secret_file": str(path)},
+        ) from error
+    return fd
+
+
+def _restrict_to_owner(path: Path) -> None:
+    """On Windows, where a file's mode sets only its read-only flag, replace its inherited access with its owner's.
+
+    POSIX needs nothing more: ``os.open``'s mode 0600 already limits it.
+    """
+    if os.name != "nt":
+        return
+    from comfy_cli._safe_exec import resolve_binary
+
+    icacls = resolve_binary("icacls")
+    if icacls is None:
+        raise OSError("icacls, which sets the file's access, was not found")
+    domain, user = os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME") or getpass.getuser()
+    account = f"{domain}\\{user}" if domain else user
+    subprocess.run(
+        [icacls, str(path), "/inheritance:r", "/grant:r", f"{account}:F"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
 
 
 def _write_secret(fd: int, path: Path, secret: str, credential_id: str) -> None:
@@ -100,33 +135,32 @@ def _write_secret(fd: int, path: Path, secret: str, credential_id: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
     except OSError as error:
-        _remove_quietly(path)
+        left = "no copy of it is left" if _remove_quietly(path) else f"{path} may still hold it, so delete that file"
         raise SecretFileError(
             code="storage_secret_file_unwritable",
             message=f"credential {credential_id} was issued, but its secret could not be written to {path} "
-            f"({error.strerror or error}); no copy of it is left: revoke it with "
+            f"({error.strerror or error}); {left}, revoke it with "
             f"`comfy storage daemon-credential revoke {credential_id}` and issue another",
             details={"secret_file": str(path), "credential_id": credential_id},
         ) from error
 
 
-def _file_modes_apply() -> bool:
-    """Whether a file's mode limits who reads it; on Windows it sets only the read-only flag."""
-    return os.name == "posix"
-
-
-def _remove_quietly(path: Path) -> None:
+def _remove_quietly(path: Path) -> bool:
+    """Remove the file, and say whether it is gone."""
     try:
         path.unlink()
+    except FileNotFoundError:
+        return True
     except OSError:
-        pass
+        return False
+    return True
 
 
 @credential_app.command(
     "issue",
     help=(
         "Issue a credential for Comfy's storage daemons. Its secret is shown only once: with --secret-file it "
-        "goes to a new file (mode 0600 on Linux and macOS) and is never printed."
+        "goes to a new file only you can read, and is never printed."
     ),
 )
 @tracking.track_command("storage")
@@ -135,7 +169,7 @@ def issue_cmd(
         Path | None,
         typer.Option(
             "--secret-file",
-            help="Write the secret to this new file, mode 0600 on Linux and macOS, instead of printing it. An existing file is refused.",
+            help="Write the secret to this new file, readable only by you, instead of printing it. An existing file is refused.",
             show_default=False,
         ),
     ] = None,
@@ -182,8 +216,7 @@ def issue_cmd(
         raise _fail(renderer, error, _ISSUE) from error
     if renderer.is_pretty():
         renderer.success(f"Issued storage daemon credential {credential_id}.")
-        owner_only = ", readable only by you" if _file_modes_apply() else ""
-        renderer.print(Text(f"Its secret is in {path}{owner_only}; it was not printed."))
+        renderer.print(Text(f"Its secret is in {path}, readable only by you; it was not printed."))
         renderer.print(_next_step(path))
     renderer.emit(
         {"credential_id": credential_id, "secret_file": str(path)},
