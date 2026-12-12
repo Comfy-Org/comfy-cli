@@ -6,6 +6,7 @@ on the template means "use a default filename in this directory."
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import re
@@ -39,8 +40,15 @@ _MAX_NAME_LEN = 128
 
 
 def _safe_name(value: str) -> str:
-    name = _UNSAFE_NAME_CHARS.sub("_", str(value)).lstrip(".")[:_MAX_NAME_LEN]
-    return name or "output"
+    original = str(value)
+    name = _UNSAFE_NAME_CHARS.sub("_", original).lstrip(".")
+    if name and name == original and len(name) <= _MAX_NAME_LEN:
+        return name
+    # Replacing characters and truncating both lose information. Keep a
+    # digest of the full ID so those jobs still get distinct destinations.
+    digest = hashlib.sha256(original.encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
+    prefix = (name or "output")[: _MAX_NAME_LEN - len(digest) - 1]
+    return f"{prefix}-{digest}"
 
 
 def _safe_ext(ext: str, default: str = "png") -> str:

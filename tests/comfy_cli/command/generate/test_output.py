@@ -81,3 +81,16 @@ def test_save_binary_response_keeps_a_remote_job_id_inside_the_download_dir(tmp_
 
 def test_a_benign_job_id_and_extension_are_unchanged(tmp_path):
     assert output._resolve_template(f"{tmp_path}/", "req-01.AB_c", 0, "webp") == tmp_path / "req-01.AB_c_0.webp"
+
+
+@pytest.mark.parametrize("names", [("a:b", "a_b"), ("a" * 128 + "x", "a" * 128 + "y"), ("", "output")])
+@pytest.mark.parametrize("template", ["out/", "out/{request_id}.{ext}"])
+def test_download_distinguishes_job_ids(tmp_path, monkeypatch, names, template):
+    monkeypatch.setattr(output.client, "download_bytes", lambda url: url.encode())
+    first, second = (
+        output.save_urls([f"https://cdn.example/{index}.png"], f"{tmp_path}/{template}", name)[0]
+        for index, name in enumerate(names)
+    )
+    assert first != second
+    assert first.read_bytes() == b"https://cdn.example/0.png"
+    assert second.read_bytes() == b"https://cdn.example/1.png"
