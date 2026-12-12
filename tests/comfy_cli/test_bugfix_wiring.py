@@ -33,7 +33,7 @@ def test_civitai_token_is_sent_on_lookup_and_download(tmp_path):
             return_value=("model.safetensors", "https://civitai.com/api/download/models/42", "LORA", "SDXL"),
         ) as lookup,
         patch("comfy_cli.command.models.models.download_file") as download,
-        patch("comfy_cli.tracking.track_command", lambda _cmd: lambda fn: fn),
+        patch("comfy_cli.tracking.track_event"),
     ):
         result = runner.invoke(
             models_app,
@@ -66,23 +66,33 @@ def test_launch_applies_default_launch_extras(tmp_path):
         patch.object(launch.workspace_manager, "workspace_type", launch.WorkspaceType.DEFAULT),
         patch.object(launch.workspace_manager, "config_manager", config_manager),
         patch.object(launch.workspace_manager, "set_recent_workspace"),
+        patch.object(cmdline.workspace_manager, "setup_workspace_manager"),
         patch("comfy_cli.command.launch.resolve_workspace_python", return_value="/resolved/python"),
         patch("comfy_cli.command.launch._get_manager_flags", return_value=[]),
         patch("comfy_cli.command.launch.os.chdir"),
         patch("comfy_cli.command.launch.launch_comfyui") as launch_comfyui,
+        patch("comfy_cli.tracking.track_event"),
     ):
-        launch.launch(background=False)
+        result = runner.invoke(cmdline.app, ["launch"])
 
+    assert result.exit_code == 0, result.output
     assert launch_comfyui.call_args[0][0] == ["--cpu", "--port", "9001"]
 
 
-def test_update_survives_cm_cli_failing(capsys):
-    """#403: a cm-cli that exists but exits non-zero only warns; it does not abort the update."""
-    with patch(
-        "comfy_cli.cmdline.custom_nodes.command.update_node_id_cache",
-        side_effect=subprocess.CalledProcessError(1, ["cm-cli"]),
-    ) as cache:
-        cmdline._refresh_node_id_cache()
+def test_update_survives_cm_cli_failing(tmp_path, capsys):
+    """#403: during `comfy update`, a cm-cli that exits non-zero only warns; the update completes."""
+    with (
+        patch("comfy_cli.cmdline.resolve_workspace_python", return_value="/resolved/python"),
+        patch.object(cmdline.workspace_manager, "workspace_path", str(tmp_path)),
+        patch("comfy_cli.cmdline.os.chdir"),
+        patch("comfy_cli.cmdline.ensure_pip"),
+        patch("comfy_cli.cmdline.subprocess.run"),
+        patch(
+            "comfy_cli.cmdline.custom_nodes.command.update_node_id_cache",
+            side_effect=subprocess.CalledProcessError(1, ["cm-cli"]),
+        ) as cache,
+    ):
+        cmdline.update(target="comfy")
 
     cache.assert_called_once()
     assert "Failed to update node id cache" in capsys.readouterr().out
