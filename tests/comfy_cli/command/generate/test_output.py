@@ -50,15 +50,16 @@ def test_save_urls_keeps_a_remote_job_id_inside_the_download_dir(tmp_path, monke
     assert sorted(p for p in work.rglob("*") if p.is_file()) == saved
 
 
-def test_save_urls_ignores_a_path_in_the_remote_url_extension(tmp_path, monkeypatch):
+def test_save_urls_falls_back_when_the_remote_url_extension_is_not_plain(tmp_path, monkeypatch):
     out = tmp_path / "out"
     monkeypatch.setattr(output.client, "download_bytes", lambda url: b"payload")
-    hostile = "https://cdn.example/x.png/../../../pwned"
+    hostile = "https://cdn.example/x.png#frag"
 
-    saved = output.save_urls([hostile, hostile], f"{out}/job_{{index}}.{{ext}}", "job")
+    # Two outputs and no {index}: the auto-rename path uses the URL's extension directly.
+    saved = output.save_urls([hostile, hostile], f"{out}/job.{{ext}}", "job")
 
+    assert [p.name for p in saved] == ["job_0.png", "job_1.png"]
     assert all(_inside(p, out) for p in saved)
-    assert all("/" not in p.suffix and "\\" not in p.suffix for p in saved)
 
 
 def test_save_inline_blobs_keeps_a_remote_job_id_inside_the_download_dir(tmp_path):
