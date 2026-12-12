@@ -2271,7 +2271,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ErrorCode(
         "deploy_model_remove_needs_confirm",
         "`comfy deploy models rm` was run without `--yes` in a non-interactive context. Removing deletes the file "
-        "from the deployment's disk, so it is refused without consent; `details.deploymentId` and "
+        "from the deployment's disk, or, where the deployment uses its workspace's model storage, takes it off the "
+        "deployment and leaves it there, so it is refused without consent; `details.deploymentId` and "
         "`details.modelId` name what it would remove and `details.question` carries the question.",
         "pass `--yes` to remove the file",
     ),
