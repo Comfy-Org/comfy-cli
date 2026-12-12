@@ -17,6 +17,7 @@ history.
 
 ### Fixed
 
+- `comfy workflow models` and `comfy workflow check --where cloud` match a download note to the loader that names the file. Two loaders naming one file name for different folders (a VAE and a checkpoint, say) each get their own folder and link, so `missing[]` offers two downloads instead of sending both to the first folder. When notes disagree and the loader implies no folder, no link is offered rather than a guess.
 - `comfy deploy models rm` no longer says a file is deleted from the deployment's disk where the deployment uses its workspace's model storage: there it asks "It is removed from this deployment and stays in your workspace's model storage", as comfy-deploy's `readsWorkspaceModelStore` says. Where comfy-deploy does not send that field, or the read fails, it asks as before.
 
 ## [1.31.0] - 2026-12-12
