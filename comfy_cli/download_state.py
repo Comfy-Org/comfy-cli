@@ -177,32 +177,12 @@ def state_dir(workspace: Path) -> Path:
 
 
 def _ensure_override_leaf(base: Path) -> Path:
-    """Create the override leaf exclusively, or check an existing one without changing it.
-
-    The override parent may be shared, so another process can create or swap the
-    leaf at any moment. ``mkdir`` without ``exist_ok`` never follows or reuses a
-    leaf someone else made: an existing one is only checked. A leaf this call made
-    is tightened through a descriptor opened with ``O_NOFOLLOW``, so a symlink
-    swapped in after ``mkdir`` is refused and its target's mode is never changed.
-    """
+    """Create a private override leaf and validate it without changing permissions."""
     base.parent.mkdir(parents=True, exist_ok=True)
-    try:
+    with contextlib.suppress(FileExistsError):
         base.mkdir(mode=STATE_DIR_MODE)
-    except FileExistsError:
-        _refuse_foreign_state_dir(base)
-        return base
-    try:
-        fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as exc:
-        raise _foreign_state_dir_error(base) from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-            raise _foreign_state_dir_error(base)
-        # mkdir's mode is masked by the umask.
-        os.fchmod(fd, STATE_DIR_MODE)
-    finally:
-        os.close(fd)
+    # The override may live in a shared parent. Never tighten a directory found
+    # at this path: it may have been replaced since mkdir returned.
     _refuse_foreign_state_dir(base)
     return base
 

@@ -66,6 +66,19 @@ posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership
 
 
 @posix_only
+def test_override_leaf_keeps_the_creation_mode(tmp_path, monkeypatch):
+    parent = tmp_path / "state"
+    parent.mkdir()
+    monkeypatch.setenv(download_state.STATE_DIR_ENV, str(parent))
+    previous_umask = os.umask(0o200)
+    try:
+        leaf = download_state.state_dir(tmp_path / "ws")
+    finally:
+        os.umask(previous_umask)
+    assert leaf.stat().st_mode & 0o777 == 0o500
+
+
+@posix_only
 def test_symlinked_override_leaf_is_refused(tmp_path, monkeypatch):
     parent = tmp_path / "shared"
     parent.mkdir()
