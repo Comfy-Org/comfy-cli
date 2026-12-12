@@ -15,6 +15,10 @@ history.
 
 ## [Unreleased]
 
+## [1.31.0] - 2026-12-12
+
+[Full notes](https://github.com/Comfy-Org/comfy-cli/releases/tag/v1.31.0) · 8 commits since v1.30.0. Breaking changes are marked **Breaking** under Changed.
+
 ### Added
 
 - `comfy workflow models <workflow>` lists the model files a workflow needs that the local ComfyUI does not have, with the models folder each belongs in and the download link from the workflow's own notes (`missing[].download` holds the `comfy model download` arguments; offered only for an https link and a plain folder name). An empty model folder still reports its files. `--host`/`--port` pick the server; `--input` compares against a saved `object_info.json`. Run it again after downloading to prove the files arrived.
@@ -29,6 +33,8 @@ history.
 
 - `comfy workflow list/get/save/delete --where local` take `--host` (`host` or `host:port`) and `--port`, like `comfy run`, so the saved-workflow store on a ComfyUI that is not at `127.0.0.1:8188` or `COMFY_LOCAL_URL` can be read and written. Passing either with the cloud store is refused rather than ignored.
 - `COMFY_PARTNER_NODE_TOKEN`: a caller can hand in a renewable partner-node token for runs on a loopback ComfyUI (a local agent on Comfy Desktop, which has no comfy-cli sign-in). It is sent ahead of `COMFY_CLOUD_AUTH_TOKEN` while it has more than a minute left.
+- `comfy knowledge playbook <name>` lists a sliced playbook's slices, and `--slice <id>` loads one (same 8 KiB slice bound as `comfy knowledge authoring`). Existing knowledge commands are unchanged.
+- `comfy build push` records where a build came from (`uiOrigin`): `comfy-cli` at a terminal, `comfy-cli/<agent>` under an agent, written into the spec's definition so later pushes keep it.
 
 ### Fixed
 
@@ -2299,7 +2305,8 @@ from the terminal. Additive and backward-compatible for interactive use.
 [releases page](https://github.com/Comfy-Org/comfy-cli/releases) with
 auto-generated pull-request lists.
 
-[Unreleased]: https://github.com/Comfy-Org/comfy-cli/compare/v1.30.0...HEAD
+[Unreleased]: https://github.com/Comfy-Org/comfy-cli/compare/v1.31.0...HEAD
+[1.31.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.30.0...v1.31.0
 [1.30.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.29.0...v1.30.0
 [1.29.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.28.0...v1.29.0
 [1.28.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.27.0...v1.28.0
