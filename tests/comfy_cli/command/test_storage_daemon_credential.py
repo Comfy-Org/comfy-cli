@@ -715,6 +715,8 @@ def test_on_windows_the_secret_file_grants_access_to_its_owner_alone(admin_api, 
 
     admin_api.replies = [Reply(201, _ISSUED)]
     secret_file = tmp_path / "daemon.token"
+    # pytest's folder grants only accounts the test allows, so let Users read it: a copied entry then shows.
+    subprocess.run(["icacls", str(tmp_path), "/grant", "*S-1-5-32-545:(OI)(CI)R"], capture_output=True, check=True)
 
     result = _invoke("issue", "--secret-file", str(secret_file))
 
