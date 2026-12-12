@@ -1,9 +1,6 @@
-"""``comfy storage``: Comfy's storage daemons, for Comfy's admins.
+"""``comfy storage daemon-credential``: issue, list and revoke Comfy's storage daemon credentials.
 
-``daemon-credential`` issues, lists and revokes the credentials Comfy's own
-storage daemons poll Asset Manager with. Asset Manager answers only a person on
-its list of Comfy's admins, signed in to Comfy's workspace with
-``comfy cloud login``; everyone else is refused with ``storage_not_permitted``.
+Asset Manager answers only Comfy's admins, signed in with ``comfy cloud login``.
 """
 
 from __future__ import annotations
@@ -26,9 +23,10 @@ credential_app = typer.Typer(
     no_args_is_help=True,
     help=(
         "Issue, list and revoke the credentials Comfy's storage daemons poll Asset Manager with. "
-        "Rotate every 90 days: issue a new credential, move the daemons to it, then revoke the old one. "
-        "Calls COMFY_ASSET_MANAGER_URL, else the production platform API, with your `comfy cloud login` "
-        "sign-in or COMFY_CLOUD_AUTH_TOKEN."
+        "Rotate every 90 days: issue a new credential, move the daemons to it, then revoke the old one once "
+        "`ls` shows its last poll over a minute old. Calls COMFY_ASSET_MANAGER_URL, else the production "
+        "platform API, with your `comfy cloud login` sign-in or COMFY_CLOUD_AUTH_TOKEN. Until production serves "
+        "Asset Manager, set COMFY_ASSET_MANAGER_URL=https://testplatformapi.comfy.org/asset-manager for dev."
     ),
 )
 app.add_typer(credential_app, name="daemon-credential")
@@ -41,8 +39,8 @@ def _next_step(secret_file: Path | None) -> Text:
         else ("start each storage daemon with this credential")
     )
     return Text(
-        f"Next: {start}. When rotating, once `comfy storage daemon-credential ls` shows the daemons polling with "
-        "it, revoke the old one with `comfy storage daemon-credential revoke <old credential id>`."
+        f"Next: {start}. When rotating, once `comfy storage daemon-credential ls` shows the old credential's last "
+        "poll over a minute old, revoke it with `comfy storage daemon-credential revoke <old credential id>`."
     )
 
 
@@ -112,6 +110,11 @@ def _write_secret(fd: int, path: Path, secret: str, credential_id: str) -> None:
         ) from error
 
 
+def _file_modes_apply() -> bool:
+    """Whether a file's mode limits who reads it; on Windows it sets only the read-only flag."""
+    return os.name == "posix"
+
+
 def _remove_quietly(path: Path) -> None:
     try:
         path.unlink()
@@ -123,7 +126,7 @@ def _remove_quietly(path: Path) -> None:
     "issue",
     help=(
         "Issue a credential for Comfy's storage daemons. Its secret is shown only once: with --secret-file it "
-        "goes to a new file only you can read, and is never printed."
+        "goes to a new file (mode 0600 on Linux and macOS) and is never printed."
     ),
 )
 @tracking.track_command("storage")
@@ -132,7 +135,7 @@ def issue_cmd(
         Path | None,
         typer.Option(
             "--secret-file",
-            help="Write the secret to this new file, mode 0600, instead of printing it. An existing file is refused.",
+            help="Write the secret to this new file, mode 0600 on Linux and macOS, instead of printing it. An existing file is refused.",
             show_default=False,
         ),
     ] = None,
@@ -179,7 +182,8 @@ def issue_cmd(
         raise _fail(renderer, error, _ISSUE) from error
     if renderer.is_pretty():
         renderer.success(f"Issued storage daemon credential {credential_id}.")
-        renderer.print(Text(f"Its secret is in {path}, readable only by you; it was not printed."))
+        owner_only = ", readable only by you" if _file_modes_apply() else ""
+        renderer.print(Text(f"Its secret is in {path}{owner_only}; it was not printed."))
         renderer.print(_next_step(path))
     renderer.emit(
         {"credential_id": credential_id, "secret_file": str(path)},
@@ -237,10 +241,12 @@ def revoke_cmd(
     credential_id: Annotated[str, typer.Argument(help="The credential's id, as `ls` shows it.", show_default=False)],
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip the confirmation prompt.")] = False,
 ) -> None:
-    from comfy_cli.storage_api import StorageAPIError, StorageClient
+    from comfy_cli.storage_api import StorageAPIError, StorageClient, check_credential_id
 
     renderer = get_renderer()
     try:
+        # Before the id reaches a prompt: a dotted one may be a pasted secret.
+        check_credential_id(credential_id)
         client = StorageClient.from_credentials()
     except StorageAPIError as error:
         raise _fail(renderer, error, _REVOKE) from error

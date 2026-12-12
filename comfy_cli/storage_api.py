@@ -1,9 +1,6 @@
-"""A client for Asset Manager's admin API: Comfy's storage daemon credentials.
+"""A client for Asset Manager's admin API, which issues Comfy's storage daemon credentials.
 
-Asset Manager checks only a person's Cloud token, sent as a bearer token, so
-this client takes the deploy client's token path (``COMFY_CLOUD_AUTH_TOKEN``,
-else the stored sign-in, refreshed once on a 401) and never sends a workspace
-API key, which Asset Manager would refuse.
+It sends only a person's Cloud token, never a workspace API key, which Asset Manager refuses.
 """
 
 from __future__ import annotations
@@ -38,8 +35,8 @@ _PAGE_SIZE: Final = 100
 MAX_PAGES: Final = 1000
 
 # Asset Manager's refusal statuses, mapped to this CLI's registered codes. A
-# 404 is mapped by its body: without `missing` it comes from whatever answers
-# at the URL, not Asset Manager.
+# 404 is mapped by its body: only `missing` names a credential; any other 404
+# means the URL serves no such route, Asset Manager's or not.
 _STATUS_CODES: Final = {
     400: {"code": "storage_bad_request"},
     401: {"code": "storage_not_signed_in"},
@@ -126,7 +123,7 @@ def _http_error(operation: str, error: urllib.error.HTTPError, url: str) -> Stor
     message = server_message or f"Asset Manager answered HTTP {status} {error.reason or ''}".rstrip()
     if code == _ENDPOINT_NOT_FOUND["code"]:
         where = url.split("?", 1)[0]
-        message = f"{where} answered 404 without Asset Manager's answer, so Asset Manager is not served there"
+        message = f"{where} answered 404 with no credential named, so Asset Manager's admin API is not served there"
     details: dict = {"operation": operation, "status": status}
     if server_code is not None:
         details["server_code"] = server_code
@@ -148,6 +145,16 @@ def _shape_error(operation: str, what: str) -> StorageAPIError:
     return StorageAPIError(
         code="storage_server_error", message=f"Asset Manager's answer {what}", details={"operation": operation}
     )
+
+
+def check_credential_id(credential_id: str) -> None:
+    """Refuse an id Asset Manager never issues: an empty one, or one with a dot, such as a pasted secret."""
+    if not credential_id.strip() or "." in credential_id:
+        raise StorageAPIError(
+            code="storage_invalid_credential_id",
+            message="a credential id is not empty and holds no dot; pass the id `ls` shows, never the secret",
+            details={"operation": "revoke"},
+        )
 
 
 class StorageClient:
@@ -246,4 +253,5 @@ class StorageClient:
 
     def revoke_credential(self, credential_id: str) -> None:
         """DELETE: answered once the credential is revoked and every claim begun before it has ended."""
+        check_credential_id(credential_id)
         self._call("revoke", "DELETE", (_CREDENTIALS_PATH, urllib.parse.quote(credential_id, safe="")))

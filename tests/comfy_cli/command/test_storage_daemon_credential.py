@@ -1,8 +1,6 @@
-"""`comfy storage daemon-credential issue|ls|revoke` against a stub of Asset Manager's admin API.
+"""`comfy storage daemon-credential issue|ls|revoke` against a loopback stub of Asset Manager's admin API.
 
-The stub is a real HTTP server on loopback answering as Asset Manager's admin
-API does: its routes, its `{code, message}` refusals and its page tokens. Each test reads what the stub
-received, so a resend or a request that should never have gone out shows.
+Each test reads what the stub received, so a resend or a request that should never have gone out shows.
 """
 
 from __future__ import annotations
@@ -396,6 +394,20 @@ def test_revoke_escapes_the_id_in_the_path(admin_api) -> None:
     assert admin_api.received[0].path == f"{_ROUTE}/a%2Fb%3Fc"
 
 
+@pytest.mark.parametrize("credential_id", ["", "  ", _SECRET], ids=["empty", "blank", "pasted-secret"])
+def test_revoke_refuses_an_id_asset_manager_never_issues_before_any_call_or_prompt(
+    admin_api, monkeypatch, credential_id
+) -> None:
+    monkeypatch.setattr("comfy_cli.interaction._ask_confirm", lambda _question: pytest.fail("prompted"))
+
+    result = _invoke("revoke", credential_id, pretty=True)
+
+    assert result.exit_code == 1
+    assert "storage_invalid_credential_id" in result.output
+    assert _SECRET.split(".", 1)[1] not in result.output
+    assert admin_api.received == []
+
+
 # --- Scenario 4: refusals -----------------------------------------------------
 
 _COMMANDS = {
@@ -633,6 +645,23 @@ def test_the_secret_file_path_is_not_tracked() -> None:
     from comfy_cli.tracking import filter_command_kwargs
 
     assert "secret_file" not in filter_command_kwargs({"secret_file": Path("/home/someone/daemon.token")})
+
+
+def test_the_credential_id_is_redacted_in_tracking() -> None:
+    from comfy_cli.tracking import filter_command_kwargs
+
+    assert filter_command_kwargs({"credential_id": _ID}) == {"credential_id": "<redacted>"}
+
+
+def test_issue_claims_owner_only_reading_only_where_file_modes_apply(admin_api, tmp_path, monkeypatch) -> None:
+    admin_api.replies = [Reply(201, _ISSUED)]
+    monkeypatch.setattr("comfy_cli.command.storage.command._file_modes_apply", lambda: False)
+
+    result = _invoke("issue", "--secret-file", str(tmp_path / "daemon.token"), pretty=True)
+
+    assert result.exit_code == 0, result.output
+    assert "readable only by you" not in result.output
+    assert "it was not printed" in result.output
 
 
 def test_os_open_creates_the_file_owner_only_even_under_a_permissive_umask(admin_api, tmp_path) -> None:

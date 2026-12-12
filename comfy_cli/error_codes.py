@@ -2324,9 +2324,15 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ),
     ErrorCode(
         "storage_endpoint_not_found",
-        "The URL answered HTTP 404 without Asset Manager's own answer, so Asset Manager's admin API is not served "
-        "there.",
-        "point COMFY_ASSET_MANAGER_URL at an environment that serves Asset Manager",
+        "The URL answered HTTP 404 naming no credential, so Asset Manager's admin API is not served there. "
+        "Production's platform API, the default, does not serve it yet.",
+        "for dev, set COMFY_ASSET_MANAGER_URL=https://testplatformapi.comfy.org/asset-manager",
+    ),
+    ErrorCode(
+        "storage_invalid_credential_id",
+        "`comfy storage daemon-credential revoke` was given an empty id or one holding a dot, which Asset Manager "
+        "never issues; a dot usually means a secret was pasted. Nothing was sent, and the id is not echoed.",
+        "pass the credential id `comfy storage daemon-credential ls` shows",
     ),
     ErrorCode(
         "storage_unavailable",
