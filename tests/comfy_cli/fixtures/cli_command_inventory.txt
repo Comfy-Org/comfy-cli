@@ -244,6 +244,7 @@ comfy workflow get
 comfy workflow insert-workflow
 comfy workflow list
 comfy workflow ls-nodes
+comfy workflow models
 comfy workflow notes
 comfy workflow print
 comfy workflow reset-doc
