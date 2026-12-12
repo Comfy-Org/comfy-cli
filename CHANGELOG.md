@@ -17,6 +17,7 @@ history.
 
 ### Added
 
+- `comfy workflow models <workflow>` lists the model files a workflow needs that the local ComfyUI does not have, with the models folder each belongs in and the download link from the workflow's own notes (`missing[].download` holds the `comfy model download` arguments; offered only for an https link and a plain folder name). An empty model folder still reports its files. `--host`/`--port` pick the server; `--input` compares against a saved `object_info.json`. Run it again after downloading to prove the files arrived.
 - `comfy node validate` records how its advisory agent-pack checks ended: one
   `node:validate_advisory` telemetry event with `hygiene`
   (`clean`/`findings`/`incomplete`/`error`/`skipped`) and `catalog`
