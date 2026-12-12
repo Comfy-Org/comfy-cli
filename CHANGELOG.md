@@ -15,6 +15,10 @@ history.
 
 ## [Unreleased]
 
+### Fixed
+
+- `comfy workflow models` and `comfy workflow check --where cloud` match a download note to the loader that names the file. Two loaders naming one file name for different folders (a VAE and a checkpoint, say) each get their own folder and link, so `missing[]` offers two downloads instead of sending both to the first folder. When notes disagree and the loader implies no folder, no link is offered rather than a guess.
+
 ## [1.31.0] - 2026-12-12
 
 [Full notes](https://github.com/Comfy-Org/comfy-cli/releases/tag/v1.31.0) · 8 commits since v1.30.0. Breaking changes are marked **Breaking** under Changed.

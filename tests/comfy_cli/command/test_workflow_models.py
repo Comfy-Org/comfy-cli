@@ -128,6 +128,38 @@ def test_node_level_download_notes_are_read(local, tmp_path, capsys):
     assert missing["download"]["url"] == VAE_URL
 
 
+def test_one_file_name_two_folders_gives_two_offers(local, tmp_path, capsys):
+    # A VAE and a checkpoint that share a file name each keep their own folder and
+    # link, so each offer installs the file its loader reads.
+    ckpt_url = "https://huggingface.co/org/repo/resolve/main/ckpt/ae.safetensors"
+    workflow = _ui(
+        (1, "VAELoader", ["ae.safetensors"]),
+        (2, "CheckpointLoaderSimple", ["ae.safetensors"]),
+        models=[
+            {"name": "ae.safetensors", "url": ckpt_url, "directory": "checkpoints"},
+            {"name": "ae.safetensors", "url": VAE_URL, "directory": "vae"},
+        ],
+    )
+    missing = _ok(_run([str(_write(tmp_path, workflow))], capsys))["missing"]
+    offers = sorted((m["download"]["relative_path"], m["download"]["url"]) for m in missing)
+    assert offers == [("models/checkpoints", ckpt_url), ("models/vae", VAE_URL)]
+
+
+@pytest.mark.parametrize("order", [(1, 2), (2, 1)])
+def test_a_link_on_any_use_of_the_file_is_offered(local, tmp_path, capsys, order):
+    # Two VAE loaders name one file; only one node's note has the link. The offer
+    # must not depend on which node is read first.
+    notes = {
+        1: {"name": "ae.safetensors", "directory": "vae"},
+        2: {"name": "ae.safetensors", "url": VAE_URL, "directory": "vae"},
+    }
+    workflow = _ui(*[(i, "VAELoader", ["ae.safetensors"]) for i in order])
+    for node in workflow["nodes"]:
+        node["properties"] = {"models": [notes[node["id"]]]}
+    [missing] = _ok(_run([str(_write(tmp_path, workflow))], capsys))["missing"]
+    assert missing["reason"] is None and missing["download"]["url"] == VAE_URL
+
+
 @pytest.mark.parametrize(
     "directory, url, reason",
     [

@@ -86,6 +86,16 @@ def missing_downloads(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 else {"url": url, "relative_path": f"models/{folder}", "filename": model["filename"]},
                 "reason": reason,
             }
+        elif row["reason"] == "no_url" and not model.get("candidates"):
+            # Another use of the same file in the same folder may carry the link
+            # (its own node's note); the first use found must not hide it.
+            url = _download_url(model.get("url"))
+            if url is not None and folder is not None:
+                row.update(
+                    url=url,
+                    reason=None,
+                    download={"url": url, "relative_path": f"models/{folder}", "filename": model["filename"]},
+                )
         if model.get("candidates"):
             # Any use of this file that several installed files fit makes the
             # whole row ambiguous, whichever use came first.
