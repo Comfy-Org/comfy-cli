@@ -152,6 +152,26 @@ def _skip_for_fenced_default(name: str, kind: str, skills: Sequence[str] | None)
 _FENCE_START_RE = re.compile(r"<!-- ([^\s:]+):start -->")
 
 
+def _sync_sibling_notes(kinds: dict[Path, TargetKind], scope: Scope) -> list[TargetResult]:
+    """Sync each file's pointer; a failure is reported, not swallowed, so a retry can repair it."""
+    failures: list[TargetResult] = []
+    for path, kind in kinds.items():
+        try:
+            _sync_sibling_note(path)
+        except (OSError, UnicodeDecodeError) as e:
+            failures.append(
+                TargetResult(
+                    skill=FENCED_DEFAULT_SKILLS[0],
+                    kind=kind,
+                    scope=scope,
+                    path=path,
+                    action="skipped",
+                    reason=f"could not update the sibling-skill pointer: {e}",
+                )
+            )
+    return failures
+
+
 def _sync_sibling_note(path: Path) -> None:
     """Carry the sibling pointer in the ``comfy`` block iff no other block is in the file.
 
@@ -167,7 +187,13 @@ def _sync_sibling_note(path: Path) -> None:
         return
     body = text.partition(start)[2].partition(end)[0].strip("\n")
     bare = body.removesuffix(_FENCED_SIBLING_NOTE)
-    siblings = [n for n in _FENCE_START_RE.findall(text) if n not in FENCED_DEFAULT_SKILLS]
+    # Only a complete block of a bundled sibling counts; an unrelated
+    # ``<!-- notes:start -->`` the user wrote must not suppress the pointer.
+    siblings = [
+        n
+        for n in set(_FENCE_START_RE.findall(text))
+        if n in bundled_skill_names() and n not in FENCED_DEFAULT_SKILLS and _agents_fence(n)[1] in text
+    ]
     wanted = bare if siblings else bare + _FENCED_SIBLING_NOTE
     if wanted != body:
         _upsert_agents_md_block(path, wanted, skill_name=parent)
@@ -543,7 +569,7 @@ def install(
     """
     root = project_root or Path.cwd()
     results: list[TargetResult] = []
-    fenced_paths: dict[Path, None] = {}
+    fenced_paths: dict[Path, TargetKind] = {}
     for resolved in _resolve(skills, fetch=True, refuse_shipped=True):
         all_paths = _resolve_paths(skill_name=resolved.name, scope=scope, project_root=root)
         kinds = _select_kinds(targets, all_paths, defaults=DEFAULT_TARGETS)
@@ -555,7 +581,7 @@ def install(
                 pruned = _prune_one(resolved.name, kind, scope, path, dry_run)
                 if pruned.action != "absent":
                     results.append(pruned)
-                fenced_paths.setdefault(path.resolve(), None)
+                fenced_paths.setdefault(path.resolve(), kind)
                 continue
             if dry_run:
                 results.append(
@@ -572,7 +598,7 @@ def install(
                     _record_installed(path, resolved.name, content)
                 elif kind in _FENCED_KINDS:
                     _upsert_agents_md_block(path, content, skill_name=resolved.name)
-                    fenced_paths.setdefault(path.resolve(), None)
+                    fenced_paths.setdefault(path.resolve(), kind)
                 results.append(TargetResult(skill=resolved.name, kind=kind, scope=scope, path=path, action="wrote"))
             except (OSError, UnicodeDecodeError) as e:
                 results.append(
@@ -581,11 +607,7 @@ def install(
                     )
                 )
     if not dry_run:
-        for fenced in fenced_paths:
-            try:
-                _sync_sibling_note(fenced)
-            except (OSError, UnicodeDecodeError):
-                pass
+        results.extend(_sync_sibling_notes(fenced_paths, scope))
     return results
 
 
@@ -603,7 +625,7 @@ def uninstall(
     # an explicit ``--target codex`` install. At project scope it folds into
     # ``agents-md``.
     chosen = targets if targets else (*DEFAULT_TARGETS, "codex")
-    fenced_paths: dict[Path, None] = {}
+    fenced_paths: dict[Path, TargetKind] = {}
     for plan in plan_install(scope=scope, targets=chosen, skills=skills, project_root=project_root):
         if dry_run:
             try:
@@ -618,8 +640,9 @@ def uninstall(
         try:
             if plan.kind in _FENCED_KINDS:
                 removed = _remove_agents_md_block(plan.path, skill_name=plan.skill)
-                if removed:
-                    fenced_paths.setdefault(plan.path.resolve(), None)
+                # Sync even when the block was already gone: a retry after a
+                # failed pointer write must still repair the file.
+                fenced_paths.setdefault(plan.path.resolve(), plan.kind)
                 results.append(
                     TargetResult(
                         skill=plan.skill,
@@ -664,11 +687,7 @@ def uninstall(
                 )
             )
     # Removing the last sibling makes the pointer true again; restore it.
-    for fenced in fenced_paths:
-        try:
-            _sync_sibling_note(fenced)
-        except (OSError, UnicodeDecodeError):
-            pass
+    results.extend(_sync_sibling_notes(fenced_paths, scope))
     return results
 
 

@@ -2581,3 +2581,45 @@ def test_status_reports_an_absent_agents_md_block_as_missing(tmp_path: Path, mon
     assert rows["comfy"]["installed"] is True
     assert rows["comfy-debug"]["installed"] is False
     assert rows["comfy-debug"]["state"] == "missing"
+
+
+def test_unrelated_fence_does_not_suppress_the_pointer(tmp_path: Path):
+    agents = tmp_path / "AGENTS.md"
+    agents.write_text("<!-- notes:start -->\nmy notes\n<!-- notes:end -->\n", encoding="utf-8")
+    install(scope="project", project_root=tmp_path, targets=["agents-md"])
+    text = agents.read_text(encoding="utf-8")
+    assert text.count(_LEAN_NOTE) == 1, "a user's own fenced block is not a sibling skill"
+    assert "my notes" in text
+
+
+def test_failed_pointer_sync_is_reported_and_a_retry_repairs_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import comfy_cli.skills as skills_pkg
+
+    agents = tmp_path / "AGENTS.md"
+    install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy", "comfy-debug"])
+    real = skills_pkg._sync_sibling_note
+
+    def boom(path: Path) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(skills_pkg, "_sync_sibling_note", boom)
+    results = uninstall(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-debug"])
+    failed = [r for r in results if r.action == "skipped" and r.skill == "comfy"]
+    assert failed and "disk full" in (failed[0].reason or ""), results
+    assert _LEAN_NOTE not in agents.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(skills_pkg, "_sync_sibling_note", real)
+    retry = uninstall(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-debug"])
+    assert ("comfy-debug", "absent") in {(r.skill, r.action) for r in retry}
+    assert agents.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1, "the retry restores the pointer"
+
+
+def test_failed_pointer_sync_on_install_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import comfy_cli.skills as skills_pkg
+
+    def boom(path: Path) -> None:
+        raise OSError("read-only")
+
+    monkeypatch.setattr(skills_pkg, "_sync_sibling_note", boom)
+    results = install(scope="project", project_root=tmp_path, targets=["agents-md"])
+    assert any(r.action == "skipped" and "read-only" in (r.reason or "") for r in results), results
