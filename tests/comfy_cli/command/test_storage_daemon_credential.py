@@ -688,9 +688,14 @@ def test_on_windows_the_secret_file_grants_access_to_its_owner_alone(admin_api, 
 
     assert result.exit_code == 0, result.output
     listed = subprocess.run(["icacls", str(secret_file)], capture_output=True, text=True, check=True).stdout
-    entries = [line for line in listed.splitlines() if ":(" in line]
-    assert len(entries) == 1, listed
-    assert os.environ["USERNAME"].lower() in entries[0].lower(), listed
+    entries = [line.lower() for line in listed.splitlines() if ":(" in line]
+    # Nothing inherited from the folder, so its readers such as Users lose access. Beyond the
+    # owner, only accounts that read every file, as root does on POSIX, may stay listed.
+    assert not [entry for entry in entries if "(i)" in entry], listed
+    others = ("nt authority\\system:", "builtin\\administrators:", "owner rights:")
+    owner = f"\\{os.environ['USERNAME'].lower()}:(f)"
+    assert [entry for entry in entries if owner in entry], listed
+    assert [entry for entry in entries if owner not in entry and not any(o in entry for o in others)] == [], listed
 
 
 def test_a_file_whose_access_cannot_be_limited_is_removed_before_any_call(admin_api, tmp_path, monkeypatch) -> None:
