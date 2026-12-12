@@ -29,7 +29,7 @@ jobs:
     # SHA-pinned. Bump this SHA to pick up upstream changes; keep
     # `workflows_ref` matching so prompts/scripts load from the same commit as
     # the workflow definition.
-    uses: Comfy-Org/github-workflows/.github/workflows/cursor-review.yml@914b7998b1ed8d511ba70bcae302799bf878d0f7 # github-workflows main (914b799)
+    uses: Comfy-Org/github-workflows/.github/workflows/cursor-review.yml@625ca414225791340a8ae692a0bec1532ea37303 # github-workflows main (625ca41)
     with:
       # Since 914b799 the size gate reads extra_generated_globs (plain globs,
       # lockfiles built in) and diff_excludes trims only the reviewed diff.
@@ -61,7 +61,7 @@ jobs:
         :!assets/**
         :!tests/uv/**
       # Load the prompts/scripts from the same ref as `uses:`.
-      workflows_ref: 914b7998b1ed8d511ba70bcae302799bf878d0f7
+      workflows_ref: 625ca414225791340a8ae692a0bec1532ea37303
     secrets:
       CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
       # Optional — enables start/complete Slack DMs to the triggerer.
