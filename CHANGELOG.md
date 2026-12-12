@@ -44,6 +44,7 @@ history.
 
 ### Fixed
 
+- UI-to-API conversion now emits the widgets the frontend adds itself: `image` on `SaveGLB` and `Preview3D`, and `audioUI` on `SaveAudioMP3` and `LoadAudio`. They are emitted only for nodes that record them as widgets.
 - `comfy workflow check --where cloud` checks a model against its own widget's dropdown: a file one dropdown of a node lists no longer counts as installed for another dropdown of the same node.
 - Converting a UI workflow no longer sends a declared default for an unconnected optional socket input (for example `null` for `WanVideoModelLoader.lora`).
 - A `NUMBER` input with no `widgetType` override is a connection socket, not a widget, matching the frontend and the workflow converter. Setting a value on one (for example `Number to String.number`) is now refused. A `NUMBER` input that declares a `widgetType` (for example `"FLOAT"`) is still an editable widget.
