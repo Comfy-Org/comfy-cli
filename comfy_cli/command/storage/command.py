@@ -83,15 +83,15 @@ def _claim_secret_file(path: Path) -> int:
         return os.open(path, flags, 0o600)
     except FileExistsError as error:
         raise SecretFileError(
-            "storage_secret_file_exists",
-            f"{path} already exists; name a new file, so no storage daemon's secret is overwritten",
-            {"secret_file": str(path)},
+            code="storage_secret_file_exists",
+            message=f"{path} already exists; name a new file, so no storage daemon's secret is overwritten",
+            details={"secret_file": str(path)},
         ) from error
     except OSError as error:
         raise SecretFileError(
-            "storage_secret_file_unwritable",
-            f"cannot create {path}: {error.strerror or error}",
-            {"secret_file": str(path)},
+            code="storage_secret_file_unwritable",
+            message=f"cannot create {path}: {error.strerror or error}",
+            details={"secret_file": str(path)},
         ) from error
 
 
@@ -104,11 +104,11 @@ def _write_secret(fd: int, path: Path, secret: str, credential_id: str) -> None:
     except OSError as error:
         _remove_quietly(path)
         raise SecretFileError(
-            "storage_secret_file_unwritable",
-            f"credential {credential_id} was issued, but its secret could not be written to {path} "
+            code="storage_secret_file_unwritable",
+            message=f"credential {credential_id} was issued, but its secret could not be written to {path} "
             f"({error.strerror or error}); no copy of it is left: revoke it with "
             f"`comfy storage daemon-credential revoke {credential_id}` and issue another",
-            {"secret_file": str(path), "credential_id": credential_id},
+            details={"secret_file": str(path), "credential_id": credential_id},
         ) from error
 
 
@@ -145,9 +145,9 @@ def issue_cmd(
     try:
         if path is not None and os.path.lexists(path):
             raise SecretFileError(
-                "storage_secret_file_exists",
-                f"{path} already exists; name a new file, so no storage daemon's secret is overwritten",
-                {"secret_file": str(path)},
+                code="storage_secret_file_exists",
+                message=f"{path} already exists; name a new file, so no storage daemon's secret is overwritten",
+                details={"secret_file": str(path)},
             )
         client = StorageClient.from_credentials()
         if path is not None:

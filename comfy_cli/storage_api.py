@@ -37,14 +37,18 @@ _PAGE_SIZE: Final = 100
 #: always answers with a fresh page token would otherwise spin forever.
 MAX_PAGES: Final = 1000
 
-# Asset Manager's refusal codes, mapped to this CLI's registered codes. A 404
-# without `missing` comes from whatever answers at the URL, not Asset Manager.
+# Asset Manager's refusal statuses, mapped to this CLI's registered codes. A
+# 404 is mapped by its body: without `missing` it comes from whatever answers
+# at the URL, not Asset Manager.
 _STATUS_CODES: Final = {
-    400: "storage_bad_request",
-    401: "storage_not_signed_in",
-    403: "storage_not_permitted",
-    503: "storage_unavailable",
+    400: {"code": "storage_bad_request"},
+    401: {"code": "storage_not_signed_in"},
+    403: {"code": "storage_not_permitted"},
+    503: {"code": "storage_unavailable"},
 }
+_CREDENTIAL_NOT_FOUND: Final = {"code": "storage_credential_not_found"}
+_ENDPOINT_NOT_FOUND: Final = {"code": "storage_endpoint_not_found"}
+_SERVER_ERROR: Final = {"code": "storage_server_error"}
 
 
 class StorageAPIError(Exception):
@@ -71,8 +75,8 @@ class StorageAPIError(Exception):
 
 def _not_signed_in() -> StorageAPIError:
     return StorageAPIError(
-        "storage_not_signed_in",
-        "not signed in: run `comfy cloud login` or set COMFY_CLOUD_AUTH_TOKEN; a workspace API key is not accepted",
+        code="storage_not_signed_in",
+        message="not signed in: run `comfy cloud login` or set COMFY_CLOUD_AUTH_TOKEN; a workspace API key is not accepted",
     )
 
 
@@ -89,8 +93,8 @@ def _checked_base_url() -> str:
         assert_safe_url(url)
     except ValueError as error:
         raise StorageAPIError(
-            "storage_insecure_url",
-            f"refusing to send credentials to non-https, non-loopback URL: {url} (from {source})",
+            code="storage_insecure_url",
+            message=f"refusing to send credentials to non-https, non-loopback URL: {url} (from {source})",
             details={"url": url, "source": source},
         ) from error
     return url
@@ -116,11 +120,11 @@ def _http_error(operation: str, error: urllib.error.HTTPError, url: str) -> Stor
     server_code, server_message = _error_body(error, url)
     status = error.code
     if status == 404:
-        code = "storage_credential_not_found" if server_code == "missing" else "storage_endpoint_not_found"
+        code = (_CREDENTIAL_NOT_FOUND if server_code == "missing" else _ENDPOINT_NOT_FOUND)["code"]
     else:
-        code = _STATUS_CODES.get(status, "storage_server_error")
+        code = _STATUS_CODES.get(status, _SERVER_ERROR)["code"]
     message = server_message or f"Asset Manager answered HTTP {status} {error.reason or ''}".rstrip()
-    if code == "storage_endpoint_not_found":
+    if code == _ENDPOINT_NOT_FOUND["code"]:
         where = url.split("?", 1)[0]
         message = f"{where} answered 404 without Asset Manager's answer, so Asset Manager is not served there"
     details: dict = {"operation": operation, "status": status}
@@ -132,16 +136,18 @@ def _http_error(operation: str, error: urllib.error.HTTPError, url: str) -> Stor
 def _transport_error(operation: str, error: TimeoutError | urllib.error.URLError) -> StorageAPIError:
     if tls_verification_failed(error):
         return StorageAPIError(
-            "tls_verify_failed",
-            f"TLS certificate verification failed: {error}",
+            code="tls_verify_failed",
+            message=f"TLS certificate verification failed: {error}",
             details={"operation": operation},
             hint=tls_trust_hint(),
         )
-    return StorageAPIError("storage_server_error", str(error), details={"operation": operation})
+    return StorageAPIError(code="storage_server_error", message=str(error), details={"operation": operation})
 
 
 def _shape_error(operation: str, what: str) -> StorageAPIError:
-    return StorageAPIError("storage_server_error", f"Asset Manager's answer {what}", details={"operation": operation})
+    return StorageAPIError(
+        code="storage_server_error", message=f"Asset Manager's answer {what}", details={"operation": operation}
+    )
 
 
 class StorageClient:
@@ -192,7 +198,9 @@ class StorageClient:
         except (TimeoutError, urllib.error.URLError) as error:
             raise _transport_error(operation, error) from error
         except ResponseTooLarge as error:
-            raise StorageAPIError("storage_server_error", str(error), details={"operation": operation}) from error
+            raise StorageAPIError(
+                code="storage_server_error", message=str(error), details={"operation": operation}
+            ) from error
         return parsed
 
     def issue_credential(self) -> dict:
@@ -224,15 +232,15 @@ class StorageClient:
                 return listed
             if next_token in seen:
                 raise StorageAPIError(
-                    "storage_server_error",
-                    "Asset Manager repeated a page token",
+                    code="storage_server_error",
+                    message="Asset Manager repeated a page token",
                     details={"operation": "list", "page_token": next_token},
                 )
             seen.add(next_token)
             page_token = next_token
         raise StorageAPIError(
-            "storage_server_error",
-            f"Asset Manager paginated past {MAX_PAGES} pages",
+            code="storage_server_error",
+            message=f"Asset Manager paginated past {MAX_PAGES} pages",
             details={"operation": "list", "pages": MAX_PAGES},
         )
 
