@@ -193,6 +193,9 @@ history.
   job, the update removes the failed node's `current_inputs` field. Exception
   messages and tracebacks can still contain input values.
 
+- Model path matching in `comfy workflow set-widget` and suggestions in
+  `comfy workflow validate` now handle both Windows and POSIX separators.
+
 - A Comfy Cloud request made with an API key on a free-tier account (HTTP 403
   `FREE_TIER_NOT_ALLOWED`) now fails with its own error code,
   `cloud_api_key_not_allowed`, instead of a generic error. The message names
