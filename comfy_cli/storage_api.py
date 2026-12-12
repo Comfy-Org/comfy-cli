@@ -122,7 +122,7 @@ def _http_error(operation: str, error: urllib.error.HTTPError, url: str) -> Stor
     else:
         code = _STATUS_CODES.get(status, _SERVER_ERROR)["code"]
     message = server_message or f"Asset Manager answered HTTP {status} {error.reason or ''}".rstrip()
-    if code == _ENDPOINT_NOT_FOUND["code"]:
+    if code == _ENDPOINT_NOT_FOUND["code"] and not server_message:
         where = url.split("?", 1)[0]
         message = f"{where} answered 404 with no credential named, so Asset Manager's admin API is not served there"
     details: dict = {"operation": operation, "status": status}

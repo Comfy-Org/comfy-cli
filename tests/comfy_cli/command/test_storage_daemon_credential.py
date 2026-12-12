@@ -472,6 +472,16 @@ def test_a_refusal_in_pretty_mode_prints_its_code_and_message(admin_api, command
     assert "not one of Comfy's admins" in result.output
 
 
+def test_a_404_with_another_code_keeps_asset_managers_message(admin_api) -> None:
+    admin_api.default = _refusal(404, "not_found", "no route matches DELETE /v1/storage-daemon-credentials/")
+
+    error = _envelope(_invoke("ls"))["error"]
+
+    assert error["code"] == "storage_endpoint_not_found"
+    assert error["message"] == "no route matches DELETE /v1/storage-daemon-credentials/"
+    assert error["details"]["server_code"] == "not_found"
+
+
 @pytest.mark.parametrize("command", list(_COMMANDS))
 def test_a_bare_404_names_the_url_not_a_missing_credential(admin_api, command) -> None:
     admin_api.default = Reply(404)
