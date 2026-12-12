@@ -2592,6 +2592,16 @@ def test_unrelated_fence_does_not_suppress_the_pointer(tmp_path: Path):
     assert "my notes" in text
 
 
+def test_reference_skill_block_counts_as_a_sibling(tmp_path: Path):
+    agents = tmp_path / "AGENTS.md"
+    install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy", "comfy-build-pins"])
+    text = agents.read_text(encoding="utf-8")
+    assert "<!-- comfy-build-pins:start -->" in text
+    assert _LEAN_NOTE not in text, "a reference skill block makes the note false"
+    uninstall(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-build-pins"])
+    assert agents.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1, "removing it restores the note"
+
+
 def test_failed_pointer_sync_is_reported_and_a_retry_repairs_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import comfy_cli.skills as skills_pkg
 

@@ -187,12 +187,12 @@ def _sync_sibling_note(path: Path) -> None:
         return
     body = text.partition(start)[2].partition(end)[0].strip("\n")
     bare = body.removesuffix(_FENCED_SIBLING_NOTE)
-    # Only a complete block of a bundled sibling counts; an unrelated
+    # Only a complete block of a shipped sibling or reference skill counts; an unrelated
     # ``<!-- notes:start -->`` the user wrote must not suppress the pointer.
     siblings = [
         n
         for n in set(_FENCE_START_RE.findall(text))
-        if n in bundled_skill_names() and n not in FENCED_DEFAULT_SKILLS and _agents_fence(n)[1] in text
+        if n in readable_skill_names() and n not in FENCED_DEFAULT_SKILLS and _agents_fence(n)[1] in text
     ]
     wanted = bare if siblings else bare + _FENCED_SIBLING_NOTE
     if wanted != body:
