@@ -66,16 +66,38 @@ posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership
 
 
 @posix_only
-def test_override_leaf_keeps_the_creation_mode(tmp_path, monkeypatch):
+def test_override_leaf_is_writable_under_a_restrictive_umask(tmp_path, monkeypatch):
+    # umask 0200 makes mkdir create 0500; owner write is restored after validation
+    # so state can actually be written (CodeRabbit r4899988009).
     parent = tmp_path / "state"
     parent.mkdir()
     monkeypatch.setenv(download_state.STATE_DIR_ENV, str(parent))
     previous_umask = os.umask(0o200)
     try:
         leaf = download_state.state_dir(tmp_path / "ws")
+        (leaf / "probe.json").write_text("{}")
     finally:
         os.umask(previous_umask)
-    assert leaf.stat().st_mode & 0o777 == 0o500
+    assert leaf.stat().st_mode & 0o777 == 0o700
+
+
+@posix_only
+def test_override_path_replaced_after_validation_is_refused(tmp_path, monkeypatch):
+    parent = tmp_path / "state"
+    parent.mkdir()
+    leaf = parent / ".comfy-downloads"
+    monkeypatch.setenv(download_state.STATE_DIR_ENV, str(parent))
+    real_close = download_state.os.close
+
+    def swapping_close(fd):
+        real_close(fd)
+        if leaf.exists() and not (parent / "moved").exists():
+            os.rename(leaf, parent / "moved")
+            os.mkdir(leaf, 0o700)
+
+    monkeypatch.setattr(download_state.os, "close", swapping_close)
+    with pytest.raises(PermissionError):
+        download_state.state_dir(tmp_path / "ws")
 
 
 @posix_only

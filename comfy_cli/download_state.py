@@ -177,13 +177,33 @@ def state_dir(workspace: Path) -> Path:
 
 
 def _ensure_override_leaf(base: Path) -> Path:
-    """Create a private override leaf and validate it without changing permissions."""
+    """Create a private override leaf; validate it before restoring owner permissions."""
     base.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(FileExistsError):
         base.mkdir(mode=STATE_DIR_MODE)
-    # The override may live in a shared parent. Never tighten a directory found
-    # at this path: it may have been replaced since mkdir returned.
-    _refuse_foreign_state_dir(base)
+    # The override may live in a shared parent, and the directory at this path
+    # may have been replaced since mkdir returned. Validate it through a
+    # descriptor that cannot follow a symlink, and only then restore owner
+    # permissions the umask removed (umask 0200 would leave it 0500 and every
+    # state write would fail). A shared replacement is refused untouched.
+    try:
+        fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if isinstance(exc, NotADirectoryError) or exc.errno == errno.ELOOP:
+            raise _foreign_state_dir_error(base) from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise _foreign_state_dir_error(base)
+        if stat.S_IMODE(st.st_mode) != STATE_DIR_MODE:
+            os.fchmod(fd, STATE_DIR_MODE)
+    finally:
+        os.close(fd)
+    # The path must still name the directory that was validated.
+    current = os.lstat(base)
+    if (current.st_dev, current.st_ino) != (st.st_dev, st.st_ino):
+        raise _foreign_state_dir_error(base)
     return base
 
 
