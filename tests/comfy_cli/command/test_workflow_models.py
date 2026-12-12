@@ -128,6 +128,23 @@ def test_node_level_download_notes_are_read(local, tmp_path, capsys):
     assert missing["download"]["url"] == VAE_URL
 
 
+def test_one_file_name_two_folders_gives_two_offers(local, tmp_path, capsys):
+    # A VAE and a checkpoint that share a file name each keep their own folder and
+    # link, so each offer installs the file its loader reads.
+    ckpt_url = "https://huggingface.co/org/repo/resolve/main/ckpt/ae.safetensors"
+    workflow = _ui(
+        (1, "VAELoader", ["ae.safetensors"]),
+        (2, "CheckpointLoaderSimple", ["ae.safetensors"]),
+        models=[
+            {"name": "ae.safetensors", "url": ckpt_url, "directory": "checkpoints"},
+            {"name": "ae.safetensors", "url": VAE_URL, "directory": "vae"},
+        ],
+    )
+    missing = _ok(_run([str(_write(tmp_path, workflow))], capsys))["missing"]
+    offers = sorted((m["download"]["relative_path"], m["download"]["url"]) for m in missing)
+    assert offers == [("models/checkpoints", ckpt_url), ("models/vae", VAE_URL)]
+
+
 @pytest.mark.parametrize(
     "directory, url, reason",
     [
