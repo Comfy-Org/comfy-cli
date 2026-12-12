@@ -3230,6 +3230,9 @@ _RootGroup.lazy_subcommands = {
         "comfy_cli.command.build", help="Package a local ComfyUI environment into a serverless build."
     ),
     "deploy": LazySubcommand("comfy_cli.command.deploy", help="Create and manage serverless deployments."),
+    "storage": LazySubcommand(
+        "comfy_cli.command.storage", help="Comfy's storage daemons: issue, list and revoke their credentials."
+    ),
     "project": LazySubcommand("comfy_cli.command.project", help="Project conventions: init and status."),
     "assets": LazySubcommand(
         "comfy_cli.command.project",

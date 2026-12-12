@@ -1,0 +1,241 @@
+"""A client for Asset Manager's admin API: Comfy's storage daemon credentials.
+
+Asset Manager checks only a person's Cloud token, sent as a bearer token, so
+this client takes the deploy client's token path (``COMFY_CLOUD_AUTH_TOKEN``,
+else the stored sign-in, refreshed once on a 401) and never sends a workspace
+API key, which Asset Manager would refuse.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import urllib.error
+import urllib.parse
+from dataclasses import replace
+from typing import Final
+
+from comfy_cli import credentials
+from comfy_cli.http import (
+    ResponseTooLarge,
+    assert_safe_url,
+    read_capped,
+    request_json,
+    tls_trust_hint,
+    tls_verification_failed,
+)
+from comfy_cli.target import Target
+
+DEFAULT_ASSET_MANAGER_URL: Final = "https://platformapi.comfy.org/asset-manager"
+ASSET_MANAGER_URL_ENV: Final = "COMFY_ASSET_MANAGER_URL"
+_CREDENTIALS_PATH: Final = "storage-daemon-credentials"
+_MAX_JSON: Final = 5 * 1024 * 1024
+#: The most credentials one page may hold, the route's own cap.
+_PAGE_SIZE: Final = 100
+#: Ceiling on pages one listing walks, the deploy client's: a server that
+#: always answers with a fresh page token would otherwise spin forever.
+MAX_PAGES: Final = 1000
+
+# Asset Manager's refusal codes, mapped to this CLI's registered codes. A 404
+# without `missing` comes from whatever answers at the URL, not Asset Manager.
+_STATUS_CODES: Final = {
+    400: "storage_bad_request",
+    401: "storage_not_signed_in",
+    403: "storage_not_permitted",
+    503: "storage_unavailable",
+}
+
+
+class StorageAPIError(Exception):
+    """A storage admin call that failed, with the code its command renders.
+
+    ``details`` holds the operation, the HTTP status and Asset Manager's own
+    refusal code where it sent one; ``hint`` is set only where this failure
+    needs a step the registered code's hint does not give.
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        details: dict | None = None,
+        hint: str | None = None,
+    ) -> None:
+        self.code = code
+        self.details = details or {}
+        self.hint = hint
+        super().__init__(message)
+
+
+def _not_signed_in() -> StorageAPIError:
+    return StorageAPIError(
+        "storage_not_signed_in",
+        "not signed in: run `comfy cloud login` or set COMFY_CLOUD_AUTH_TOKEN; a workspace API key is not accepted",
+    )
+
+
+def _resolved_base_url() -> tuple[str, str]:
+    override = os.getenv(ASSET_MANAGER_URL_ENV)
+    if override:
+        return override.rstrip("/"), ASSET_MANAGER_URL_ENV
+    return DEFAULT_ASSET_MANAGER_URL, "the default"
+
+
+def _checked_base_url() -> str:
+    url, source = _resolved_base_url()
+    try:
+        assert_safe_url(url)
+    except ValueError as error:
+        raise StorageAPIError(
+            "storage_insecure_url",
+            f"refusing to send credentials to non-https, non-loopback URL: {url} (from {source})",
+            details={"url": url, "source": source},
+        ) from error
+    return url
+
+
+def _error_body(error: urllib.error.HTTPError, url: str) -> tuple[str | None, str | None]:
+    """Asset Manager's ``{code, message}``, or Nones for a body that is not one."""
+    try:
+        raw = read_capped(error, url, max_bytes=_MAX_JSON)
+    except (OSError, http.client.HTTPException, ResponseTooLarge):
+        return None, None
+    try:
+        parsed = json.loads(raw) if raw else None
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        return None, None
+    if not isinstance(parsed, dict):
+        return None, None
+    code, message = parsed.get("code"), parsed.get("message")
+    return (code if isinstance(code, str) else None, message if isinstance(message, str) else None)
+
+
+def _http_error(operation: str, error: urllib.error.HTTPError, url: str) -> StorageAPIError:
+    server_code, server_message = _error_body(error, url)
+    status = error.code
+    if status == 404:
+        code = "storage_credential_not_found" if server_code == "missing" else "storage_endpoint_not_found"
+    else:
+        code = _STATUS_CODES.get(status, "storage_server_error")
+    message = server_message or f"Asset Manager answered HTTP {status} {error.reason or ''}".rstrip()
+    if code == "storage_endpoint_not_found":
+        where = url.split("?", 1)[0]
+        message = f"{where} answered 404 without Asset Manager's answer, so Asset Manager is not served there"
+    details: dict = {"operation": operation, "status": status}
+    if server_code is not None:
+        details["server_code"] = server_code
+    return StorageAPIError(code, message, details=details)
+
+
+def _transport_error(operation: str, error: TimeoutError | urllib.error.URLError) -> StorageAPIError:
+    if tls_verification_failed(error):
+        return StorageAPIError(
+            "tls_verify_failed",
+            f"TLS certificate verification failed: {error}",
+            details={"operation": operation},
+            hint=tls_trust_hint(),
+        )
+    return StorageAPIError("storage_server_error", str(error), details={"operation": operation})
+
+
+def _shape_error(operation: str, what: str) -> StorageAPIError:
+    return StorageAPIError("storage_server_error", f"Asset Manager's answer {what}", details={"operation": operation})
+
+
+class StorageClient:
+    """Calls Asset Manager's ``/v1/storage-daemon-credentials`` routes with a person's Cloud token."""
+
+    def __init__(self, base_url: str, token: str, *, refreshes_on_401: bool = False) -> None:
+        self.target = Target(kind="cloud", base_url=base_url, path_prefix="/v1", auth_token=token)
+        # Only a client built from the stored sign-in may swap its token; one
+        # handed a token keeps it and lets the 401 surface.
+        self._refreshes_on_401 = refreshes_on_401
+
+    @classmethod
+    def from_credentials(cls) -> StorageClient:
+        """``COMFY_CLOUD_AUTH_TOKEN``, else the stored sign-in; the URL is checked before either is read."""
+        base_url = _checked_base_url()
+        token = credentials.platform_env_token()
+        if token:
+            return cls(base_url, token)
+        session = credentials.get_session(refresh=True)
+        if session is None or not session.access_token:
+            raise _not_signed_in()
+        return cls(base_url, session.access_token, refreshes_on_401=True)
+
+    def _call(self, operation: str, method: str, parts: tuple[str, ...], params: dict | None = None) -> object:
+        url = self.target.url(*parts)
+        if params:
+            url = f"{url}?{urllib.parse.urlencode(params)}"
+
+        def send() -> tuple[int, dict | list | None]:
+            return request_json(url, self.target, method=method, max_bytes=_MAX_JSON)
+
+        try:
+            try:
+                _, parsed = send()
+            except urllib.error.HTTPError as error:
+                # The access token lasts fifteen minutes. Asset Manager checks
+                # the token before acting, so a 401 changed nothing and the one
+                # resend is safe, an issue's included.
+                if error.code != 401 or not self._refreshes_on_401:
+                    raise
+                token = credentials.refreshed_access_token(self.target.auth_token)
+                if token is None:
+                    raise
+                self.target = replace(self.target, auth_token=token)
+                _, parsed = send()
+        except urllib.error.HTTPError as error:
+            raise _http_error(operation, error, url) from error
+        except (TimeoutError, urllib.error.URLError) as error:
+            raise _transport_error(operation, error) from error
+        except ResponseTooLarge as error:
+            raise StorageAPIError("storage_server_error", str(error), details={"operation": operation}) from error
+        return parsed
+
+    def issue_credential(self) -> dict:
+        """POST: a new credential of Comfy's scope, ``{credential_id, secret}``; the secret is shown only here."""
+        issued = self._call("issue", "POST", (_CREDENTIALS_PATH,))
+        if not isinstance(issued, dict):
+            raise _shape_error("issue", "holds no credential")
+        credential_id, secret = issued.get("credential_id"), issued.get("secret")
+        if not isinstance(credential_id, str) or not credential_id or not isinstance(secret, str) or not secret:
+            raise _shape_error("issue", "lacks credential_id or secret")
+        return {"credential_id": credential_id, "secret": secret}
+
+    def list_credentials(self) -> list[dict]:
+        """GET every page, newest first, revoked credentials included."""
+        listed: list[dict] = []
+        page_token: str | None = None
+        seen: set[str] = set()
+        for _ in range(MAX_PAGES):
+            params: dict = {"page_size": _PAGE_SIZE}
+            if page_token is not None:
+                params["page_token"] = page_token
+            page = self._call("list", "GET", (_CREDENTIALS_PATH,), params)
+            rows = page.get("credentials") if isinstance(page, dict) else None
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise _shape_error("list", "holds no credentials array of objects")
+            listed.extend(rows)
+            next_token = page.get("next_page_token")
+            if not isinstance(next_token, str) or not next_token:
+                return listed
+            if next_token in seen:
+                raise StorageAPIError(
+                    "storage_server_error",
+                    "Asset Manager repeated a page token",
+                    details={"operation": "list", "page_token": next_token},
+                )
+            seen.add(next_token)
+            page_token = next_token
+        raise StorageAPIError(
+            "storage_server_error",
+            f"Asset Manager paginated past {MAX_PAGES} pages",
+            details={"operation": "list", "pages": MAX_PAGES},
+        )
+
+    def revoke_credential(self, credential_id: str) -> None:
+        """DELETE: answered once the credential is revoked and every claim begun before it has ended."""
+        self._call("revoke", "DELETE", (_CREDENTIALS_PATH, urllib.parse.quote(credential_id, safe="")))

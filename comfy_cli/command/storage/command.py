@@ -1,0 +1,271 @@
+"""``comfy storage``: Comfy's storage daemons, for Comfy's admins.
+
+``daemon-credential`` issues, lists and revokes the credentials Comfy's own
+storage daemons poll Asset Manager with. Asset Manager answers only a person on
+its list of Comfy's admins, signed in to Comfy's workspace with
+``comfy cloud login``; everyone else is refused with ``storage_not_permitted``.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.text import Text
+
+from comfy_cli import tracking
+from comfy_cli.interaction import confirm
+from comfy_cli.output import get_renderer
+from comfy_cli.output.renderer import Renderer
+from comfy_cli.output.sanitize import sanitize_value
+
+app = typer.Typer(no_args_is_help=True, help="Comfy's storage daemons (Comfy admins only).")
+credential_app = typer.Typer(
+    no_args_is_help=True,
+    help=(
+        "Issue, list and revoke the credentials Comfy's storage daemons poll Asset Manager with. "
+        "Rotate every 90 days: issue a new credential, move the daemons to it, then revoke the old one. "
+        "Calls COMFY_ASSET_MANAGER_URL, else the production platform API, with your `comfy cloud login` "
+        "sign-in or COMFY_CLOUD_AUTH_TOKEN."
+    ),
+)
+app.add_typer(credential_app, name="daemon-credential")
+
+
+def _next_step(secret_file: Path | None) -> Text:
+    start = (
+        f"run each storage daemon with {secret_file} as its credential file"
+        if secret_file
+        else ("start each storage daemon with this credential")
+    )
+    return Text(
+        f"Next: {start}. When rotating, once `comfy storage daemon-credential ls` shows the daemons polling with "
+        "it, revoke the old one with `comfy storage daemon-credential revoke <old credential id>`."
+    )
+
+
+class SecretFileError(Exception):
+    """The secret file cannot be claimed or written; ``code`` is its registered error code."""
+
+    def __init__(self, code: str, message: str, details: dict) -> None:
+        self.code = code
+        self.details = details
+        super().__init__(message)
+
+
+_ISSUE = "storage daemon-credential issue"
+_LS = "storage daemon-credential ls"
+_REVOKE = "storage daemon-credential revoke"
+
+
+def _fail(renderer: Renderer, error, command: str) -> typer.Exit:
+    renderer.error(
+        code=error.code,
+        message=str(error),
+        hint=getattr(error, "hint", None),
+        details=error.details,
+        command=command,
+    )
+    return typer.Exit(code=1)
+
+
+def _claim_secret_file(path: Path) -> int:
+    """Create the file, empty, readable and writable by its owner alone, and refuse one that exists.
+
+    ``O_EXCL`` refuses any existing name, a symbolic link included, so a running
+    storage daemon's secret is never overwritten. Creating it before the call
+    means a path that cannot be written fails before any credential exists.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    try:
+        return os.open(path, flags, 0o600)
+    except FileExistsError as error:
+        raise SecretFileError(
+            "storage_secret_file_exists",
+            f"{path} already exists; name a new file, so no storage daemon's secret is overwritten",
+            {"secret_file": str(path)},
+        ) from error
+    except OSError as error:
+        raise SecretFileError(
+            "storage_secret_file_unwritable",
+            f"cannot create {path}: {error.strerror or error}",
+            {"secret_file": str(path)},
+        ) from error
+
+
+def _write_secret(fd: int, path: Path, secret: str, credential_id: str) -> None:
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(secret.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as error:
+        _remove_quietly(path)
+        raise SecretFileError(
+            "storage_secret_file_unwritable",
+            f"credential {credential_id} was issued, but its secret could not be written to {path} "
+            f"({error.strerror or error}); no copy of it is left: revoke it with "
+            f"`comfy storage daemon-credential revoke {credential_id}` and issue another",
+            {"secret_file": str(path), "credential_id": credential_id},
+        ) from error
+
+
+def _remove_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+@credential_app.command(
+    "issue",
+    help=(
+        "Issue a credential for Comfy's storage daemons. Its secret is shown only once: with --secret-file it "
+        "goes to a new file only you can read, and is never printed."
+    ),
+)
+@tracking.track_command("storage")
+def issue_cmd(
+    secret_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--secret-file",
+            help="Write the secret to this new file, mode 0600, instead of printing it. An existing file is refused.",
+            show_default=False,
+        ),
+    ] = None,
+) -> None:
+    from comfy_cli.storage_api import StorageAPIError, StorageClient
+
+    renderer = get_renderer()
+    path = secret_file.expanduser().absolute() if secret_file is not None else None
+    fd: int | None = None
+    try:
+        if path is not None and os.path.lexists(path):
+            raise SecretFileError(
+                "storage_secret_file_exists",
+                f"{path} already exists; name a new file, so no storage daemon's secret is overwritten",
+                {"secret_file": str(path)},
+            )
+        client = StorageClient.from_credentials()
+        if path is not None:
+            fd = _claim_secret_file(path)
+        try:
+            issued = client.issue_credential()
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+                _remove_quietly(path)
+            raise
+    except (SecretFileError, StorageAPIError) as error:
+        raise _fail(renderer, error, _ISSUE) from error
+
+    credential_id = issued["credential_id"]
+    if path is None:
+        if renderer.is_pretty():
+            renderer.success(f"Issued storage daemon credential {credential_id}.")
+            renderer.print(Text("Its secret, shown only now; keep it where only the daemons read it:"))
+            # Unwrapped, so a copy from the terminal holds no line break.
+            renderer.print(Text(sanitize_value(issued["secret"]), no_wrap=True, overflow="ignore"))
+            renderer.print(_next_step(None))
+        renderer.emit(issued, command=_ISSUE, changed=True)
+        return
+
+    try:
+        _write_secret(fd, path, issued["secret"], credential_id)
+    except SecretFileError as error:
+        raise _fail(renderer, error, _ISSUE) from error
+    if renderer.is_pretty():
+        renderer.success(f"Issued storage daemon credential {credential_id}.")
+        renderer.print(Text(f"Its secret is in {path}, readable only by you; it was not printed."))
+        renderer.print(_next_step(path))
+    renderer.emit(
+        {"credential_id": credential_id, "secret_file": str(path)},
+        command=_ISSUE,
+        changed=True,
+    )
+
+
+_COLUMNS = (
+    ("ID", "credential_id"),
+    ("SCOPE", "scope"),
+    ("ISSUED", "created_at"),
+    ("REVOKED", "revoked_at"),
+    ("LAST POLL", "last_poll_at"),
+    ("RELEASE", "last_daemon_version"),
+)
+
+
+@credential_app.command("ls", help="List Comfy's storage daemon credentials, newest first, revoked ones included.")
+@tracking.track_command("storage")
+def ls_cmd() -> None:
+    from comfy_cli.storage_api import StorageAPIError, StorageClient
+
+    renderer = get_renderer()
+    try:
+        credentials = StorageClient.from_credentials().list_credentials()
+    except StorageAPIError as error:
+        raise _fail(renderer, error, _LS) from error
+
+    if renderer.is_pretty():
+        if not credentials:
+            renderer.info("No storage daemon credentials.")
+        else:
+            from rich.table import Table
+
+            table = Table(box=None, pad_edge=False)
+            for heading, _ in _COLUMNS:
+                table.add_column(heading, no_wrap=True)
+            for row in credentials:
+                table.add_row(*(Text(sanitize_value(row.get(key) or "-")) for _, key in _COLUMNS))
+            renderer.print(table)
+    renderer.emit({"credentials": credentials}, command=_LS, changed=False)
+
+
+@credential_app.command(
+    "revoke",
+    help=(
+        "Revoke a storage daemon credential. Every storage daemon holding it stops: it takes no more commands, "
+        "and its next poll is refused."
+    ),
+)
+@tracking.track_command("storage")
+def revoke_cmd(
+    ctx: typer.Context,
+    credential_id: Annotated[str, typer.Argument(help="The credential's id, as `ls` shows it.", show_default=False)],
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip the confirmation prompt.")] = False,
+) -> None:
+    from comfy_cli.storage_api import StorageAPIError, StorageClient
+
+    renderer = get_renderer()
+    try:
+        client = StorageClient.from_credentials()
+    except StorageAPIError as error:
+        raise _fail(renderer, error, _REVOKE) from error
+    if renderer.is_pretty() and not yes:
+        renderer.warn(
+            f"Every storage daemon holding credential {credential_id} stops: it takes no more commands, "
+            "and its next poll is refused."
+        )
+    if not confirm(
+        f"Revoke storage daemon credential {credential_id}?",
+        yes=yes,
+        error_code="storage_revoke_needs_confirm",
+        details={"credential_id": credential_id},
+        ctx=ctx,
+    ):
+        renderer.info("Not revoked.")
+        return
+    try:
+        client.revoke_credential(credential_id)
+    except StorageAPIError as error:
+        raise _fail(renderer, error, _REVOKE) from error
+    if renderer.is_pretty():
+        renderer.success(f"Revoked storage daemon credential {credential_id}.")
+    renderer.emit(
+        {"credential_id": credential_id, "revoked": True},
+        command=_REVOKE,
+        changed=True,
+    )

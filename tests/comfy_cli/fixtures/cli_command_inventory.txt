@@ -205,6 +205,11 @@ comfy skills uninstall
 comfy skills validate
 comfy standalone
 comfy stop
+comfy storage
+comfy storage daemon-credential
+comfy storage daemon-credential issue
+comfy storage daemon-credential ls
+comfy storage daemon-credential revoke
 comfy system-stats
 comfy templates
 comfy templates _refresh-cache	[hidden]
