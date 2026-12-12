@@ -25,6 +25,7 @@ import random
 import re
 from collections.abc import Iterable
 from typing import Any
+from urllib.parse import quote
 
 from comfy_cli.cql.engine import (
     _FRONTEND_DOM_WIDGET_TYPES,
@@ -181,6 +182,7 @@ def _convert_ui_to_api(workflow: dict, object_info: dict, *, report_widget_disag
         )
 
     api_prompt: dict[str, dict] = {}
+    deferred_audio_ui: set[str] = set()
     for node in nodes:
         node_id_str = str(node.get("id"))
         node_type = node.get("type")
@@ -203,6 +205,7 @@ def _convert_ui_to_api(workflow: dict, object_info: dict, *, report_widget_disag
                 primitive_values=primitive_values,
                 bypassed=bypassed,
                 nodes_to_exclude=nodes_to_exclude,
+                deferred_audio_ui=deferred_audio_ui,
                 report_widget_disagreements=report_widget_disagreements,
             )
         except DynamicGroupBindingError as exc:
@@ -214,6 +217,15 @@ def _convert_ui_to_api(workflow: dict, object_info: dict, *, report_widget_disag
 
     _strip_orphan_link_inputs(api_prompt)
     _overlay_promoted_host_values(api_prompt, workflow, subgraph_defs)
+    for node_id in deferred_audio_ui:
+        entry = api_prompt.get(node_id)
+        if entry is None:
+            continue
+        inputs = entry["inputs"]
+        if inputs.get("audioUI") is None:
+            url = _audio_ui_url(inputs.get("audio"))
+            if url is not None:
+                inputs["audioUI"] = url
     return api_prompt
 
 
@@ -1699,6 +1711,7 @@ def _build_api_node(
     primitive_values: dict[str, Any],
     bypassed: set[str],
     nodes_to_exclude: set[str],
+    deferred_audio_ui: set[str],
     report_widget_disagreements: bool,
 ) -> dict:
     api_node: dict = {"inputs": {}, "class_type": node_type}
@@ -1785,6 +1798,7 @@ def _build_api_node(
         link_inputs,
         primitive_overrides=primitive_overrides,
         dynamic_prompt_names=dynamic_prompt_names,
+        deferred_audio_ui=deferred_audio_ui,
         report_widget_disagreements=report_widget_disagreements,
     )
     # ``widget_inputs`` is the save's own positional fill, so it is what tells a
@@ -2796,6 +2810,7 @@ def _collect_widget_inputs(
     *,
     primitive_overrides: dict[str, Any],
     dynamic_prompt_names: set[str],
+    deferred_audio_ui: set[str],
     report_widget_disagreements: bool,
 ) -> tuple[dict[str, Any], bool, dict[str, Any] | None]:
     widget_values = node.get("widgets_values")
@@ -2910,6 +2925,13 @@ def _collect_widget_inputs(
             if not name or name in link_inputs:
                 continue
             out[name] = emit(name, value)
+        for name, value in _frontend_widget_inputs(node, node_type, input_specs, pairs).items():
+            # A value read for a widget the server declares wins over the extra.
+            if name not in link_inputs and out.get(name) is None:
+                out[name] = emit(name, value)
+        # The filename can first become available when the host value is overlaid.
+        if node_type == "LoadAudio" and "audioUI" in _marked_widget_names(node):
+            deferred_audio_ui.add(str(node.get("id")))
         return out, layout_confirmed, trusted_named
 
     # No schema, or the schema declares no widget inputs: fall back to the
@@ -2939,6 +2961,55 @@ def _collect_widget_inputs(
             continue
         out[name] = emit(name, value)
     return out, False, None
+
+
+# Widgets the frontend adds after the object_info ones and still serializes into
+# the API prompt. Same entries as ``FRONTEND_EXTRA_WIDGETS`` in
+# ``@comfyorg/api-to-workflow`` (``widgetMapper.ts``).
+_PREVIEW_IMAGE_CLASSES = frozenset({"SaveGLB", "Preview3D"})
+_AUDIO_UI_EMPTY_CLASSES = frozenset({"SaveAudioMP3"})
+
+
+def _marked_widget_names(node: dict) -> set[str]:
+    raw = node.get("inputs")
+    return {
+        inp["name"]
+        for inp in (raw if isinstance(raw, list) else [])
+        if isinstance(inp, dict) and inp.get("widget") and isinstance(inp.get("name"), str)
+    }
+
+
+def _frontend_widget_inputs(
+    node: dict,
+    node_type: str,
+    input_specs: list[Any],
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    """Frontend-injected inputs that the saved node marks as widgets."""
+    if node_type not in _PREVIEW_IMAGE_CLASSES and node_type not in _AUDIO_UI_EMPTY_CLASSES:
+        return {}
+    marked = _marked_widget_names(node)
+    if node_type in _PREVIEW_IMAGE_CLASSES and "image" in marked:
+        # The slot follows the declared widgets. Any other length means the
+        # array does not have the layout this reads.
+        values = node["widgets_values"]
+        declared = sum(_is_widget_input(spec)[0] for spec in input_specs)
+        if len(values) == declared + 1 and len(pairs) == declared:
+            return {"image": values[-1]}
+    if node_type in _AUDIO_UI_EMPTY_CLASSES and "audioUI" in marked:
+        return {"audioUI": ""}
+    return {}
+
+
+def _audio_ui_url(audio: Any) -> str | None:
+    """The ``audioUI`` URL the frontend derives from a LoadAudio ``audio`` value."""
+    if not isinstance(audio, str) or not audio:
+        return None
+    # Mirrors the frontend: split on the last ``/``, encode only the
+    # filename (``safe`` matches ``encodeURIComponent``).
+    subfolder, _, name = audio.rpartition("/")
+    filename = quote(name, safe="!~*'()", errors="replace")
+    return f"/api/view?filename={filename}&type=input&subfolder={subfolder}&"
 
 
 def _is_absorbable_dict(value: Any) -> bool:
