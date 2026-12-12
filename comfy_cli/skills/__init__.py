@@ -603,6 +603,7 @@ def uninstall(
     # an explicit ``--target codex`` install. At project scope it folds into
     # ``agents-md``.
     chosen = targets if targets else (*DEFAULT_TARGETS, "codex")
+    fenced_paths: dict[Path, None] = {}
     for plan in plan_install(scope=scope, targets=chosen, skills=skills, project_root=project_root):
         if dry_run:
             try:
@@ -617,6 +618,8 @@ def uninstall(
         try:
             if plan.kind in _FENCED_KINDS:
                 removed = _remove_agents_md_block(plan.path, skill_name=plan.skill)
+                if removed:
+                    fenced_paths.setdefault(plan.path.resolve(), None)
                 results.append(
                     TargetResult(
                         skill=plan.skill,
@@ -660,6 +663,12 @@ def uninstall(
                     reason=str(e),
                 )
             )
+    # Removing the last sibling makes the pointer true again; restore it.
+    for fenced in fenced_paths:
+        try:
+            _sync_sibling_note(fenced)
+        except (OSError, UnicodeDecodeError):
+            pass
     return results
 
 

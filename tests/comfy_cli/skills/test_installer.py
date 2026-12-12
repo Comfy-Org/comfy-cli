@@ -2555,7 +2555,10 @@ def test_lean_note_follows_the_blocks_in_the_file_not_the_call(tmp_path: Path):
     assert agents.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1, "re-picking comfy keeps the pointer"
     install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-debug"])
     assert _LEAN_NOTE not in agents.read_text(encoding="utf-8"), "a sibling block makes the note false"
+    uninstall(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-debug"], dry_run=True)
+    assert _LEAN_NOTE not in agents.read_text(encoding="utf-8"), "a dry run writes nothing"
     uninstall(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-debug"])
+    assert agents.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1, "removing the last sibling restores the note"
     install(scope="project", project_root=tmp_path, targets=["agents-md"])
     assert agents.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1
 
