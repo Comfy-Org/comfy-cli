@@ -36,6 +36,26 @@ def _reset_renderer_singleton():
 
 
 @pytest.fixture(autouse=True)
+def _restore_workspace_manager_flags():
+    """Restore the WorkspaceManager singleton's per-invocation flags after every test.
+
+    A CliRunner test that passes ``--skip-prompt`` (or ``--workspace``,
+    ``--here``, ``--recent``) sets them on the process-wide singleton, and
+    without this a later test inherits them. One test passed in CI only
+    because an earlier test had left ``skip_prompting`` on, and stopped at an
+    interactive prompt when run on its own (#1288).
+    """
+    from comfy_cli.workspace_manager import WorkspaceManager
+
+    manager = WorkspaceManager()
+    names = ("specified_workspace", "use_here", "use_recent", "skip_prompting", "_flags_set", "_resolved")
+    saved = {name: getattr(manager, name) for name in names}
+    yield
+    for name, value in saved.items():
+        setattr(manager, name, value)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_ambient_api_keys(monkeypatch):
     """Clear the API keys a developer or CI shell may export.
 
