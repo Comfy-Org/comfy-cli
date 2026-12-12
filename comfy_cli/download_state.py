@@ -165,21 +165,45 @@ def state_base(workspace: Path) -> Path:
 def state_dir(workspace: Path) -> Path:
     """Return :func:`state_base` and ensure it exists, owner-only."""
     base = state_base(workspace)
-    override = state_override() is not None and sys.platform != "win32"
-    if override and os.path.lexists(base):
-        # Check an existing override leaf before touching it: chmod follows a
-        # symlink, and tightening a shared leaf would accept records another
-        # user could already have planted.
-        _refuse_foreign_state_dir(base)
-        return base
+    if state_override() is not None and sys.platform != "win32":
+        return _ensure_override_leaf(base)
     base.mkdir(parents=True, exist_ok=True, mode=STATE_DIR_MODE)
     if sys.platform != "win32":
         # mkdir's mode is masked by the umask, and the directory may predate
         # this code, so tighten it explicitly.
         with contextlib.suppress(OSError):
             base.chmod(STATE_DIR_MODE)
-        if override:
-            _refuse_foreign_state_dir(base)
+    return base
+
+
+def _ensure_override_leaf(base: Path) -> Path:
+    """Create the override leaf exclusively, or check an existing one without changing it.
+
+    The override parent may be shared, so another process can create or swap the
+    leaf at any moment. ``mkdir`` without ``exist_ok`` never follows or reuses a
+    leaf someone else made: an existing one is only checked. A leaf this call made
+    is tightened through a descriptor opened with ``O_NOFOLLOW``, so a symlink
+    swapped in after ``mkdir`` is refused and its target's mode is never changed.
+    """
+    base.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        base.mkdir(mode=STATE_DIR_MODE)
+    except FileExistsError:
+        _refuse_foreign_state_dir(base)
+        return base
+    try:
+        fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise _foreign_state_dir_error(base) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise _foreign_state_dir_error(base)
+        # mkdir's mode is masked by the umask.
+        os.fchmod(fd, STATE_DIR_MODE)
+    finally:
+        os.close(fd)
+    _refuse_foreign_state_dir(base)
     return base
 
 
@@ -202,11 +226,15 @@ def _refuse_foreign_state_dir(base: Path) -> None:
     """
     st = os.lstat(base)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-        raise PermissionError(
-            errno.EACCES,
-            f"{STATE_DIR_ENV} state directory is not a private directory owned by the current user",
-            str(base),
-        )
+        raise _foreign_state_dir_error(base)
+
+
+def _foreign_state_dir_error(base: Path) -> PermissionError:
+    return PermissionError(
+        errno.EACCES,
+        f"{STATE_DIR_ENV} state directory is not a private directory owned by the current user",
+        str(base),
+    )
 
 
 def state_path(workspace: Path, download_id: str) -> Path:

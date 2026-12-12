@@ -196,3 +196,49 @@ def test_prune_validates_the_override_before_sweeping_claims(tmp_path, monkeypat
     monkeypatch.setenv(download_state.STATE_DIR_ENV, str(parent))
     assert download_state.prune(tmp_path / "ws") == 0
     assert orphan.exists()
+
+
+@posix_only
+def test_symlink_created_before_exclusive_mkdir_is_refused_untouched(tmp_path, monkeypatch):
+    # Another process plants the symlink between our parent mkdir and leaf mkdir.
+    parent = tmp_path / "shared"
+    target = tmp_path / "someone-elses"
+    target.mkdir()
+    target.chmod(0o755)
+    leaf = parent / ".comfy-downloads"
+    real_mkdir = download_state.Path.mkdir
+
+    def racing_mkdir(self, *args, **kwargs):
+        if self == leaf and not os.path.lexists(leaf):
+            leaf.symlink_to(target)
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(download_state.Path, "mkdir", racing_mkdir)
+    monkeypatch.setenv(download_state.STATE_DIR_ENV, str(parent))
+    with pytest.raises(PermissionError):
+        download_state.state_dir(tmp_path / "ws")
+    assert target.stat().st_mode & 0o777 == 0o755
+
+
+@posix_only
+def test_symlink_swapped_in_after_mkdir_is_refused_untouched(tmp_path, monkeypatch):
+    # Another process replaces our freshly made leaf with a symlink before we tighten it.
+    parent = tmp_path / "shared"
+    target = tmp_path / "someone-elses"
+    target.mkdir()
+    target.chmod(0o755)
+    leaf = parent / ".comfy-downloads"
+    real_mkdir = download_state.Path.mkdir
+
+    def racing_mkdir(self, *args, **kwargs):
+        result = real_mkdir(self, *args, **kwargs)
+        if self == leaf:
+            os.rmdir(leaf)
+            leaf.symlink_to(target)
+        return result
+
+    monkeypatch.setattr(download_state.Path, "mkdir", racing_mkdir)
+    monkeypatch.setenv(download_state.STATE_DIR_ENV, str(parent))
+    with pytest.raises(PermissionError):
+        download_state.state_dir(tmp_path / "ws")
+    assert target.stat().st_mode & 0o777 == 0o755
