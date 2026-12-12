@@ -123,3 +123,19 @@ def test_job_ids_are_distinct_on_case_insensitive_filesystems():
 @pytest.mark.parametrize("name", ["nul", "aux.txt", "com1", "lpt9.JPG"])
 def test_windows_device_names_are_rewritten(name):
     assert output._safe_name(name).split(".", 1)[0].lower() != name.split(".", 1)[0].lower()
+
+
+@pytest.mark.parametrize("inline", [False, True])
+@pytest.mark.parametrize("extension", ["", ".mp4"])
+def test_multi_output_preserves_request_id_format_spec(tmp_path, monkeypatch, inline, extension):
+    monkeypatch.setattr(output.client, "download_bytes", lambda url: b"url output")
+    template = str(tmp_path / ("{request_id:.8}" + extension))
+    request_id = "job.name.long"
+
+    if inline:
+        saved = output.save_inline_blobs([("image/png", b"a"), ("image/png", b"b")], template, request_id)
+    else:
+        urls = ["https://cdn.example/one.png", "https://cdn.example/two.png"]
+        saved = output.save_urls(urls, template, request_id)
+
+    assert [path.name for path in saved] == ["job.name_0.png", "job.name_1.png"]

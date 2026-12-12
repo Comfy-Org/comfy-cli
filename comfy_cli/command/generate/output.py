@@ -11,6 +11,7 @@ import json
 import mimetypes
 import re
 from pathlib import Path
+from string import Formatter
 
 import httpx
 
@@ -90,9 +91,18 @@ def _resolve_template(template: str, request_id: str, index: int, ext: str, *, a
         path = Path(template) / f"{request_id}_{index}.{ext}"
     else:
         if auto_index:
-            # Identify the extension before formatting so dots in the ID are preserved.
-            suffix = Path(template).suffix
-            if suffix and "{request_id}" not in suffix:
+            # Replace a literal extension or the extension field, leaving format specs intact.
+            literal_tail = ""
+            has_extension_field = False
+            for literal, field, _, _ in Formatter().parse(template):
+                literal_tail += literal
+                if field is not None:
+                    has_extension_field = field == "ext" and literal_tail.endswith(".")
+                    literal_tail = "x.{ext}" if has_extension_field else "x"
+            suffix = Path(literal_tail).suffix
+            if suffix and not (has_extension_field and suffix == ".{ext}"):
+                suffix = suffix.replace("{", "{{").replace("}", "}}")
+            if suffix:
                 template = template.removesuffix(suffix)
             template += "_{index}.{ext}"
         path = Path(template.format(request_id=request_id, index=index, ext=ext))
