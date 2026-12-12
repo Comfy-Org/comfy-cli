@@ -2316,7 +2316,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "Asset Manager answered HTTP 403 `not_permitted`: the token's person is not on the environment's list of "
         "Comfy's admins, is not signed in to Comfy's workspace, or the token is not from `comfy cloud login` "
         "(another client's token is refused). Nothing changed.",
-        "sign in with `comfy cloud login` as one of Comfy's admins, in Comfy's workspace",
+        "if COMFY_CLOUD_AUTH_TOKEN is set, replace or unset it, since it is sent first; otherwise sign in with "
+        "`comfy cloud login` as one of Comfy's admins, in Comfy's workspace",
     ),
     ErrorCode(
         "storage_credential_not_found",
@@ -2352,8 +2353,9 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "a shape this CLI cannot read. An issue is never sent again, so one that failed this way may have issued "
         "a credential nobody holds.",
         "check network access and COMFY_ASSET_MANAGER_URL; after a failed issue, run "
-        "`comfy storage daemon-credential ls`, revoke any credential issued then that no daemon polls with, "
-        "and issue again",
+        "`comfy storage daemon-credential ls`: a credential issued at the failed attempt's time with no last "
+        "poll may be the lost one; the list is shared, so confirm no other admin issued it before revoking it, "
+        "then issue again",
     ),
     ErrorCode(
         "storage_insecure_url",
