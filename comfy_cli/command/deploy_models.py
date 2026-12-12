@@ -518,7 +518,7 @@ def _remove_question(client: DeploymentModelsClient, deployment_id: str, file: s
     """
     try:
         reads_store = client.get_deployment(deployment_id).get("readsWorkspaceModelStore") is True
-    except DeployAPIError:
+    except (DeployAPIError, ResponseTooLarge, http.client.HTTPException, OSError):
         reads_store = False
     return _REMOVE_QUESTION.format(file=file, fate=_STAYS_IN_STORE if reads_store else _DELETED)
 

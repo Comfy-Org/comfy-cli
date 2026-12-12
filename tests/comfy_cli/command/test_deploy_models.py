@@ -143,11 +143,13 @@ class Control:
         models: list[JsonObject] | None = None,
         reads_store: object = _UNSET,
         read_status: int = 200,
+        read_cut: bool = False,
     ) -> None:
         self.log = log
         self.refusal = refusal
         self.reads_store = reads_store
         self.read_status = read_status
+        self.read_cut = read_cut
         self.statuses = list(statuses)
         self.models = models
         self.calls: list[tuple[str, str, JsonObject | None]] = []
@@ -175,6 +177,8 @@ class Control:
         if (method, path) == ("GET", "/v1/deployments"):
             return 200, {"deployments": [deployment("dep-1", name="production")]}
         if (method, path) == ("GET", "/v1/deployments/dep-1"):
+            if self.read_cut:
+                raise http.client.IncompleteRead(b"{")
             if self.read_status != 200:
                 stream = io.BytesIO(json.dumps({"code": "INTERNAL", "message": "down"}).encode())
                 raise urllib.error.HTTPError(url, self.read_status, "refused", Message(), stream)
@@ -1352,8 +1356,9 @@ def test_rm_refused_without_yes_carries_the_store_wording(tmp_path, monkeypatch)
     assert control.count("DELETE", f"{_MODELS}/model-1") == 0
 
 
-def test_rm_whose_deployment_read_fails_asks_as_today_and_still_removes(tmp_path, monkeypatch) -> None:
-    control, asked = Control([], models=_LISTED, read_status=500), []
+@pytest.mark.parametrize("failure", [{"read_status": 500}, {"read_cut": True}], ids=["refused", "cut-off"])
+def test_rm_whose_deployment_read_fails_asks_as_today_and_still_removes(tmp_path, monkeypatch, failure) -> None:
+    control, asked = Control([], models=_LISTED, **failure), []
     _install(monkeypatch, tmp_path, control)
     _promptable(monkeypatch, True, asked)
 
