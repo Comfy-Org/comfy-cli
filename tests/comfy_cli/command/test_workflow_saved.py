@@ -496,7 +496,8 @@ class TestLocalTooLargeHints:
         assert env["ok"] is False
         assert env["error"]["code"] == "workflow_too_large"
         assert env["error"]["details"]["operation"] == verb
-        assert env["error"]["hint"] == workflow_cmd._LOCAL_TOO_LARGE_HINTS[verb]
+        template = workflow_cmd._LOCAL_TOO_LARGE_HINTS[verb]
+        assert env["error"]["hint"].startswith(template.split("{addr}")[0])
 
     def test_list_hint_does_not_name_a_single_workflow(self):
         # The listing is the whole workflows/ dir — "the saved workflow" (the old
@@ -2244,3 +2245,108 @@ class TestListMalformedShape:
         env = _run(["list", "--where", "cloud"], capsys)
         assert env["ok"] is True
         assert env["data"]["count"] == 0
+
+
+class TestLocalHostFlag:
+    """`--host`/`--port` pick the local server for the saved-workflow verbs."""
+
+    def _capture(self, monkeypatch):
+        from comfy_cli.target import Target
+
+        seen: dict[str, Any] = {}
+
+        def fake_local(host=None, port=None):
+            seen.update({"host": host, "port": port})
+            host = host or "127.0.0.1"
+            port = port or 8188
+            return Target(
+                kind="local",
+                base_url=f"http://{host}:{port}",
+                path_prefix="",
+                history_path="history",
+                host=host,
+                port=port,
+            )
+
+        def fake_resolve(**kw):
+            seen.update(kw)
+            return fake_local()
+
+        monkeypatch.setattr("comfy_cli.target.local_target", fake_local)
+        monkeypatch.setattr("comfy_cli.target.resolve_target", fake_resolve)
+        monkeypatch.setenv("COMFY_WHERE", "local")
+        monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
+        return seen
+
+    def test_list_host_port_reach_the_target(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        calls = _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        env = _run(["list", "--where", "local", "--host", "10.0.0.5:8190"], capsys)
+        assert env["ok"] is True
+        assert (seen["host"], seen["port"]) == ("10.0.0.5", 8190)
+        assert calls[0]["url"].startswith("http://10.0.0.5:8190/")
+
+    def test_explicit_port_beats_port_in_host(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local", "--host", "10.0.0.5:8190", "--port", "9000"], capsys)
+        assert seen["port"] == 9000
+
+    def test_no_flag_keeps_old_resolution(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local"], capsys)
+        assert seen["where"] == "local"
+        assert seen["host"] is None and seen["port"] is None
+
+    def test_port_alone_leaves_host_unresolved_for_local_target(self, monkeypatch, capsys):
+        """The missing half resolves like a bare `--where local`, not from config.background."""
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local", "--port", "8190"], capsys)
+        assert (seen["host"], seen["port"]) == (None, 8190)
+
+    def test_unicode_host_is_sent_as_idna(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local", "--host", "例え.test"], capsys)
+        assert seen["host"] == "例え.test".encode("idna").decode("ascii")
+
+    def test_cloud_refusal_builds_no_target(self, monkeypatch, capsys):
+        """A refused `--host` with the cloud store must not touch credentials."""
+
+        def boom(**kw):
+            raise AssertionError("resolve_target must not run for a refused cloud --host")
+
+        monkeypatch.setattr("comfy_cli.target.resolve_target", boom)
+        env = _run(["list", "--where", "cloud", "--host", "10.0.0.5"], capsys)
+        assert env["error"]["code"] == "invalid_argument"
+
+    def test_host_with_cloud_target_is_refused(self, cloud_target, monkeypatch, capsys):
+        env = _run(["list", "--where", "cloud", "--host", "10.0.0.5"], capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "invalid_argument"
+
+
+class TestRecoveryHintsCarryAddress:
+    """A hint that says "confirm with list" must read the server the write went to."""
+
+    def test_flags_name_the_resolved_host_and_port(self):
+        from comfy_cli.target import Target
+
+        t = Target(kind="local", base_url="http://10.0.0.5:8190", host="10.0.0.5", port=8190)
+        assert workflow_cmd._local_addr_flags(t) == " --host 10.0.0.5 --port 8190"
+        hint = workflow_cmd._LOCAL_TOO_LARGE_HINTS["save"].format(addr=workflow_cmd._local_addr_flags(t))
+        assert "workflow list --host 10.0.0.5 --port 8190" in hint
+
+    def test_ipv6_host_is_bare_and_round_trips(self):
+        # Bare so the hint works unquoted in cmd.exe and is no POSIX glob.
+        from comfy_cli.host_port import parse_host_port_arg
+        from comfy_cli.target import Target
+
+        t = Target(kind="local", base_url="http://[::1]:8188", host="::1", port=8188)
+        assert workflow_cmd._local_addr_flags(t) == " --host ::1 --port 8188"
+        assert parse_host_port_arg("::1") == ("::1", None)
+
+    def test_no_target_keeps_the_bare_command(self):
+        assert workflow_cmd._local_addr_flags(None) == ""
