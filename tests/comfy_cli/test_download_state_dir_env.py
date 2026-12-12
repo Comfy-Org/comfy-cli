@@ -234,6 +234,30 @@ def test_symlink_created_before_exclusive_mkdir_is_refused_untouched(tmp_path, m
 
 
 @posix_only
+def test_shared_directory_swapped_in_after_mkdir_is_refused_untouched(tmp_path, monkeypatch):
+    # Another process replaces our freshly made leaf with an open directory holding
+    # planted records. It must be refused, not tightened into looking private.
+    parent = tmp_path / "shared"
+    leaf = parent / ".comfy-downloads"
+    real_mkdir = download_state.Path.mkdir
+
+    def racing_mkdir(self, *args, **kwargs):
+        result = real_mkdir(self, *args, **kwargs)
+        if self == leaf:
+            os.rmdir(leaf)
+            os.mkdir(leaf)
+            leaf.chmod(0o777)
+            (leaf / "planted.json").write_text("{}")
+        return result
+
+    monkeypatch.setattr(download_state.Path, "mkdir", racing_mkdir)
+    monkeypatch.setenv(download_state.STATE_DIR_ENV, str(parent))
+    with pytest.raises(PermissionError):
+        download_state.state_dir(tmp_path / "ws")
+    assert leaf.stat().st_mode & 0o777 == 0o777
+
+
+@posix_only
 def test_symlink_swapped_in_after_mkdir_is_refused_untouched(tmp_path, monkeypatch):
     # Another process replaces our freshly made leaf with a symlink before we tighten it.
     parent = tmp_path / "shared"
