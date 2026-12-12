@@ -139,15 +139,26 @@ def new_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def state_override() -> Path | None:
+    """The parent named by ``$COMFY_DOWNLOAD_STATE_DIR``, or None when unset or relative.
+
+    ``~`` is expanded, as :data:`CLAIMS_DIR_ENV` does.
+    """
+    override = os.path.expanduser(os.environ.get(STATE_DIR_ENV, "").strip())
+    if override and Path(override).is_absolute():
+        return Path(override)
+    return None
+
+
 def state_base(workspace: Path) -> Path:
     """Where download state lives, without creating it.
 
     ``$COMFY_DOWNLOAD_STATE_DIR/.comfy-downloads`` when that variable holds an
     absolute path, else ``<workspace>/.comfy-downloads``.
     """
-    override = os.environ.get(STATE_DIR_ENV, "").strip()
-    if override and Path(override).is_absolute():
-        return Path(override) / STATE_DIRNAME
+    override = state_override()
+    if override is not None:
+        return override / STATE_DIRNAME
     return Path(workspace) / STATE_DIRNAME
 
 
@@ -160,7 +171,27 @@ def state_dir(workspace: Path) -> Path:
         # this code, so tighten it explicitly.
         with contextlib.suppress(OSError):
             base.chmod(STATE_DIR_MODE)
+        if state_override() is not None:
+            _refuse_foreign_state_dir(base)
     return base
+
+
+def _refuse_foreign_state_dir(base: Path) -> None:
+    """Refuse an override leaf another user could read or rewrite.
+
+    The override parent is the user's choice and may be shared (``/tmp``), so a
+    ``.comfy-downloads`` already there may be someone else's directory or a
+    symlink to one. Its records hold presigned URLs, and a forged record would
+    steer the worker's ``dest`` and ``download-cancel``'s pid. The in-workspace
+    default is not checked: a service-owned workspace is the normal case there.
+    """
+    st = os.lstat(base)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise PermissionError(
+            errno.EACCES,
+            f"{STATE_DIR_ENV} state directory is not a private directory owned by the current user",
+            str(base),
+        )
 
 
 def state_path(workspace: Path, download_id: str) -> Path:
@@ -363,7 +394,27 @@ def global_state_dir() -> Path:
         # the directory may predate this code.
         with contextlib.suppress(OSError):
             base.chmod(STATE_DIR_MODE)
+        if state_override() is not None:
+            _refuse_foreign_state_dir(base)
     return base
+
+
+def _refuse_foreign_state_dir(base: Path) -> None:
+    """Refuse an override leaf another user could read or rewrite.
+
+    The override parent is the user's choice and may be shared (``/tmp``), so a
+    ``.comfy-downloads`` already there may be someone else's directory or a
+    symlink to one. Its records hold presigned URLs, and a forged record would
+    steer the worker's ``dest`` and ``download-cancel``'s pid. The in-workspace
+    default is not checked: a service-owned workspace is the normal case there.
+    """
+    st = os.lstat(base)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise PermissionError(
+            errno.EACCES,
+            f"{STATE_DIR_ENV} state directory is not a private directory owned by the current user",
+            str(base),
+        )
 
 
 def claims_dir(fallback_state_dir: Path | None = None) -> Path:
@@ -387,7 +438,27 @@ def claims_dir(fallback_state_dir: Path | None = None) -> Path:
     if sys.platform != "win32":
         with contextlib.suppress(OSError):
             base.chmod(STATE_DIR_MODE)
+        if state_override() is not None:
+            _refuse_foreign_state_dir(base)
     return base
+
+
+def _refuse_foreign_state_dir(base: Path) -> None:
+    """Refuse an override leaf another user could read or rewrite.
+
+    The override parent is the user's choice and may be shared (``/tmp``), so a
+    ``.comfy-downloads`` already there may be someone else's directory or a
+    symlink to one. Its records hold presigned URLs, and a forged record would
+    steer the worker's ``dest`` and ``download-cancel``'s pid. The in-workspace
+    default is not checked: a service-owned workspace is the normal case there.
+    """
+    st = os.lstat(base)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise PermissionError(
+            errno.EACCES,
+            f"{STATE_DIR_ENV} state directory is not a private directory owned by the current user",
+            str(base),
+        )
 
 
 def workspace_claims_dir(workspace: Path) -> Path:
@@ -396,7 +467,7 @@ def workspace_claims_dir(workspace: Path) -> Path:
     :func:`prune` sweeps it so a workspace upgraded from that version does not
     keep its old claim files forever.
     """
-    return state_base(workspace) / CLAIMS_DIRNAME
+    return Path(workspace) / STATE_DIRNAME / CLAIMS_DIRNAME
 
 
 def claim_filename(dest_key: str) -> str:

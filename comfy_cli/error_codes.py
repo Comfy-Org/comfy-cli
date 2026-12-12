@@ -1322,8 +1322,9 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ),
     ErrorCode(
         "download_state_unwritable",
-        "The `<workspace>/.comfy-downloads` state directory could not be written.",
-        "check the workspace is writable, or run without --background",
+        "The `.comfy-downloads` state directory (in the workspace, or under `COMFY_DOWNLOAD_STATE_DIR`) could not be written.",
+        "check the workspace is writable, set COMFY_DOWNLOAD_STATE_DIR to a writable absolute directory, "
+        "or run without --background",
     ),
     ErrorCode(
         "download_worker_spawn_failed",

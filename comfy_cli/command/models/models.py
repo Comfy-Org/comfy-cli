@@ -1375,7 +1375,10 @@ def _submit_background_download(
         renderer.error(
             code="download_state_unwritable",
             message=f"Could not create the background download state: {e}",
-            hint=f"check that {workspace} is writable, or run without --background",
+            hint=(
+                f"check that {download_state.state_base(workspace).parent} is writable, set "
+                f"{download_state.STATE_DIR_ENV} to a writable absolute directory, or run without --background"
+            ),
         )
         raise typer.Exit(code=1) from e
 
@@ -1931,7 +1934,14 @@ def _in_flight_failure(
     the selected workspace, so the hint has to select the competitor's.
     """
     kind = "foreground" if competitor.is_foreground else "background"
-    comfy = f'comfy --workspace "{workspace}"' if workspace is not None else "comfy"
+    if workspace is None:
+        comfy = "comfy"
+    elif download_state.state_override() is not None:
+        # `--workspace` does not move the lookup while our own override is set,
+        # so select the holder's state parent through the same variable.
+        comfy = f'{download_state.STATE_DIR_ENV}="{workspace}" comfy'
+    else:
+        comfy = f'comfy --workspace "{workspace}"'
     stop = (
         "interrupt it with Ctrl-C in the terminal running it"
         if competitor.is_foreground

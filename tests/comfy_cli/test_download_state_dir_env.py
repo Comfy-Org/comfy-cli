@@ -22,7 +22,8 @@ def test_absolute_value_names_a_parent(tmp_path, monkeypatch):
     made = download_state.state_dir(ws)
     assert made == elsewhere / ".comfy-downloads" and made.is_dir()
     assert not ws.exists()
-    assert download_state.workspace_claims_dir(ws).parent == made
+    # The legacy pre-#1095 claims dir stays workspace-relative so prune still sweeps it.
+    assert download_state.workspace_claims_dir(ws) == ws / ".comfy-downloads" / "claims"
 
 
 @pytest.mark.parametrize("value", ["", "   ", "relative/dir"])
@@ -52,3 +53,53 @@ def test_list_all_and_prune_read_the_override(tmp_path, monkeypatch):
     assert download_state.list_all(ws) == []
     assert download_state.prune(ws) == 0
     assert not (ws / ".comfy-downloads").exists()
+
+
+def test_tilde_value_is_expanded(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv(download_state.STATE_DIR_ENV, "~/state")
+    assert download_state.state_base(tmp_path / "ws") == tmp_path / "state" / ".comfy-downloads"
+
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership and modes")
+
+
+@posix_only
+def test_symlinked_override_leaf_is_refused(tmp_path, monkeypatch):
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    target = tmp_path / "someone-elses"
+    target.mkdir(mode=0o700)
+    (parent / ".comfy-downloads").symlink_to(target)
+    monkeypatch.setenv(download_state.STATE_DIR_ENV, str(parent))
+    with pytest.raises(PermissionError):
+        download_state.state_dir(tmp_path / "ws")
+
+
+@posix_only
+def test_foreign_owned_override_leaf_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv(download_state.STATE_DIR_ENV, str(tmp_path))
+    download_state.state_dir(tmp_path / "ws")
+    other = os.getuid() + 1
+    monkeypatch.setattr(download_state.os, "getuid", lambda: other)
+    with pytest.raises(PermissionError):
+        download_state.state_dir(tmp_path / "ws")
+
+
+def test_in_flight_hint_selects_holder_state_dir_through_the_variable(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from comfy_cli.command.models import models
+
+    competitor = SimpleNamespace(is_foreground=False, id="abc123", status="downloading", kind="background")
+    holder_parent = tmp_path / "state-a"
+    captured = {}
+    monkeypatch.setattr(models, "_download_failure", lambda **kw: captured.update(kw))
+
+    monkeypatch.setenv(download_state.STATE_DIR_ENV, str(tmp_path / "state-b"))
+    models._in_flight_failure(competitor, tmp_path / "m.safetensors", holder_parent)
+    assert f'COMFY_DOWNLOAD_STATE_DIR="{holder_parent}" comfy model download-status abc123' in captured["hint"]
+
+    monkeypatch.delenv(download_state.STATE_DIR_ENV)
+    models._in_flight_failure(competitor, tmp_path / "m.safetensors", holder_parent)
+    assert f'comfy --workspace "{holder_parent}" model download-status abc123' in captured["hint"]
