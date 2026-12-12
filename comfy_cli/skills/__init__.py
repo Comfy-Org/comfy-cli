@@ -149,6 +149,30 @@ def _skip_for_fenced_default(name: str, kind: str, skills: Sequence[str] | None)
     return not skills and kind in _FENCED_KINDS and name not in FENCED_DEFAULT_SKILLS
 
 
+_FENCE_START_RE = re.compile(r"<!-- ([^\s:]+):start -->")
+
+
+def _sync_sibling_note(path: Path) -> None:
+    """Carry the sibling pointer in the ``comfy`` block iff no other block is in the file.
+
+    Decided from the file, not from the call, so ``--skill comfy`` after a lean
+    install keeps the pointer and ``--skill comfy-debug`` drops it.
+    """
+    if not path.exists():
+        return
+    text = path.read_text(encoding="utf-8")
+    parent = FENCED_DEFAULT_SKILLS[0]
+    start, end = _agents_fence(parent)
+    if start not in text or end not in text:
+        return
+    body = text.partition(start)[2].partition(end)[0].strip("\n")
+    bare = body.removesuffix(_FENCED_SIBLING_NOTE)
+    siblings = [n for n in _FENCE_START_RE.findall(text) if n not in FENCED_DEFAULT_SKILLS]
+    wanted = bare if siblings else bare + _FENCED_SIBLING_NOTE
+    if wanted != body:
+        _upsert_agents_md_block(path, wanted, skill_name=parent)
+
+
 Scope = Literal["user", "project"]
 
 
@@ -519,13 +543,20 @@ def install(
     """
     root = project_root or Path.cwd()
     results: list[TargetResult] = []
+    fenced_paths: dict[Path, None] = {}
     for resolved in _resolve(skills, fetch=True, refuse_shipped=True):
         all_paths = _resolve_paths(skill_name=resolved.name, scope=scope, project_root=root)
         kinds = _select_kinds(targets, all_paths, defaults=DEFAULT_TARGETS)
         for kind in kinds:
-            if _skip_for_fenced_default(resolved.name, kind, skills):
-                continue
             path = all_paths[kind]
+            if _skip_for_fenced_default(resolved.name, kind, skills):
+                # A lean install also drops a sibling block an older full
+                # install left, or the file stays at its full size forever.
+                pruned = _prune_one(resolved.name, kind, scope, path, dry_run)
+                if pruned.action != "absent":
+                    results.append(pruned)
+                fenced_paths.setdefault(path.resolve(), None)
+                continue
             if dry_run:
                 results.append(
                     TargetResult(skill=resolved.name, kind=kind, scope=scope, path=path, action="would_write")
@@ -540,9 +571,8 @@ def install(
                     _write_cursor_rule(path, content, skill_name=resolved.name)
                     _record_installed(path, resolved.name, content)
                 elif kind in _FENCED_KINDS:
-                    if not skills and resolved.name in FENCED_DEFAULT_SKILLS:
-                        content = content.rstrip("\n") + _FENCED_SIBLING_NOTE
                     _upsert_agents_md_block(path, content, skill_name=resolved.name)
+                    fenced_paths.setdefault(path.resolve(), None)
                 results.append(TargetResult(skill=resolved.name, kind=kind, scope=scope, path=path, action="wrote"))
             except (OSError, UnicodeDecodeError) as e:
                 results.append(
@@ -550,6 +580,12 @@ def install(
                         skill=resolved.name, kind=kind, scope=scope, path=path, action="skipped", reason=str(e)
                     )
                 )
+    if not dry_run:
+        for fenced in fenced_paths:
+            try:
+                _sync_sibling_note(fenced)
+            except (OSError, UnicodeDecodeError):
+                pass
     return results
 
 

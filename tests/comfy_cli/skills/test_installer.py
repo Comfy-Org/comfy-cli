@@ -2509,3 +2509,72 @@ def test_bare_uninstall_still_removes_blocks_an_older_full_install_wrote(tmp_pat
     for name in bundled_skill_names():
         start, _ = skills_pkg._agents_fence(name)
         assert start not in text, name
+
+
+_LEAN_NOTE = "carries only the `comfy` skill"
+
+
+def test_bare_install_prunes_sibling_blocks_an_older_full_install_wrote(tmp_path: Path):
+    """Upgrading users re-run a bare install; the file must shrink, not keep stale siblings."""
+    import comfy_cli.skills as skills_pkg
+
+    install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=list(bundled_skill_names()))
+    results = install(scope="project", project_root=tmp_path, targets=["agents-md"])
+    removed = {r.skill for r in results if r.action == "removed"}
+    assert removed == set(bundled_skill_names()) - set(skills_pkg.FENCED_DEFAULT_SKILLS)
+    text = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    for name in bundled_skill_names():
+        start, _ = skills_pkg._agents_fence(name)
+        assert (start in text) == (name in skills_pkg.FENCED_DEFAULT_SKILLS), name
+    assert text.count(_LEAN_NOTE) == 1, "the note is true once the siblings are gone"
+
+
+def test_bare_install_dry_run_reports_the_prune_without_writing(tmp_path: Path):
+    install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy", "comfy-debug"])
+    before = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    results = install(scope="project", project_root=tmp_path, targets=["agents-md"], dry_run=True)
+    assert ("comfy-debug", "would_remove") in {(r.skill, r.action) for r in results}
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == before
+
+
+def test_lean_note_is_written_once_per_file_across_two_fenced_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    (tmp_path / "home").mkdir()
+    (tmp_path / "codex").mkdir()
+    install(scope="user", targets=["agents-md", "codex"])
+    for f in (tmp_path / "home" / "AGENTS.md", tmp_path / "codex" / "AGENTS.md"):
+        assert f.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1, f
+
+
+def test_lean_note_follows_the_blocks_in_the_file_not_the_call(tmp_path: Path):
+    agents = tmp_path / "AGENTS.md"
+    install(scope="project", project_root=tmp_path, targets=["agents-md"])
+    install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy"])
+    assert agents.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1, "re-picking comfy keeps the pointer"
+    install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-debug"])
+    assert _LEAN_NOTE not in agents.read_text(encoding="utf-8"), "a sibling block makes the note false"
+    uninstall(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-debug"])
+    install(scope="project", project_root=tmp_path, targets=["agents-md"])
+    assert agents.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1
+
+
+def test_status_reports_an_absent_agents_md_block_as_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json as _json
+
+    from comfy_cli.skills.command import app
+
+    monkeypatch.chdir(tmp_path)
+    install(scope="project", project_root=tmp_path, targets=["agents-md"])
+    _force_json_renderer()
+    try:
+        out = CliRunner().invoke(app, ["status", "--scope", "project"])
+    finally:
+        reset_renderer_for_testing()
+    assert out.exit_code == 0, out.output
+    lines = [ln for ln in out.output.splitlines() if ln.strip()]
+    rows = {r["skill"]: r for r in _json.loads(lines[-1])["data"]["targets"] if r["kind"] == "agents-md"}
+    assert rows["comfy"]["installed"] is True
+    assert rows["comfy-debug"]["installed"] is False
+    assert rows["comfy-debug"]["state"] == "missing"
