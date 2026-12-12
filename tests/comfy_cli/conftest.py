@@ -36,7 +36,7 @@ def _reset_renderer_singleton():
 
 
 @pytest.fixture(autouse=True)
-def _restore_workspace_manager_flags():
+def _restore_workspace_manager_flags(_isolate_config_path):
     """Restore the WorkspaceManager singleton's per-invocation flags after every test.
 
     A CliRunner test that passes ``--skip-prompt`` (or ``--workspace``,
@@ -44,13 +44,27 @@ def _restore_workspace_manager_flags():
     without this a later test inherits them. One test passed in CI only
     because an earlier test had left ``skip_prompting`` on, and stopped at an
     interactive prompt when run on its own (#1288).
+
+    The singleton cache entry is restored too. ``cmdline`` and the command
+    modules bind ``workspace_manager = WorkspaceManager()`` at import, so a
+    test that calls ``reset_singleton_for_testing(WorkspaceManager)`` would
+    otherwise leave later tests snapshotting a new instance while the CLI keeps
+    writing flags into the original one.
+
+    Depends on ``_isolate_config_path`` so that constructing the manager here
+    can never build ``ConfigManager`` against the developer's real config dir.
     """
+    from comfy_cli.utils import _SINGLETON_CACHES
     from comfy_cli.workspace_manager import WorkspaceManager
 
     manager = WorkspaceManager()
+    cache = _SINGLETON_CACHES[WorkspaceManager]
+    saved_cache = dict(cache)
     names = ("specified_workspace", "use_here", "use_recent", "skip_prompting", "_flags_set", "_resolved")
     saved = {name: getattr(manager, name) for name in names}
     yield
+    cache.clear()
+    cache.update(saved_cache)
     for name, value in saved.items():
         setattr(manager, name, value)
 
