@@ -1129,10 +1129,16 @@ def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | 
             details={"operation": operation},
         )
     else:
+        # `comfy launch` starts a server on THIS machine: right for loopback,
+        # wrong for a `--host` or COMFY_LOCAL_URL on another machine.
+        from comfy_cli.local_hints import LAUNCH_HINT, local_unreachable_hint
+
+        base_url = getattr(target, "base_url", None)
+        where = f" at {base_url}" if base_url else ""
         renderer.error(
             code="server_not_running",
-            message=f"could not reach local ComfyUI during {operation}: {e}",
-            hint="run `comfy launch` to start a local server",
+            message=f"could not reach local ComfyUI{where} during {operation}: {e}",
+            hint=local_unreachable_hint(e, base_url) if base_url else LAUNCH_HINT,
         )
     return typer.Exit(code=1)
 

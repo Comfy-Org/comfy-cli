@@ -31,6 +31,7 @@ history.
 
 ### Fixed
 
+- `comfy workflow list/get/save/delete --where local` name the address they could not reach, and stop telling you to `comfy launch` (which starts a server on this machine) when `--host` or `COMFY_LOCAL_URL` points at another machine.
 - Converting a UI workflow no longer sends a declared default for an unconnected optional socket input (for example `null` for `WanVideoModelLoader.lora`).
 
 ## [1.30.0] - 2026-12-10
