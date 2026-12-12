@@ -125,10 +125,10 @@ def admin_api(monkeypatch) -> Iterator[AdminAPI]:
         server.server_close()
 
 
-def _invoke(*args: str, pretty: bool = False, input: str | None = None):
+def _invoke(*args: str, pretty: bool = False, input: str | None = None, columns: int = 400):
     output_flag = "--no-json" if pretty else "--json"
     return CliRunner().invoke(
-        app, [output_flag, "storage", "daemon-credential", *args], env={"COLUMNS": "400"}, input=input
+        app, [output_flag, "storage", "daemon-credential", *args], env={"COLUMNS": str(columns)}, input=input
     )
 
 
@@ -254,6 +254,17 @@ def test_issue_without_a_secret_file_prints_the_token_once(admin_api) -> None:
     assert [line.strip() for line in result.output.splitlines()].count(_SECRET) == 1
 
 
+def test_an_81_character_secret_stays_on_one_line_at_80_columns(admin_api) -> None:
+    secret = f"{'6f1c2b9e-3d4a-4f5b-8c7d-9e0f1a2b3c4d'}.{'A' * 44}"
+    assert len(secret) == 81
+    admin_api.replies = [Reply(201, {"credential_id": "6f1c2b9e-3d4a-4f5b-8c7d-9e0f1a2b3c4d", "secret": secret})]
+
+    result = _invoke("issue", pretty=True, columns=80)
+
+    assert result.exit_code == 0, result.output
+    assert secret in result.output.splitlines()
+
+
 # --- Scenario 2: list ---------------------------------------------------------
 
 
@@ -302,6 +313,26 @@ def test_ls_walks_every_page_and_prints_a_row_per_credential(admin_api) -> None:
         "1.0.0",
     ]
     assert rows[0] == ["cred-5", "comfy", "2026-12-15T10:00:00Z", "-", "-", "-"]
+
+
+def test_ls_too_wide_for_the_terminal_prints_each_credential_whole(admin_api) -> None:
+    credential_id = "6f1c2b9e-3d4a-4f5b-8c7d-9e0f1a2b3c4d"
+    polled = "2026-12-13T10:59:50.123456Z"
+    admin_api.replies = [
+        Reply(
+            200,
+            {"credentials": [_row(3, credential_id=credential_id, last_poll_at=polled, last_daemon_version="1.0.0")]},
+        )
+    ]
+
+    result = _invoke("ls", pretty=True, columns=80)
+
+    assert result.exit_code == 0, result.output
+    lines = [line.strip() for line in result.output.splitlines()]
+    assert credential_id in lines
+    assert f"LAST POLL: {polled}" in lines
+    assert "RELEASE: 1.0.0" in lines
+    assert "…" not in result.output
 
 
 def test_ls_json_holds_every_page_as_the_api_answered(admin_api) -> None:
@@ -387,7 +418,8 @@ def test_revoke_yes_skips_the_question(admin_api, monkeypatch) -> None:
     envelope = _envelope(_invoke("revoke", _ID, "--yes"))
 
     assert envelope["ok"] is True
-    assert envelope["changed"] is True
+    # Asset Manager answers a repeated revoke the same way, so whether anything changed is unknown.
+    assert "changed" not in envelope
     _validate(envelope["data"], "storage_daemon_credential_revoke")
     assert envelope["data"] == {"credential_id": _ID, "revoked": True}
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import getpass
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Annotated
 
@@ -204,8 +205,8 @@ def issue_cmd(
         if renderer.is_pretty():
             renderer.success(f"Issued storage daemon credential {credential_id}.")
             renderer.print(Text("Its secret, shown only now; keep it where only the daemons read it:"))
-            # Unwrapped, so a copy from the terminal holds no line break.
-            renderer.print(Text(sanitize_value(issued["secret"]), no_wrap=True, overflow="ignore"))
+            # Soft-wrapped: the terminal folds a long secret, but a copy from it holds no line break.
+            renderer.console().print(Text(sanitize_value(issued["secret"])), soft_wrap=True)
             renderer.print(_next_step(None))
         renderer.emit(issued, command=_ISSUE, changed=True)
         return
@@ -235,6 +236,30 @@ _COLUMNS = (
 )
 
 
+def _print_credentials(renderer: Renderer, credentials: list[dict]) -> None:
+    """A table where it fits whole; otherwise one block per credential, so no id or time is ever cut short."""
+    from rich.measure import Measurement
+    from rich.table import Table
+
+    console = renderer.console()
+    cells = [[sanitize_value(row.get(key) or "-") for _, key in _COLUMNS] for row in credentials]
+    table = Table(box=None, pad_edge=False)
+    for heading, _ in _COLUMNS:
+        table.add_column(heading, no_wrap=True)
+    for row in cells:
+        table.add_row(*(Text(cell) for cell in row))
+    # Measured against an unbounded width, since a measurement never exceeds the width it is given.
+    if Measurement.get(console, console.options.update_width(sys.maxsize), table).maximum <= console.width:
+        console.print(table)
+        return
+    for index, row in enumerate(cells):
+        if index:
+            console.print()
+        console.print(Text(row[0]), soft_wrap=True)
+        for (heading, _), cell in zip(_COLUMNS[1:], row[1:]):
+            console.print(Text(f"  {heading}: {cell}"), soft_wrap=True)
+
+
 @credential_app.command("ls", help="List Comfy's storage daemon credentials, newest first, revoked ones included.")
 @tracking.track_command("storage")
 def ls_cmd() -> None:
@@ -250,14 +275,7 @@ def ls_cmd() -> None:
         if not credentials:
             renderer.info("No storage daemon credentials.")
         else:
-            from rich.table import Table
-
-            table = Table(box=None, pad_edge=False)
-            for heading, _ in _COLUMNS:
-                table.add_column(heading, no_wrap=True)
-            for row in credentials:
-                table.add_row(*(Text(sanitize_value(row.get(key) or "-")) for _, key in _COLUMNS))
-            renderer.print(table)
+            _print_credentials(renderer, credentials)
     renderer.emit({"credentials": credentials}, command=_LS, changed=False)
 
 
@@ -303,8 +321,5 @@ def revoke_cmd(
         raise _fail(renderer, error, _REVOKE) from error
     if renderer.is_pretty():
         renderer.success(f"Revoked storage daemon credential {credential_id}.")
-    renderer.emit(
-        {"credential_id": credential_id, "revoked": True},
-        command=_REVOKE,
-        changed=True,
-    )
+    # No `changed`: Asset Manager answers 204 for a credential already revoked, too.
+    renderer.emit({"credential_id": credential_id, "revoked": True}, command=_REVOKE)

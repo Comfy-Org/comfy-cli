@@ -2308,7 +2308,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "No Cloud token was found (COMFY_CLOUD_AUTH_TOKEN, else the `comfy cloud login` sign-in), or Asset "
         "Manager refused the one sent with HTTP 401 `invalid_token`, after one refresh of a stored sign-in. A "
         "workspace API key is never sent. Nothing changed.",
-        "run `comfy cloud login` against the environment COMFY_ASSET_MANAGER_URL names, then retry",
+        "if COMFY_CLOUD_AUTH_TOKEN is set, replace or unset it, since it is sent first; otherwise run "
+        "`comfy cloud login` against the environment COMFY_ASSET_MANAGER_URL names, then retry",
     ),
     ErrorCode(
         "storage_not_permitted",
@@ -2351,7 +2352,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "a shape this CLI cannot read. An issue is never sent again, so one that failed this way may have issued "
         "a credential nobody holds.",
         "check network access and COMFY_ASSET_MANAGER_URL; after a failed issue, run "
-        "`comfy storage daemon-credential ls` before issuing again",
+        "`comfy storage daemon-credential ls`, revoke any credential issued then that no daemon polls with, "
+        "and issue again",
     ),
     ErrorCode(
         "storage_insecure_url",
