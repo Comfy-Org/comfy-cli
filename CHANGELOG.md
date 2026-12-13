@@ -15,9 +15,14 @@ history.
 
 ## [Unreleased]
 
+### Added
+
+- `comfy storage daemon-credential issue`, `ls` and `revoke`, for Comfy's admins: issue, list and revoke the credentials Comfy's own storage daemons poll Asset Manager with, the tools of the 90-day rotation (issue a new one, move the daemons to it, revoke the old). `issue --secret-file <path>` writes the secret to a new file only you can read and never prints it; an existing file is refused before anything is issued. The commands send only your `comfy cloud login` sign-in or `COMFY_CLOUD_AUTH_TOKEN`, never a workspace API key, to `COMFY_ASSET_MANAGER_URL`, else the production platform API.
+
 ### Fixed
 
 - On Windows, background workers (the daily templates cache refresh, the `comfy run` job watcher, `comfy model download --background`) no longer flash one or two terminal windows when comfy-cli runs without a console of its own, for example when a desktop app starts it through `uvx`. They now start with a hidden console instead of none, so the venv's `python.exe` launcher no longer opens a visible one ([#1304](https://github.com/Comfy-Org/comfy-cli/issues/1304)).
+- `comfy skills install` with no skill names writes only the `comfy` skill into an AGENTS.md (`--target codex` and the default `agents-md` target), with a line telling the agent to read a sibling through `comfy skills show <name>`. Every AGENTS.md loads whole each session, so the full set cost Codex about 54.6k tokens before the first prompt; the file drops from about 219 KB to about 81 KB. Claude Code and Cursor still get every skill, since they load a body only when it matches. Naming skills still writes exactly those.
 - Workflow conversion reads a required input that declares the legacy `defaultInput` option the way the frontend does: as a widget that owns its saved value. Impact Pack's `ImpactSchedulerAdapter` saved as `["karras", "AYS SDXL"]` used to convert to `scheduler: "simple"` and `extra_scheduler: "karras"` (not a valid choice); it now converts to the values that were saved.
 - Reverts the 1.31.0 change that made a `NUMBER` input without a `widgetType` override a socket. The widget catalog listed those inputs as widgets before, and documents the cloud agent already stores depend on that layout, so the change is held back until the agent can migrate them. Setting a value on one (for example `Number to String.number`) is accepted again, as in 1.30.0.
 - `comfy generate --download` no longer lets the partner's answer choose where the file is written. The job id and the URL's file extension come from the partner, so they are now reduced to one plain file name inside the folder you named: a job id such as `../../x` or `/etc/x` is saved as `_.._x_0.png` or `_etc_x_0.png` there. Your own `--download` template, including its folders, is used as typed.
