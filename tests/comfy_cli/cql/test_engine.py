@@ -6050,3 +6050,48 @@ class TestAutogrowSlotPorts:
         assert ports["opts.opt0"].options is ports["opts.opt1"].options
         assert ports["opts.opt0"].name == "opts.opt0"
         assert ports["opts.opt1"].name == "opts.opt1"
+
+
+class TestDefaultInputMigration:
+    """``migrate_default_input`` follows the frontend's ``_migrateDefaultInput``:
+    no effect on a required input (widget), ``forceInput`` on an optional one."""
+
+    OBJECT_INFO = {
+        "Adapter": {
+            "input": {
+                "required": {
+                    "scheduler": [["simple", "karras"], {"defaultInput": True}],
+                    "steps": ["INT", {"default": 20}],
+                },
+                "optional": {
+                    "seed_override": ["INT", {"defaultInput": True}],
+                    "cfg": ["FLOAT", {"default": 8.0}],
+                },
+            },
+            "input_order": {"required": ["scheduler", "steps"], "optional": ["seed_override", "cfg"]},
+            "output": [],
+            "display_name": "Adapter",
+        }
+    }
+
+    def test_migration_copies_only_affected_classes_and_is_idempotent(self):
+        untouched = {"input": {"optional": {"x": ["INT", {"default": 1}]}}}
+        original = {"Adapter": copy.deepcopy(self.OBJECT_INFO["Adapter"]), "Plain": untouched}
+        snapshot = copy.deepcopy(original)
+        migrated = cql_engine.migrate_default_input(original)
+        assert original == snapshot
+        assert migrated["Plain"] is untouched
+        assert migrated["Adapter"]["input"]["optional"]["seed_override"][1] == {
+            "defaultInput": True,
+            "forceInput": True,
+        }
+        assert migrated["Adapter"]["input"]["required"] == snapshot["Adapter"]["input"]["required"]
+        assert cql_engine.migrate_default_input(migrated) is migrated
+        plain = {"Plain": untouched}
+        assert cql_engine.migrate_default_input(plain) is plain
+
+    def test_graph_widget_order_is_unchanged_until_the_doc_host_migrates(self):
+        # Pins the hold documented on ``migrate_default_input``: the catalog
+        # shape the doc host stores must not move in this change.
+        graph = Graph.from_object_info(copy.deepcopy(self.OBJECT_INFO))
+        assert graph.widget_order("Adapter") == ["scheduler", "steps", "seed_override", "cfg"]

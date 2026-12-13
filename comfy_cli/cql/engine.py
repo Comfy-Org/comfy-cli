@@ -33,7 +33,7 @@ from comfy_cli.http import NoRedirectHandler, build_http_only_opener
 # Types — mirrors nodegraph/types.go
 # ---------------------------------------------------------------------------
 
-_IMPLICIT_WIDGET_TYPES = frozenset({"STRING", "INT", "FLOAT", "BOOLEAN", "COMBO"})
+_IMPLICIT_WIDGET_TYPES = frozenset({"STRING", "INT", "FLOAT", "NUMBER", "BOOLEAN", "COMBO"})
 
 # Uppercase custom types the frontend renders as a DOM widget that SERIALIZES
 # into ``widgets_values`` (``ComponentWidgetImpl`` / ``DOMWidget``), so they
@@ -1755,6 +1755,51 @@ def _apply_annotation(
     if m.id in node_labels:
         m.labels = node_labels[m.id]
     m.cloud_disabled = any(label in disable_labels for label in m.labels)
+
+
+def migrate_default_input(object_info: dict[str, Any]) -> dict[str, Any]:
+    """Apply the frontend's ``defaultInput`` migration to an ``/object_info`` payload.
+
+    Mirrors ``ComfyNodeDefImpl._migrateDefaultInput``: on a REQUIRED input
+    ``defaultInput`` has no effect (the input stays a widget); on an OPTIONAL
+    input it becomes ``forceInput`` (a link). The UI-to-API converter reads the
+    migrated payload, so it agrees with the frontend on which inputs own a
+    ``widgets_values`` slot.
+
+    ``Graph.from_object_info`` does not apply it yet: an optional
+    ``defaultInput`` input still counts in ``widget_order`` there, because
+    dropping it changes the widget catalog shape the cloud agent's doc host
+    pins for stored documents (the same hold as the NUMBER change reverted in
+    #1302). Apply it there together with a doc host migration.
+
+    Only classes that use ``defaultInput`` on an optional input are copied; the
+    rest are shared with the input. Idempotent.
+    """
+    migrated: dict[str, Any] | None = None
+    for class_name, schema in object_info.items():
+        input_block = schema.get("input") if isinstance(schema, dict) else None
+        optional = input_block.get("optional") if isinstance(input_block, dict) else None
+        if not isinstance(optional, dict):
+            continue
+        names = [
+            name
+            for name, spec in optional.items()
+            if isinstance(spec, (list, tuple))
+            and len(spec) > 1
+            and isinstance(spec[1], dict)
+            and spec[1].get("defaultInput")
+            and not spec[1].get("forceInput")
+        ]
+        if not names:
+            continue
+        new_optional = dict(optional)
+        for name in names:
+            spec = optional[name]
+            new_optional[name] = [spec[0], {**spec[1], "forceInput": True}, *spec[2:]]
+        if migrated is None:
+            migrated = dict(object_info)
+        migrated[class_name] = {**schema, "input": {**input_block, "optional": new_optional}}
+    return object_info if migrated is None else migrated
 
 
 class _LazyNodes(Mapping[str, Morphism]):

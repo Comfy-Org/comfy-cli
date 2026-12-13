@@ -2292,6 +2292,24 @@ class TestLocalHostFlag:
         _run(["list", "--where", "local", "--host", "10.0.0.5:8190", "--port", "9000"], capsys)
         assert seen["port"] == 9000
 
+    def test_unreachable_remote_host_names_it_not_comfy_launch(self, monkeypatch, capsys):
+        # `comfy launch` would start a server on this machine, not on 10.0.0.5.
+        self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": urllib.error.URLError(ConnectionRefusedError(111, "refused"))})
+        env = _run(["list", "--where", "local", "--host", "10.0.0.5:8190"], capsys)
+        assert env["error"]["code"] == "server_not_running"
+        assert "http://10.0.0.5:8190" in env["error"]["message"]
+        assert "comfy launch" not in env["error"]["hint"]
+        assert "10.0.0.5:8190" in env["error"]["hint"]
+
+    def test_unreachable_loopback_still_says_comfy_launch(self, monkeypatch, capsys):
+        self._capture(monkeypatch)
+        monkeypatch.setattr("comfy_cli.local_hints._install_hint", lambda launch: None)
+        _patch_urlopen(monkeypatch, {"/userdata": urllib.error.URLError(ConnectionRefusedError(111, "refused"))})
+        env = _run(["get", "abc", "--where", "local", "--port", "8190"], capsys)
+        assert env["error"]["code"] == "server_not_running"
+        assert "comfy launch" in env["error"]["hint"]
+
     def test_no_flag_keeps_old_resolution(self, monkeypatch, capsys):
         seen = self._capture(monkeypatch)
         _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
