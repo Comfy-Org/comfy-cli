@@ -168,6 +168,11 @@ _SENSITIVE_EXACT = frozenset(
         # user's own words, which can name a customer or project. The kwarg is
         # `sidebar_folder` so the model-folder IDs under `folder` stay measurable.
         "sidebar_folder",
+        # `storage daemon-credential`: `--secret-file` is a local path to a
+        # credential (a `Path`, which `_is_trackable` drops anyway) and
+        # `credential_id` names one of Comfy's storage daemon credentials.
+        "secret_file",
+        "credential_id",
     }
 )
 
