@@ -91,6 +91,7 @@ def test_update_survives_cm_cli_failing(tmp_path, capsys):
             "comfy_cli.cmdline.custom_nodes.command.update_node_id_cache",
             side_effect=subprocess.CalledProcessError(1, ["cm-cli"]),
         ) as cache,
+        patch("comfy_cli.tracking.track_event"),
     ):
         cmdline.update(target="comfy")
 
