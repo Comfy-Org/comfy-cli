@@ -62,6 +62,18 @@ def test_save_urls_falls_back_when_the_remote_url_extension_is_not_plain(tmp_pat
     assert all(_inside(p, out) for p in saved)
 
 
+@pytest.mark.parametrize("field", ["{ext!s}", "{ext:3}", "{ext!r:>3}"])
+def test_save_urls_auto_index_removes_the_whole_extension_field(tmp_path, monkeypatch, field):
+    monkeypatch.setattr(output.client, "download_bytes", lambda url: b"payload")
+
+    saved = output.save_urls(
+        ["https://cdn.example/a.png", "https://cdn.example/b.png"], f"{tmp_path}/job.{field}", "job"
+    )
+
+    assert [p.name.count("png") for p in saved] == [1, 1]
+    assert [p.name.startswith(f"job_{i}") for i, p in enumerate(saved)] == [True, True]
+
+
 def test_save_inline_blobs_keeps_a_remote_job_id_inside_the_download_dir(tmp_path):
     out = tmp_path / "out"
 

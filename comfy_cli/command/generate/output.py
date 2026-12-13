@@ -94,14 +94,25 @@ def _resolve_template(template: str, request_id: str, index: int, ext: str, *, a
             # Replace a literal extension or the extension field, leaving format specs intact.
             literal_tail = ""
             has_extension_field = False
-            for literal, field, _, _ in Formatter().parse(template):
+            ext_field_text = ""
+            for literal, field, spec, conversion in Formatter().parse(template):
                 literal_tail += literal
                 if field is not None:
                     has_extension_field = field == "ext" and literal_tail.endswith(".")
-                    literal_tail = "x.{ext}" if has_extension_field else "x"
-            suffix = Path(literal_tail).suffix
-            if suffix and not (has_extension_field and suffix == ".{ext}"):
-                suffix = suffix.replace("{", "{{").replace("}", "}}")
+                    if has_extension_field:
+                        # Keep the whole field ({ext!s}, {ext:3}) so removesuffix matches it.
+                        ext_field_text = (
+                            "{ext" + (f"!{conversion}" if conversion else "") + (f":{spec}" if spec else "") + "}"
+                        )
+                        literal_tail = "x." + ext_field_text
+                    else:
+                        literal_tail = "x"
+            if has_extension_field and literal_tail == "x." + ext_field_text:
+                suffix = "." + ext_field_text
+            else:
+                suffix = Path(literal_tail).suffix
+                if suffix:
+                    suffix = suffix.replace("{", "{{").replace("}", "}}")
             if suffix:
                 template = template.removesuffix(suffix)
             template += "_{index}.{ext}"
