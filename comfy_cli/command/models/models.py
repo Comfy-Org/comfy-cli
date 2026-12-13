@@ -1375,7 +1375,10 @@ def _submit_background_download(
         renderer.error(
             code="download_state_unwritable",
             message=f"Could not create the background download state: {e}",
-            hint=f"check that {workspace} is writable, or run without --background",
+            hint=(
+                f"check that {download_state.state_base(workspace).parent} is writable, set "
+                f"{download_state.STATE_DIR_ENV} to a writable absolute directory, or run without --background"
+            ),
         )
         raise typer.Exit(code=1) from e
 
@@ -1931,7 +1934,14 @@ def _in_flight_failure(
     the selected workspace, so the hint has to select the competitor's.
     """
     kind = "foreground" if competitor.is_foreground else "background"
-    comfy = f'comfy --workspace "{workspace}"' if workspace is not None else "comfy"
+    if workspace is None:
+        comfy = "comfy"
+    elif download_state.state_override() is not None:
+        # `--workspace` does not move the lookup while our own override is set,
+        # so select the holder's state parent through the same variable.
+        comfy = f'{download_state.STATE_DIR_ENV}="{workspace}" comfy'
+    else:
+        comfy = f'comfy --workspace "{workspace}"'
     stop = (
         "interrupt it with Ctrl-C in the terminal running it"
         if competitor.is_foreground
@@ -1958,7 +1968,7 @@ def _holder_workspace(payload: dict | None) -> pathlib.Path | None:
     if payload is None:
         return None
     try:
-        own = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        own = download_state.state_base(pathlib.Path(get_workspace()))
         record_file = download_state.claim_holder_state_file(payload, own)
     except (OSError, ValueError, KeyError):
         return None
@@ -1981,7 +1991,7 @@ def _dest_claim_path(dest: pathlib.Path) -> pathlib.Path | None:
     bookkeeping, and the caller degrades to the advisory guard.
     """
     try:
-        state_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        state_dir = download_state.state_base(pathlib.Path(get_workspace()))
         key = _dest_key(dest)
     except (OSError, ValueError):
         return None
@@ -2078,7 +2088,7 @@ def _holder_record_or_none(payload: dict | None) -> download_state.DownloadState
     to stop it. Not reconciled, as before: wording a refusal rewrites nothing.
     """
     try:
-        default_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        default_dir = download_state.state_base(pathlib.Path(get_workspace()))
         holder, _ = _claim_holder(payload, default_dir)
     except (OSError, ValueError):
         return None
@@ -2117,7 +2127,7 @@ def _spawn_gap_holder(holder_id: str, payload: dict | None = None) -> Any:
     if payload is None:
         payload = {"download_id": holder_id}
     try:
-        default_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        default_dir = download_state.state_base(pathlib.Path(get_workspace()))
     except (OSError, ValueError):
         return None
     record, record_file = _claim_holder(payload, default_dir)
