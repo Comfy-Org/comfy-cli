@@ -109,6 +109,10 @@ def _resolve_template(template: str, request_id: str, index: int, ext: str, *, a
                         literal_tail = "x"
             if has_extension_field and literal_tail == "x." + ext_field_text:
                 suffix = "." + ext_field_text
+                # Formatter.parse gives the same empty spec for {ext} and {ext:}.
+                empty_spec_suffix = suffix[:-1] + ":}"
+                if template.endswith(empty_spec_suffix):
+                    suffix = empty_spec_suffix
             else:
                 suffix = Path(literal_tail).suffix
                 if suffix:
