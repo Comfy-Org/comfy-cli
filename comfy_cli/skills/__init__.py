@@ -129,6 +129,76 @@ _FENCED_KINDS: frozenset[str] = frozenset({"agents-md", "codex"})
 # ~/.codex/, and creating that directory for someone who does not use Codex is
 # not something an argument-free install should do.
 DEFAULT_TARGETS: tuple[TargetKind, ...] = ("claude-code", "cursor", "agents-md")
+
+# What an argument-free install writes into an AGENTS.md. Claude Code and
+# Cursor load a skill's body only when its description matches, but every
+# AGENTS.md is read whole on every session: the full bundled set there is
+# ~219 KB, ~54.6k tokens before the first prompt (measured with Codex 0.172.0).
+# So a default install writes only the parent skill there, with a pointer that
+# reads a sibling on demand. Naming skills explicitly still writes them.
+FENCED_DEFAULT_SKILLS: tuple[str, ...] = ("comfy",)
+_FENCED_SIBLING_NOTE = (
+    "\n\n> This AGENTS.md carries only the `comfy` skill, because the whole file loads "
+    "on every session. Read a sibling skill named above when the task needs it: "
+    "`comfy skills show <name>`."
+)
+
+
+def _skip_for_fenced_default(name: str, kind: str, skills: Sequence[str] | None) -> bool:
+    """True when a default install should not write ``name`` into an AGENTS.md."""
+    return not skills and kind in _FENCED_KINDS and name not in FENCED_DEFAULT_SKILLS
+
+
+_FENCE_START_RE = re.compile(r"<!-- ([^\s:]+):start -->")
+
+
+def _sync_sibling_notes(kinds: dict[Path, TargetKind], scope: Scope) -> list[TargetResult]:
+    """Sync each file's pointer; a failure is reported, not swallowed, so a retry can repair it."""
+    failures: list[TargetResult] = []
+    for path, kind in kinds.items():
+        try:
+            _sync_sibling_note(path)
+        except (OSError, UnicodeDecodeError) as e:
+            failures.append(
+                TargetResult(
+                    skill=FENCED_DEFAULT_SKILLS[0],
+                    kind=kind,
+                    scope=scope,
+                    path=path,
+                    action="skipped",
+                    reason=f"could not update the sibling-skill pointer: {e}",
+                )
+            )
+    return failures
+
+
+def _sync_sibling_note(path: Path) -> None:
+    """Carry the sibling pointer in the ``comfy`` block iff no other block is in the file.
+
+    Decided from the file, not from the call, so ``--skill comfy`` after a lean
+    install keeps the pointer and ``--skill comfy-debug`` drops it.
+    """
+    if not path.exists():
+        return
+    text = path.read_text(encoding="utf-8")
+    parent = FENCED_DEFAULT_SKILLS[0]
+    start, end = _agents_fence(parent)
+    if start not in text or end not in text:
+        return
+    body = text.partition(start)[2].partition(end)[0].strip("\n")
+    bare = body.removesuffix(_FENCED_SIBLING_NOTE)
+    # Only a complete block of a shipped sibling or reference skill counts; an unrelated
+    # ``<!-- notes:start -->`` the user wrote must not suppress the pointer.
+    siblings = [
+        n
+        for n in set(_FENCE_START_RE.findall(text))
+        if n in readable_skill_names() and n not in FENCED_DEFAULT_SKILLS and _agents_fence(n)[1] in text
+    ]
+    wanted = bare if siblings else bare + _FENCED_SIBLING_NOTE
+    if wanted != body:
+        _upsert_agents_md_block(path, wanted, skill_name=parent)
+
+
 Scope = Literal["user", "project"]
 
 
@@ -499,11 +569,20 @@ def install(
     """
     root = project_root or Path.cwd()
     results: list[TargetResult] = []
+    fenced_paths: dict[Path, TargetKind] = {}
     for resolved in _resolve(skills, fetch=True, refuse_shipped=True):
         all_paths = _resolve_paths(skill_name=resolved.name, scope=scope, project_root=root)
         kinds = _select_kinds(targets, all_paths, defaults=DEFAULT_TARGETS)
         for kind in kinds:
             path = all_paths[kind]
+            if _skip_for_fenced_default(resolved.name, kind, skills):
+                # A lean install also drops a sibling block an older full
+                # install left, or the file stays at its full size forever.
+                pruned = _prune_one(resolved.name, kind, scope, path, dry_run)
+                if pruned.action != "absent":
+                    results.append(pruned)
+                fenced_paths.setdefault(path.resolve(), kind)
+                continue
             if dry_run:
                 results.append(
                     TargetResult(skill=resolved.name, kind=kind, scope=scope, path=path, action="would_write")
@@ -519,6 +598,7 @@ def install(
                     _record_installed(path, resolved.name, content)
                 elif kind in _FENCED_KINDS:
                     _upsert_agents_md_block(path, content, skill_name=resolved.name)
+                    fenced_paths.setdefault(path.resolve(), kind)
                 results.append(TargetResult(skill=resolved.name, kind=kind, scope=scope, path=path, action="wrote"))
             except (OSError, UnicodeDecodeError) as e:
                 results.append(
@@ -526,6 +606,8 @@ def install(
                         skill=resolved.name, kind=kind, scope=scope, path=path, action="skipped", reason=str(e)
                     )
                 )
+    if not dry_run:
+        results.extend(_sync_sibling_notes(fenced_paths, scope))
     return results
 
 
@@ -543,6 +625,7 @@ def uninstall(
     # an explicit ``--target codex`` install. At project scope it folds into
     # ``agents-md``.
     chosen = targets if targets else (*DEFAULT_TARGETS, "codex")
+    fenced_paths: dict[Path, TargetKind] = {}
     for plan in plan_install(scope=scope, targets=chosen, skills=skills, project_root=project_root):
         if dry_run:
             try:
@@ -557,6 +640,9 @@ def uninstall(
         try:
             if plan.kind in _FENCED_KINDS:
                 removed = _remove_agents_md_block(plan.path, skill_name=plan.skill)
+                # Sync even when the block was already gone: a retry after a
+                # failed pointer write must still repair the file.
+                fenced_paths.setdefault(plan.path.resolve(), plan.kind)
                 results.append(
                     TargetResult(
                         skill=plan.skill,
@@ -600,6 +686,8 @@ def uninstall(
                     reason=str(e),
                 )
             )
+    # Removing the last sibling makes the pointer true again; restore it.
+    results.extend(_sync_sibling_notes(fenced_paths, scope))
     return results
 
 
