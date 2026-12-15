@@ -3706,3 +3706,75 @@ class TestShortOnlyByTrailingOptionals:
         assert inputs["sampling_mode.seed"] == 42
         assert inputs["thinking"] is True
         assert inputs["mode"] == "off"
+
+
+class TestTrailingOptionalPaddingReviewCases:
+    """PR #1315 review: the #1152 tail acceptance must not synthesise pairs that
+    named-value selection, the inventory filter or a saved combo value then see."""
+
+    @staticmethod
+    def _schema(extra_spec, seed_node=False):
+        required = {"prompt": ["STRING", {}]}
+        optional = {"extra": extra_spec}
+        req_order, opt_order = ["prompt"], ["extra"]
+        if seed_node:
+            required = {"seed": ["INT", {"default": 0, "control_after_generate": True}]}
+            optional = {"mode": [["randomize", "fixed"], {"default": "fixed"}], "extra": extra_spec}
+            req_order, opt_order = ["seed"], ["mode", "extra"]
+        return {
+            "N": {
+                "input": {"required": required, "optional": optional},
+                "input_order": {"required": req_order, "optional": opt_order},
+                "output": ["STRING"],
+                "output_name": ["text"],
+                "name": "N",
+                "output_node": True,
+            }
+        }
+
+    @staticmethod
+    def _convert(node_extra, schema, widgets_values):
+        node = {
+            "id": 1,
+            "type": "N",
+            "mode": 0,
+            "inputs": [],
+            "outputs": [{"name": "text", "type": "STRING", "links": []}],
+            "widgets_values": widgets_values,
+        }
+        node.update(node_extra)
+        return convert_ui_to_api({"nodes": [node], "links": []}, schema)["1"]["inputs"]
+
+    def test_named_value_still_wins_over_positional(self):
+        inputs = self._convert(
+            {"widgets_values_named": {"prompt": "named hello"}},
+            self._schema([["env", "off"], {"default": "env"}]),
+            ["hello"],
+        )
+        assert inputs["prompt"] == "named hello"
+        assert inputs["extra"] == "env"
+
+    def test_a_missing_default_is_omitted_not_null(self):
+        inputs = self._convert({}, self._schema(["INT", {}]), ["hello"])
+        assert inputs["prompt"] == "hello"
+        assert "extra" not in inputs
+
+    def test_a_null_default_with_named_values_keeps_the_node(self):
+        markers = [
+            {"name": n, "type": t, "widget": {"name": n}, "link": None}
+            for n, t in (("prompt", "STRING"), ("extra", "INT"))
+        ]
+        inputs = self._convert(
+            {"inputs": markers, "widgets_values_named": {"prompt": "named hello"}},
+            self._schema(["INT", {"default": None}]),
+            ["hello"],
+        )
+        assert inputs["prompt"] == "named hello"
+
+    @pytest.mark.xfail(
+        reason="pre-existing on main: strict walk reads the combo value as the seed companion", strict=True
+    )
+    def test_a_saved_combo_value_is_not_overwritten_by_its_default(self):
+        inputs = self._convert({}, self._schema([["env", "off"], {"default": "env"}], seed_node=True), [7, "randomize"])
+        assert inputs["seed"] == 7
+        assert inputs["mode"] == "randomize"

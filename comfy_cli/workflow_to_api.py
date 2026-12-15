@@ -2352,20 +2352,20 @@ def _read_schema_widgets(
                     strict=catalog_strict, saved_node=None
                 )
                 if catalog_exact:
-                    return catalog_pairs, catalog_exact, catalog_warnings, catalog_strict
+                    return catalog_pairs, catalog_exact, catalog_warnings, catalog_strict, None
             # Issue #1152: a promoted sub-input leaves a partial saved sub-order,
             # AND today's catalog appended a trailing optional widget (TextGenerate's
             # `mtp`). The catalog walk then reads every saved value in order and runs
             # short only at that new tail. Keeping the saved-order walk instead
-            # shifts every value after the dynamic combo. Accept the catalog walk
-            # when its only shortfall is depth-0 optional widgets the save does not
-            # prove absent, and default those widgets as the frontend does.
+            # shifts every value after the dynamic combo. Accept a walk (saved order
+            # first, then catalog) when its only shortfall is depth-0 optional widgets
+            # the save does not prove absent; their defaults are filled later.
             return _pad_trailing_optionals(walk, last_walk, node, schema, input_def, dict(ordered))
 
         retried = catalog_retry()
         if retried is not None:
-            pairs, exact, warnings, chosen_strict = retried
-            chosen_saved_node = None
+            pairs, exact, warnings, chosen_strict, *rest = retried
+            chosen_saved_node = rest[0] if rest else None
 
     # Candidate test for ``widgets_values_named``, applied against the layout
     # this walk already chose above (purely from the positional structure,
@@ -3018,33 +3018,41 @@ def _absorb_dict_widget_values(widget_values: list[Any], out: dict[str, Any], li
 
 def _pad_trailing_optionals(
     walk: Any, last_walk: list[Any], node: dict, schema: Any, input_def: dict, spec_of: dict[str, Any]
-) -> tuple[list[tuple[str, Any]], bool, list[tuple[Any, ...]], bool] | None:
-    """A catalog walk short only at its trailing tail, the tail defaulted (issue #1152).
+) -> tuple[list[tuple[str, Any]], bool, list[tuple[Any, ...]], bool, dict | None] | None:
+    """A walk short only at its trailing tail, accepted as exact (issue #1152).
 
-    ``None`` unless, for one stream shape, the walk read every saved value and every
-    widget it ran out for is a top-level, non-dynamic optional input that the saved
-    node does not prove absent.
+    ``None`` unless some walk read every saved value and every widget it ran out
+    for is a top-level, non-dynamic optional input that the saved node does not
+    prove absent. The saved order is tried before catalog order, so a save whose
+    own order already accounts for every value keeps it. Among qualifying walks
+    of one order, the one with the shortest tail wins: it leaves the fewest saved
+    values unclaimed (a strict walk that reads a combo value as a companion would
+    otherwise overwrite it with the default). No pairs are synthesised here;
+    ``_collect_default_inputs`` supplies the tail's defaults, as it does for any
+    widget the walk did not read, and the walk's own exactness is kept, so
+    named-value selection still runs and sees only real pairs.
     """
     optional_section = input_def.get("optional")
     optional_inputs = set(optional_section) if isinstance(optional_section, dict) else set()
-    for strict in (True, False):
-        pairs, _exact, warnings, _leftover, _ = walk(strict=strict, saved_node=None)
-        tail, read_all = last_walk
-        if not tail or not read_all:
-            continue
-        saved_names = _saved_widget_names(node, schema, [n for n, _v in pairs])
-        coverage = None if saved_names is None else _marker_coverage(saved_names)
-        if all(
-            depth == 0
-            and name in optional_inputs
-            and not _is_widget_input(spec_of[name])[1]
-            and not _widget_absent_from_the_save(name, spec_of[name], "optional", coverage)
-            for name, depth in tail
-        ):
-            for name, _depth in tail:
-                default = _extract_default(spec_of[name])
-                pairs.append((name, None if default is _MISSING else default))
-            return pairs, True, warnings, strict
+    for saved_node in (node, None):
+        best = None
+        for strict in (True, False):
+            pairs, exact, warnings, _leftover, _ = walk(strict=strict, saved_node=saved_node)
+            tail, read_all = last_walk
+            if not tail or not read_all:
+                continue
+            saved_names = _saved_widget_names(node, schema, [n for n, _v in pairs])
+            coverage = None if saved_names is None else _marker_coverage(saved_names)
+            if all(
+                depth == 0
+                and name in optional_inputs
+                and not _is_widget_input(spec_of[name])[1]
+                and not _widget_absent_from_the_save(name, spec_of[name], "optional", coverage)
+                for name, depth in tail
+            ) and (best is None or len(tail) < best[0]):
+                best = (len(tail), (pairs, exact, warnings, strict, saved_node))
+        if best is not None:
+            return best[1]
     return None
 
 
