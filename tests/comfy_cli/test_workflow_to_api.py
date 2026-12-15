@@ -3789,6 +3789,31 @@ class TestShortOnlyByTrailingOptionals:
         assert inputs["thinking"] is True
         assert inputs["mode"] == "off"
 
+    def test_a_complete_inventory_with_a_promoted_sub_keeps_every_value(self):
+        """cursor-review on #1315 (finding 3): a widget the node gained after
+        the save is always missing from that save's markers, so a complete
+        inventory used to reject the aligned catalog walk and keep the shifted
+        saved-order walk (seed<-0.3). Absence decides whether to default the
+        widget, not whether the walk is aligned."""
+        workflow = self._workflow()
+        workflow["nodes"][0]["inputs"] = [
+            {"name": n, "type": t, "widget": {"name": n}, "link": None}
+            for n, t in (
+                ("prompt", "STRING"),
+                ("sampling_mode", "COMBO"),
+                ("sampling_mode.seed", "INT"),
+                ("thinking", "BOOLEAN"),
+                ("mode", "COMBO"),
+            )
+        ]
+        inputs = self._convert(workflow, self._schema(extra_trailing_widget=True))
+        assert inputs["sampling_mode.temperature"] == 0.3
+        assert inputs["sampling_mode.top_p"] == 0.8
+        assert inputs["sampling_mode.seed"] == 42
+        assert inputs["thinking"] is True
+        assert inputs["mode"] == "off"
+        assert "extra" not in inputs
+
 
 class TestTrailingOptionalPaddingReviewCases:
     """PR #1315 review: the #1152 tail acceptance must not synthesise pairs that

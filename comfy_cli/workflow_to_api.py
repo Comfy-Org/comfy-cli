@@ -3045,8 +3045,10 @@ def _pad_trailing_optionals(
     """A walk short only at its trailing tail, accepted as the layout (issue #1152).
 
     ``None`` unless some walk read every saved value and every widget it ran out
-    for is a top-level, non-dynamic optional input that the saved node does not
-    prove absent. The saved order is tried before catalog order, so a save whose
+    for is a top-level, non-dynamic optional input. Marker absence does not
+    disqualify a tail widget: one the node gained after the save is always
+    missing from that save's markers, so absence only decides whether
+    ``_collect_default_inputs`` defaults it or omits it. The saved order is tried before catalog order, so a save whose
     own order already accounts for every value keeps it. Among qualifying walks
     of one order, the one with the shortest tail wins: it leaves the fewest saved
     values unclaimed (a strict walk that reads a combo value as a companion would
@@ -3064,13 +3066,8 @@ def _pad_trailing_optionals(
             tail, read_all = last_walk
             if not tail or not read_all:
                 continue
-            saved_names = _saved_widget_names(node, schema, [n for n, _v in pairs])
-            coverage = None if saved_names is None else _marker_coverage(saved_names)
             if all(
-                depth == 0
-                and name in optional_inputs
-                and not _is_widget_input(spec_of[name])[1]
-                and not _widget_absent_from_the_save(name, spec_of[name], "optional", coverage)
+                depth == 0 and name in optional_inputs and not _is_widget_input(spec_of[name])[1]
                 for name, depth in tail
             ) and (best is None or len(tail) < best[0]):
                 best = (len(tail), (pairs, exact, warnings, strict, saved_node))
