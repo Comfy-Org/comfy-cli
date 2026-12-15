@@ -3677,6 +3677,44 @@ class TestShortOnlyByTrailingOptionals:
             "extra": "env",
         }
 
+    @pytest.mark.parametrize("new_trailing", [1, 2])
+    def test_a_promoted_sub_of_a_partial_option_keeps_every_value(self, new_trailing):
+        """cursor-review on #1315: subs `temperature, seed`, only `seed`
+        promoted, k new trailing optionals. The marker-ordered walk read
+        seed<-0.3 and thinking<-42; with one new optional it was even exact."""
+        sampling = [
+            "COMFY_DYNAMICCOMBO_V3",
+            {
+                "options": [
+                    {
+                        "key": "on",
+                        "inputs": {
+                            "required": {"temperature": ["FLOAT", {"default": 0.7}], "seed": ["INT", {"default": 0}]}
+                        },
+                    }
+                ]
+            },
+        ]
+        optional = {"thinking": ["BOOLEAN", {"default": False}]}
+        optional.update({f"new{i}": ["BOOLEAN", {"default": False}] for i in range(new_trailing)})
+        schema = {
+            "Gen": {
+                "input": {"required": {"prompt": ["STRING", {}], "sampling_mode": sampling}, "optional": optional},
+                "input_order": {"required": ["prompt", "sampling_mode"], "optional": list(optional)},
+                "output": ["STRING"],
+                "output_name": ["text"],
+                "name": "Gen",
+                "output_node": True,
+            }
+        }
+        workflow = self._workflow()
+        workflow["nodes"][0]["widgets_values"] = ["hello", "on", 0.3, 42, True]
+        inputs = self._convert(workflow, schema)
+        assert inputs["sampling_mode.temperature"] == 0.3
+        assert inputs["sampling_mode.seed"] == 42
+        assert inputs["thinking"] is True
+        assert all(inputs[f"new{i}"] is False for i in range(new_trailing))
+
     def test_a_save_matching_the_schema_is_unchanged(self):
         inputs = self._convert(self._workflow(), self._schema(extra_trailing_widget=False))
         assert inputs["sampling_mode.seed"] == 42

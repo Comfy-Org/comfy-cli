@@ -629,32 +629,45 @@ def test_a_map_backed_catalog_walk_restores_a_tail_dropped_by_prefix_markers(mar
     assert inputs["model.watermark"] is True
 
 
-def test_a_non_control_leftover_keeps_the_saved_sub_order():
+def test_sub_only_markers_are_not_a_saved_sub_order_even_with_a_leftover():
+    """Markers naming sub-inputs but not their selector are a partial list (a
+    promoted sub-input), not a layout, so catalog order applies with or without
+    a confirming map (issue #1152). The stray value stays a leftover."""
     workflow = _seedream_like_workflow(_SEEDREAM_NAMED)
     workflow["nodes"][0]["widgets_values"].append("unexplained")
     inputs = convert_ui_to_api(workflow, _seedream_like_object_info())["40"]["inputs"]
 
-    assert "model.size_preset" not in inputs
+    assert inputs["model.size_preset"] == "Custom"
+    assert inputs["model.width"] == 1024
+    assert inputs["model.seed"] == 7
 
 
-def test_the_catalog_override_is_reported(caplog):
+def test_sub_only_markers_take_catalog_order_without_a_map_override(caplog):
+    """Sub-only markers are not a saved layout, so catalog order applies up
+    front and the map-confirmed override (#1245) has nothing left to do."""
     with caplog.at_level("ERROR", logger="comfy_cli.workflow_to_api"):
-        convert_ui_to_api(_seedream_like_workflow(_SEEDREAM_NAMED), _seedream_like_object_info())
+        inputs = convert_ui_to_api(_seedream_like_workflow(_SEEDREAM_NAMED), _seedream_like_object_info())["40"][
+            "inputs"
+        ]
 
-    assert "catalog order, which widgets_values_named confirms" in caplog.text
+    assert inputs["model.size_preset"] == "Custom"
+    assert "catalog order, which widgets_values_named confirms" not in caplog.text
 
 
-def test_a_map_that_disagrees_with_the_catalog_walk_keeps_the_saved_sub_order():
-    # Known limitation, not desired output: required subs stay dropped when the
-    # map cannot confirm the catalog reading.
+def test_a_map_that_disagrees_with_the_catalog_walk_no_longer_drops_required_subs():
+    # Was a known limitation under #1245: the required subs stayed dropped.
     named = {**_SEEDREAM_NAMED, "model.background": "auto"}
     inputs = convert_ui_to_api(_seedream_like_workflow(named), _seedream_like_object_info())["40"]["inputs"]
 
-    assert "model.size_preset" not in inputs
+    assert inputs["model.size_preset"] == "Custom"
+    assert inputs["model.seed"] == 7
 
 
-def test_without_a_map_the_partial_saved_sub_order_is_unchanged():
-    # Known limitation, not desired output: with no map there is no tie breaker.
+def test_without_a_map_sub_only_markers_still_take_catalog_order():
+    # Was a known limitation under #1245: with no map there was no tie breaker.
     inputs = convert_ui_to_api(_seedream_like_workflow(None), _seedream_like_object_info())["40"]["inputs"]
 
-    assert "model.size_preset" not in inputs
+    assert inputs["model.size_preset"] == "Custom"
+    assert inputs["model.width"] == 1024
+    assert inputs["model.height"] == 768
+    assert inputs["model.seed"] == 7

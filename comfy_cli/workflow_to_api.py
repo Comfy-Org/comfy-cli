@@ -2534,6 +2534,18 @@ def _saved_sub_order(node: dict | None, parent: str, subs: list[tuple[str, Any]]
         return subs
     try:
         saved_order = _saved_widget_order(node)
+        if (
+            saved_order is not None
+            and parent not in saved_order
+            and not (isinstance(node, dict) and isinstance(node.get("widgets_values_form"), dict))
+        ):
+            # Markers that name a sub-input but not its selector are a partial
+            # list (a promoted or converted sub-input), not a saved layout: a
+            # frontend that records the layout marks every widget, the selector
+            # included (``engine.saved_widget_order`` refuses the same partial
+            # set when it has a Graph to check against). Ordering by them drops
+            # the unnamed subs' slots and shifts every later value (#1152).
+            saved_order = None
         order = saved_sub_order(saved_order, parent, [name for name, _spec in subs])
         # An explicit order can record a selector with no children.
         if (
