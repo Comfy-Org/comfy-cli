@@ -5,6 +5,7 @@ Record a user-facing change as **one new file here** instead of editing
 conflict; two PRs that each append to `## [Unreleased]` always do.
 
 - Name: `<slug>.<section>.md`, for example `codex-skills-target.added.md`.
+  `<slug>` uses only letters, digits, `-` and `_` (no dots).
   `<section>` is one of `added`, `changed`, `deprecated`, `removed`, `fixed`,
   `security`.
 - Body: the Markdown bullet(s) exactly as they should read in `CHANGELOG.md`,

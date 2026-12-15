@@ -118,7 +118,7 @@ conflicts with every other one that does.
    command or option) `**Breaking:**` under Changed. If the fold stops during
    cleanup, inspect `git diff -- CHANGELOG.md` before retrying. If all entries
    are already folded, delete the corresponding leftover fragments by hand.
-2. **Publish the GitHub release `vX.Y.Z` directly from a verified main commit.**
+2. **Publish the GitHub release `vX.Y.Z` from a verified main commit, never as a draft.**
    Fetch `origin/main` and check it out in a clean detached worktree. Record its
    SHA with `git rev-parse HEAD` and run
    `python scripts/fold_changelog_fragments.py --check --empty` there. A
