@@ -33,3 +33,7 @@ jobs:
         run: uv run --locked --extra dev python scripts/check_changelog_placement.py
       - name: Test the placement checker
         run: uv run --locked --extra dev pytest tests/scripts/test_check_changelog_placement.py
+      - name: Check changelog.d fragments
+        run: uv run --locked --extra dev python scripts/fold_changelog_fragments.py --check
+      - name: Test the fragment folder
+        run: uv run --locked --extra dev pytest tests/scripts/test_fold_changelog_fragments.py

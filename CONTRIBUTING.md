@@ -99,20 +99,41 @@ PRs are squash-merged, so the PR title becomes the commit subject — write it i
 the same form. Keep a PR to one reviewable change; describe the user-visible
 effect, and link the issue it closes.
 
-Notable user-facing changes should be summarized in
-[`CHANGELOG.md`](CHANGELOG.md) under `## [Unreleased]`.
+Notable user-facing changes should be summarized as a fragment file in
+[`changelog.d/`](changelog.d/README.md) (`<slug>.<section>.md`, one file per
+change), which is folded into `CHANGELOG.md` under `## [Unreleased]` at release
+time. Editing `## [Unreleased]` directly still works, but every PR that does so
+conflicts with every other one that does.
 
 ## Cutting a release
 
-1. **Roll the changelog first**, in a PR merged before the release: rename
+1. **Roll the changelog first**, in a PR merged before the release: run
+   `python scripts/fold_changelog_fragments.py` to fold `changelog.d/` into
+   `## [Unreleased]` (it deletes the folded fragments), then rename
    `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`, give it the same
    `[Full notes](...)` header line the other releases carry, add its compare
    link at the bottom of the file and point `[Unreleased]` at `vX.Y.Z...HEAD`,
    leaving an empty `## [Unreleased]` above it. Mark every entry that changes
    what a script sees (an output shape, an error code, an exit code, a removed
-   command or option) `**Breaking:**` under Changed.
-2. **Create the GitHub release `vX.Y.Z` from `main` and publish it directly,
-   never as a draft.** `.github/workflows/publish_package.yml` runs only on the
+   command or option) `**Breaking:**` under Changed. If the fold stops during
+   cleanup, inspect `git diff -- CHANGELOG.md` before retrying. If all entries
+   are already folded, delete the corresponding leftover fragments by hand.
+2. **Publish the GitHub release `vX.Y.Z` directly from a verified main commit.**
+   Fetch `origin/main` and check it out in a clean detached worktree. Record its
+   SHA with `git rev-parse HEAD` and run
+   `python scripts/fold_changelog_fragments.py --check --empty` there. A
+   fragment merged after the roll PR is still in `changelog.d/`, and its change
+   would ship in X.Y.Z with its note in the next release. Recover in two PRs,
+   in this order, before tagging: first a PR that touches only `CHANGELOG.md`
+   and moves the bullet under `## [X.Y.Z]` by hand (the placement check exempts
+   a CHANGELOG-only diff, and would fail one that also deletes the fragment),
+   then a PR that deletes the fragment. Repeat the checkout and empty check
+   against updated `origin/main`. The fold writes only to `## [Unreleased]`, so
+   use the two-PR recovery for a late fragment. Publish with
+   `gh release create vX.Y.Z --target <verified-sha>` and the release notes.
+   The immutable target keeps later merges out of the release. If the tag
+   already exists, verify it points to that SHA before publishing.
+   `.github/workflows/publish_package.yml` runs only on the
    `release: created` event, which a draft never fires, and it takes the version
    from the tag with the `v` stripped. If the publish job failed before PyPI
    took any file (there is no page at `pypi.org/project/comfy-cli/X.Y.Z/`),
