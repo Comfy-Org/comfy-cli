@@ -2323,6 +2323,7 @@ def _read_schema_widgets(
     # take a keyword the next COMBO lists.
     chosen_strict = True
     chosen_saved_node = node
+    padded_tail = False
     pairs, exact, warnings, _leftover, catalog_tail_only = walk(strict=True)
     if not exact:
         chosen_strict = False
@@ -2366,6 +2367,12 @@ def _read_schema_widgets(
         if retried is not None:
             pairs, exact, warnings, chosen_strict, *rest = retried
             chosen_saved_node = rest[0] if rest else None
+            # A retried walk that is not exact came from the trailing-optional
+            # padding: it read every saved value and is short only at optional
+            # widgets, so its layout is confirmed even though the walk is not
+            # exact. Without this, a required sub-input of the selected option
+            # that the save has no slot for got no default (cursor-review, #1315).
+            padded_tail = not exact
 
     # Candidate test for ``widgets_values_named``, applied against the layout
     # this walk already chose above (purely from the positional structure,
@@ -2512,7 +2519,7 @@ def _read_schema_widgets(
     # added top-level widgets after the saved ones. It still explains every saved
     # slot. The corroborated catalog walk likewise explains every widget slot,
     # leaving only control markers.
-    return pairs, exact or catalog_tail_only or bool(override_warnings), trusted_named
+    return pairs, exact or catalog_tail_only or padded_tail or bool(override_warnings), trusted_named
 
 
 def _saved_sub_order(node: dict | None, parent: str, subs: list[tuple[str, Any]]) -> list[tuple[str, Any]]:
@@ -3031,7 +3038,7 @@ def _absorb_dict_widget_values(widget_values: list[Any], out: dict[str, Any], li
 def _pad_trailing_optionals(
     walk: Any, last_walk: list[Any], node: dict, schema: Any, input_def: dict, spec_of: dict[str, Any]
 ) -> tuple[list[tuple[str, Any]], bool, list[tuple[Any, ...]], bool, dict | None] | None:
-    """A walk short only at its trailing tail, accepted as exact (issue #1152).
+    """A walk short only at its trailing tail, accepted as the layout (issue #1152).
 
     ``None`` unless some walk read every saved value and every widget it ran out
     for is a top-level, non-dynamic optional input that the saved node does not

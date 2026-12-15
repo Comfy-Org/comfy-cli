@@ -3715,6 +3715,50 @@ class TestShortOnlyByTrailingOptionals:
         assert inputs["thinking"] is True
         assert all(inputs[f"new{i}"] is False for i in range(new_trailing))
 
+    def test_a_padded_walk_still_defaults_a_required_sub_input_it_never_read(self):
+        """cursor-review on #1315 (finding 4): a walk accepted by the trailing-
+        optional padding is short, so it is never exact. The layout was then
+        reported unconfirmed and the selected option's required sub-inputs the
+        save has no slot for got no default, a prompt the server rejects. Here
+        the markers name the selector and `temperature` only (the save predates
+        `seed`), and the catalog has since gained the optional `extra`."""
+        sampling = [
+            "COMFY_DYNAMICCOMBO_V3",
+            {
+                "options": [
+                    {
+                        "key": "on",
+                        "inputs": {
+                            "required": {"temperature": ["FLOAT", {"default": 0.7}], "seed": ["INT", {"default": 5}]}
+                        },
+                    }
+                ]
+            },
+        ]
+        optional = {"thinking": ["BOOLEAN", {"default": False}], "extra": ["BOOLEAN", {"default": False}]}
+        schema = {
+            "Gen": {
+                "input": {"required": {"prompt": ["STRING", {}], "sampling_mode": sampling}, "optional": optional},
+                "input_order": {"required": ["prompt", "sampling_mode"], "optional": list(optional)},
+                "output": ["STRING"],
+                "output_name": ["text"],
+                "name": "Gen",
+                "output_node": True,
+            }
+        }
+        workflow = self._workflow(promoted_sub_input=False)
+        node = workflow["nodes"][0]
+        node["inputs"] = [
+            {"name": n, "type": t, "widget": {"name": n}, "link": None}
+            for n, t in (("sampling_mode", "COMBO"), ("sampling_mode.temperature", "FLOAT"))
+        ]
+        node["widgets_values"] = ["hello", "on", 0.3, True]
+        inputs = self._convert(workflow, schema)
+        assert inputs["sampling_mode.temperature"] == 0.3
+        assert inputs["thinking"] is True
+        assert inputs["extra"] is False
+        assert inputs["sampling_mode.seed"] == 5
+
     def test_a_save_matching_the_schema_is_unchanged(self):
         inputs = self._convert(self._workflow(), self._schema(extra_trailing_widget=False))
         assert inputs["sampling_mode.seed"] == 42
