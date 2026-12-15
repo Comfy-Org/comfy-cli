@@ -36,6 +36,14 @@ _DONE = {
 _RECORD = {"id": _ASSET, "name": "style.safetensors", "loader_path": "style.safetensors"}
 
 
+def _patch_open(monkeypatch, fake):
+    """Serve ``fake`` for both plain ``urlopen`` and ``cloud_http.http_request``'s redirect-following opener."""
+    from comfy_cli.command import cloud_http
+
+    monkeypatch.setattr("urllib.request.urlopen", fake)
+    monkeypatch.setattr(cloud_http._follow_opener(), "open", fake)
+
+
 class _Resp:
     def __init__(self, status: int, body: Any):
         self.status = status
@@ -110,7 +118,7 @@ def cloud_target(monkeypatch):
 
 def _import(monkeypatch, json_renderer, args: list[str], routes: dict) -> tuple[dict, int, _Cloud]:
     cloud = _Cloud(routes)
-    monkeypatch.setattr("urllib.request.urlopen", cloud)
+    _patch_open(monkeypatch, cloud)
     result = runner.invoke(models.app, ["download", *args])
     lines = json_renderer.machine_stream.getvalue().strip().splitlines()
     assert len(lines) == 1, f"expected one envelope, got {lines!r} (exc={result.exception!r})"
@@ -290,13 +298,25 @@ def test_without_where_cloud_the_download_stays_local(monkeypatch, json_renderer
     assert cloud.calls == []
 
 
-def test_a_plan_without_model_imports_names_the_plans_that_have_them(monkeypatch, json_renderer):
-    routes = {**_ROUTES, ("POST", "/api/assets/download"): _refusal(403, "PRIVATE_MODELS_DISABLED", "no")}
+def test_a_workspace_without_model_imports_keeps_the_servers_reason_and_names_every_eligible_plan(
+    monkeypatch, json_renderer
+):
+    # Cloud's refusal is about the workspace ("Your workspace is not eligible ..."), needs an
+    # ACTIVE plan, covers Enterprise, and is also what an operator's explicit disable returns.
+    server_text = "Your workspace is not eligible to import private models."
+    routes = {**_ROUTES, ("POST", "/api/assets/download"): _refusal(403, "PRIVATE_MODELS_DISABLED", server_text)}
     env, rc, _ = _import(monkeypatch, json_renderer, ["--url", _HF_URL, "--where", "cloud", "--type", "loras"], routes)
 
     assert rc == 1 and env["error"]["code"] == "model_import_refused"
-    assert "Creator, Pro or Team plan" in env["error"]["message"]
-    assert "Settings > Plan & Credits" in env["error"]["hint"]
+    assert server_text in env["error"]["message"]
+    hint = env["error"]["hint"]
+    for plan in ("Creator", "Pro", "Team", "Enterprise"):
+        assert plan in hint
+    assert "active" in hint
+    assert "whoever manages" in hint
+    assert "Settings > Plan & Credits" in hint
+    # The same code answers an operator's explicit disable on an eligible plan.
+    assert "disabled imports" in hint
     assert env["error"]["details"]["server_code"] == "PRIVATE_MODELS_DISABLED"
 
 

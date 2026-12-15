@@ -17,6 +17,75 @@ history.
 
 ### Added
 
+- `comfy storage daemon-credential issue`, `ls` and `revoke`, for Comfy's admins: issue, list and revoke the credentials Comfy's own storage daemons poll Asset Manager with, the tools of the 90-day rotation (issue a new one, move the daemons to it, revoke the old). `issue --secret-file <path>` writes the secret to a new file only you can read and never prints it; an existing file is refused before anything is issued. The commands send only your `comfy cloud login` sign-in or `COMFY_CLOUD_AUTH_TOKEN`, never a workspace API key, to `COMFY_ASSET_MANAGER_URL`, else the production platform API.
+- `COMFY_DOWNLOAD_STATE_DIR` moves `comfy model download`'s records, logs and duplicate-download guard out of the workspace, so `--background` works where the ComfyUI install is read-only (a system-wide package, say). Set it to an absolute directory you can write; records go in `.comfy-downloads` inside it. A relative or empty value is ignored. Unset, nothing changes. (#1285)
+
+### Fixed
+
+- On Windows, background workers (the daily templates cache refresh, the `comfy run` job watcher, `comfy model download --background`) no longer flash one or two terminal windows when comfy-cli runs without a console of its own, for example when a desktop app starts it through `uvx`. They now start with a hidden console instead of none, so the venv's `python.exe` launcher no longer opens a visible one ([#1304](https://github.com/Comfy-Org/comfy-cli/issues/1304)).
+- `comfy skills install` with no skill names writes only the `comfy` skill into an AGENTS.md (`--target codex` and the default `agents-md` target), with a line telling the agent to read a sibling through `comfy skills show <name>`. Every AGENTS.md loads whole each session, so the full set cost Codex about 54.6k tokens before the first prompt; the file drops from about 219 KB to about 81 KB. Claude Code and Cursor still get every skill, since they load a body only when it matches. Naming skills still writes exactly those.
+- Workflow conversion reads a required input that declares the legacy `defaultInput` option the way the frontend does: as a widget that owns its saved value. Impact Pack's `ImpactSchedulerAdapter` saved as `["karras", "AYS SDXL"]` used to convert to `scheduler: "simple"` and `extra_scheduler: "karras"` (not a valid choice); it now converts to the values that were saved.
+- Reverts the 1.31.0 change that made a `NUMBER` input without a `widgetType` override a socket. The widget catalog listed those inputs as widgets before, and documents the cloud agent already stores depend on that layout, so the change is held back until the agent can migrate them. Setting a value on one (for example `Number to String.number`) is accepted again, as in 1.30.0.
+- `comfy generate --download` no longer lets the partner's answer choose where the file is written. The job id and the URL's file extension come from the partner, so they are now reduced to one plain file name inside the folder you named: a job id such as `../../x` or `/etc/x` is saved as `_.._x_0.png` or `_etc_x_0.png` there. Your own `--download` template, including its folders, is used as typed.
+- `comfy workflow models` and `comfy workflow check --where cloud` match a download note to the loader that names the file. Two loaders naming one file name for different folders (a VAE and a checkpoint, say) each get their own folder and link, so `missing[]` offers two downloads instead of sending both to the first folder. When notes disagree and the loader implies no folder, no link is offered rather than a guess.
+- `comfy deploy models rm` no longer says a file is deleted from the deployment's disk where the deployment uses its workspace's model storage: there it asks "It is removed from this deployment and stays in your workspace's model storage", as comfy-deploy's `readsWorkspaceModelStore` says. Where comfy-deploy does not send that field, or the read fails, it asks as before.
+- `comfy workflow list/get/save/delete --where local` name the address they could not reach, and stop telling you to `comfy launch` (which starts a server on this machine) when `--host` or `COMFY_LOCAL_URL` points at another machine.
+
+## [1.31.0] - 2026-12-12
+
+[Full notes](https://github.com/Comfy-Org/comfy-cli/releases/tag/v1.31.0) · 8 commits since v1.30.0. Breaking changes are marked **Breaking** under Changed.
+
+### Added
+
+- `comfy workflow models <workflow>` lists the model files a workflow needs that the local ComfyUI does not have, with the models folder each belongs in and the download link from the workflow's own notes (`missing[].download` holds the `comfy model download` arguments; offered only for an https link and a plain folder name). An empty model folder still reports its files. `--host`/`--port` pick the server; `--input` compares against a saved `object_info.json`. Run it again after downloading to prove the files arrived.
+- `comfy node validate` records how its advisory agent-pack checks ended: one
+  `node:validate_advisory` telemetry event with `hygiene`
+  (`clean`/`findings`/`incomplete`/`error`/`skipped`) and `catalog`
+  (`clean`/`changes`/`incomplete`/`no_agent`/`error`/`skipped`), finding and
+  change counts (changes split by `breaking`/`migrates`/`compatible`/`other`),
+  `forced` for `--agent-pack`, and on error the exception type. Sent only when a
+  check ran, so ordinary registry packs add no event. No path, node class name,
+  finding or message text is sent; nothing is sent with telemetry off.
+
+- `comfy workflow list/get/save/delete --where local` take `--host` (`host` or `host:port`) and `--port`, like `comfy run`, so the saved-workflow store on a ComfyUI that is not at `127.0.0.1:8188` or `COMFY_LOCAL_URL` can be read and written. Passing either with the cloud store is refused rather than ignored.
+- `COMFY_PARTNER_NODE_TOKEN`: a caller can hand in a renewable partner-node token for runs on a loopback ComfyUI (a local agent on Comfy Desktop, which has no comfy-cli sign-in). It is sent ahead of `COMFY_CLOUD_AUTH_TOKEN` while it has more than a minute left.
+- `comfy knowledge playbook <name>` lists a sliced playbook's slices, and `--slice <id>` loads one (same 8 KiB slice bound as `comfy knowledge authoring`). Existing knowledge commands are unchanged.
+- `comfy build push` records where a build came from (`uiOrigin`): `comfy-cli` at a terminal, `comfy-cli/<agent>` under an agent, written into the spec's definition so later pushes keep it.
+
+### Fixed
+
+- `comfy workflow check --where cloud` checks a model against its own widget's dropdown: a file one dropdown of a node lists no longer counts as installed for another dropdown of the same node.
+- Converting a UI workflow no longer sends a declared default for an unconnected optional socket input (for example `null` for `WanVideoModelLoader.lora`).
+- A `NUMBER` input with no `widgetType` override is a connection socket, not a widget, matching the frontend and the workflow converter. Setting a value on one (for example `Number to String.number`) is now refused. A `NUMBER` input that declares a `widgetType` (for example `"FLOAT"`) is still an editable widget.
+
+## [1.30.0] - 2026-12-10
+
+[Full notes](https://github.com/Comfy-Org/comfy-cli/releases/tag/v1.30.0) · 86 commits since v1.29.0. Breaking changes are marked **Breaking** under Changed.
+
+### Added
+
+- A background `comfy model download` now records how its transfer ended:
+  one `model:download_finished` telemetry event (`status`
+  `completed`/`failed`/`cancelled`, host family `huggingface`/`civitai`/`other`,
+  downloader, sizes, seconds, and on failure the exception class name). The
+  worker sends completed and failed; `comfy model download-cancel` sends
+  cancelled. Before this, `--background` read as `ok` once the worker spawned
+  and whether the model arrived was never recorded. No URL, path or error
+  message is sent; nothing is sent with telemetry off.
+
+- `comfy workflow apply` adds an optional `placement` receipt (`gap`,
+  `overlap_area`, `aspect`, `nearest_fallback`), in both `--ack` shapes, when
+  the batch adds nodes beside an existing graph: how far the new nodes landed
+  from what they belong next to and whether they cover existing nodes. Absent
+  otherwise, so every existing field is unchanged.
+
+- `comfy workflow save --where cloud --folder <name>` writes the workflow into
+  one shared Comfy Cloud Workflows-sidebar folder instead of a new folder per
+  save, so repeated saves such as the Agent's pre-delete backups collect in
+  one folder. A taken file name becomes `<name> (2)`; nothing is replaced.
+  `workflow_name_unavailable` reports every candidate name taken, and a save
+  that falls back to a workflow record warns `folder_ignored`.
+
 - `comfy model download --url <url> --where cloud --type <folder>` imports a
   Hugging Face or CivitAI model into your Comfy Cloud model library, server
   side, and waits until Comfy Cloud has it. Only `--where cloud` on this command
@@ -24,8 +93,54 @@ history.
   as before, whatever `COMFY_WHERE` says. Local-only options with `--where
   cloud`, or `--type` without it, are refused with
   `model_download_option_conflict`; Comfy Cloud's refusals are
-  `model_import_refused` (a plan without model imports, full model storage, or a
-  url it cannot download), and a failed download task is `model_import_failed`.
+  `model_import_refused` (a workspace without model imports, which needs an
+  active Creator, Pro, Team or Enterprise plan; full model storage; or a url it
+  cannot download), and a failed download task is `model_import_failed`.
+- `comfy skills install --target codex` writes the skills into
+  `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`), Codex's default
+  global instructions file (at `--scope project` it is the project
+  `AGENTS.md`). A non-empty `AGENTS.override.md` in the same directory takes
+  precedence, so Codex skips the installed block while that override is active.
+  This target was previously refused because no existing target wrote a file
+  Codex loads. It is opt-in: an install with no `--target` neither creates nor
+  prunes inside `~/.codex/`. `comfy setup` adds it when the Codex home already
+  exists, `comfy skills status` lists it, and `comfy skills uninstall` removes
+  its blocks.
+
+- Comfy Cloud project selection. `COMFY_CLOUD_PROJECT_ID`, or else the
+  default saved by `comfy cloud project use <id>`, selects the project every
+  Comfy Cloud command acts in; with neither, requests act in the workspace's
+  default project as before. `--cloud-project <id>` overrides both on
+  `comfy run`, `comfy download`, `comfy jobs` (`ls`, `status`, `wait`,
+  `watch`, `cancel`), `comfy workflow` (`list`, `get`, `save`, `delete`,
+  `check`) and `comfy assets library` (`ls`, `ensure`, `upload`).
+  `comfy cloud project clear` forgets the saved default and
+  `comfy cloud whoami` reports the project in effect. The project is sent as
+  the `X-Comfy-Project-ID` header only to the Comfy Cloud origin, like the
+  credential, and a followed redirect keeps it only on that origin; it never
+  goes to a local ComfyUI or to `comfy generate`. A project Cloud refuses is reported as the
+  new `cloud_project_refused` error code, with the server's reason
+  (`not_found`, `permission_denied`, `project_frozen`, `project_id_invalid`
+  or `projects_not_available`) in `details.reason`; `comfy workflow check`
+  and `comfy run` report it too instead of a load error or another project's
+  cached catalog (the catalog cache is per project). After a job was
+  submitted, `run --wait` and the background watcher keep the job
+  non-terminal and the hint says to check it with the same
+  `--cloud-project`; a watcher for a run that named no project stays on the
+  default project. A
+  malformed environment or saved id is a usage error naming where it came
+  from and how to clear it; `comfy cloud status` does not read the project.
+- Comfy Cloud project and member management (preview: available to
+  workspaces with Projects enabled). `comfy cloud project list` shows the
+  workspace's projects and project quota, `comfy cloud project create <name>`
+  creates one, `comfy cloud project members <id>` lists who is in a project,
+  `set-role` adds a user with a role or changes their role, and
+  `remove-member` removes them. Roles are passed through as given. They call
+  `/api/projects` on the Cloud base URL with the usual credential (an API key
+  or a `comfy cloud login` session). These calls send no project header;
+  those that address a project name it in the URL path. A refusal is
+  reported as the new `cloud_project_management_refused` error code, with the
+  server's code in `details.reason`.
 - `comfy node validate` warns when an agent pack (or any pack with
   `--agent-pack`) redefines a node class that is already installed and moves
   its inputs. It loads the pack's classes with the workspace's Python and asks
@@ -57,6 +172,36 @@ history.
   Dynamic selectors and row counts still use their positional values ([#1212](https://github.com/Comfy-Org/comfy-cli/issues/1212)).
 
 ### Fixed
+
+- `comfy download` sends the Comfy Cloud credential only to output links on
+  the Cloud origin (same scheme, host and port as the base URL). A link on
+  another host, such as one in an envelope piped in on stdin, is fetched
+  without it. Cloud API calls that follow a redirect keep the credential only
+  while the redirect stays on the Cloud origin.
+- On Windows, a detached background worker survives a parent that runs inside
+  a kill-on-close Job Object. `comfy model download --background`, the
+  `comfy run` job watcher and the templates cache refresher now ask to break
+  away from the job, so they are no longer killed when the command returns. A
+  job that does not allow breakaway gets the previous behaviour.
+- `comfy install` into a folder that already exists and is not a usable target
+  reports an error envelope under `--json`, where it exited 1 with none:
+  `install_target_not_git_repo` for a folder that is not a git repository, and
+  `install_target_not_comfyui` when a nightly install finds a git repository
+  that is not a ComfyUI checkout. Nothing is cloned or installed into it, and
+  `details.cloned_by_this_run` says whether this run made the folder.
+- `comfy deploy run` reports `deploy_endpoint_unreachable` when the submission
+  never left the machine: a refused connection, a name that does not resolve,
+  or a proxy that refuses the tunnel. It said `deploy_job_submit_unknown` and
+  warned that a job might exist. No job was created, so submitting again is
+  safe. A timeout or a reset stays `deploy_job_submit_unknown`.
+- `comfy jobs status` and `comfy jobs wait` can now update a tracked local job
+  with its finished state from the server when its background watcher has died.
+  The update can replace a `watcher_crashed` entry from `comfy jobs ls` and
+  preserves any finished state already recorded from the server. If a watcher
+  may still be starting or the update fails, `jobs ls` can continue to show
+  the previous state even when the server reports a finished job. For a failed
+  job, the update removes the failed node's `current_inputs` field. Exception
+  messages and tracebacks can still contain input values.
 
 - A Comfy Cloud request made with an API key on a free-tier account (HTTP 403
   `FREE_TIER_NOT_ALLOWED`) now fails with its own error code,
@@ -2176,7 +2321,9 @@ from the terminal. Additive and backward-compatible for interactive use.
 [releases page](https://github.com/Comfy-Org/comfy-cli/releases) with
 auto-generated pull-request lists.
 
-[Unreleased]: https://github.com/Comfy-Org/comfy-cli/compare/v1.29.0...HEAD
+[Unreleased]: https://github.com/Comfy-Org/comfy-cli/compare/v1.31.0...HEAD
+[1.31.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.30.0...v1.31.0
+[1.30.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.29.0...v1.30.0
 [1.29.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.28.0...v1.29.0
 [1.28.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.27.0...v1.28.0
 [1.27.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.26.0...v1.27.0

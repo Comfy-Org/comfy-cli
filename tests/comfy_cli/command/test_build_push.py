@@ -26,6 +26,7 @@ from build_push_support import (
 
 from comfy_cli import error_codes
 from comfy_cli.builder_api import BuilderClient
+from comfy_cli.caller import Caller
 from comfy_cli.command import build
 from comfy_cli.command.build_package import NodePackageError, package_node
 from comfy_cli.command.build_paths import resolve_build_paths
@@ -144,6 +145,50 @@ def test_first_push_creates_instead_of_selecting_an_unknown_id(
     assert spec["syncedRevision"] == "revision-1"
     assert len(_calls(client, "create_build")) == 1
     assert len(_calls(client, "get_build")) == 1
+
+
+def test_first_push_names_the_client_as_the_build_origin(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given
+    write_spec(workspace, models=[], nodes=[])
+    client = RecordingBuilder()
+    _install_client(monkeypatch, client)
+    monkeypatch.setattr(build, "detect_caller", lambda: Caller("claude-code", True, "CLAUDECODE"))
+
+    # When
+    result = invoke_push(workspace)
+
+    # Then
+    assert result.exit_code == 0, result.stderr
+    [created] = _calls(client, "create_build")
+    assert created["definition"]["uiOrigin"] == "comfy-cli/claude-code"
+
+
+def test_later_pushes_keep_the_origin_the_first_push_named(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given
+    write_spec(workspace, models=[], nodes=[])
+    client = RecordingBuilder()
+    _install_client(monkeypatch, client)
+    monkeypatch.setattr(build, "detect_caller", lambda: Caller("user", False, None))
+
+    # When
+    first = invoke_push(workspace)
+    second = invoke_push(workspace)
+
+    # Then
+    assert first.exit_code == 0, first.stderr
+    assert second.exit_code == 0, second.stderr
+    assert reloaded(workspace)["definition"]["uiOrigin"] == "comfy-cli"
+    [update] = _calls(client, "update_build")
+    assert update["definition"]["uiOrigin"] == "comfy-cli"
+
+
+def test_a_new_build_names_this_client_even_from_a_pulled_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(build, "detect_caller", lambda: Caller("user", False, None))
+
+    assert build._with_build_origin({"models": [], "uiOrigin": "desktop-snapshot"}) == {
+        "models": [],
+        "uiOrigin": "comfy-cli",
+    }
 
 
 def test_explicit_different_id_refuses_without_force(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1500,3 +1545,8 @@ def test_build_limit_under_another_status_keeps_the_generic_envelope(
     # Then
     error = envelope(result)["error"]
     assert (error["code"], error["details"]["status"]) == ("build_builder_error", 500)
+
+
+def test_a_custom_agent_label_shaped_like_a_url_loses_its_credentials(monkeypatch):
+    monkeypatch.setenv("COMFY_USER_AGENT", "https://svc:" + "x" * 60 + "@host/agent?token=t")
+    assert build._with_build_origin({"models": []})["uiOrigin"] == "comfy-cli/https://host/agent"

@@ -30,6 +30,7 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import tracking
+from comfy_cli.cloud_project import CloudProjectOption
 from comfy_cli.file_utils import atomic_write_text
 
 # Aliased at module scope rather than lazy-imported: a class used in ``except``
@@ -861,9 +862,28 @@ _LOCAL_TOO_LARGE_HINTS = {
     "list": "too many saved workflows on the server; prune the ComfyUI `workflows/` userdata directory "
     "(`--limit`/`--name` filter client-side, so they cannot shrink the response)",
     "get": "the saved workflow is unexpectedly large; inspect it directly on the server",
-    "save": "the workflow may still have been saved; confirm with `comfy --json --where local workflow list`",
-    "delete": "the workflow may still have been deleted; confirm with `comfy --json --where local workflow list`",
+    "save": "the workflow may still have been saved; confirm with `comfy --json --where local workflow list{addr}`",
+    "delete": "the workflow may still have been deleted; confirm with `comfy --json --where local workflow list{addr}`",
 }
+
+
+def _local_addr_flags(target=None) -> str:
+    """The ``--host``/``--port`` flags that point ``workflow list`` at ``target``.
+
+    Recovery hints tell the user to confirm an ambiguous write with ``list``; once
+    ``--host``/``--port`` can retarget save and delete, a hint naming the default
+    server would check the wrong machine, so it carries the resolved address.
+    """
+    if target is None or target.host is None:
+        return ""
+    # Unbracketed: `--host` takes a bare IPv6 literal (2+ colons, port via
+    # `--port`), and `[::1]` would need quotes that cmd.exe passes through
+    # literally while an unquoted one is a POSIX shell glob. shlex.quote leaves
+    # plain hosts and IPv6 literals bare and only quotes something unusual.
+    flags = f" --host {shlex.quote(target.host)}"
+    if target.port is not None:
+        flags += f" --port {target.port}"
+    return flags
 
 
 # Map the cloud ``--sort`` fields onto local FileInfo keys (client-side sort;
@@ -871,8 +891,15 @@ _LOCAL_TOO_LARGE_HINTS = {
 _LOCAL_SORT_KEYS = {"create_time": "created", "update_time": "modified", "name": "path"}
 
 
-def _resolve_where_target(where: str | None):
+def _resolve_where_target(
+    where: str | None, host: str | None = None, port: int | None = None, *, command: str = "workflow"
+):
     """Resolve the routing Target for a saved-workflow verb (cloud or local).
+
+    ``host``/``port`` pick the local ComfyUI server (``--host h[:p]``/``--port``),
+    the same flags ``comfy run`` takes. They are parsed and validated only when
+    passed, so a bare ``--where local`` resolves exactly as before. Passing either
+    with a cloud target is a usage error rather than a silently ignored flag.
 
     This is the single point where ``workflow list/get/save/delete`` decide
     local-vs-cloud, so it is also where the routed target gets stamped on the
@@ -883,8 +910,59 @@ def _resolve_where_target(where: str | None):
     """
     from comfy_cli.target import resolve_target
 
-    target = resolve_target(where=where)
-    get_renderer().where = target.kind
+    renderer = get_renderer()
+    if host is None and port is None:
+        target = resolve_target(where=where)
+        renderer.where = target.kind
+        return target
+
+    from comfy_cli import where as where_module
+    from comfy_cli.host_port import parse_host_port_arg, report_usage_error, validate_host, validate_port
+    from comfy_cli.target import local_target
+
+    # Decide the route BEFORE building a Target: resolve_target's cloud branch
+    # refreshes (and on a fatal error clears) the stored session and reads the
+    # project, which a command about to be refused must not do.
+    config_value: str | None = None
+    try:
+        from comfy_cli.config_manager import ConfigManager
+
+        config_value = ConfigManager().get(where_module.CONFIG_KEY_WHERE_DEFAULT)
+    except Exception:  # noqa: BLE001 -- same tolerance as resolve_target
+        pass
+    if where_module.resolve(flag=where, config_value=config_value).target is where_module.WhereTarget.CLOUD:
+        renderer.where = "cloud"
+        renderer.error(
+            command=command,
+            code="invalid_argument",
+            message="--host/--port pick a local ComfyUI server; they do not apply to the cloud store",
+            hint="add `--where local`, or drop `--host`/`--port`",
+        )
+        raise typer.Exit(code=1)
+
+    # `is not None`, not truthiness: `--host ""` must reach the parser and be
+    # rejected, and an explicit `--port` wins over a port embedded in `--host`.
+    # The half that was not passed resolves exactly as a bare `--where local`
+    # does (COMFY_LOCAL_URL, then the default), never from `config.background`,
+    # so `--port` alone cannot land on a different machine than `list` reads.
+    # Stamp the route before validating, so a rejected address still reports
+    # where it was headed.
+    renderer.where = "local"
+    with report_usage_error(renderer, command=command):
+        if host is not None:
+            host, parsed_port = parse_host_port_arg(host)
+            if port is None and parsed_port is not None:
+                port = parsed_port
+            host = validate_host(host)
+            # urllib encodes the Host header as Latin-1; hand it the IDNA form.
+            if not host.isascii():
+                # Re-validate the ASCII form: IDNA maps fullwidth `％` to `%`,
+                # so `a％0d.test` would otherwise smuggle a CR into the URL.
+                host = validate_host(host.encode("idna").decode("ascii"))
+        if port is not None:
+            port = validate_port(port)
+    target = local_target(host, port)
+    renderer.where = target.kind
     return target
 
 
@@ -1000,7 +1078,7 @@ def _userdata_request(
     return status, raw
 
 
-def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | None = None) -> typer.Exit:
+def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | None = None, target=None) -> typer.Exit:
     """Map local ``/userdata`` failures to envelope codes. Returns an Exit to ``raise from``.
 
     A *reachable* server that answers with an HTTP error or an unparseable body
@@ -1015,7 +1093,9 @@ def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | 
             code="workflow_too_large",
             message=f"local ComfyUI /userdata response during {operation} exceeded the "
             f"{_USERDATA_MAX_BYTES // (1024 * 1024)} MiB cap",
-            hint=_LOCAL_TOO_LARGE_HINTS.get(operation, "the local response was unexpectedly large"),
+            hint=_LOCAL_TOO_LARGE_HINTS.get(operation, "the local response was unexpectedly large").format(
+                addr=_local_addr_flags(target)
+            ),
             details={"operation": operation, "limit_bytes": _USERDATA_MAX_BYTES},
         )
     elif isinstance(e, urllib.error.HTTPError) and e.code == 404:
@@ -1024,7 +1104,7 @@ def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | 
             message=f"no saved workflow with id {workflow_id!r}"
             if workflow_id
             else f"workflow not found ({operation})",
-            hint="list available workflows via `comfy --json --where local workflow list`",
+            hint=f"list available workflows via `comfy --json --where local workflow list{_local_addr_flags(target)}`",
             details={"workflow_id": workflow_id, "operation": operation},
         )
     elif isinstance(e, urllib.error.HTTPError) and 500 <= e.code < 600:
@@ -1049,10 +1129,16 @@ def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | 
             details={"operation": operation},
         )
     else:
+        # `comfy launch` starts a server on THIS machine: right for loopback,
+        # wrong for a `--host` or COMFY_LOCAL_URL on another machine.
+        from comfy_cli.local_hints import LAUNCH_HINT, local_unreachable_hint
+
+        base_url = getattr(target, "base_url", None)
+        where = f" at {base_url}" if base_url else ""
         renderer.error(
             code="server_not_running",
-            message=f"could not reach local ComfyUI during {operation}: {e}",
-            hint="run `comfy launch` to start a local server",
+            message=f"could not reach local ComfyUI{where} during {operation}: {e}",
+            hint=local_unreachable_hint(e, base_url) if base_url else LAUNCH_HINT,
         )
     return typer.Exit(code=1)
 
@@ -1115,7 +1201,9 @@ def _http_request(
         raise _ResponseUnparseable() from e
 
 
-def _handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | None = None) -> typer.Exit:
+def _handle_cloud_http_error(
+    renderer, e, *, operation: str, is_cloud: bool, workflow_id: str | None = None
+) -> typer.Exit:
     """Map HTTP failures to envelope codes. Returns an Exit to ``raise from``.
 
     Thin wrapper over the shared cloud-error mapper that supplies the
@@ -1153,6 +1241,7 @@ def _handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | 
         not_found_hint="list available workflows via `comfy --json workflow list`",
         id_label="workflow_id",
         resource_id=workflow_id,
+        is_cloud=is_cloud,
     )
 
 
@@ -1198,9 +1287,9 @@ def _local_list(renderer, target, *, name: str | None, limit: int, sort: str, or
         if e.code == 404:
             rows = []  # the workflows/ dir doesn't exist yet → no saved workflows
         else:
-            raise _handle_local_http_error(renderer, e, operation="list") from e
+            raise _handle_local_http_error(renderer, e, operation="list", target=target) from e
     except (urllib.error.URLError, OSError, json.JSONDecodeError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="list") from e
+        raise _handle_local_http_error(renderer, e, operation="list", target=target) from e
 
     rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("path"), str)]
     if name:
@@ -1258,7 +1347,7 @@ def _local_get(renderer, target, workflow_id: str, out: str | None) -> None:
     try:
         _, raw = _userdata_request(url, target)
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="get", workflow_id=workflow_id) from e
+        raise _handle_local_http_error(renderer, e, operation="get", workflow_id=workflow_id, target=target) from e
 
     try:
         # ``json.loads`` decodes bytes itself and raises ``UnicodeDecodeError`` (not a
@@ -1365,7 +1454,7 @@ def _local_save(renderer, target, workflow_file: str, name: str, description: st
             url, target, method="POST", data=text.encode("utf-8"), content_type="application/json"
         )
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="save", workflow_id=key) from e
+        raise _handle_local_http_error(renderer, e, operation="save", workflow_id=key, target=target) from e
 
     info = None
     try:
@@ -1405,7 +1494,7 @@ def _local_delete(renderer, target, workflow_id: str) -> None:
     try:
         _userdata_request(url, target, method="DELETE")
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="delete", workflow_id=workflow_id) from e
+        raise _handle_local_http_error(renderer, e, operation="delete", workflow_id=workflow_id, target=target) from e
 
     payload = {"workflow_id": key, "deleted": True}
     if renderer.is_pretty():
@@ -1521,14 +1610,53 @@ def _cloud_folder_name(name: str) -> str:
     of dots become one, and edge dots and spaces go: ``team/flux.json`` →
     ``team-flux``.
     """
+    stem = _cloud_segment(name, strip_json=True)[:_MAX_FOLDER_NAME].strip(" .")
+    return stem or "workflow"
+
+
+def _cloud_segment(name: str, *, strip_json: bool) -> str:
+    """``name`` made one safe path segment, unclipped; empty when nothing is left.
+
+    The rules ``_cloud_folder_name`` documents, without its length cap or its
+    ``workflow`` fallback, so a caller can clip or refuse on its own terms.
+    """
     stem = name.strip()
-    if stem.lower().endswith(".json"):
+    if strip_json and stem.lower().endswith(".json"):
         stem = stem[: -len(".json")]
     stem = _strip_terminal_controls(stem)
     stem = re.sub(r"\s+", " ", stem)
     stem = re.sub(r"[\\/,]", "-", stem)
     stem = re.sub(r"\.{2,}", ".", stem)
-    stem = stem.strip(" .")[:_MAX_FOLDER_NAME].strip(" .")
+    return stem.strip(" .")
+
+
+def _cloud_shared_folder_name(folder: str) -> str | None:
+    """The ``--folder`` value made one safe segment, or None when it cannot be used as given.
+
+    Unlike ``_cloud_folder_name`` this never invents or clips a name: a value
+    that sanitizes to nothing (``$'\\t'``, ``..``, ``/``) or runs past
+    ``_MAX_FOLDER_NAME`` is refused, so two long names cannot silently share a
+    folder and nothing lands in a ``workflow`` folder the caller never named.
+    A ``.json`` suffix is kept: it is part of the folder's name.
+    """
+    segment = _cloud_segment(folder, strip_json=False)
+    # Separators become ``-``, so ``" / "`` would otherwise name a folder ``-``.
+    if not segment.strip("- ") or len(segment) > _MAX_FOLDER_NAME:
+        return None
+    return segment
+
+
+def _cloud_shared_file_stem(name: str) -> str:
+    """The file name (no ``.json``) for ``name`` in a shared folder.
+
+    Clipped like ``_cloud_folder_name``, but from the middle: a recovery copy is
+    named ``<tab> (before agent edit <timestamp>)``, and clipping the end would
+    drop the timestamp that tells one copy from the next.
+    """
+    stem = _cloud_segment(name, strip_json=True)
+    if len(stem) > _MAX_FOLDER_NAME:
+        keep = (_MAX_FOLDER_NAME - 1) // 2
+        stem = stem[:keep].rstrip(" .") + "\u2026" + stem[-keep:].lstrip(" .")
     return stem or "workflow"
 
 
@@ -1546,7 +1674,12 @@ def _cloud_folder_is_empty(target, folder: str) -> bool:
         _, body = _http_request(target.url("userdata") + "?" + query, target)
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return True
+            from comfy_cli.command._cloud_errors import peek_project_refusal
+
+            refused, readable = peek_project_refusal(e, {}, is_cloud=target.is_cloud)
+            if refused is None:
+                return True
+            raise readable from e
         raise
     return not body
 
@@ -1708,6 +1841,7 @@ def _cloud_folder_save(
     deployment: str | None,
     workflow_links: bool,
     headers: dict[str, str] | None,
+    shared_folder: str | None = None,
 ) -> None:
     """Write the workflow as ``workflows/<new folder>/<name>.json`` and print its link.
 
@@ -1716,7 +1850,25 @@ def _cloud_folder_save(
     (``<folder>/<name>``): Cloud adds a version to a record of that name, so
     writing there would change a workflow that already exists.
     ``workflow_links``: docs/adr/SIDEBAR-0013-link-a-cloud-save-to-the-workflow-it-made.md.
+
+    With ``shared_folder`` (``--folder``) the file goes into that one folder,
+    which may already exist and hold other files; a name already taken there
+    moves on to ``<name> (2).json`` and so on instead of a new folder.
     """
+    if shared_folder is not None:
+        return _cloud_shared_folder_save(
+            renderer,
+            target,
+            path=path,
+            text=text,
+            name=name,
+            folder=shared_folder,
+            description=description,
+            deployment=deployment,
+            workflow_links=workflow_links,
+            headers=headers,
+        )
+
     import urllib.error
 
     base = _cloud_folder_name(name)
@@ -1742,9 +1894,9 @@ def _cloud_folder_save(
         except urllib.error.HTTPError as e:
             if e.code == 409:
                 continue
-            raise _handle_cloud_http_error(renderer, e, operation="save") from e
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
         except _request_errors() as e:
-            raise _handle_cloud_http_error(renderer, e, operation="save") from e
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
         saved = (folder, key, raw)
         break
     if saved is None:
@@ -1758,6 +1910,99 @@ def _cloud_folder_save(
         raise typer.Exit(code=1)
 
     folder, key, raw = saved
+    _emit_cloud_sidebar_save(
+        renderer,
+        target,
+        path=path,
+        folder=folder,
+        key=key,
+        raw=raw,
+        data=data,
+        replaced=False,
+        description=description,
+        deployment=deployment,
+        workflow_links=workflow_links,
+    )
+
+
+def _cloud_shared_folder_save(
+    renderer,
+    target,
+    *,
+    path: Path,
+    text: str,
+    name: str,
+    folder: str,
+    description: str | None,
+    deployment: str | None,
+    workflow_links: bool,
+    headers: dict[str, str] | None,
+) -> None:
+    """Write the workflow as ``workflows/<folder>/<name>.json`` into one shared folder.
+
+    The folder may already exist and hold other files; that is what
+    ``--folder`` is for (one folder of agent backups, not one folder per
+    backup). Nothing is ever replaced: the write is
+    ``overwrite=false`` and a name is used only when no live record is named
+    ``<folder>/<name>``, so a taken name moves on to ``<name> (2)``, up to
+    ``_MAX_FOLDER_TRIES``.
+    """
+    import urllib.error
+
+    base = _cloud_shared_file_stem(name)
+    data = text.encode("utf-8")
+    saved = None
+    inconclusive = 0
+    for attempt in range(1, _MAX_FOLDER_TRIES + 1):
+        stem = base if attempt == 1 else f"{base} ({attempt})"
+        key = f"{folder}/{stem}.json"
+        try:
+            records = _cloud_records_named(target, f"{folder}/{stem}")
+            if records is None:
+                # Cloud's search gave no answer; skipping is the safe choice.
+                inconclusive += 1
+                continue
+            if records:
+                continue
+            _, raw = _userdata_request(
+                _userdata_file_url(target, key, query={"overwrite": "false"}),
+                target,
+                method="POST",
+                data=data,
+                content_type="application/json",
+                headers=headers,
+            )
+        except urllib.error.HTTPError as e:
+            if e.code == 409:
+                continue
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
+        except _request_errors() as e:
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
+        saved = (key, raw)
+        break
+    if saved is None:
+        details = {"folder": folder, "name": base, "tries": _MAX_FOLDER_TRIES}
+        if inconclusive:
+            details["inconclusive_lookups"] = inconclusive
+            renderer.error(
+                code="workflow_name_unavailable",
+                message=f"Cloud's workflow search gave no answer for {inconclusive} of the {_MAX_FOLDER_TRIES} "
+                f"names tried for {base!r} in the Cloud Workflows-sidebar folder {folder!r}, and the rest were "
+                "taken; nothing was saved",
+                hint="retry later: a different `--name` meets the same search",
+                details=details,
+            )
+            raise typer.Exit(code=1)
+        renderer.error(
+            code="workflow_name_unavailable",
+            message=f"the Cloud Workflows-sidebar folder {folder!r} already has files or workflows named {base!r} "
+            f"and every {base!r} (n) up to ({_MAX_FOLDER_TRIES}); nothing was saved",
+            hint="pass a different `--name`",
+            details=details,
+        )
+        raise typer.Exit(code=1)
+
+    key, raw = saved
     _emit_cloud_sidebar_save(
         renderer,
         target,
@@ -1842,6 +2087,13 @@ def _cloud_replace_save(
         _, current = _userdata_request(_userdata_file_url(target, key), target)
     except urllib.error.HTTPError as e:
         if e.code == 404:
+            from comfy_cli.command._cloud_errors import peek_project_refusal
+
+            refused, e = peek_project_refusal(e, {"status": 404, "operation": "save"}, is_cloud=target.is_cloud)
+            if refused is not None:
+                renderer.error(**refused)
+                raise typer.Exit(code=1) from e
+        if e.code == 404:
             renderer.error(
                 code="workflow_replace_missing",
                 message=f"the Cloud Workflows sidebar has no file {filename!r} to replace; nothing was saved",
@@ -1849,9 +2101,9 @@ def _cloud_replace_save(
                 details={"filename": filename},
             )
             raise typer.Exit(code=1) from e
-        raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
     except _request_errors() as e:
-        raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
 
     current_sha256 = hashlib.sha256(current).hexdigest()
     if expected_sha256 is not None and current_sha256 != expected_sha256:
@@ -1876,7 +2128,7 @@ def _cloud_replace_save(
             headers=headers,
         )
     except _request_errors() as e:
-        raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
 
     warnings: list[dict[str, str]] = []
     if name_ignored:
@@ -2096,6 +2348,14 @@ def list_cmd(
         typer.Option("--order", help="Sort direction: asc | desc."),
     ] = "desc",
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
     import urllib.parse
@@ -2120,7 +2380,7 @@ def list_cmd(
         )
         raise typer.Exit(code=1)
 
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow list")
     if not target.is_cloud:
         return _local_list(renderer, target, name=name, limit=limit, offset=offset, sort=sort, order=order_norm)
 
@@ -2140,7 +2400,7 @@ def list_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="list") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="list") from e
 
     # A non-empty body decodes here only if it was valid JSON; guard the shape the
     # way ``get``/``save`` do. An empty body is a legitimate ``None`` (→ no rows), but
@@ -2258,11 +2518,19 @@ def get_cmd(
         typer.Option("--out", "-o", show_default=False, help="Write JSON to this file instead of stdout."),
     ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow get")
     if not target.is_cloud:
         return _local_get(renderer, target, workflow_id, out)
 
@@ -2281,7 +2549,9 @@ def get_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="get", workflow_id=workflow_id) from e
+        raise _handle_cloud_http_error(
+            renderer, e, is_cloud=target.is_cloud, operation="get", workflow_id=workflow_id
+        ) from e
 
     if not isinstance(body, dict) or "workflow_json" not in body:
         renderer.error(
@@ -2369,11 +2639,47 @@ def save_cmd(
             "workflow or folder on. Default `standard`, Comfy Cloud itself.",
         ),
     ] = None,
+    sidebar_folder: Annotated[
+        str | None,
+        typer.Option(
+            "--folder",
+            show_default=False,
+            help="Cloud sidebar save only: write the file into this Workflows-sidebar folder, which may already "
+            "exist and hold other files, instead of making a new folder per save. A name already taken there "
+            "becomes `<name> (2)` and so on; nothing is replaced.",
+        ),
+    ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
+    if sidebar_folder is not None and replace is not None:
+        renderer.error(
+            code="invalid_argument",
+            message="--folder and --replace cannot be used together",
+            hint="drop `--folder`: `--replace` keeps the file's own folder",
+        )
+        raise typer.Exit(code=1)
+    safe_folder = None
+    if sidebar_folder is not None:
+        safe_folder = _cloud_shared_folder_name(sidebar_folder)
+        if safe_folder is None:
+            renderer.error(
+                code="invalid_argument",
+                message=f"--folder {sidebar_folder!r} names no usable folder: it is empty once made one safe "
+                f"path segment, or longer than {_MAX_FOLDER_NAME} characters",
+                hint='pass a folder name such as `--folder "Agent backups"`',
+            )
+            raise typer.Exit(code=1)
     if name is None and replace is None:
         renderer.error(
             code="invalid_argument",
@@ -2397,13 +2703,20 @@ def save_cmd(
             )
             raise typer.Exit(code=1)
         expected_sha256 = expected_sha256.lower()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow save")
     if not target.is_cloud:
         if replace is not None:
             renderer.error(
                 code="invalid_argument",
                 message="--replace works only with --where cloud",
                 hint="drop `--replace`: a local save with the same `--name` already overwrites that file",
+            )
+            raise typer.Exit(code=1)
+        if sidebar_folder is not None:
+            renderer.error(
+                code="invalid_argument",
+                message="--folder works only with --where cloud",
+                hint="drop `--folder`: a local save writes `workflows/<--name>.json`",
             )
             raise typer.Exit(code=1)
         assert name is not None  # neither --name nor --replace was refused above
@@ -2501,6 +2814,7 @@ def save_cmd(
             deployment=deployment,
             workflow_links=workflow_links,
             headers=headers,
+            shared_folder=safe_folder,
         )
 
     body: dict[str, Any] = {"name": name, "workflow_json": workflow_json}
@@ -2516,7 +2830,7 @@ def save_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
 
     workflow_id = (resp or {}).get("id") if isinstance(resp, dict) else None
     payload = {
@@ -2525,15 +2839,26 @@ def save_cmd(
         "latest_version": (resp or {}).get("latest_version") if isinstance(resp, dict) else None,
         "source": str(path),
     }
+    warnings: list[dict[str, str]] = []
     if sidebar:
-        payload["warnings"] = [
+        warnings.append(
             {
                 "code": "api_format_saved_as_record",
                 "message": "this is an API-format workflow, which the Cloud Workflows sidebar cannot open, so it "
                 "was saved as a workflow record with no sidebar folder or link; save the editor format "
                 "(`File > Save` in ComfyUI) to get one",
             }
-        ]
+        )
+    if sidebar_folder is not None:
+        warnings.append(
+            {
+                "code": "folder_ignored",
+                "message": f"--folder {sidebar_folder!r} is ignored: this save made a workflow record, which has no "
+                "Workflows-sidebar folder",
+            }
+        )
+    if warnings:
+        payload["warnings"] = warnings
     if renderer.is_pretty():
         rprint(f"[green]✓[/green] saved {name!r} → [dim]{workflow_id}[/dim]")
         for w in payload.get("warnings", []):
@@ -2553,11 +2878,19 @@ def delete_cmd(
         typer.Argument(help="Workflow id to delete: cloud UUID, or local path under workflows/ (e.g. flux.json)."),
     ],
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow delete")
     if not target.is_cloud:
         return _local_delete(renderer, target, workflow_id)
 
@@ -2577,7 +2910,9 @@ def delete_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="delete", workflow_id=workflow_id) from e
+        raise _handle_cloud_http_error(
+            renderer, e, is_cloud=target.is_cloud, operation="delete", workflow_id=workflow_id
+        ) from e
 
     payload: dict[str, Any] = {"workflow_id": workflow_id, "deleted": True}
     if kept is not None:
@@ -3184,3 +3519,11 @@ app.command(
     "check",
     help="Check whether Comfy Cloud runs a workflow as it is, with model remaps, or only with a build.",
 )(_wcheck.check_cmd)
+
+# `comfy workflow models`: which of a workflow's model files the local ComfyUI lacks, and where each goes.
+from comfy_cli.command import workflow_models as _wmodels  # noqa: E402
+
+app.command(
+    "models",
+    help="List the model files a workflow needs that the local ComfyUI lacks, with each one's folder and download link.",
+)(_wmodels.models_cmd)

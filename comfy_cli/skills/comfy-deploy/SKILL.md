@@ -385,8 +385,10 @@ comfy deploy models rm <deployment> <name> [--yes]
   `removing`). A failed file was not added: remove it, wait until `ls` no
   longer lists it, then add it again. Why it failed is in comfy-deploy's log,
   never in the output.
-- **`rm` deletes the file from the deployment's disk.** Jobs that name it fail;
-  one already running may finish. It asks first; `--yes` answers, and refusing
+- **`rm` deletes the file from the deployment's disk,** or, where the
+  deployment uses its workspace's model storage, takes it off the deployment
+  and leaves it in that storage, still counting toward its limit; the question
+  says which. Jobs that name it fail; one already running may finish. It asks first; `--yes` answers, and refusing
   without it is `deploy_model_remove_needs_confirm`. Name the file as
   `<folder>/<name>` or by id where two folders hold the same name.
 - **A job naming a file still being added** is refused by `comfy deploy run`

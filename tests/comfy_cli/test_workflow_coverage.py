@@ -403,6 +403,68 @@ def test_add_sources_prefers_the_workflows_download_notes(tmp_path):
     assert by_id["3"]["folder"] is None and by_id["3"]["local_paths"] == []
 
 
+def test_add_sources_keeps_each_nodes_own_note_for_a_shared_file_name():
+    # Two loaders name one file for different folders; each node's own note wins.
+    wf = _ui(
+        _node(
+            1,
+            "VAELoader",
+            ["x.safetensors"],
+            properties={"models": [{"name": "x.safetensors", "url": "https://h/vae/x", "directory": "vae"}]},
+        ),
+        _node(
+            2,
+            "CheckpointLoaderSimple",
+            ["x.safetensors"],
+            properties={"models": [{"name": "x.safetensors", "url": "https://h/ckpt/x", "directory": "checkpoints"}]},
+        ),
+    )
+    rows = cov.resolve_models(_uses(wf), OBJECT_INFO, _no_uploads)
+    cov.add_sources(rows, wf, None)
+    by_id = {r["node_id"]: r for r in rows}
+    assert (by_id["1"]["folder"], by_id["1"]["url"]) == ("vae", "https://h/vae/x")
+    assert (by_id["2"]["folder"], by_id["2"]["url"]) == ("checkpoints", "https://h/ckpt/x")
+
+
+def test_add_sources_picks_the_top_level_note_matching_the_loaders_folder():
+    wf = _ui(
+        _node(1, "VAELoader", ["x.safetensors"]),
+        _node(2, "CheckpointLoaderSimple", ["x.safetensors"]),
+        models=[
+            {"name": "x.safetensors", "url": "https://h/ckpt/x", "directory": "checkpoints"},
+            {"name": "x.safetensors", "url": "https://h/vae/x", "directory": "vae"},
+        ],
+    )
+    rows = cov.resolve_models(_uses(wf), OBJECT_INFO, _no_uploads)
+    cov.add_sources(rows, wf, None)
+    by_id = {r["node_id"]: r for r in rows}
+    assert (by_id["1"]["folder"], by_id["1"]["url"]) == ("vae", "https://h/vae/x")
+    assert (by_id["2"]["folder"], by_id["2"]["url"]) == ("checkpoints", "https://h/ckpt/x")
+
+
+def test_add_sources_offers_no_link_when_conflicting_notes_cannot_be_told_apart():
+    # A custom loader implies no folder, so neither of two disagreeing notes is its own.
+    wf = _ui(
+        _node(1, "OddLoader", ["w.pkl"]),
+        models=[
+            {"name": "w.pkl", "url": "https://h/a/w.pkl", "directory": "a"},
+            {"name": "w.pkl", "url": "https://h/b/w.pkl", "directory": "b"},
+        ],
+    )
+    rows = cov.resolve_models(_uses(wf), OBJECT_INFO, _no_uploads)
+    cov.add_sources(rows, wf, None)
+    assert (rows[0]["folder"], rows[0]["url"]) == (None, None)
+
+
+def test_add_sources_dedupes_identical_notes():
+    # The same note written twice is one note, not a conflict.
+    note = {"name": "w.pkl", "url": "https://h/a/w.pkl", "directory": "a"}
+    wf = _ui(_node(1, "OddLoader", ["w.pkl"]), models=[note, dict(note)])
+    rows = cov.resolve_models(_uses(wf), OBJECT_INFO, _no_uploads)
+    cov.add_sources(rows, wf, None)
+    assert [(r["folder"], r["url"]) for r in rows] == [("a", "https://h/a/w.pkl")]
+
+
 def test_add_sources_uses_the_api_input_name():
     wf = {"1": {"class_type": "Anything", "inputs": {"vae_name": "v.safetensors"}}}
     rows = cov.resolve_models(_uses(wf, {}), {}, _no_uploads)

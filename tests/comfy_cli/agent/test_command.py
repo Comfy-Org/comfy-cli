@@ -887,6 +887,7 @@ def test_permissions_grant_makes_a_relative_data_dir_absolute(tmp_path: Path, ho
         # Anything else (a test runner, an embedding host) is not a way to call
         # the CLI, so the hint names the installed entry point instead.
         ("/usr/bin/pytest", "comfy"),
+        ("/opt/venv/lib/python3.10/site-packages/pytest/__main__.py", "comfy"),
     ],
 )
 def test_permissions_grant_names_the_cli_as_it_was_invoked(home: Path, monkeypatch, argv0: str, want: str):

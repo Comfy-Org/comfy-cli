@@ -258,7 +258,7 @@ def stamp_watcher_identity(state: JobState) -> None:
 
 
 @contextmanager
-def locked(prompt_id: str) -> Iterator[JobState | None]:
+def locked(prompt_id: str, *, timeout: float | None = None) -> Iterator[JobState | None]:
     """Hold ``prompt_id``'s per-file lock and yield the record as it is on disk
     *right now* (``None`` if there is no readable record).
 
@@ -271,13 +271,16 @@ def locked(prompt_id: str) -> Iterator[JobState | None]:
     Yields ``None`` (without failing) when the id isn't one we can even name a
     file for: callers are all best-effort bookkeeping paths that must not take
     a command down over a state file.
+
+    ``timeout`` bounds the wait for the lock (``TimeoutError``, an ``OSError``,
+    on expiry) for best-effort callers that must not hang a read-only command.
     """
     try:
         path = state_path(prompt_id)
     except (ValueError, OSError, AttributeError, TypeError):
         yield None
         return
-    with locking.file_lock(path.with_suffix(".lock")):
+    with locking.file_lock(path.with_suffix(".lock"), timeout=timeout):
         yield read(prompt_id)
 
 

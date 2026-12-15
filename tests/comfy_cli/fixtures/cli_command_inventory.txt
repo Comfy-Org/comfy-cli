@@ -43,6 +43,14 @@ comfy build validate
 comfy cloud
 comfy cloud login
 comfy cloud logout
+comfy cloud project
+comfy cloud project clear
+comfy cloud project create
+comfy cloud project list
+comfy cloud project members
+comfy cloud project remove-member
+comfy cloud project set-role
+comfy cloud project use
 comfy cloud set-base-url
 comfy cloud set-key
 comfy cloud status
@@ -95,6 +103,7 @@ comfy jobs watch
 comfy knowledge
 comfy knowledge authoring
 comfy knowledge pick
+comfy knowledge playbook
 comfy knowledge resolve
 comfy knowledge status
 comfy launch
@@ -196,6 +205,11 @@ comfy skills uninstall
 comfy skills validate
 comfy standalone
 comfy stop
+comfy storage
+comfy storage daemon-credential
+comfy storage daemon-credential issue
+comfy storage daemon-credential ls
+comfy storage daemon-credential revoke
 comfy system-stats
 comfy templates
 comfy templates _refresh-cache	[hidden]
@@ -235,6 +249,7 @@ comfy workflow get
 comfy workflow insert-workflow
 comfy workflow list
 comfy workflow ls-nodes
+comfy workflow models
 comfy workflow notes
 comfy workflow print
 comfy workflow reset-doc

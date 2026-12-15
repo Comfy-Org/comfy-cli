@@ -40,6 +40,7 @@ from comfy_cli.cql.engine import (
     _validate_dynamic_group_layout,
     _validate_dynamic_group_schema,
     load_3d_advanced_has_legacy_buttons,
+    migrate_default_input,
     saved_sub_order,
 )
 from comfy_cli.cql.engine import saved_widget_order as _saved_widget_order
@@ -143,6 +144,7 @@ def _convert_ui_to_api(workflow: dict, object_info: dict, *, report_widget_disag
         raise WorkflowConversionError("Workflow is missing 'nodes' or 'links' list")
     if not isinstance(object_info, dict):
         raise WorkflowConversionError("object_info must be a JSON object")
+    object_info = migrate_default_input(object_info)
 
     workflow = copy.deepcopy(workflow)
     # Discard any non-dict entries up front so the rest of the pipeline doesn't
@@ -1879,13 +1881,15 @@ def _is_widget_input(input_spec: Any) -> tuple[bool, bool]:
     """Return (is_widget, is_dynamic_combo) for an INPUT_TYPES spec."""
     if not isinstance(input_spec, (list, tuple)) or not input_spec:
         return False, False
-    # ``forceInput: True`` (legacy alias: ``defaultInput``) explicitly demotes
-    # a widget-type input to a connection-only slot; the frontend doesn't
-    # render a widget for it and the saved workflow has no value for it in
-    # widgets_values. Treating it as a widget here would consume a value-slot
-    # that doesn't exist and shift every later widget out of position.
+    # ``forceInput: True`` explicitly demotes a widget-type input to a
+    # connection-only slot; the frontend doesn't render a widget for it and the
+    # saved workflow has no value for it in widgets_values. Treating it as a
+    # widget here would consume a value-slot that doesn't exist and shift every
+    # later widget out of position. The legacy ``defaultInput`` is not read
+    # here: ``migrate_default_input`` turns it into ``forceInput`` on an
+    # optional input and leaves a required one a widget, as the frontend does.
     options = input_spec[1] if len(input_spec) >= 2 and isinstance(input_spec[1], dict) else {}
-    if options.get("forceInput") or options.get("defaultInput"):
+    if options.get("forceInput"):
         return False, False
     input_type = input_spec[0]
     # ``widgetType`` overrides the socket type for widget selection
@@ -3174,6 +3178,10 @@ def _collect_default_inputs(
             if input_name in widget_inputs or input_name in primitive_inputs or input_name in link_inputs:
                 continue
             default = _extract_default(input_spec)
+            # A default on a plain socket is a node signature detail, not a
+            # value: the frontend prompts only widgets and links.
+            if section == "optional" and not (_is_widget_input(input_spec)[0] or _is_socketless_widget(input_spec)):
+                continue
             if default is not _MISSING and not _widget_absent_from_the_save(
                 input_name, input_spec, section, saved_widget_coverage
             ):
@@ -3268,7 +3276,7 @@ def _is_socketless_widget(input_spec: Any) -> bool:
     if not isinstance(input_spec, (list, tuple)) or len(input_spec) < 2 or not isinstance(input_spec[1], dict):
         return False
     options = input_spec[1]
-    return bool(options.get("socketless")) and not (options.get("forceInput") or options.get("defaultInput"))
+    return bool(options.get("socketless")) and not options.get("forceInput")
 
 
 _MISSING = object()

@@ -44,6 +44,10 @@ CONFIG_KEY_DEFAULT_LAUNCH_EXTRAS = "default_launch_extras"
 CONFIG_KEY_RECENT_WORKSPACE = "recent_workspace"
 CONFIG_KEY_ENABLE_TRACKING = "enable_tracking"
 CONFIG_KEY_USER_ID = "user_id"
+# Absent while enable_tracking is true: the historical anonymous opt-in, which
+# does not cover workspace ids. "2" is the disclosure that build and deploy
+# events may include one. "0" means that disclosure was shown and declined.
+CONFIG_KEY_TRACKING_CONSENT_VERSION = "tracking_consent_version"
 CONFIG_KEY_INSTALL_EVENT_TRIGGERED = "install_event_triggered"
 CONFIG_KEY_BACKGROUND = "background"
 CONFIG_KEY_BACKGROUND_LOG = "background_log"  # workspace logfile path for the background server

@@ -1827,8 +1827,8 @@ class TestNodeNameForSAndRAlias:
 
 
 class TestForceInputHandling:
-    """``forceInput: True`` (and its deprecated alias ``defaultInput``)
-    demotes a widget-type input to a connection-only slot. The frontend
+    """``forceInput: True`` (and the deprecated ``defaultInput`` on an
+    optional input) demotes a widget-type input to a connection-only slot. The frontend
     doesn't render a widget for it and the saved workflow file has no
     corresponding entry in ``widgets_values``. Treating it as a widget
     here would consume a slot that doesn't exist and shift every later
@@ -1876,10 +1876,36 @@ class TestForceInputHandling:
         assert result["1"]["inputs"]["widget_b"] == "hello"
         assert result["1"]["inputs"]["input_only"] == ["99", 0]
 
-    def test_legacy_defaultinput_alias_works_the_same(self):
-        # ``defaultInput`` is the deprecated alias the frontend migrates
-        # from. The server's /object_info may still emit it for older
-        # custom nodes that haven't updated.
+    def test_required_defaultinput_stays_a_widget(self):
+        # The frontend's ``_migrateDefaultInput`` ignores ``defaultInput`` on a
+        # REQUIRED input: it stays a widget and owns a ``widgets_values`` slot.
+        # Impact Pack's ImpactSchedulerAdapter is the live case on Cloud: its
+        # saved ``["karras", "AYS SDXL"]`` used to convert as
+        # ``scheduler: "simple"`` plus ``extra_scheduler: "karras"``.
+        object_info = {
+            "ImpactSchedulerAdapter": {
+                "input": {
+                    "required": {
+                        "scheduler": [["simple", "karras", "normal"], {"defaultInput": True}],
+                        "extra_scheduler": [["None", "AYS SDXL", "AYS SD1"]],
+                    }
+                },
+                "input_order": {"required": ["scheduler", "extra_scheduler"]},
+                "output_node": True,
+                "output": [["simple", "karras", "normal", "AYS SDXL"]],
+                "display_name": "Impact Scheduler Adapter",
+            },
+        }
+        workflow = {
+            "nodes": [_node(1, "ImpactSchedulerAdapter", widgets=["karras", "AYS SDXL"])],
+            "links": [],
+        }
+        result = convert_ui_to_api(workflow, object_info)
+        assert result["1"]["inputs"] == {"scheduler": "karras", "extra_scheduler": "AYS SDXL"}
+
+    def test_optional_defaultinput_is_a_link_that_owns_no_slot(self):
+        # On an OPTIONAL input the frontend migrates ``defaultInput`` to
+        # ``forceInput`` (the "seed_override" pattern): a socket only.
         object_info = {
             "Source": {
                 "input": {"required": {}},
@@ -1890,12 +1916,13 @@ class TestForceInputHandling:
             },
             "Mixed": {
                 "input": {
-                    "required": {
-                        "input_only": ["INT", {"defaultInput": True}],
-                        "widget_a": ["INT", {"default": 0}],
-                    }
+                    "required": {"widget_a": ["INT", {"default": 0}]},
+                    "optional": {
+                        "seed_override": ["INT", {"defaultInput": True}],
+                        "widget_b": ["STRING", {}],
+                    },
                 },
-                "input_order": {"required": ["input_only", "widget_a"]},
+                "input_order": {"required": ["widget_a"], "optional": ["seed_override", "widget_b"]},
                 "output_node": True,
                 "display_name": "Mixed",
             },
@@ -1906,16 +1933,16 @@ class TestForceInputHandling:
                 {
                     "id": 1,
                     "type": "Mixed",
-                    "inputs": [{"name": "input_only", "type": "INT", "link": 10}],
+                    "inputs": [{"name": "seed_override", "type": "INT", "link": 10}],
                     "outputs": [],
-                    "widgets_values": [42],
+                    "widgets_values": [42, "hello"],
                     "mode": 0,
                 },
             ],
             "links": [[10, 99, 0, 1, 0, "INT"]],
         }
         result = convert_ui_to_api(workflow, object_info)
-        assert result["1"]["inputs"]["widget_a"] == 42
+        assert result["1"]["inputs"] == {"widget_a": 42, "widget_b": "hello", "seed_override": ["99", 0]}
 
 
 class TestFrontendParity:
@@ -3130,14 +3157,25 @@ class TestAbsentOptionalWidgetsAreNotSynthesized:
         )
         assert inputs == {"fps": 16, "codec": "h264"}
 
-    def test_an_optional_non_widget_socket_keeps_its_default(self):
+    def test_an_unlinked_optional_force_input_with_a_default_is_omitted(self):
+        inputs = self._convert(
+            [16],
+            {"fps": ["INT", {"default": 30}]},
+            {"seed": ["INT", {"forceInput": True, "default": 5}]},
+            marker_names=["fps"],
+        )
+        assert inputs == {"fps": 16}
+
+    def test_an_unlinked_optional_socket_with_a_null_default_is_omitted(self):
+        # The frontend prompts only widgets and links, so a plain socket's
+        # `default: null` is never an input.
         inputs = self._convert(
             [16],
             {"fps": ["INT", {"default": 30}]},
             {"vae": ["VAE", {"default": None}]},
             marker_names=["fps"],
         )
-        assert inputs == {"fps": 16, "vae": None}
+        assert inputs == {"fps": 16}
 
     def test_a_legacy_converted_but_unconnected_marker_is_not_an_inventory(self):
         # Legacy ``convertToInput`` added the socket WITHOUT connecting it, so an
