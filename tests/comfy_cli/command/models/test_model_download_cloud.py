@@ -262,6 +262,8 @@ def test_cloud_needs_a_type(monkeypatch, json_renderer):
         (["--background"], "--background"),
         (["--set-hf-api-token", "hf_x"], "--set-hf-api-token"),
         (["--set-civitai-api-token", "c_x"], "--set-civitai-api-token"),
+        (["--host", "127.0.0.1"], "--host"),
+        (["--port", "8000"], "--port"),
     ],
 )
 def test_local_only_options_are_refused_for_cloud(monkeypatch, json_renderer, extra, option):
@@ -273,11 +275,14 @@ def test_local_only_options_are_refused_for_cloud(monkeypatch, json_renderer, ex
     assert cloud.calls == []
 
 
-def test_type_without_cloud_is_refused(monkeypatch, json_renderer):
-    env, rc, cloud = _import(monkeypatch, json_renderer, ["--url", _HF_URL, "--type", "loras"], {})
+def test_a_local_type_with_a_relative_path_is_refused(monkeypatch, json_renderer):
+    """Both name the destination; picking one silently would put the file where the caller did not say."""
+    args = ["--url", _HF_URL, "--type", "loras", "--relative-path", "models/loras"]
+    env, rc, cloud = _import(monkeypatch, json_renderer, args, {})
 
     assert rc == 1 and env["error"]["code"] == "model_download_option_conflict"
-    assert env["error"]["details"] == {"options": ["--type"], "where": "local"}
+    assert env["error"]["details"] == {"options": ["--type", "--relative-path"], "where": "local"}
+    assert cloud.calls == []
 
 
 def test_an_invalid_where_is_refused(monkeypatch, json_renderer):

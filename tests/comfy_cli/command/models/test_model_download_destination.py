@@ -100,20 +100,20 @@ def test_keeps_the_workspace_folder_when_the_server_gives_no_answer(local_url, b
 def test_keeps_the_workspace_folder_when_no_server_is_running(monkeypatch):
     monkeypatch.delenv("COMFY_WHERE", raising=False)
     monkeypatch.setenv("COMFY_LOCAL_URL", "http://127.0.0.1:9")
-    assert _default_destination("loras", "") == os.path.join("models", "loras", "")
+    assert _default_destination("loras", "") == os.path.join("models", "loras")
 
 
 def test_never_asks_a_server_on_another_machine(monkeypatch):
     monkeypatch.delenv("COMFY_WHERE", raising=False)
     monkeypatch.setenv("COMFY_LOCAL_URL", "http://192.0.2.1:8188")
     with patch("comfy_cli.http.request_json") as request:
-        assert _default_destination("loras", "") == os.path.join("models", "loras", "")
+        assert _default_destination("loras", "") == os.path.join("models", "loras")
     request.assert_not_called()
 
 
 def test_a_model_kind_nobody_entered_asks_nothing(local_url):
     local_url(b'{"": ["/x"]}')
-    assert _default_destination("", "") == os.path.join("models", "", "")
+    assert _default_destination("", "") == os.path.join("models", "")
 
 
 class TestTheFolderTheServerNamesIsChecked:
@@ -261,3 +261,78 @@ def test_a_server_supplied_folder_cannot_repaint_the_terminal(local_url, tmp_pat
         )
     assert result.exit_code == 0, result.output
     assert "\x1b[2J" not in result.output
+
+
+class TestALocalTypeDownload:
+    """`model download --type <kind>` locally: the folder the running ComfyUI scans for that kind.
+
+    This is what `comfy workflow models` hands an agent (its row's `folder`), so a workflow's
+    missing model lands where Comfy Desktop's server reads it, with no path named by a person.
+    """
+
+    def _invoke(self, tmp_path, args):
+        fake_download = Mock()
+        cfg = Mock()
+        cfg.get_or_override.return_value = None
+        cfg.get.return_value = None
+        with (
+            patch.object(models, "config_manager", cfg),
+            patch.object(models, "get_workspace", return_value=tmp_path / "install"),
+            patch.object(models, "download_file", fake_download),
+        ):
+            result = runner.invoke(
+                app,
+                [
+                    "download",
+                    "--url",
+                    "https://example.com/files/RealESRGAN_x2.pth",
+                    "--filename",
+                    "RealESRGAN_x2.pth",
+                    *args,
+                ],
+            )
+        return result, fake_download
+
+    def test_lands_in_the_servers_folder_for_that_kind(self, local_url, tmp_path):
+        """The wiring under test: reverting `elif folder is not None:` in `download` to the
+        old local `--type` refusal fails this (exit 1), and dropping the `--type` branch
+        lands the file in `install/models`."""
+        upscale = tmp_path / "Desktop-library" / "models" / "upscale_models"
+        upscale.mkdir(parents=True)
+        local_url(json.dumps({"upscale_models": [str(upscale)]}).encode())
+        result, fake_download = self._invoke(tmp_path, ["--type", "upscale_models"])
+        assert result.exit_code == 0, result.output
+        assert Path(fake_download.call_args.args[1]) == upscale / "RealESRGAN_x2.pth"
+
+    def test_keeps_the_workspace_folder_when_the_server_does_not_say(self, local_url, tmp_path):
+        local_url(b"{}", 404)
+        result, fake_download = self._invoke(tmp_path, ["--type", "upscale_models"])
+        assert result.exit_code == 0, result.output
+        assert Path(fake_download.call_args.args[1]) == tmp_path / "install" / "models" / "upscale_models" / (
+            "RealESRGAN_x2.pth"
+        )
+
+    def test_asks_the_server_named_by_host_and_port(self, local_url, tmp_path, monkeypatch):
+        """Comfy Desktop serves on its own port, not COMFY_LOCAL_URL's: `--host/--port`
+        is how comfy-mcp points the lookup at the server it checked."""
+        upscale = tmp_path / "lib" / "upscale_models"
+        upscale.mkdir(parents=True)
+        server = _server(json.dumps({"upscale_models": [str(upscale)]}).encode())
+        try:
+            monkeypatch.setenv("COMFY_LOCAL_URL", "http://127.0.0.1:9")
+            monkeypatch.delenv("COMFY_WHERE", raising=False)
+            result, fake_download = self._invoke(
+                tmp_path, ["--type", "upscale_models", "--host", "127.0.0.1", "--port", str(server.server_port)]
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert result.exit_code == 0, result.output
+        assert Path(fake_download.call_args.args[1]) == upscale / "RealESRGAN_x2.pth"
+
+    @pytest.mark.parametrize("kind", ["../custom_nodes", "models/loras", "/etc", "a\\b", "", ".hidden"])
+    def test_a_kind_that_is_not_one_folder_name_is_refused(self, local_url, tmp_path, kind):
+        local_url(b"{}")
+        result, fake_download = self._invoke(tmp_path, ["--type", kind])
+        assert result.exit_code == 1, result.output
+        fake_download.assert_not_called()
