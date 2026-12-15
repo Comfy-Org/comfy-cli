@@ -18,6 +18,7 @@ from comfy_cli.command import install, launch
 from comfy_cli.command.custom_nodes import bisect_custom_nodes
 from comfy_cli.command.models.models import app as models_app
 from comfy_cli.cuda_detect import DEFAULT_CUDA_TAG
+from comfy_cli.uv import DependencyCompiler
 from comfy_cli.workspace_manager import check_comfy_repo
 
 runner = typer.testing.CliRunner()
@@ -105,6 +106,33 @@ def test_update_survives_cm_cli_failing(tmp_path, capsys):
     assert "Failed to update node id cache" in capsys.readouterr().out
 
 
+def test_install_survives_cm_cli_failing(tmp_path, capsys):
+    """#403: the same guard in `comfy install`: a cm-cli that exits non-zero only warns."""
+    repo = str(tmp_path / "ComfyUI")
+    with (
+        patch.object(install.workspace_manager, "skip_prompting", True),
+        patch.object(install.workspace_manager, "setup_workspace_manager"),
+        patch("comfy_cli.command.install.clone_comfyui"),
+        patch("comfy_cli.command.install._is_comfy_repo_root", return_value=True),
+        patch("comfy_cli.command.install.ensure_workspace_python", return_value="/resolved/python"),
+        patch("comfy_cli.command.install.ensure_pip"),
+        patch("comfy_cli.command.install.pip_install_comfyui_dependencies"),
+        patch("comfy_cli.command.install.WorkspaceManager"),
+        patch("comfy_cli.command.install._install_manager_with_fallback"),
+        patch(
+            "comfy_cli.command.install.update_node_id_cache",
+            side_effect=subprocess.CalledProcessError(1, ["cm-cli"]),
+        ) as cache,
+        patch("comfy_cli.command.install.os.chdir"),
+    ):
+        install.execute(
+            url="https://example.invalid/ComfyUI", comfy_path=repo, restore=False, skip_manager=False, version="nightly"
+        )
+
+    cache.assert_called_once()
+    assert "Failed to update node id cache" in capsys.readouterr().out
+
+
 def test_root_help_renders():
     """#264: the root `comfy --help` (not a subcommand's) renders and exits 0."""
     result = runner.invoke(cmdline.app, ["--help"])
@@ -177,6 +205,13 @@ def test_install_layer_rocm_defaults_are_the_newest():
         )
 
     assert torch_install.call_args[0][1] == ["--index-url", f"https://download.pytorch.org/whl/rocm{newest.value}"]
+
+
+def test_fast_deps_rocm_fallback_is_the_newest():
+    """#472: the uv path (`--fast-deps`, `comfy dependency`) falls back to the same newest ROCm."""
+    newest = _newest_rocm()
+    assert DependencyCompiler.rocmTorchBackend == f"rocm{newest.value}"
+    assert DependencyCompiler.rocmPytorchUrl == f"https://download.pytorch.org/whl/rocm{newest.value}"
 
 
 def test_bisect_start_keeps_only_node_entries(tmp_path):
