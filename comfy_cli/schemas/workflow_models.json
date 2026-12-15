@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/workflow_models.json",
+  "title": "comfy workflow models --json data payload",
+  "description": "Which model files a workflow needs that the local ComfyUI does not list, the models folder each belongs in, and the download link the workflow's own notes give. ready is true only when every model is installed under the name the workflow saves and every node type is installed. Run it again after a download: a file the server now lists is installed.",
+  "type": "object",
+  "required": ["workflow", "format", "ready", "stale", "models", "missing", "nodes_missing", "skipped", "warnings"],
+  "additionalProperties": true,
+  "properties": {
+    "workflow": {"type": "string", "description": "Absolute path of the checked file; never changed."},
+    "format": {"enum": ["ui", "api"]},
+    "ready": {"type": "boolean"},
+    "stale": {
+      "type": "boolean",
+      "description": "true when the server's node list could not be read and a cached copy answered (warning object_info_stale): a model installed since reads as missing."
+    },
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["node_id", "class_type", "widget", "value", "filename", "folder", "url", "status", "installed_as"],
+        "properties": {
+          "node_id": {"type": "string", "description": "Node id; inside a subgraph, <instance id>:<inner id>."},
+          "class_type": {"type": "string"},
+          "widget": {"type": ["string", "null"]},
+          "value": {"type": "string", "description": "The value saved in the workflow."},
+          "filename": {"type": "string"},
+          "folder": {"type": ["string", "null"], "description": "The ComfyUI models folder, from the workflow's download notes or the stock loader; null when unknown."},
+          "url": {"type": ["string", "null"], "description": "Download URL from the workflow's own download notes, if any."},
+          "status": {
+            "enum": ["present", "remap", "missing", "not_checked"],
+            "description": "remap: a file of this name is installed under another subfolder, so the saved value must change to installed_as; not_checked: the node type is not installed."
+          },
+          "installed_as": {"type": ["string", "null"]},
+          "candidates": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "missing": {
+      "type": "array",
+      "description": "One row per missing file, deduped by folder and file name.",
+      "items": {
+        "type": "object",
+        "required": ["filename", "folder", "url", "values", "node_ids", "download", "reason"],
+        "properties": {
+          "filename": {"type": "string"},
+          "folder": {"type": ["string", "null"], "description": "A single plain folder name, or null when unknown or unsafe."},
+          "url": {"type": ["string", "null"], "description": "An https link from the workflow's download notes; null otherwise."},
+          "values": {"type": "array", "items": {"type": "string"}},
+          "node_ids": {"type": "array", "items": {"type": "string"}},
+          "download": {
+            "oneOf": [
+              {"type": "null"},
+              {
+                "type": "object",
+                "required": ["url", "relative_path", "filename"],
+                "description": "Arguments for `comfy model download --url <url> --relative-path <relative_path> --filename <filename>`.",
+                "properties": {
+                  "url": {"type": "string"},
+                  "relative_path": {"type": "string"},
+                  "filename": {"type": "string"}
+                }
+              }
+            ]
+          },
+          "reason": {
+            "enum": [null, "no_url", "no_folder", "ambiguous"],
+            "description": "Why download is null: the workflow names no https link, the folder is unknown, or several installed files share the name."
+          },
+          "candidates": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "nodes_missing": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["class_type", "node_ids"],
+        "properties": {
+          "class_type": {"type": "string"},
+          "node_ids": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "skipped": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["node_id", "class_type", "why"],
+        "properties": {
+          "node_id": {"type": "string"},
+          "class_type": {"type": ["string", "null"]},
+          "why": {"enum": ["muted", "bypassed"]}
+        }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "details": {"type": "object"}}
+      }
+    }
+  }
+}

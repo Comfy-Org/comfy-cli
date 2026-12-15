@@ -44,7 +44,7 @@
               "properties": { "node": { "type": "string" }, "output": { "type": "string" }, "slot": {} }
             }
           },
-          "promoted": { "type": "object", "description": "print: interior widget -> {instance, widget}: the subgraph input (IN.<name>) that sets it; the value is the instance's" },
+          "promoted": { "type": "object", "description": "print: interior widget -> {instance, widget, label?}: the subgraph input (IN.<name>) that sets it; the value is the instance's. label is the input's user-facing name (e.g. Width), present only when it differs from widget; widget stays the address" },
           "subgraph": { "type": "string", "description": "print: the definition id, on a subgraph instance" },
           "definition": { "type": "string", "description": "print: the definition id, on an interior node" },
           "definition_missing": { "type": "boolean" },

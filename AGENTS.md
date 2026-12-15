@@ -61,6 +61,9 @@ The default branch is **`main`** — branch off `main` and open PRs against it.
 - New commands are registered in `comfy_cli/cmdline.py`; subcommands live under
   `comfy_cli/command/<name>/`. See [`CONTRIBUTING.md`](CONTRIBUTING.md#adding-a-new-command)
   for the boilerplate.
+- A bug fix's test drives the wiring that broke (the call site, default or flag
+  named in the report), not only the helper it calls. In the PR, name the line
+  whose reversion the new test catches. Examples: `tests/comfy_cli/test_bugfix_wiring.py`.
 - End-to-end tests are disabled by default; enable them with `TEST_E2E=true pytest
   tests/e2e/` (see [`docs/TESTING-e2e.md`](docs/TESTING-e2e.md)).
 
@@ -70,6 +73,12 @@ Architectural decisions live in `docs/adr/`. Code changes must be consistent
 with accepted ADRs. Proposed ADRs express design direction and should be
 treated as guidance during review. See `.agents/checks/adr-compliance.md` for
 the automated review rules.
+
+Review checks live in `.agents/checks/`. Alongside ADR compliance,
+`.agents/checks/partial-change-completeness.md` records when a deliberately
+partial change is complete enough to land — most changes here are one slice of a
+larger problem, and the rule is that a slice must name where it stops rather
+than that it must stop nowhere.
 
 Comfy repositories standardize the ADR behavior: canonical records, identifier
 and status semantics, review expectations, and supersession history should mean

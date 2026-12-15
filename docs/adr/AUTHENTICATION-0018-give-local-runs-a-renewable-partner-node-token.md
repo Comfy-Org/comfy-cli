@@ -84,6 +84,22 @@ every mint creates a server-side session.
   Cloud jobs it submitted keep renewing. With no cached token they make no
   request; a failed revoke warns.
 - Only base URLs with a known comfy-api (prod, staging, test) get a token.
+- A token handed in through `COMFY_CLOUD_AUTH_TOKEN` (a local agent passes the
+  fifteen minute Comfy Desktop token) gives way to the stored sign-in's
+  partner-node token when its `sub` and `workspace_id` claims name the same
+  user and workspace as that sign-in. The handed-in token is never exchanged
+  or refreshed. It is sent as before when it names another account, when its
+  claims cannot be read, or when no partner-node token can be had. The
+  sign-in's own access token never replaces it.
+- (2026-12-10) A partner-node token the caller already holds can be handed in
+  through `COMFY_PARTNER_NODE_TOKEN`. A Comfy Desktop agent run has no comfy-cli
+  sign-in, so the rule above cannot help it, but Desktop mints its own
+  partner-node token for its queue. A loopback run sends a handed-in token
+  ahead of every other credential while it is a partner-node token (audience
+  `comfy-partner-node`, a `sid`) with more than a minute left. It gives way
+  when its `sub` names another user than a handed-in `COMFY_CLOUD_AUTH_TOKEN`.
+  comfy-cli never renews, caches or revokes it; ComfyUI renews it during the
+  run. `comfy deploy run` ignores it, as it ignores the cached token.
 
 ## What we reject
 
@@ -165,3 +181,7 @@ credentials that stay unchanged.
   latency moves close to its 15-second timeout.
 - comfy-cli needs a partner-node token for an environment without a known
   comfy-api, or for `comfy deploy run`.
+- The local agent starts exporting `COMFY_PARTNER_NODE_TOKEN` from the token
+  Comfy Desktop sends it (the agent and frontend halves live in the cloud and
+  frontend repositories). Until then no caller sets it and local agent runs on
+  Desktop keep the fifteen minute token.

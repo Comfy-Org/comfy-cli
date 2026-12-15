@@ -9,10 +9,12 @@ verified manually.
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import io
 import json
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -494,7 +496,8 @@ class TestLocalTooLargeHints:
         assert env["ok"] is False
         assert env["error"]["code"] == "workflow_too_large"
         assert env["error"]["details"]["operation"] == verb
-        assert env["error"]["hint"] == workflow_cmd._LOCAL_TOO_LARGE_HINTS[verb]
+        template = workflow_cmd._LOCAL_TOO_LARGE_HINTS[verb]
+        assert env["error"]["hint"].startswith(template.split("{addr}")[0])
 
     def test_list_hint_does_not_name_a_single_workflow(self):
         # The listing is the whole workflows/ dir — "the saved workflow" (the old
@@ -822,12 +825,13 @@ def _sidebar(
     workspace=_WORKSPACE,
     lookup_after_write=None,
     ids=None,
+    files=(),
 ):
     """A fake Cloud.
 
     ``taken`` folders list a file, ``nested`` folders hold only a file in a
     subfolder (listed only with ``recurse=true``), a POST into a ``conflict``
-    folder gets 409, and ``records`` are the names of live workflow records.
+    folder or onto an existing ``files`` key (``<folder>/<name>.json``) gets 409, and ``records`` are the names of live workflow records.
     A written file is mirrored into a record named after its path, as Cloud
     does; ``ids`` maps a record name to its id (default ``rec-<name>``).
     ``lookup_after_write``, when set, answers the record search once a file
@@ -836,7 +840,7 @@ def _sidebar(
     ids = ids or {}
     import urllib.parse
 
-    state = {"records": list(records), "written": False}
+    state = {"records": list(records), "written": False, "files": set(files)}
 
     def handler(method, url, body):
         parsed = urllib.parse.urlsplit(url)
@@ -857,8 +861,9 @@ def _sidebar(
             key = urllib.parse.unquote(parsed.path.removeprefix("/api/userdata/"))
             assert query == {"overwrite": ["false"]}
             folder = key.split("/")[1]
-            if folder in conflict:
+            if folder in conflict or key.removeprefix("workflows/") in state["files"]:
                 return _http_error(409)
+            state["files"].add(key.removeprefix("workflows/"))
             state["written"] = True
             state["records"].append(key.removeprefix("workflows/").removesuffix(".json"))
             return {"path": key, "size": len(body), "modified": 1700000000000}
@@ -885,16 +890,25 @@ def _posts(calls):
     return [c for c in calls if c["method"] == "POST"]
 
 
-@pytest.mark.parametrize("features, endpoint", [(_FLAG_ON, "/api/userdata/"), (_FLAG_OFF, "/api/workflows")])
+@pytest.mark.parametrize(
+    "features, endpoint, link_query",
+    [
+        (_FLAG_ON, "/api/userdata/", "workflows=flux"),
+        (_LINKS_ON, "/api/userdata/", f"workflowId={_WORKFLOW_UUID}"),
+        (_FLAG_OFF, "/api/workflows", None),
+    ],
+)
 @pytest.mark.parametrize("source, expected", [(None, None), ("run_on_cloud", "run_on_cloud"), ("unknown", None)])
-def test_cloud_save_source(cloud_target, tmp_path, monkeypatch, capsys, features, endpoint, source, expected):
+def test_cloud_save_source(
+    cloud_target, tmp_path, monkeypatch, capsys, features, endpoint, link_query, source, expected
+):
     if source is None:
         monkeypatch.delenv("COMFY_WORKFLOW_SOURCE", raising=False)
     else:
         monkeypatch.setenv("COMFY_WORKFLOW_SOURCE", source)
     wf_path = tmp_path / "wf.json"
     wf_path.write_text(json.dumps(_UI_DATA))
-    calls = _patch_cloud(monkeypatch, _sidebar(features=features))
+    calls = _patch_cloud(monkeypatch, _sidebar(features=features, ids={"flux/flux": _WORKFLOW_UUID}))
 
     result = _run(["save", str(wf_path), "--name", "flux", "--where", "cloud"], capsys)
 
@@ -904,6 +918,14 @@ def test_cloud_save_source(cloud_target, tmp_path, monkeypatch, capsys, features
     assert post["headers"].get("Comfy-workflow-source") == expected
     assert post["headers"]["X-api-key"] == "test-key"
     assert all("Comfy-workflow-source" not in call["headers"] for call in calls if call["method"] != "POST")
+    url = result["data"].get("url")
+    if link_query is None:
+        assert url is None
+    else:
+        expected_query = f"workspace=ws_123&{link_query}&deployment=standard"
+        if expected:
+            expected_query += "&utm_source=comfy_local&utm_medium=run_on_cloud"
+        assert urllib.parse.urlsplit(url).query == expected_query
 
 
 class TestSaveToSidebarFolder:
@@ -931,6 +953,10 @@ class TestSaveToSidebarFolder:
         assert post["url"] == "https://cloud.example.com/api/userdata/workflows%2Fflux%2Fflux.json?overwrite=false"
         # The file's bytes go up as they are on disk; no record-only POST is made.
         assert post["body"] == wf_path.read_bytes()
+        # A new folder replaces nothing; the hash of the bytes written is what a
+        # later `--replace --expected-sha256` takes.
+        assert data["replaced"] is False
+        assert data["sha256"] == hashlib.sha256(post["body"]).hexdigest()
 
     def test_output_keeps_the_record_id_and_version(self, cloud_target, wf_path, monkeypatch, capsys):
         # The record-only save returned workflow_id and latest_version, and
@@ -1206,6 +1232,135 @@ class TestSaveToSidebarFolder:
         assert not any("/api/userdata" in c["url"] for c in calls)
 
 
+class TestSaveIntoASharedFolder:
+    """`--folder` writes into one existing folder instead of a new folder per save.
+
+    The Agent's pre-delete recovery copy saved as `--name "<tab> (before agent
+    edit <stamp>)"` made a one-file folder per copy in the Cloud Workflows
+    sidebar; with `--folder "Agent backups"` every copy lands in that folder.
+    """
+
+    @pytest.fixture
+    def wf_path(self, tmp_path):
+        p = tmp_path / "wf.json"
+        p.write_text(json.dumps(_UI_DATA, indent=2))
+        return p
+
+    def _save(self, wf_path, capsys, name="flux", folder="Agent backups", extra=()):
+        return _run(["save", str(wf_path), "--name", name, "--folder", folder, *extra, "--where", "cloud"], capsys)
+
+    def test_writes_the_file_into_the_named_folder(self, cloud_target, wf_path, monkeypatch, capsys):
+        calls = _patch_cloud(monkeypatch, _sidebar())
+        env = self._save(wf_path, capsys)
+        assert env["ok"] is True
+        data = env["data"]
+        assert data["filename"] == "workflows/Agent backups/flux.json"
+        assert data["folder"] == "Agent backups"
+        assert data["name"] == "Agent backups/flux"
+        assert data["workflow_id"] == "rec-Agent backups/flux"
+        assert data["replaced"] is False
+        assert "workflows=Agent%20backups" in data["url"]
+        (post,) = _posts(calls)
+        assert post["url"] == (
+            "https://cloud.example.com/api/userdata/workflows%2FAgent%20backups%2Fflux.json?overwrite=false"
+        )
+        # The folder may hold other files, so it is never listed for emptiness.
+        assert not [c for c in calls if urllib.parse.urlsplit(c["url"]).path == "/api/userdata"]
+
+    def test_a_second_save_adds_a_file_to_the_same_folder(self, cloud_target, wf_path, monkeypatch, capsys):
+        # The ticket's acceptance: a second snapshot adds a file, not a folder.
+        _patch_cloud(monkeypatch, _sidebar(taken={"Agent backups"}))
+        first = self._save(wf_path, capsys, name="Tab (before agent edit 2026-12-08 010000)")
+        second = self._save(wf_path, capsys, name="Tab (before agent edit 2026-12-08 020000)")
+        assert first["data"]["filename"] == "workflows/Agent backups/Tab (before agent edit 2026-12-08 010000).json"
+        assert second["data"]["filename"] == "workflows/Agent backups/Tab (before agent edit 2026-12-08 020000).json"
+        assert first["data"]["folder"] == second["data"]["folder"] == "Agent backups"
+
+    def test_a_taken_file_name_moves_on_and_nothing_is_overwritten(self, cloud_target, wf_path, monkeypatch, capsys):
+        calls = _patch_cloud(monkeypatch, _sidebar(files={"Agent backups/flux.json"}))
+        env = self._save(wf_path, capsys)
+        assert env["data"]["filename"] == "workflows/Agent backups/flux (2).json"
+        assert env["data"]["folder"] == "Agent backups"
+        assert all("overwrite=false" in c["url"] for c in _posts(calls))
+
+    def test_an_existing_record_of_the_name_is_never_added_to(self, cloud_target, wf_path, monkeypatch, capsys):
+        calls = _patch_cloud(monkeypatch, _sidebar(records={"Agent backups/flux"}))
+        env = self._save(wf_path, capsys)
+        assert env["data"]["filename"] == "workflows/Agent backups/flux (2).json"
+        (post,) = _posts(calls)
+        assert "flux%20%282%29.json" in post["url"]
+
+    def test_every_name_taken_saves_nothing(self, cloud_target, wf_path, monkeypatch, capsys):
+        taken = {"Agent backups/flux.json"} | {f"Agent backups/flux ({n}).json" for n in range(2, 21)}
+        _patch_cloud(monkeypatch, _sidebar(files=taken))
+        env = self._save(wf_path, capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "workflow_name_unavailable"
+        assert env["error"]["details"] == {"folder": "Agent backups", "name": "flux", "tries": 20}
+
+    def test_the_folder_is_one_safe_segment(self, cloud_target, wf_path, monkeypatch, capsys):
+        _patch_cloud(monkeypatch, _sidebar())
+        env = self._save(wf_path, capsys, folder="../team/backups")
+        assert env["data"]["filename"] == "workflows/-team-backups/flux.json"
+
+    def test_a_long_name_keeps_its_timestamp(self, cloud_target, wf_path, monkeypatch, capsys):
+        _patch_cloud(monkeypatch, _sidebar())
+        tab = "A" * 90
+        first = self._save(wf_path, capsys, name=f"{tab} (before agent edit 2026-12-08 010000)")
+        second = self._save(wf_path, capsys, name=f"{tab} (before agent edit 2026-12-08 020000)")
+        a, b = first["data"]["filename"], second["data"]["filename"]
+        assert a.endswith("2026-12-08 010000).json") and b.endswith("2026-12-08 020000).json")
+        assert len(a[len("workflows/Agent backups/") : -len(".json")]) <= 100
+
+    def test_the_folder_keeps_a_json_suffix(self, cloud_target, wf_path, monkeypatch, capsys):
+        _patch_cloud(monkeypatch, _sidebar())
+        env = self._save(wf_path, capsys, folder="Backups.json")
+        assert env["data"]["filename"] == "workflows/Backups.json/flux.json"
+
+    def test_an_unanswered_search_is_not_reported_as_a_taken_name(self, cloud_target, wf_path, monkeypatch, capsys):
+        calls = _patch_cloud(monkeypatch, _sidebar())
+        monkeypatch.setattr(workflow_cmd, "_cloud_records_named", lambda target, name: None)
+        env = self._save(wf_path, capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "workflow_name_unavailable"
+        assert env["error"]["details"]["inconclusive_lookups"] == 20
+        assert "retry" in env["error"]["hint"]
+        assert _posts(calls) == []
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            pytest.param(["--folder", "x", "--replace", "workflows/a/b.json"], id="with-replace"),
+            pytest.param(["--name", "flux", "--folder", " / "], id="empty-folder"),
+            pytest.param(["--name", "flux", "--folder", "\t"], id="tab-folder"),
+            pytest.param(["--name", "flux", "--folder", "\x1b"], id="control-folder"),
+            pytest.param(["--name", "flux", "--folder", "\u00a0"], id="nbsp-folder"),
+            pytest.param(["--name", "flux", "--folder", "x" * 101], id="long-folder"),
+        ],
+    )
+    def test_bad_option_combinations_are_refused_before_any_request(
+        self, cloud_target, wf_path, monkeypatch, capsys, args
+    ):
+        calls = _patch_cloud(monkeypatch, _sidebar())
+        env = _run(["save", str(wf_path), *args, "--where", "cloud"], capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "invalid_argument"
+        assert calls == []
+
+    def test_local_refuses_folder(self, local_target, wf_path, monkeypatch, capsys):
+        env = _run(["save", str(wf_path), "--name", "flux", "--folder", "x"], capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "invalid_argument"
+
+    def test_a_record_save_says_the_folder_was_ignored(self, cloud_target, wf_path, monkeypatch, capsys):
+        calls = _patch_cloud(monkeypatch, _sidebar(features=_FLAG_OFF))
+        env = self._save(wf_path, capsys)
+        assert env["ok"] is True
+        assert [w["code"] for w in env["data"]["warnings"]] == ["folder_ignored"]
+        (post,) = _posts(calls)
+        assert urllib.parse.urlsplit(post["url"]).path == "/api/workflows"
+
+
 class TestSaveLinksTheWorkflow:
     """With ``private_saved_file_links_enabled`` on, the link opens the one record Cloud made from the file."""
 
@@ -1406,6 +1561,324 @@ class TestSaveLinksTheWorkflow:
         _patch_cloud(monkeypatch, _sidebar(_LINKS_ON, lookup_after_write=empty))
         env = self._save(wf_path, capsys)
         assert env["data"]["folder_link_reason"] == "record_lookup_failed"
+
+
+# The sidebar file an earlier save made, and the bytes Cloud holds for it.
+_REPLACE_FILENAME = "workflows/flux/flux.json"
+_REPLACE_FILE_URL = "https://cloud.example.com/api/userdata/workflows%2Fflux%2Fflux.json"
+_OLD_BYTES = json.dumps({"nodes": [], "links": [], "version": 0.4}).encode()
+
+
+def _replace_cloud(features=_FLAG_ON, *, files=None, ids=None, read_error=None, sidebar_file=None):
+    """A fake Cloud holding sidebar ``files`` (key under ``workflows/`` -> bytes).
+
+    Each file is mirrored into a live record named after its path, as Cloud
+    does; ``ids`` maps a record name to its id (default ``rec-<name>``).
+    Cloud's link resolver (``GET /api/workflows/{id}/sidebar-file``) answers a
+    record with its file's path, unless ``sidebar_file`` is set: then every
+    record answers that (a dict, or an error to raise), as when Cloud's copy
+    into the record failed. A file write must say ``overwrite=true``,
+    and a file read takes no query. ``read_error``, when set, is raised by
+    the file read.
+    """
+    import urllib.parse
+
+    files = {"flux/flux.json": _OLD_BYTES} if files is None else dict(files)
+    ids = ids or {}
+
+    def handler(method, url, body):
+        parsed = urllib.parse.urlsplit(url)
+        query = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/api/features":
+            return features
+        if parsed.path == "/api/workspaces/current":
+            return _WORKSPACE
+        if parsed.path.startswith("/api/userdata/"):
+            key = urllib.parse.unquote(parsed.path.removeprefix("/api/userdata/")).removeprefix("workflows/")
+            if method == "GET":
+                assert query == {}
+                if read_error is not None:
+                    return read_error
+                return (files[key], 200) if key in files else _http_error(404)
+            if method == "POST":
+                assert query == {"overwrite": ["true"]}
+                files[key] = body
+                return {"path": f"workflows/{key}", "size": len(body), "modified": 1700000000001}
+        if parsed.path == "/api/workflows" and method == "GET":
+            needle = query["name"][0].lower()
+            names = [k.removesuffix(".json") for k in files]
+            rows = [
+                {"id": ids.get(n, f"rec-{n}"), "name": n, "latest_version": 2} for n in names if needle in n.lower()
+            ]
+            return {"data": rows, "pagination": {"total": len(rows), "limit": 100, "offset": 0}}
+        if parsed.path.startswith("/api/workflows/") and parsed.path.endswith("/sidebar-file") and method == "GET":
+            if sidebar_file is not None:
+                return sidebar_file
+            record_id = urllib.parse.unquote(parsed.path.removeprefix("/api/workflows/").removesuffix("/sidebar-file"))
+            for key, raw in files.items():
+                name = key.removesuffix(".json")
+                if ids.get(name, f"rec-{name}") == record_id:
+                    return {"path": f"workflows/{key}", "size": len(raw), "modified": 1700000000001}
+            return _http_error(404)
+        raise AssertionError(f"unexpected {method} {url}")
+
+    return handler
+
+
+class TestSaveReplace:
+    """``--replace`` overwrites the one existing sidebar file it names, and nothing else."""
+
+    @pytest.fixture
+    def wf_path(self, tmp_path):
+        p = tmp_path / "wf.json"
+        p.write_text(json.dumps(_UI_DATA, indent=2))
+        return p
+
+    @staticmethod
+    def _replace(wf_path, capsys, *extra, filename=_REPLACE_FILENAME):
+        return _run(["save", str(wf_path), "--replace", filename, "--where", "cloud", *extra], capsys)
+
+    @pytest.mark.parametrize(
+        ("features", "url", "url_opens"),
+        [
+            pytest.param(
+                _FLAG_ON,
+                "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard",
+                "folder",
+                id="folder-link",
+            ),
+            pytest.param(
+                _LINKS_ON,
+                f"https://cloud.example.com/?workspace=ws_123&workflowId={_WORKFLOW_UUID}&deployment=standard",
+                "workflow",
+                id="workflow-link",
+            ),
+        ],
+    )
+    def test_overwrites_the_named_file_and_links_it(
+        self, cloud_target, wf_path, monkeypatch, capsys, features, url, url_opens
+    ):
+        calls = _patch_cloud(monkeypatch, _replace_cloud(features, ids={"flux/flux": _WORKFLOW_UUID}))
+        env = self._replace(wf_path, capsys)
+        assert env["ok"] is True
+        data = env["data"]
+        assert data["replaced"] is True
+        assert data["filename"] == _REPLACE_FILENAME
+        assert data["folder"] == "flux"
+        assert data["name"] == "flux/flux"
+        # Cloud added a version to the record of that name: same id.
+        assert data["workflow_id"] == _WORKFLOW_UUID
+        assert data["latest_version"] == 2
+        assert data["url"] == url
+        assert data["url_opens"] == url_opens
+        assert data["workspace_id"] == "ws_123"
+        assert data["deployment"] == "standard"
+        assert data["sha256"] == hashlib.sha256(wf_path.read_bytes()).hexdigest()
+        assert data["size"] == len(wf_path.read_bytes())
+        assert "warnings" not in data
+        # The file is read first, then written once to the same key with
+        # overwrite=true. No folder is searched, no record-only save is made.
+        userdata = [(c["method"], c["url"]) for c in calls if "/api/userdata" in c["url"]]
+        assert userdata == [("GET", _REPLACE_FILE_URL), ("POST", _REPLACE_FILE_URL + "?overwrite=true")]
+        (post,) = _posts(calls)
+        assert post["body"] == wf_path.read_bytes()
+        assert not any(c["method"] in ("PUT", "DELETE") for c in calls)
+        # Only a workflow link asks Cloud's link resolver, once.
+        resolver = [c["url"] for c in calls if c["url"].endswith("/sidebar-file")]
+        assert len(resolver) == (1 if url_opens == "workflow" else 0)
+
+    @pytest.mark.parametrize(
+        "sidebar_file",
+        [
+            # The record kept other bytes: even JSON equal to the file but spelled
+            # differently is refused, since the resolver compares bytes.
+            pytest.param(_http_error(409), id="resolver-out-of-sync"),
+            pytest.param(_http_error(404), id="resolver-not-found"),
+            pytest.param(_http_error(500), id="resolver-failed"),
+            pytest.param(
+                {"path": "workflows/flux/other.json", "size": 1, "modified": 1700000000001},
+                id="resolver-names-another-file",
+            ),
+            pytest.param({"size": 1}, id="resolver-answers-no-path"),
+        ],
+    )
+    def test_links_the_folder_unless_cloud_resolves_the_record_to_the_file(
+        self, cloud_target, wf_path, monkeypatch, capsys, sidebar_file
+    ):
+        # Cloud answers the file write 200 even when its copy into the record
+        # fails; a workflowId link opens only what the resolver answers 200 for.
+        calls = _patch_cloud(
+            monkeypatch,
+            _replace_cloud(_LINKS_ON, ids={"flux/flux": _WORKFLOW_UUID}, sidebar_file=sidebar_file),
+        )
+        env = self._replace(wf_path, capsys)
+        assert env["ok"] is True
+        data = env["data"]
+        assert data["replaced"] is True
+        assert data["workflow_id"] == _WORKFLOW_UUID
+        assert data["url"] == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard"
+        assert data["url_opens"] == "folder"
+        assert data["folder_link_reason"] == "record_stale"
+        assert [w["code"] for w in data["warnings"]] == ["workflow_record_stale"]
+        resolver = [c["url"] for c in calls if c["url"].endswith("/sidebar-file")]
+        assert resolver == [f"https://cloud.example.com/api/workflows/{_WORKFLOW_UUID}/sidebar-file"]
+        # The record's content is never compared by the CLI itself.
+        assert not any(c["url"].endswith("/content") for c in calls)
+
+    def test_the_workflows_prefix_is_optional(self, cloud_target, wf_path, monkeypatch, capsys):
+        calls = _patch_cloud(monkeypatch, _replace_cloud())
+        env = self._replace(wf_path, capsys, filename="flux/flux.json")
+        assert env["ok"] is True
+        assert env["data"]["filename"] == _REPLACE_FILENAME
+        (post,) = _posts(calls)
+        assert post["url"] == _REPLACE_FILE_URL + "?overwrite=true"
+
+    @pytest.mark.parametrize("filename", ["workflows/wf.json", "workflows/workflows.json"])
+    def test_a_folder_named_workflows_is_not_taken_for_the_prefix(
+        self, cloud_target, wf_path, monkeypatch, capsys, filename
+    ):
+        # Two parts are already the key, even when the folder is `workflows`;
+        # only `workflows/<folder>/<name>.json` carries the optional prefix.
+        calls = _patch_cloud(monkeypatch, _replace_cloud(files={filename: _OLD_BYTES}))
+        env = self._replace(wf_path, capsys, filename=filename)
+        assert env["ok"] is True
+        assert env["data"]["filename"] == f"workflows/{filename}"
+        (post,) = _posts(calls)
+        assert post["url"].startswith("https://cloud.example.com/api/userdata/workflows%2Fworkflows%2F")
+
+    def test_a_missing_file_is_never_made(self, cloud_target, wf_path, monkeypatch, capsys):
+        calls = _patch_cloud(monkeypatch, _replace_cloud(files={}))
+        env = self._replace(wf_path, capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "workflow_replace_missing"
+        assert env["error"]["details"] == {"filename": _REPLACE_FILENAME}
+        assert "without `--replace`" in env["error"]["hint"]
+        assert _posts(calls) == []
+
+    def test_a_failed_read_writes_nothing(self, cloud_target, wf_path, monkeypatch, capsys):
+        calls = _patch_cloud(monkeypatch, _replace_cloud(read_error=_http_error(500)))
+        env = self._replace(wf_path, capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] != "workflow_replace_missing"
+        assert _posts(calls) == []
+
+    def test_a_file_edited_since_the_save_is_not_overwritten(self, cloud_target, wf_path, monkeypatch, capsys):
+        calls = _patch_cloud(monkeypatch, _replace_cloud())
+        expected = hashlib.sha256(b"what the caller saved").hexdigest()
+        env = self._replace(wf_path, capsys, "--expected-sha256", expected)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "workflow_replace_changed"
+        assert env["error"]["details"] == {
+            "filename": _REPLACE_FILENAME,
+            "current_sha256": hashlib.sha256(_OLD_BYTES).hexdigest(),
+            "expected_sha256": expected,
+        }
+        assert "edited on Cloud" in env["error"]["hint"]
+        assert _posts(calls) == []
+
+    def test_a_matching_sha256_writes(self, cloud_target, wf_path, monkeypatch, capsys):
+        calls = _patch_cloud(monkeypatch, _replace_cloud())
+        # Upper case is the same digest.
+        expected = hashlib.sha256(_OLD_BYTES).hexdigest().upper()
+        env = self._replace(wf_path, capsys, "--expected-sha256", expected)
+        assert env["ok"] is True
+        assert env["data"]["replaced"] is True
+        (post,) = _posts(calls)
+        assert post["url"] == _REPLACE_FILE_URL + "?overwrite=true"
+
+    def test_the_sha256_a_save_returns_guards_the_next_replace(self, cloud_target, wf_path, monkeypatch, capsys):
+        # A save's `data.sha256` is the hash of the bytes Cloud now holds, so
+        # passing it to the next replace goes through.
+        _patch_cloud(monkeypatch, _sidebar())
+        saved = _run(["save", str(wf_path), "--name", "flux", "--where", "cloud"], capsys)["data"]
+        _patch_cloud(monkeypatch, _replace_cloud(files={"flux/flux.json": wf_path.read_bytes()}))
+        env = self._replace(wf_path, capsys, "--expected-sha256", saved["sha256"], filename=saved["filename"])
+        assert env["ok"] is True
+        assert env["data"]["sha256"] == saved["sha256"]
+
+    def test_name_is_ignored_with_a_warning(self, cloud_target, wf_path, monkeypatch, capsys):
+        calls = _patch_cloud(monkeypatch, _replace_cloud())
+        env = self._replace(wf_path, capsys, "--name", "other")
+        assert env["ok"] is True
+        assert env["data"]["filename"] == _REPLACE_FILENAME
+        assert [w["code"] for w in env["data"]["warnings"]] == ["name_ignored"]
+        (post,) = _posts(calls)
+        assert post["url"] == _REPLACE_FILE_URL + "?overwrite=true"
+
+    @pytest.mark.parametrize(
+        "features",
+        [pytest.param(_FLAG_OFF, id="off"), pytest.param({}, id="missing"), pytest.param(_http_error(500), id="err")],
+    )
+    def test_flag_off_refuses_and_writes_nothing(self, cloud_target, wf_path, monkeypatch, capsys, features):
+        calls = _patch_cloud(monkeypatch, _replace_cloud(features))
+        env = self._replace(wf_path, capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "workflow_replace_unsupported"
+        assert env["error"]["details"] == {"filename": _REPLACE_FILENAME, "reason": "sidebar_save_off"}
+        assert [c["url"] for c in calls] == ["https://cloud.example.com/api/features"]
+
+    def test_api_format_refuses_and_writes_nothing(self, cloud_target, tmp_path, monkeypatch, capsys):
+        wf_path = tmp_path / "api.json"
+        wf_path.write_text(json.dumps(_WF_DATA))
+        calls = _patch_cloud(monkeypatch, _replace_cloud())
+        env = self._replace(wf_path, capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "workflow_replace_unsupported"
+        assert env["error"]["details"] == {"filename": _REPLACE_FILENAME, "reason": "api_format"}
+        assert [c["url"] for c in calls] == ["https://cloud.example.com/api/features"]
+
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "../x.json",
+            "x.json",
+            "flux/../x.json",
+            "workflows/../flux/x.json",
+            "/workflows/flux/flux.json",
+            "~/flux/flux.json",
+            "flux\\flux.json",
+            "flux//flux.json",
+            "./flux.json",
+            "flux/sub/flux.json",
+            "flux/flux.txt",
+            "flux/.json",
+            "",
+        ],
+    )
+    def test_a_bad_filename_is_refused_before_any_request(self, cloud_target, wf_path, monkeypatch, capsys, filename):
+        calls = _patch_cloud(monkeypatch, _replace_cloud())
+        env = self._replace(wf_path, capsys, filename=filename)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "invalid_argument"
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            pytest.param([], id="neither-name-nor-replace"),
+            pytest.param(["--name", "flux", "--expected-sha256", "a" * 64], id="sha-without-replace"),
+            pytest.param(["--replace", _REPLACE_FILENAME, "--expected-sha256", "abc"], id="sha-not-hex"),
+        ],
+    )
+    def test_bad_option_combinations_are_refused_before_any_request(
+        self, cloud_target, wf_path, monkeypatch, capsys, args
+    ):
+        calls = _patch_cloud(monkeypatch, _replace_cloud())
+        env = _run(["save", str(wf_path), *args, "--where", "cloud"], capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "invalid_argument"
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "args",
+        [pytest.param([], id="no-name"), pytest.param(["--replace", _REPLACE_FILENAME], id="replace")],
+    )
+    def test_local_refuses_replace_and_needs_a_name(self, local_target, wf_path, monkeypatch, capsys, args):
+        calls = _patch_cloud(monkeypatch, _replace_cloud())
+        env = _run(["save", str(wf_path), *args, "--where", "local"], capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "invalid_argument"
+        assert calls == []
 
 
 class TestSaveFlagOffKeepsTheRecordSave:
@@ -1772,3 +2245,126 @@ class TestListMalformedShape:
         env = _run(["list", "--where", "cloud"], capsys)
         assert env["ok"] is True
         assert env["data"]["count"] == 0
+
+
+class TestLocalHostFlag:
+    """`--host`/`--port` pick the local server for the saved-workflow verbs."""
+
+    def _capture(self, monkeypatch):
+        from comfy_cli.target import Target
+
+        seen: dict[str, Any] = {}
+
+        def fake_local(host=None, port=None):
+            seen.update({"host": host, "port": port})
+            host = host or "127.0.0.1"
+            port = port or 8188
+            return Target(
+                kind="local",
+                base_url=f"http://{host}:{port}",
+                path_prefix="",
+                history_path="history",
+                host=host,
+                port=port,
+            )
+
+        def fake_resolve(**kw):
+            seen.update(kw)
+            return fake_local()
+
+        monkeypatch.setattr("comfy_cli.target.local_target", fake_local)
+        monkeypatch.setattr("comfy_cli.target.resolve_target", fake_resolve)
+        monkeypatch.setenv("COMFY_WHERE", "local")
+        monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
+        return seen
+
+    def test_list_host_port_reach_the_target(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        calls = _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        env = _run(["list", "--where", "local", "--host", "10.0.0.5:8190"], capsys)
+        assert env["ok"] is True
+        assert (seen["host"], seen["port"]) == ("10.0.0.5", 8190)
+        assert calls[0]["url"].startswith("http://10.0.0.5:8190/")
+
+    def test_explicit_port_beats_port_in_host(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local", "--host", "10.0.0.5:8190", "--port", "9000"], capsys)
+        assert seen["port"] == 9000
+
+    def test_unreachable_remote_host_names_it_not_comfy_launch(self, monkeypatch, capsys):
+        # `comfy launch` would start a server on this machine, not on 10.0.0.5.
+        self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": urllib.error.URLError(ConnectionRefusedError(111, "refused"))})
+        env = _run(["list", "--where", "local", "--host", "10.0.0.5:8190"], capsys)
+        assert env["error"]["code"] == "server_not_running"
+        assert "http://10.0.0.5:8190" in env["error"]["message"]
+        assert "comfy launch" not in env["error"]["hint"]
+        assert "10.0.0.5:8190" in env["error"]["hint"]
+
+    def test_unreachable_loopback_still_says_comfy_launch(self, monkeypatch, capsys):
+        self._capture(monkeypatch)
+        monkeypatch.setattr("comfy_cli.local_hints._install_hint", lambda launch: None)
+        _patch_urlopen(monkeypatch, {"/userdata": urllib.error.URLError(ConnectionRefusedError(111, "refused"))})
+        env = _run(["get", "abc", "--where", "local", "--port", "8190"], capsys)
+        assert env["error"]["code"] == "server_not_running"
+        assert "comfy launch" in env["error"]["hint"]
+
+    def test_no_flag_keeps_old_resolution(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local"], capsys)
+        assert seen["where"] == "local"
+        assert seen["host"] is None and seen["port"] is None
+
+    def test_port_alone_leaves_host_unresolved_for_local_target(self, monkeypatch, capsys):
+        """The missing half resolves like a bare `--where local`, not from config.background."""
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local", "--port", "8190"], capsys)
+        assert (seen["host"], seen["port"]) == (None, 8190)
+
+    def test_unicode_host_is_sent_as_idna(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local", "--host", "例え.test"], capsys)
+        assert seen["host"] == "例え.test".encode("idna").decode("ascii")
+
+    def test_cloud_refusal_builds_no_target(self, monkeypatch, capsys):
+        """A refused `--host` with the cloud store must not touch credentials."""
+
+        def boom(**kw):
+            raise AssertionError("resolve_target must not run for a refused cloud --host")
+
+        monkeypatch.setattr("comfy_cli.target.resolve_target", boom)
+        env = _run(["list", "--where", "cloud", "--host", "10.0.0.5"], capsys)
+        assert env["error"]["code"] == "invalid_argument"
+
+    def test_host_with_cloud_target_is_refused(self, cloud_target, monkeypatch, capsys):
+        env = _run(["list", "--where", "cloud", "--host", "10.0.0.5"], capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "invalid_argument"
+
+
+class TestRecoveryHintsCarryAddress:
+    """A hint that says "confirm with list" must read the server the write went to."""
+
+    def test_flags_name_the_resolved_host_and_port(self):
+        from comfy_cli.target import Target
+
+        t = Target(kind="local", base_url="http://10.0.0.5:8190", host="10.0.0.5", port=8190)
+        assert workflow_cmd._local_addr_flags(t) == " --host 10.0.0.5 --port 8190"
+        hint = workflow_cmd._LOCAL_TOO_LARGE_HINTS["save"].format(addr=workflow_cmd._local_addr_flags(t))
+        assert "workflow list --host 10.0.0.5 --port 8190" in hint
+
+    def test_ipv6_host_is_bare_and_round_trips(self):
+        # Bare so the hint works unquoted in cmd.exe and is no POSIX glob.
+        from comfy_cli.host_port import parse_host_port_arg
+        from comfy_cli.target import Target
+
+        t = Target(kind="local", base_url="http://[::1]:8188", host="::1", port=8188)
+        assert workflow_cmd._local_addr_flags(t) == " --host ::1 --port 8188"
+        assert parse_host_port_arg("::1") == ("::1", None)
+
+    def test_no_target_keeps_the_bare_command(self):
+        assert workflow_cmd._local_addr_flags(None) == ""

@@ -48,6 +48,7 @@ import typer
 
 from comfy_cli import tracking
 from comfy_cli._safe_exec import BinaryNotFoundError, resolve_required_binary
+from comfy_cli.caller import detect_caller, usage_source_for
 from comfy_cli.command import build_quota
 from comfy_cli.command.build_diff import (
     DefinitionDiff,
@@ -1215,6 +1216,21 @@ def _reject_scan_options(
     raise typer.Exit(code=1)
 
 
+def _with_build_origin(definition: dict) -> dict:
+    """The definition a create sends, naming the client that made the build.
+
+    The builder reports ``uiOrigin`` as ``ui_origin`` on its build analytics,
+    so a build made here is told apart from one made in Platform or Desktop:
+    ``comfy-cli`` at a terminal, ``comfy-cli/<agent>`` under an agent. The
+    CLI made this build, so a create names it even when the spec was pulled
+    from a build Desktop or Platform made. A custom ``COMFY_USER_AGENT``
+    label gets the same credential scrub as ``caller_kind``."""
+    caller = detect_caller()
+    if not caller.agentic:
+        return {**definition, "uiOrigin": usage_source_for(caller)}
+    return {**definition, "uiOrigin": f"comfy-cli/{tracking._sanitize_caller_kind(caller.kind)}"}
+
+
 def _reject_rival_import(renderer, from_snapshot: str | None, from_workflow: str | None) -> None:
     """Refuse ``--from-snapshot`` and ``--from-workflow`` together.
 
@@ -2330,10 +2346,12 @@ def push_cmd(
     name = str(spec["name"])
     description = str(spec["description"])
     if target_id is None:
+        created_definition = _with_build_origin(wire_definition)
         created_build = _builder_call(
-            renderer, lambda: client.create_build_response(name, wire_definition, description)
+            renderer, lambda: client.create_build_response(name, created_definition, description)
         )
         target_id = created_build["id"]
+        preparation.spec["definition"]["uiOrigin"] = created_definition["uiOrigin"]
         saved = {
             **_builder_call(renderer, lambda: client.get_build(target_id)),
             "warnings": created_build.get("warnings"),

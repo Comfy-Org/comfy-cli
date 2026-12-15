@@ -39,6 +39,7 @@ from comfy_cli.builder_pagination import PAGE_LIMIT, cursor_pages
 from comfy_cli.credentials import Credential
 from comfy_cli.http import request_json
 from comfy_cli.target import Target
+from comfy_cli.workflow_source import workflow_source_headers
 
 # Builder JSON responses are small (ids, status, a manifest pointer); cap well
 # above that but far below anything that could OOM the CLI.
@@ -313,7 +314,7 @@ class BuilderClient:
         return self._sign_in_base_url if self._refreshes_on_401 else None
 
     def _send(
-        self, url: str, *, before_retry: Callable[[], None] | None = None, **kwargs
+        self, url: str, *, before_retry: Callable[[], None] | None = None, attribute_workflow: bool = False, **kwargs
     ) -> tuple[int, dict | list | None]:
         """Every builder request goes through here, so a long wait survives its token expiring.
 
@@ -322,6 +323,8 @@ class BuilderClient:
         more; the server refuses before acting, so that is safe for every method.
         ``before_retry`` runs before that second request and stops it by raising.
         """
+        if attribute_workflow and (headers := workflow_source_headers()):
+            kwargs["headers"] = headers
         try:
             return request_json(url, self.target, **kwargs)
         except urllib.error.HTTPError as error:
@@ -340,8 +343,22 @@ class BuilderClient:
                 raise
             raise BuilderCredentialRefused(error, self._refused_hint) from error
 
-    def _post(self, parts: tuple[str, ...], body: dict, *, timeout: float = _POST_TIMEOUT) -> dict:
-        _, parsed = self._send(self.target.url(*parts), method="POST", body=body, max_bytes=_MAX_JSON, timeout=timeout)
+    def _post(
+        self,
+        parts: tuple[str, ...],
+        body: dict,
+        *,
+        timeout: float = _POST_TIMEOUT,
+        attribute_workflow: bool = False,
+    ) -> dict:
+        _, parsed = self._send(
+            self.target.url(*parts),
+            method="POST",
+            body=body,
+            max_bytes=_MAX_JSON,
+            timeout=timeout,
+            attribute_workflow=attribute_workflow,
+        )
         return parsed or {}
 
     def create_blob(self, kind: str, filename: str, sha256: str, size_bytes: int) -> tuple[str, str | None]:
@@ -521,7 +538,7 @@ class BuilderClient:
         body: dict = {"name": name, "definition": definition}
         if description:
             body["description"] = description
-        return self._post(("builds",), body)
+        return self._post(("builds",), body, attribute_workflow=True)
 
     def create_release(self, build_id: str, targets: list[dict] | None = None) -> tuple[str, str]:
         """POST /v1/builds/{id}/releases: freeze the definition and enqueue a
@@ -541,7 +558,7 @@ class BuilderClient:
         if not isinstance(targets, list) or not targets:
             raise ValueError("create_release requires a non-empty list of targets (e.g. [{'os': ..., 'gpu': ...}])")
         body: dict = {"targets": targets}
-        r = self._post(("builds", build_id, "releases"), body)
+        r = self._post(("builds", build_id, "releases"), body, attribute_workflow=True)
         return r.get("releaseId") or r["buildVersionId"], r["statusUrl"]
 
     def get_release(self, release_id: str) -> dict:
@@ -722,6 +739,7 @@ class BuilderClient:
             method="PATCH",
             body=body,
             max_bytes=_MAX_JSON,
+            attribute_workflow=True,
         )
         return parsed or {}
 

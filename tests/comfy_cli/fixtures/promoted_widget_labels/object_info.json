@@ -1,0 +1,1 @@
+{"test/TalkInt": {"input": {"required": {"value": ["INT", {"default": 0, "min": 0, "max": 4096}]}}, "input_order": {"required": ["value"]}, "output": ["INT"], "output_name": ["INT"], "output_is_list": [false], "name": "test/TalkInt", "display_name": "TalkInt", "category": "test", "output_node": true}}

@@ -18,6 +18,7 @@ from typing import Any
 import typer
 
 from comfy_cli.comfy_client import Client, HTTPError
+from comfy_cli.local_hints import local_http_error_hint, local_unreachable_hint
 from comfy_cli.output.sanitize import sanitize_markup
 from comfy_cli.target import resolve_target
 
@@ -82,7 +83,7 @@ def _handle_unreachable(renderer, e: Exception, *, target, operation: str) -> No
             message=f"HTTP {e.status} from ComfyUI during {operation}: {e.message}",
             hint="run `comfy cloud whoami` to verify auth"
             if target.is_cloud
-            else "run `comfy launch` to start a local server",
+            else local_http_error_hint(target.base_url),
             details={"status": e.status},
         )
         return
@@ -92,7 +93,7 @@ def _handle_unreachable(renderer, e: Exception, *, target, operation: str) -> No
         message=f"could not reach ComfyUI during {operation}: {e}",
         hint="check `--where` and network connectivity"
         if target.is_cloud
-        else "run `comfy launch` to start a local server",
+        else local_unreachable_hint(e, target.base_url),
     )
 
 

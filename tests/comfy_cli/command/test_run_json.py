@@ -1821,6 +1821,7 @@ class _FakeTarget:
     is_cloud = True
     auth_token = "tok"
     api_key = None
+    project_id = None
 
 
 def _install_cloud_stubs(monkeypatch, *, client_cls, object_info=None, watcher_spawned=True):
@@ -2929,6 +2930,34 @@ class TestPollRateLimitedIsNotTerminal:
         assert error["details"]["retry_after"] == 3
         assert error["details"]["status"] == 429
 
+    def test_poll_project_refusal_leaves_the_record_non_terminal(self, monkeypatch, workflow_file, capsys):
+        from comfy_cli import jobs_state as jobs_state_mod
+        from comfy_cli.comfy_client import CloudProjectRefused
+
+        base = _fake_client()
+
+        class Refused(base):
+            def wait_for_completion(self, prompt_id, **k):
+                raise CloudProjectRefused(
+                    404, "Not Found", project_id="p-x", reason="not_found", server_message="Not found"
+                )
+
+        _install_cloud_stubs(monkeypatch, client_cls=Refused)
+        monkeypatch.setattr(_FakeTarget, "project_id", "p-x")
+        writes: list[tuple] = []
+        monkeypatch.setattr(
+            jobs_state_mod, "write", lambda state: writes.append((state.status, state.error)) or "/tmp/state.json"
+        )
+        lines, exit_code = _cloud_capture(capsys, workflow_file, wait=True, timeout=5)
+
+        assert exit_code == 1
+        assert _envelope(lines)["error"]["code"] == "cloud_project_refused"
+        status, error = writes[-1]
+        assert status not in jobs_state_mod.TERMINAL_STATUSES
+        assert error["code"] == "cloud_project_refused"
+        assert error["details"]["cloud_project"] == "p-x"
+        assert error["details"]["prompt_id"] == "cloud-pid"
+
     def test_poll_500_still_records_a_terminal_error(self, monkeypatch, workflow_file, capsys):
         from comfy_cli import jobs_state as jobs_state_mod
         from comfy_cli.comfy_client import HTTPError
@@ -2984,6 +3013,40 @@ class TestPollRateLimitedIsNotTerminal:
         assert error["details"]["reason"] == "insufficient_scope"
         assert error["details"]["required_scope"] == "comfy-cloud:jobs:read"
         assert error["details"]["prompt_id"] == "cloud-pid"
+
+    @pytest.mark.parametrize(
+        ("body", "code"),
+        [
+            (
+                '{"error":{"message":"API key auth unavailable","type":"FREE_TIER_NOT_ALLOWED"}}',
+                "cloud_api_key_not_allowed",
+            ),
+            ('{"error":{"message":"nope","type":"SOMETHING_ELSE"}}', "cloud_http_error"),
+        ],
+    )
+    def test_poll_403_free_tier_record_matches_the_rendered_code(self, monkeypatch, workflow_file, capsys, body, code):
+        """A typed FREE_TIER_NOT_ALLOWED 403 is persisted as rendered; any other 403 stays generic in both."""
+        from comfy_cli import jobs_state as jobs_state_mod
+        from comfy_cli.comfy_client import HTTPError
+
+        base = _fake_client()
+
+        class Refused(base):
+            def wait_for_completion(self, prompt_id, **k):
+                raise HTTPError(403, "Forbidden", body)
+
+        _install_cloud_stubs(monkeypatch, client_cls=Refused)
+        writes: list[tuple] = []
+        monkeypatch.setattr(
+            jobs_state_mod, "write", lambda state: writes.append((state.status, state.error)) or "/tmp/state.json"
+        )
+        lines, exit_code = _cloud_capture(capsys, workflow_file, wait=True, timeout=5)
+
+        assert exit_code == 1
+        rendered = _envelope(lines)["error"]
+        status, error = writes[-1]
+        assert status == "error"
+        assert error["code"] == rendered["code"] == code
 
 
 # ---------------------------------------------------------------------------
@@ -3115,6 +3178,30 @@ class TestOutputNodeIdsCloud:
         assert ignored["code"] == "partial_execution_targets_ignored"
         assert ignored["untargeted_output_node_ids"] == ["2"]
 
+    def test_cached_preview_from_an_untargeted_intermediate_node_is_not_a_whole_graph_run(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """At the end of a run ComfyUI replays cached previews of
+        intermediate-output nodes (Crop Image, Painter, ...) even outside the
+        targets' subgraph. Those nodes are not output nodes, so their preview
+        does not mean the server ran the whole graph."""
+        wf = {
+            "1": {"class_type": "EmptyLatentImage", "inputs": {"width": 64, "height": 64, "batch_size": 1}},
+            "2": {"class_type": "ImageCrop", "inputs": {"image": ["1", 0]}},
+            "3": {"class_type": "SaveImage", "inputs": {"filename_prefix": "b", "images": ["1", 0]}},
+        }
+        path = tmp_path / "intermediate.json"
+        path.write_text(json.dumps(wf))
+        object_info = {**_TARGET_OBJECT_INFO, "ImageCrop": {"category": "image", "output_node": False}}
+        record = {
+            "status": {"status_str": "success"},
+            "outputs": {"2": {"images": [{"filename": "crop.png"}]}, "3": {"images": [{"filename": "b.png"}]}},
+        }
+        _install_cloud_stubs(monkeypatch, client_cls=_recording_client(record), object_info=object_info)
+        lines, exit_code = _cloud_capture(capsys, str(path), wait=True, timeout=5, output_node_ids=["3"])
+        assert exit_code == 0
+        assert _envelope(lines)["data"]["warnings"] == []
+
     def test_async_run_records_targets_for_a_later_watch(self, monkeypatch, two_output_workflow_file, capsys):
         """Without --wait nothing checks the returned outputs at submit time,
         so the job record keeps the targets and their subgraph for
@@ -3134,6 +3221,9 @@ class TestOutputNodeIdsCloud:
         # Target 3 and the latent it reads; node 2 is outside the run graph.
         assert sorted(state.run_graph_node_ids) == ["1", "3"]
         assert state.output_node_ids_checked is True
+        # Output-class nodes of the whole graph, so `jobs watch` (no node
+        # catalog) can tell an extra output from a replayed intermediate preview.
+        assert sorted(state.graph_output_node_ids) == ["2", "3"]
         data = _envelope(lines)["data"]
         assert data["status"] == "queued"
         assert "comfy jobs watch cloud-pid --where cloud" in data["note"]

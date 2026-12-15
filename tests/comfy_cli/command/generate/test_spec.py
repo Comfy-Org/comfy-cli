@@ -607,9 +607,9 @@ def test_find_property_descends_top_level_composition():
 # ── dead aliases — retired on /proxy, removed from the alias table ──
 
 
-@pytest.mark.parametrize("dead", ["kling-extend", "luma", "luma-i2v"])
+@pytest.mark.parametrize("dead", ["kling-extend", "luma", "luma-i2v", "reve", "reve-edit"])
 def test_retired_aliases_removed(dead):
-    """The three aliases dead on /proxy are gone from both tables, and typing
+    """Aliases dead on /proxy are gone from both tables, and typing
     one yields the normal unknown-model error — not a silent skip."""
     assert dead not in spec._ALIASES
     endpoint_ids = {eid for eid, _cat, _poll in spec._ENDPOINT_ALLOWLIST}
@@ -617,6 +617,13 @@ def test_retired_aliases_removed(dead):
     with pytest.raises(spec.SpecError) as excinfo:
         spec.get_endpoint(dead)
     assert "Unknown model" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("endpoint_id", ["reve/v1/image/create", "reve/v1/image/edit"])
+def test_retired_reve_endpoints_are_not_offered_or_resolved(endpoint_id):
+    assert spec.list_endpoints(partner="reve") == []
+    with pytest.raises(spec.SpecError, match="Unknown model"):
+        spec.get_endpoint(endpoint_id)
 
 
 @pytest.mark.parametrize(("dead", "polling"), [("kling-extend", "kling"), ("luma", "luma"), ("luma-i2v", "luma")])
@@ -649,10 +656,10 @@ def test_resume_only_tables_agree_and_exist_in_vendored_spec(monkeypatch, tmp_pa
 
 
 def test_router_ids_exhaustive_over_aliases():
-    """Every alias has a Router-id row and vice versa (42 rows after the
+    """Every alias has a Router-id row and vice versa (40 rows after the
     dead-alias removal)."""
     assert set(spec._ROUTER_IDS) == set(spec._ALIASES)
-    assert len(spec._ROUTER_IDS) == 42
+    assert len(spec._ROUTER_IDS) == 40
 
 
 def test_router_ids_match_router_segment_pattern():

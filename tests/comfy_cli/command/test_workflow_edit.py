@@ -22,7 +22,7 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-from comfy_cli import workflow_ops
+from comfy_cli import layout, workflow_ops
 from comfy_cli.caller import Caller
 from comfy_cli.command import workflow as workflow_cmd
 from comfy_cli.command import workflow_edit
@@ -924,6 +924,16 @@ class TestSetWidgetSubgraph:
         assert _instance(wf)["widgets_values"] == ["old prompt", 12345, 20]
         assert _interior(wf, 3)["widgets_values"][0] == 42  # interior default untouched
 
+    def test_flat_promoted_int_input_writes_a_digit_string_as_the_number(self, patched_graph, tmp_path, capsys):
+        path = _write(tmp_path, _subgraph_workflow())
+        env = _run(["set-widget", str(path), "57.seed", '"424242"'], capsys)
+        assert env["ok"] is True, env
+        assert env["data"]["op"]["value"] == 424242
+        notes = [w for w in env["data"]["op"].get("warnings", []) if w["code"] == "normalized_value"]
+        assert [(n["from"], n["to"]) for n in notes] == [("424242", 424242)]
+        wf = json.loads(path.read_text())
+        assert _instance(wf)["widgets_values"] == ["old prompt", 424242, 20]
+
     def test_nested_interior_address_is_redirected_to_the_host(self, patched_graph, tmp_path, capsys):
         """`57/27.text` (the nested form the skill documents) is the widget a
         legacy promotion owns: the write is redirected to the host, like the
@@ -1557,6 +1567,88 @@ class TestLsNodes:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("command", ["add-node", "apply"])
+@pytest.mark.parametrize("parked", [None, [-8000, 0], [0, 20000]], ids=["control", "far-left", "far-below"])
+def test_unwired_turns_follow_addition_order(command, parked, patched_graph, tmp_path, capsys, monkeypatch):
+    workflow = {
+        "nodes": [{"id": i + 1, "type": "Note", "pos": [i * 450, 0], "size": [300, 260]} for i in range(5)],
+        "links": [],
+        "last_node_id": 5,
+        "last_link_id": 0,
+    }
+    if parked is not None:
+        workflow["nodes"].insert(0, {"id": 6, "type": "Note", "pos": parked, "size": [210, 100]})
+        workflow["last_node_id"] = 6
+    path = _write(tmp_path, workflow)
+    draws = iter(range(9_000, 8_982, -1))
+    monkeypatch.setattr(workflow_ops.random, "getrandbits", lambda bits: next(draws))
+    if command == "apply":
+        ops_path = tmp_path / "ops.json"
+        ops_path.write_text(
+            json.dumps(
+                [
+                    {"op": "add_node", "class_type": "CheckpointLoaderSimple", "as": "loader"},
+                    {"op": "add_node", "class_type": "CLIPTextEncode", "as": "encoder"},
+                    {"op": "connect", "from": "loader.CLIP", "to": "encoder.clip"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        args = ["apply", str(path), "--ops", str(ops_path)]
+    else:
+        args = ["add-node", str(path), "CheckpointLoaderSimple"]
+
+    turns = []
+    for _ in range(6):
+        result = _run(args, capsys)
+        assert result["ok"], result
+        saved = json.loads(path.read_text())
+        old_nodes = workflow["nodes"]
+        assert saved["nodes"][: len(old_nodes)] == old_nodes
+        turns.append(saved["nodes"][len(old_nodes)]["pos"])
+        workflow = saved
+
+    # Follow the previous piece across each row, then wrap when the batch no longer fits.
+    if command == "apply":
+        assert turns == [[0, 330], [830, 330], [0, 636], [830, 636], [0, 942], [830, 942]]
+    else:
+        assert turns == [[x, 330] for x in range(0, 2100, 350)]
+
+
+def test_unwired_batch_clears_a_dense_column(patched_graph, tmp_path, capsys):
+    workflow = {
+        "nodes": [{"id": i + 1, "type": "Note", "pos": [290, 50 + 300 * i], "size": [700, 270]} for i in range(1001)]
+        + [{"id": 1002, "type": "Note", "pos": [0, 0], "size": [210, 10]}],
+        "links": [],
+        "last_node_id": 1002,
+        "last_link_id": 0,
+    }
+    path = _write(tmp_path, workflow)
+    ops_path = tmp_path / "ops.json"
+    ops_path.write_text(
+        json.dumps(
+            [
+                {"op": "add_node", "class_type": "CheckpointLoaderSimple", "as": "loader"},
+                {"op": "add_node", "class_type": "CLIPTextEncode", "as": "encoder"},
+                {"op": "connect", "from": "loader.CLIP", "to": "encoder.clip"},
+                {"op": "add_node", "class_type": "Note", "at": [290, 300360]},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    result = _run(["apply", str(path), "--ops", str(ops_path)], capsys)
+    assert result["ok"], result
+    saved = json.loads(path.read_text())["nodes"]
+    assert saved[:1002] == workflow["nodes"]
+    loader, encoder, pinned = saved[1002:]
+    assert pinned["pos"] == [290, 300360]
+    assert loader["pos"][0] == 290
+    assert encoder["pos"][0] - loader["pos"][0] == 350
+    assert encoder["pos"][1] == loader["pos"][1]
+    assert loader["pos"][1] - 30 >= pinned["pos"][1] + pinned["size"][1] + 10
+
+
 class TestApplyBatch:
     def _empty(self, tmp_path):
         return _write(tmp_path, {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0})
@@ -1602,6 +1694,22 @@ class TestApplyBatch:
         assert env["ok"] is False
         assert env["error"]["code"] == "workflow_edit_invalid"
         assert path.read_text() == before, "failed batch must not write a partial graph"
+
+    def test_deferred_op_batch_is_not_persisted_locally(self, patched_graph, tmp_path, capsys):
+        path = self._empty(tmp_path)
+        before = path.read_text()
+        ops_path = tmp_path / "ops.json"
+        ops_path.write_text(
+            json.dumps(
+                [{"op": "define_subgraph", "subgraph_definition": {"id": "12345678-1234-4123-8123-123456789abc"}}]
+            )
+        )
+
+        env = _run(["apply", str(path), "--ops", str(ops_path)], capsys)
+
+        assert env["ok"] is False
+        assert "deferred operation" in env["error"]["message"]
+        assert path.read_text() == before
 
     def test_typed_batch_failure_keeps_summary_receipt(self, patched_graph, tmp_path, capsys):
         path = _write(tmp_path, _base_workflow())
@@ -1677,6 +1785,53 @@ class TestApplyBatch:
         positions = [tuple(n["pos"]) for n in wf["nodes"]]
         assert len(set(positions)) == len(positions)
         assert (0, 0) not in positions
+
+    def test_apply_specs_unwired_placement_does_not_depend_on_id_order(self, monkeypatch):
+        """PR #1220 review (KishoreBot): ``mint_id`` is random, so the highest id is not
+        the newest node. Six unwired two-node turns must land in the same places whether
+        the minted ids ascend or descend; with descending ids turn 1 holds the maximum
+        forever, and an id-keyed anchor stacked every later turn under it."""
+
+        def turns(ids):
+            it = iter(ids)
+            monkeypatch.setattr(workflow_ops, "mint_id", lambda: next(it))
+            wf: dict = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
+            for _ in range(6):
+                specs = [
+                    {"op": "add_node", "class_type": "KSampler", "as": "a"},
+                    {"op": "add_node", "class_type": "KSampler", "as": "b"},
+                ]
+                wf, _, _ = workflow_ops.apply_specs(wf, _graph(), specs)
+            return wf["nodes"]
+
+        up = turns(range(2**52, 2**53, 7919))
+        down = turns(range(2**53, 2**52, -7919))
+        assert [n["id"] for n in down] == sorted((n["id"] for n in down), reverse=True)
+        assert [n["pos"] for n in down] == [n["pos"] for n in up]
+        assert len({tuple(n["pos"]) for n in down}) == len(down)
+
+    def test_apply_specs_unwired_batches_wrap_into_rows(self):
+        """#1225: two unconnected nodes per turn used to stack in a column, and the next
+        turn anchored on the lower one, so six turns stepped diagonally. A batch with no
+        wiring now sits in a row, and repeated turns wrap at the row width."""
+        wf: dict = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
+        for _ in range(6):
+            specs = [
+                {"op": "add_node", "class_type": "KSampler", "as": "a"},
+                {"op": "add_node", "class_type": "KSampler", "as": "b"},
+            ]
+            wf, _, _ = workflow_ops.apply_specs(wf, _graph(), specs)
+        nodes = wf["nodes"]
+        # Each batch's two nodes share a row.
+        for i in range(0, len(nodes), 2):
+            assert nodes[i]["pos"][1] == nodes[i + 1]["pos"][1]
+            assert nodes[i]["pos"][0] < nodes[i + 1]["pos"][0]
+        left = min(n["pos"][0] for n in nodes)
+        right = max(n["pos"][0] + n["size"][0] for n in nodes)
+        assert right - left <= layout._WRAP_W
+        assert len({n["pos"][1] for n in nodes}) >= 2  # wrapped, not one ribbon
+        rects = [layout.occupied(n["pos"], n["size"]) for n in nodes]
+        assert not any(layout._overlaps(a, b, 0) for i, a in enumerate(rects) for b in rects[i + 1 :])
 
     def test_apply_specs_preserves_typed_catalog_refusal(self):
         workflow = _base_workflow()
@@ -1876,6 +2031,81 @@ class TestForeach:
         assert env["ok"] is False
         assert "positive" in env["error"]["message"]
 
+    def test_foreach_rejects_deferred_ops_before_writing(self, patched_graph, tmp_path, capsys):
+        rp = tmp_path / "deferred.json"
+        rp.write_text(
+            json.dumps(
+                {
+                    "ops": [
+                        {"op": "define_subgraph", "subgraph_definition": {"id": "12345678-1234-4123-8123-123456789abc"}}
+                    ]
+                }
+            )
+        )
+        params = tmp_path / "sets.json"
+        params.write_text("[{}]")
+        out = tmp_path / "out"
+
+        env = _run(["foreach", str(rp), "--params", str(params), "--out-dir", str(out)], capsys)
+
+        assert env["ok"] is False
+        assert "deferred operation" in env["error"]["message"]
+        assert not list(out.glob("*.json"))
+
+    def test_foreach_gives_insert_workflow_its_registered_not_batchable_code(self, patched_graph, tmp_path, capsys):
+        """`insert_workflow` is deferred AND standalone-only. The deferred guard
+        must not swallow it into the generic `workflow_edit_invalid`: §1.7 of
+        `docs/op-vocabulary-v1.md` promises the registered
+        `workflow_insert_workflow_not_batchable` code and a hint naming the
+        standalone command, which is what `apply` already returns."""
+        rp = tmp_path / "insert.json"
+        rp.write_text(
+            json.dumps({"ops": [{"op": "insert_workflow", "template": str(tmp_path / "t.json")}]}),
+            encoding="utf-8",
+        )
+        params = tmp_path / "sets.json"
+        params.write_text("[{}]", encoding="utf-8")
+        out = tmp_path / "out"
+
+        env = _run(["foreach", str(rp), "--params", str(params), "--out-dir", str(out)], capsys)
+
+        assert env["ok"] is False
+        assert env["error"]["code"] == "workflow_insert_workflow_not_batchable"
+        assert "comfy workflow insert-workflow" in env["error"]["hint"]
+        assert "deferred operation" not in env["error"]["message"]
+        assert not list(out.glob("*.json"))
+
+    def test_foreach_rejects_deferred_op_kind_that_only_appears_after_substitution(
+        self, patched_graph, tmp_path, capsys
+    ):
+        """The op kind itself may be a `${param}`. The up-front deferred check sees
+        only the template, so a param-set that resolves the kind to a deferred op
+        must still be refused as a deferred operation (not fall through to the
+        generic `unknown op` failure), and the earlier, valid set stays reported."""
+        rp = tmp_path / "kind.json"
+        rp.write_text(
+            json.dumps(
+                {
+                    "params": {"kind": {"type": "string"}},
+                    "ops": [
+                        {"op": "${kind}", "class_type": "KSampler", "as": "ks"},
+                    ],
+                }
+            )
+        )
+        params = tmp_path / "sets.jsonl"
+        params.write_text('{"kind":"add_node"}\n{"kind":"define_subgraph"}\n', encoding="utf-8")
+        out = tmp_path / "out"
+
+        env = _run(["foreach", str(rp), "--params", str(params), "--out-dir", str(out)], capsys)
+
+        assert env["ok"] is False
+        assert "deferred operation" in env["error"]["message"]
+        assert "define_subgraph" in env["error"]["message"]
+        assert "unknown op" not in env["error"]["message"]
+        written = env["error"]["details"]["written"]
+        assert len(written) == 1 and written[0].endswith("_000.json")
+
     def test_foreach_surfaces_partial_writes_on_mid_batch_failure(self, patched_graph, tmp_path, capsys):
         """foreach writes per param-set; a mid-batch failure leaves earlier files
         on disk, so the error must surface them (not leave the caller blind)."""
@@ -2022,6 +2252,159 @@ class TestCaptureUiOnlyNodes:
         rebuilt = self._apply_on_empty(recipe, tmp_path, capsys)
         assert sorted(n["type"] for n in rebuilt["nodes"]) == ["EmptyLatentImage", "KSampler"]
         assert len(rebuilt["links"]) == 1
+
+    def test_capture_reports_dropped_canvas_groups(self, patched_graph, tmp_path, capsys):
+        """A captured branch that was framed comes back unframed, and says so.
+
+        No frozen op kind creates a canvas group, so the recipe cannot rebuild
+        one — which is exactly the "build one branch, capture it, re-apply per
+        copy" path. The loss used to be silent.
+        """
+        wf = _base_workflow()
+        wf["groups"] = [
+            {"title": "Sampling", "bounding": [0, 0, 400, 300]},
+            {"title": "Latent", "bounding": [0, 320, 400, 200]},
+        ]
+        src = _write(tmp_path, wf)
+        cap = _run(["capture", str(src)], capsys)
+        assert cap["ok"] is True, cap
+        warns = cap["data"]["warnings"]
+        dropped = [w for w in warns if w["code"] == "group_dropped"]
+        assert len(dropped) == 1, warns
+        assert dropped[0]["count"] == 2
+        assert dropped[0]["titles"] == ["Sampling", "Latent"]
+        # The recipe itself carries no group, and still round-trips.
+        recipe = cap["data"]["recipe_doc"]
+        assert "groups" not in recipe
+        assert not any("group" in str(o.get("op", "")) for o in recipe["ops"])
+        rebuilt = self._apply_on_empty(recipe, tmp_path, capsys)
+        assert sorted(n["type"] for n in rebuilt["nodes"]) == ["EmptyLatentImage", "KSampler"]
+        assert not rebuilt.get("groups")
+
+    def test_capture_without_groups_warns_nothing(self, patched_graph, tmp_path, capsys):
+        cap = _run(["capture", str(_write(tmp_path, _base_workflow()))], capsys)
+        assert cap["ok"] is True, cap
+        assert not [w for w in cap["data"].get("warnings", []) if w["code"] == "group_dropped"]
+
+    def test_group_title_with_rich_markup_does_not_crash_pretty(self, patched_graph, tmp_path, capsys):
+        """A group title is untrusted text, and the warning prints through Rich.
+
+        `[/yellow]` is an unmatched closing tag: unescaped it raises MarkupError
+        from inside the warning that exists to report the dropped group — after
+        `--out` has already been written, so the recipe is on disk and the
+        command still fails.
+        """
+        wf = _base_workflow()
+        wf["groups"] = [{"title": "[/yellow]", "bounding": [0, 0, 400, 300]}]
+        src = _write(tmp_path, wf)
+        out_path = tmp_path / "recipe.json"
+        out, err, result = _invoke_raw(["capture", str(src), "--out", str(out_path)], capsys, _force_pretty_renderer)
+        assert result.exit_code == 0, (result.exception, out, err)
+        assert out_path.exists()
+        # The title survives verbatim rather than being swallowed as a tag.
+        assert "[/yellow]" in out + err
+
+    def test_group_title_markup_escaped_on_the_stderr_path_too(self, patched_graph, tmp_path, capsys):
+        """Same title, no `--out`: warnings go to stderr so stdout stays pure JSON."""
+        wf = _base_workflow()
+        wf["groups"] = [{"title": "[link=http://evil]x[/link]", "bounding": [0, 0, 4, 3]}]
+        out, err, result = _invoke_raw(["capture", str(_write(tmp_path, wf))], capsys, _force_pretty_renderer)
+        assert result.exit_code == 0, (result.exception, out, err)
+        # CliRunner installs its own stderr, so the warning lands in
+        # result.stderr rather than in capsys.
+        assert "[link=http://evil]" in result.stderr
+        # stdout is the recipe JSON and nothing else.
+        assert json.loads(out)["recipe"]
+
+    def test_capture_reports_malformed_groups_field_without_raising(self, patched_graph, tmp_path, capsys):
+        """`groups` is unvalidated on the way in, so capture must not trip over it.
+
+        `_load_workflow_or_fail` checks `nodes`/`links` only, and `capture_cmd`
+        catches `RecipeError` alone — so iterating a non-list `groups` surfaced
+        as a traceback on a file that used to capture clean.
+        """
+        # The falsy half (`False`, `0`, `""`, `{}`) is the interesting half: a
+        # truthiness test folds those in with an absent field and reports
+        # nothing at all, which is the silent loss this warning exists to end.
+        bad_values = (1, True, "Sampling", {"title": "Sampling"}, False, 0, "", {}, None)
+        for i, bad in enumerate(bad_values):
+            wf = _base_workflow()
+            wf["groups"] = bad
+            cap = _run(["capture", str(_write(tmp_path, wf, f"wf-bad-{i}.json"))], capsys)
+            assert cap["ok"] is True, (bad, cap)
+            warns = cap["data"]["warnings"]
+            malformed = [w for w in warns if w["code"] == "group_field_malformed"]
+            assert len(malformed) == 1, (bad, warns)
+            assert malformed[0]["found_type"] == type(bad).__name__
+            # Not reported as a dropped group — we do not know that it was one.
+            assert not [w for w in warns if w["code"] == "group_dropped"]
+            assert cap["data"]["recipe_doc"]["ops"]
+
+    def test_absent_and_empty_groups_are_not_reported_as_malformed(self, patched_graph, tmp_path, capsys):
+        """The other side of the presence/type check: both honestly mean "no groups"."""
+        for i, wf in enumerate((_base_workflow(), {**_base_workflow(), "groups": []})):
+            cap = _run(["capture", str(_write(tmp_path, wf, f"wf-ok-{i}.json"))], capsys)
+            assert cap["ok"] is True, cap
+            assert not [w for w in cap["data"].get("warnings", []) if w["code"].startswith("group_")]
+
+    def test_group_warning_ellipsis_counts_untitled_groups(self, patched_graph, tmp_path, capsys):
+        """Five groups, three titled: three names must not read as the whole list."""
+        wf = _base_workflow()
+        wf["groups"] = [
+            {"title": "A", "bounding": [0, 0, 1, 1]},
+            {"title": "B", "bounding": [0, 0, 1, 1]},
+            {"title": "C", "bounding": [0, 0, 1, 1]},
+            {"bounding": [0, 0, 1, 1]},
+            {"bounding": [0, 0, 1, 1]},
+        ]
+        cap = _run(["capture", str(_write(tmp_path, wf))], capsys)
+        dropped = [w for w in cap["data"]["warnings"] if w["code"] == "group_dropped"][0]
+        assert dropped["count"] == 5
+        assert "…" in dropped["message"], dropped["message"]
+
+    def test_group_warning_has_no_ellipsis_when_the_names_are_complete(self, patched_graph, tmp_path, capsys):
+        wf = _base_workflow()
+        wf["groups"] = [{"title": "A", "bounding": [0, 0, 1, 1]}, {"title": "B", "bounding": [0, 0, 1, 1]}]
+        cap = _run(["capture", str(_write(tmp_path, wf))], capsys)
+        dropped = [w for w in cap["data"]["warnings"] if w["code"] == "group_dropped"][0]
+        assert "…" not in dropped["message"], dropped["message"]
+
+    def test_capture_reports_dropped_native_reroute_points(self, patched_graph, tmp_path, capsys):
+        """The third unexpressible structure, dropped as silently as groups were.
+
+        A native reroute is a waypoint in `extra.reroutes` bound to a link by
+        `extra.linkExtensions` — not a `Reroute` node. The link keeps its real
+        source and target, so the rebuilt graph executes identically and only
+        the routing the user laid out disappears.
+        """
+        wf = _base_workflow()
+        wf["extra"] = {
+            "reroutes": [{"id": 1, "pos": [200, 100]}, {"id": 2, "pos": [250, 140]}],
+            "linkExtensions": [{"id": 1, "parentId": 1}],
+        }
+        cap = _run(["capture", str(_write(tmp_path, wf))], capsys)
+        assert cap["ok"] is True, cap
+        dropped = [w for w in cap["data"]["warnings"] if w["code"] == "reroute_dropped"]
+        assert len(dropped) == 1, cap["data"]["warnings"]
+        assert dropped[0]["count"] == 2
+        # The executable graph is untouched by the loss.
+        rebuilt = self._apply_on_empty(cap["data"]["recipe_doc"], tmp_path, capsys)
+        assert sorted(n["type"] for n in rebuilt["nodes"]) == ["EmptyLatentImage", "KSampler"]
+        assert len(rebuilt["links"]) == 1
+
+    def test_capture_reports_reroutes_known_only_from_link_extensions(self, patched_graph, tmp_path, capsys):
+        """`extra` is unvalidated too, so an uncountable waypoint set still reports."""
+        wf = _base_workflow()
+        wf["extra"] = {"linkExtensions": [{"id": 1, "parentId": 7}]}
+        cap = _run(["capture", str(_write(tmp_path, wf))], capsys)
+        assert cap["ok"] is True, cap
+        dropped = [w for w in cap["data"]["warnings"] if w["code"] == "reroute_dropped"][0]
+        assert dropped["count"] is None
+        assert "native reroute points" in dropped["message"]
+
+    def test_capture_without_extra_reports_no_reroute_warning(self, patched_graph, tmp_path, capsys):
+        cap = _run(["capture", str(_write(tmp_path, _base_workflow()))], capsys)
+        assert not [w for w in cap["data"].get("warnings", []) if w["code"] == "reroute_dropped"]
 
     def test_capture_splices_links_through_reroute(self, patched_graph, tmp_path, capsys):
         """EmptyLatentImage → Reroute → KSampler must capture as a direct

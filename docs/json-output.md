@@ -254,6 +254,9 @@ the `--print-prompt` and `--no-wait` stream shapes.
 | `cloud_http_error`   | The cloud API returned a non-2xx response on submit or while polling | `status` (int), `body` (str) on submit; `status`, `prompt_id` while polling | 1 |
 | `cloud_rate_limited` | The cloud API throttled the request (HTTP 429) on submit or while polling. Throttling is not a verdict on the workflow, but it does not by itself prove the submit had no effect, and the CLI never repeats a submit on its own. On submit, wait, then check `comfy jobs ls --where cloud` for the job before re-running; while polling, the job was already submitted, so follow it with `comfy jobs watch <prompt_id> --where cloud` instead of re-running (the job record is left non-terminal). Cloud only: a local server's 429 is `client_error` | same as `cloud_http_error`, plus `retry_after` (seconds) when the server sent `Retry-After` | 1 |
 | `cloud_payment_required` | The cloud refused the request because the account's plan does not allow it (HTTP 402, or a legacy HTTP 429 whose body type is a plan refusal: free generations used up, subscription required, a partner node or model that needs a paid plan). Not throttling and not a workflow problem; nothing was queued, so do not retry or edit the workflow. A full queue stays `cloud_rate_limited` | `status` (402 or 429), `body` (str), `reason` (the server's refusal type, when it sent one) | 1 |
+| `cloud_api_key_not_allowed` | The cloud refused an API-key request because the account is on the free tier (HTTP 403 `FREE_TIER_NOT_ALLOWED`). Not a workflow problem: sign in with `comfy cloud login` instead of the key (unset `COMFY_CLOUD_API_KEY` if it is set, since it outranks a sign-in) to use the free allowance, or move to a paid plan. On submit nothing was queued; while polling the job was already submitted and the refusal does not establish its outcome, so check `comfy jobs status <prompt_id> --where cloud` after signing in | `status` (403), `reason` (`FREE_TIER_NOT_ALLOWED`); `body` (str) on submit only (while polling the server message is in `message`); `prompt_id` while polling | 1 |
+| `cloud_project_refused` | Comfy Cloud refused the cloud project the request named (`--cloud-project`, `COMFY_CLOUD_PROJECT_ID` or `comfy cloud project use`): unknown or not visible to you, not allowed for your project role, frozen, malformed, or Projects is off for the workspace (only on routes that require Projects; elsewhere Cloud ignores the selection). A refusal while following a submitted job leaves that job's outcome unknown: restore access to the project, then check the job with `comfy jobs status <prompt_id> --where cloud --cloud-project <id>` instead of submitting again. Fix the id or drop the selection to use the default project | `cloud_project` (the id sent), `reason` (the server's code), `status` | 1 |
+| `cloud_project_management_refused` | Comfy Cloud refused a `comfy cloud project` list, create or member request (preview: available to workspaces with Projects enabled). `reason` is the server's code: `projects_not_available`, `permission_denied`, `project_frozen`, `not_found`, `project_name_taken`, `project_limit_reached`, `not_workspace_member` or `invalid_request`. Nothing changed | `status`, `reason`, `operation`; `permission` for `permission_denied`, `user_ids` for `not_workspace_member` and `fields` for `invalid_request` when the server sends them | 1 |
 | `cloud_timeout`      | The cloud job produced no progress for `--timeout` seconds          | `prompt_id` (str)               | 1 |
 | `cql_no_graph`       | A UI-format workflow needs the cloud `object_info` snapshot to be lowered to API format, and it could not be loaded — run `comfy nodes refresh --where cloud` | — | 1 |
 
@@ -290,14 +293,22 @@ that a missing target may not be an output node:
 
 ### `partial_execution_targets_ignored` warning
 
-On a `--output-node-ids` cloud `--wait` run, a node outside the targets and
-the nodes they depend on that still produced outputs means the server ran
-more than was asked for, most likely because it does not support
+On a `--output-node-ids` cloud `--wait` run, an **output node** outside the
+targets and the nodes they depend on that still produced outputs means the
+server ran more than was asked for, most likely because it does not support
 `partial_execution_targets` and ran the whole graph:
 
 ```json
 {"code": "partial_execution_targets_ignored", "message": "ran with --output-node-ids but node(s) outside the targets also produced outputs: 9; the server likely ignored partial_execution_targets and ran the whole graph", "untargeted_output_node_ids": ["9"]}
 ```
+
+Only output-class nodes count. At the end of a run ComfyUI can replay the
+cached previews of intermediate-output nodes (Crop Image, Painter, ...), so a
+run that did exactly what was asked can show outputs outside the targets
+without the targets having been ignored. The submitted graph's output-node ids
+are needed to tell the two apart, and they come from the node catalog: when it
+was not available, the warning falls back to counting every producing node
+outside the targets.
 
 A local run has no `data.warnings`; compare `data.executed_node_ids` with the
 targets to check the same thing.
@@ -306,11 +317,13 @@ A cloud `--output-node-ids` run without `--wait` cannot check anything at
 submit time. Its `queued` envelope carries a `data.note` naming the
 `comfy jobs watch <prompt_id> --where cloud` command, and the job's state file
 records the targets (`output_node_ids`, `run_graph_node_ids`,
-`output_node_ids_checked`). Once the job completes, `comfy jobs watch --where
-cloud` and `comfy jobs status --where cloud` run the same check and carry the
-same entries in `data.warnings`; `comfy jobs wait` copies them onto the job's
-row. That key is present only for a targeted job. If the cloud has not
-returned the job's outputs yet, the one entry is `output_node_ids_unchecked`:
+`output_node_ids_checked`) and the submitted graph's output nodes
+(`graph_output_node_ids`, null when the catalog was unavailable). Once the job
+completes, `comfy jobs watch --where cloud` and `comfy jobs status --where
+cloud` run the same check and carry the same entries in `data.warnings`;
+`comfy jobs wait` copies them onto the job's row. That key is present only for
+a targeted job. If the cloud has not returned the job's outputs yet, the one
+entry is `output_node_ids_unchecked`:
 run `comfy jobs status <prompt_id> --where cloud` again.
 
 ## Event reference
@@ -974,6 +987,7 @@ removed. Read a code inside `data.warnings[]` as a warning either way.
 | Where | Field | Meaning |
 | ----- | ----- | ------- |
 | `unknown_enum_value` finding (the `set-widget` error's `details`, `validate` findings) | `best_match` (str, optional) | The ONE option sharing the rejected value's leading token (`'16:9 (Landscape)'` → `'16:9 (Widescreen)'`). It is also first in `did_you_mean`. It is never auto-applied, and is absent for filenames and ambiguous tokens |
+| `unknown_enum_value` / `no_options_available` (the `set-widget --where cloud` error's `details`) | `library` (str, optional) | What the workspace's Comfy Cloud model library said about a refused model file value: no upload by that name, the upload's name when it sits under another folder, several uploads that fit, or that the library could not be read. Also leads the hint. A value the library holds is not refused at all, since Cloud's dropdowns never list a workspace's uploads |
 | `unknown_dynamic_sub_input` warning (`set-slot`) | `revealed_by` (array of str, optional) | The options of the dynamic combo that reveal the requested sub-widget (`model.prompt_expansion_mode` → `["MiniMax H3 Max", "MiniMax H3 Max Turbo"]`). Set the selector to one of them first |
 | `workflow ls-nodes` rows | `ui_only` (true, optional) | A frontend-only node (Reroute, Note, MarkdownNote, PrimitiveNode, GetNode, SetNode). It is readable on the canvas but cannot be added with `add-node` or shown with `nodes show` |
 | `workflow ls-nodes` rows | `subgraph` (true, optional) | A subgraph instance: its `type` is the definition uuid, not a node class |
@@ -1042,9 +1056,14 @@ with exit code 1. When catalog ids or aliases contain the same family word and
 numeric components, in order, `error.details.candidate_ids` lists up to five
 sorted, distinct canonical ids. Omitted words are allowed for suggestions;
 substituted family words and different versions are not.
-Suggestions conservatively skip queries and catalog aliases containing non-ASCII
-letters or numbers rather than discard or normalize those qualifiers. Declared
-id and alias resolution still uses its existing rules.
+Suggestions conservatively skip queries and catalog aliases containing
+non-ASCII letters, numbers, combining marks, or controls rather than discard or
+normalize those qualifiers. Unicode punctuation, symbols, and separators remain
+valid token boundaries. Exact canonical ids resolve before case-folded aliases.
+If two canonical ids differ only by case, each remains reachable by its exact
+spelling and other casing variants remain ambiguous. The ambiguous folded key
+has no single owner, so it is absent from alias-based `close_matches` and from
+the alias count reported by `comfy knowledge status`.
 
 These are suggestions, even when there is only one. Ask which model is intended,
 then retry `comfy knowledge resolve <exact-id>`. They grant no permission to

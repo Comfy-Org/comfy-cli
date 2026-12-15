@@ -331,6 +331,88 @@ class TestSpecialNodes:
         # The value flowed from primitive into the consuming node's inputs
         assert result["2"]["inputs"]["width"] == 1024
 
+    @pytest.mark.parametrize("named", [None, {"width": 800, "height": 512, "batch_size": 1}])
+    def test_primitive_value_beats_stale_target_slot(self, object_info, named):
+        target = _node(2, "EmptyLatentImage", inputs=[{"name": "width", "link": 5}], widgets=[640, 512, 1])
+        if named is not None:
+            target["widgets_values_named"] = named
+        workflow = {
+            "nodes": [
+                _node(1, "PrimitiveNode", outputs=[{"links": [5]}], widgets=[1024, "fixed"]),
+                {**target, "outputs": [{"links": [99]}]},
+                _node(3, "PreviewImage", inputs=[{"name": "images", "link": 99}]),
+            ],
+            "links": [[5, 1, 0, 2, 0, "INT"], [99, 2, 0, 3, 0, "LATENT"]],
+        }
+        inputs = convert_ui_to_api(workflow, object_info)["2"]["inputs"]
+        assert (inputs["width"], inputs["height"]) == (1024, 512)
+
+    @pytest.mark.parametrize(
+        ("value", "expected", "properties"),
+        [
+            ("a {red|blue} hat/* comment */", {"a red hat", "a blue hat"}, {}),
+            ("", {""}, {}),
+            (None, {None}, {}),
+            ("%date:yyyy%", {"saved text"}, {"Run widget replace on values": True}),
+        ],
+    )
+    def test_direct_primitive_uses_target_serialization(self, object_info, value, expected, properties):
+        object_info["CLIPTextEncode"]["input"]["required"]["text"][1]["dynamicPrompts"] = True
+        workflow = {
+            "nodes": [
+                {**_node(1, "PrimitiveNode", outputs=[{"links": [5]}], widgets=[value]), "properties": properties},
+                _node(2, "CLIPTextEncode", inputs=[{"name": "text", "link": 5}], widgets=["saved text"]),
+            ],
+            "links": [[5, 1, 0, 2, 0, "STRING"]],
+        }
+        assert convert_ui_to_api(workflow, object_info)["2"]["inputs"]["text"] in expected
+
+    def test_direct_primitive_keeps_saved_dynamic_combo_branch(self):
+        object_info = {
+            "Shape": {
+                "input": {
+                    "required": {
+                        "shape": [
+                            "COMFY_DYNAMICCOMBO_V3",
+                            {
+                                "options": [
+                                    {"key": "circle", "inputs": {"required": {"radius": ["FLOAT"]}}},
+                                    {"key": "square", "inputs": {"required": {"side": ["FLOAT"]}}},
+                                ],
+                            },
+                        ],
+                    },
+                },
+            },
+        }
+        workflow = {
+            "nodes": [
+                _node(1, "PrimitiveNode", widgets=["square"]),
+                _node(2, "Shape", inputs=[{"name": "shape", "link": 5}], widgets=["circle", 2.0]),
+            ],
+            "links": [[5, 1, 0, 2, 0, "COMBO"]],
+        }
+        assert convert_ui_to_api(workflow, object_info)["2"]["inputs"] == {"shape": "circle", "shape.radius": 2.0}
+
+    def test_primitive_behind_reroute_does_not_overwrite_target(self, object_info):
+        # The frontend copies a PrimitiveNode's value only to directly linked widgets.
+        workflow = {
+            "nodes": [
+                _node(1, "PrimitiveNode", outputs=[{"links": [4]}], widgets=[1024, "fixed"]),
+                _node(4, "Reroute", inputs=[{"name": "", "link": 4}], outputs=[{"links": [5]}]),
+                _node(
+                    2,
+                    "EmptyLatentImage",
+                    inputs=[{"name": "width", "link": 5}],
+                    outputs=[{"links": [99]}],
+                    widgets=[640, 512, 1],
+                ),
+                _node(3, "PreviewImage", inputs=[{"name": "images", "link": 99}]),
+            ],
+            "links": [[4, 1, 0, 4, 0, "INT"], [5, 4, 0, 2, 0, "INT"], [99, 2, 0, 3, 0, "LATENT"]],
+        }
+        assert convert_ui_to_api(workflow, object_info)["2"]["inputs"]["width"] == 640
+
     def test_reroute_is_transparent(self, object_info):
         workflow = {
             "nodes": [
@@ -1745,8 +1827,8 @@ class TestNodeNameForSAndRAlias:
 
 
 class TestForceInputHandling:
-    """``forceInput: True`` (and its deprecated alias ``defaultInput``)
-    demotes a widget-type input to a connection-only slot. The frontend
+    """``forceInput: True`` (and the deprecated ``defaultInput`` on an
+    optional input) demotes a widget-type input to a connection-only slot. The frontend
     doesn't render a widget for it and the saved workflow file has no
     corresponding entry in ``widgets_values``. Treating it as a widget
     here would consume a slot that doesn't exist and shift every later
@@ -1794,10 +1876,36 @@ class TestForceInputHandling:
         assert result["1"]["inputs"]["widget_b"] == "hello"
         assert result["1"]["inputs"]["input_only"] == ["99", 0]
 
-    def test_legacy_defaultinput_alias_works_the_same(self):
-        # ``defaultInput`` is the deprecated alias the frontend migrates
-        # from. The server's /object_info may still emit it for older
-        # custom nodes that haven't updated.
+    def test_required_defaultinput_stays_a_widget(self):
+        # The frontend's ``_migrateDefaultInput`` ignores ``defaultInput`` on a
+        # REQUIRED input: it stays a widget and owns a ``widgets_values`` slot.
+        # Impact Pack's ImpactSchedulerAdapter is the live case on Cloud: its
+        # saved ``["karras", "AYS SDXL"]`` used to convert as
+        # ``scheduler: "simple"`` plus ``extra_scheduler: "karras"``.
+        object_info = {
+            "ImpactSchedulerAdapter": {
+                "input": {
+                    "required": {
+                        "scheduler": [["simple", "karras", "normal"], {"defaultInput": True}],
+                        "extra_scheduler": [["None", "AYS SDXL", "AYS SD1"]],
+                    }
+                },
+                "input_order": {"required": ["scheduler", "extra_scheduler"]},
+                "output_node": True,
+                "output": [["simple", "karras", "normal", "AYS SDXL"]],
+                "display_name": "Impact Scheduler Adapter",
+            },
+        }
+        workflow = {
+            "nodes": [_node(1, "ImpactSchedulerAdapter", widgets=["karras", "AYS SDXL"])],
+            "links": [],
+        }
+        result = convert_ui_to_api(workflow, object_info)
+        assert result["1"]["inputs"] == {"scheduler": "karras", "extra_scheduler": "AYS SDXL"}
+
+    def test_optional_defaultinput_is_a_link_that_owns_no_slot(self):
+        # On an OPTIONAL input the frontend migrates ``defaultInput`` to
+        # ``forceInput`` (the "seed_override" pattern): a socket only.
         object_info = {
             "Source": {
                 "input": {"required": {}},
@@ -1808,12 +1916,13 @@ class TestForceInputHandling:
             },
             "Mixed": {
                 "input": {
-                    "required": {
-                        "input_only": ["INT", {"defaultInput": True}],
-                        "widget_a": ["INT", {"default": 0}],
-                    }
+                    "required": {"widget_a": ["INT", {"default": 0}]},
+                    "optional": {
+                        "seed_override": ["INT", {"defaultInput": True}],
+                        "widget_b": ["STRING", {}],
+                    },
                 },
-                "input_order": {"required": ["input_only", "widget_a"]},
+                "input_order": {"required": ["widget_a"], "optional": ["seed_override", "widget_b"]},
                 "output_node": True,
                 "display_name": "Mixed",
             },
@@ -1824,16 +1933,16 @@ class TestForceInputHandling:
                 {
                     "id": 1,
                     "type": "Mixed",
-                    "inputs": [{"name": "input_only", "type": "INT", "link": 10}],
+                    "inputs": [{"name": "seed_override", "type": "INT", "link": 10}],
                     "outputs": [],
-                    "widgets_values": [42],
+                    "widgets_values": [42, "hello"],
                     "mode": 0,
                 },
             ],
             "links": [[10, 99, 0, 1, 0, "INT"]],
         }
         result = convert_ui_to_api(workflow, object_info)
-        assert result["1"]["inputs"]["widget_a"] == 42
+        assert result["1"]["inputs"] == {"widget_a": 42, "widget_b": "hello", "seed_override": ["99", 0]}
 
 
 class TestFrontendParity:
@@ -2229,7 +2338,7 @@ class TestDynamicComboAfterControlMarker:
     HappyHorse*, Tencent*, Quiver*.
     """
 
-    def test_dynamic_combo_selector_reads_from_filtered_slot(self):
+    def test_dynamic_combo_selector_reads_from_filtered_slot(self, caplog):
         object_info = {
             "VulnerableNode": {
                 "input": {
@@ -2260,6 +2369,7 @@ class TestDynamicComboAfterControlMarker:
                     "outputs": [],
                     # seed, control_marker, shape selector, then sub-input
                     "widgets_values": [42, "randomize", "square", 10.0],
+                    "widgets_values_named": {"seed": 42, "shape": "circle", "shape.side": 10.0},
                     "mode": 0,
                 }
             ],
@@ -2271,6 +2381,10 @@ class TestDynamicComboAfterControlMarker:
         assert inputs["shape"] == "square"
         # Without the fix the sub-input was silently dropped.
         assert inputs["shape.side"] == 10.0
+        [message] = [r.getMessage() for r in caplog.records if "widgets_values_named" in r.getMessage()]
+        assert "widget 'shape'" in message
+        assert "uses the positional value" in message
+        assert "circle" not in message and "square" not in message
 
     def test_dynamic_combo_sub_seed_strips_implicit_control_marker(self):
         # An INT ``seed``/``noise_seed`` *sub-input* of a
@@ -2364,7 +2478,11 @@ class TestDynamicComboAfterControlMarker:
         with caplog.at_level(logging.WARNING):
             result = convert_ui_to_api(workflow, object_info)
         assert result["1"]["inputs"]["model"] == "renamed_server_side"
-        assert any("matched no option" in rec.message for rec in caplog.records)
+        matching = [rec for rec in caplog.records if "matched no option" in rec.message]
+        assert matching
+        # At ERROR, so the CLI's default LOG_LEVEL does not drop it; see
+        # ``test_graph_corruption_survives_the_cli_default_log_level``.
+        assert [rec.levelno for rec in matching] == [logging.ERROR]
 
     def test_deeply_nested_dynamic_combos_do_not_recurse_forever(self, caplog):
         # An unbounded chain of nested COMFY_*COMBO* sub-inputs
@@ -2408,7 +2526,74 @@ class TestDynamicComboAfterControlMarker:
         with caplog.at_level(logging.WARNING):
             result = convert_ui_to_api(workflow, object_info)  # must not raise
         assert "1" in result
-        assert any("exceeded depth" in rec.message for rec in caplog.records)
+        matching = [rec for rec in caplog.records if "exceeded depth" in rec.message]
+        assert matching
+        assert [rec.levelno for rec in matching] == [logging.ERROR]
+
+    def test_graph_corruption_survives_the_cli_default_log_level(self, monkeypatch):
+        """The two mismatch reports must reach a handler under the real CLI config.
+
+        ``caplog.at_level`` forces a floor, so the two tests above prove only
+        that the record is *created*. ``comfy_cli.logging.setup_logging`` — run
+        by ``cmdline`` at import on every real invocation — defaults LOG_LEVEL to
+        ERROR, so a WARNING record is dropped before any handler sees it and the
+        caller converts a misaligned graph with nothing printed. This asserts the
+        level the CLI actually runs at, not one the test chose.
+        """
+        import logging
+
+        from comfy_cli.logging import setup_logging
+
+        monkeypatch.delenv("LOG_LEVEL", raising=False)
+        root = logging.getLogger()
+        monkeypatch.setattr(root, "handlers", [])
+        setup_logging()
+        assert root.level == logging.ERROR, "guard: this test is about the ERROR default"
+
+        seen: list[logging.LogRecord] = []
+
+        class Collect(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                seen.append(record)
+
+        handler = Collect(level=root.level)
+        root.addHandler(handler)
+        try:
+            object_info = {
+                "StaleCombo": {
+                    "input": {
+                        "required": {
+                            "model": [
+                                "COMFY_DYNAMICCOMBO_V3",
+                                {"options": [{"key": "known", "inputs": {"required": {"x": ["FLOAT"]}}}]},
+                            ]
+                        }
+                    },
+                    "input_order": {"required": ["model"]},
+                    "output_node": True,
+                    "display_name": "SC",
+                }
+            }
+            workflow = {
+                "nodes": [
+                    {
+                        "id": 1,
+                        "type": "StaleCombo",
+                        "inputs": [],
+                        "outputs": [],
+                        "widgets_values": ["renamed_server_side", 1.5],
+                        "mode": 0,
+                    }
+                ],
+                "links": [],
+            }
+            convert_ui_to_api(workflow, object_info)
+        finally:
+            root.removeHandler(handler)
+
+        assert [rec.getMessage() for rec in seen if "matched no option" in rec.getMessage()], (
+            "the selector-skew report was dropped at the CLI's default log level"
+        )
 
 
 class TestSeedControlMarkerOffByOne:
@@ -2799,7 +2984,7 @@ class TestFixtureParity:
 
 
 class TestSubgraphExpansion:
-    def test_simple_subgraph_expansion(self, object_info):
+    def test_simple_subgraph_expansion(self, object_info, caplog):
         sg_uuid = "11111111-2222-3333-4444-555555555555"
         # Outer workflow: an EmptyLatentImage feeds a subgraph instance whose
         # internal pipeline ends with a PreviewImage. After expansion the
@@ -2825,6 +3010,10 @@ class TestSubgraphExpansion:
                         "inputs": [{"name": "incoming", "linkIds": [301]}],
                         "outputs": [],
                         "nodes": [
+                            {
+                                **_node(51, "EmptyLatentImage", widgets=[512, 512, 1]),
+                                "widgets_values_named": {"width": 768, "height": 512, "batch_size": 1},
+                            },
                             {
                                 "id": 50,
                                 "type": "PreviewImage",
@@ -2853,6 +3042,9 @@ class TestSubgraphExpansion:
         assert "100:50" in result
         # Link from the external EmptyLatentImage was retargeted at the internal node.
         assert result["100:50"]["inputs"]["images"] == ["7", 0]
+        assert result["100:51"]["inputs"]["width"] == 768
+        [message] = [r.getMessage() for r in caplog.records if "widgets_values_named" in r.getMessage()]
+        assert "Node 100/51 (EmptyLatentImage) widget 'width'" in message
 
 
 class TestAbsentOptionalWidgetsAreNotSynthesized:
@@ -2965,14 +3157,25 @@ class TestAbsentOptionalWidgetsAreNotSynthesized:
         )
         assert inputs == {"fps": 16, "codec": "h264"}
 
-    def test_an_optional_non_widget_socket_keeps_its_default(self):
+    def test_an_unlinked_optional_force_input_with_a_default_is_omitted(self):
+        inputs = self._convert(
+            [16],
+            {"fps": ["INT", {"default": 30}]},
+            {"seed": ["INT", {"forceInput": True, "default": 5}]},
+            marker_names=["fps"],
+        )
+        assert inputs == {"fps": 16}
+
+    def test_an_unlinked_optional_socket_with_a_null_default_is_omitted(self):
+        # The frontend prompts only widgets and links, so a plain socket's
+        # `default: null` is never an input.
         inputs = self._convert(
             [16],
             {"fps": ["INT", {"default": 30}]},
             {"vae": ["VAE", {"default": None}]},
             marker_names=["fps"],
         )
-        assert inputs == {"fps": 16, "vae": None}
+        assert inputs == {"fps": 16}
 
     def test_a_legacy_converted_but_unconnected_marker_is_not_an_inventory(self):
         # Legacy ``convertToInput`` added the socket WITHOUT connecting it, so an
@@ -3240,6 +3443,13 @@ class TestLoad3DInjectedButtonSlots:
         ui = self._workflow("Load3DAdvanced", ["motor.fbx", "upload3dmodel", "uploadExtraResources"])
         inputs = convert_ui_to_api(ui, object_info_3d)["13"]["inputs"]
         assert inputs == {"model_file": "motor.fbx", "viewport_state": "", "width": 1024, "height": 1024}
+
+    def test_truncated_legacy_advanced_named_viewport_has_no_positional_disagreement(self, object_info_3d, caplog):
+        ui = self._workflow("Load3DAdvanced", ["motor.fbx", "upload3dmodel", "uploadExtraResources"])
+        ui["nodes"][0]["widgets_values_named"] = {"model_file": "motor.fbx", "viewport_state": "saved"}
+        inputs = convert_ui_to_api(ui, object_info_3d)["13"]["inputs"]
+        assert inputs["viewport_state"] == "saved"
+        assert not [r for r in caplog.records if "widgets_values_named" in r.getMessage()]
 
     def test_link_fed_viewer_has_no_buttons_to_skip(self, object_info_3d):
         # No model_file widget -> no injected buttons. Skipping three slots

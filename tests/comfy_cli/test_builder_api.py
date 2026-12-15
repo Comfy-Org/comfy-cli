@@ -230,6 +230,29 @@ _WIRE = [
 _IDS = [f"{w.new_name}{'-' + '-'.join(w.kwargs) if w.kwargs else ''}-{i}" for i, w in enumerate(_WIRE)]
 
 
+@pytest.mark.parametrize("source,expected", [(None, None), ("run_on_cloud", "run_on_cloud"), ("unknown", None)])
+def test_source_is_sent_on_build_mutations_only(monkeypatch, source, expected):
+    if source is None:
+        monkeypatch.delenv("COMFY_WORKFLOW_SOURCE", raising=False)
+    else:
+        monkeypatch.setenv("COMFY_WORKFLOW_SOURCE", source)
+    headers_by_request = []
+
+    def request(url, target, *, headers=None, **kwargs):
+        headers_by_request.append(headers or {})
+        return 200, {"releaseId": "r1", "statusUrl": "https://builder.test/status"}
+
+    monkeypatch.setattr("comfy_cli.builder_api.request_json", request)
+    client = BuilderClient(_BASE_URL, "jwt-token")
+
+    client.create_build_response("build", {})
+    client.update_build("b1", {}, None)
+    client.create_release("b1", [{"os": "linux", "gpu": "nvidia"}])
+    client.resolve_workflow({"nodes": []})
+
+    assert [headers.get("Comfy-Workflow-Source") for headers in headers_by_request] == [expected] * 3 + [None]
+
+
 @pytest.mark.parametrize("wire", _WIRE, ids=_IDS)
 def test_renamed_method_emits_the_pre_rename_request(recorder, wire: Wire):
     """Given a renamed client method, When it is called, Then the request it hands

@@ -1,9 +1,11 @@
 import configparser
+import io
 import os
 from unittest.mock import patch
 
 import pytest
 
+from comfy_cli import config_manager as config_manager_module
 from comfy_cli import constants
 from comfy_cli.config_manager import ConfigManager
 
@@ -78,6 +80,58 @@ class TestLoad:
         assert mgr.get(constants.CONFIG_KEY_BACKGROUND_LOG) == "/ws/user/comfyui_8188.log"
 
 
+class TestConfigEncoding:
+    """Windows configs written before UTF-8 saves use cp1252 when UTF-8 mode is off.
+
+    This machine's locale is not cp1252, so the legacy encoding is mocked.
+    ``python -X utf8=0`` is how CI runs the same file with UTF-8 mode disabled.
+    """
+
+    def test_cp1252_file_round_trips_when_utf8_mode_is_off(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(config_manager_module, "_locale_encoding", lambda: "cp1252")
+        legacy = "C:\\Users\\José\\ComfyUI"
+        updated = "C:\\Users\\José\\作品"
+        with pytest.raises(UnicodeEncodeError):
+            updated.encode("cp1252")
+
+        config_dir = tmp_path / "comfy-cli"
+        config_dir.mkdir()
+        path = config_dir / "config.ini"
+        parser = configparser.ConfigParser()
+        parser["DEFAULT"][constants.CONFIG_KEY_DEFAULT_WORKSPACE] = legacy
+        payload = io.StringIO()
+        parser.write(payload)
+        path.write_bytes(payload.getvalue().encode("cp1252"))
+        with pytest.raises(UnicodeDecodeError):
+            path.read_bytes().decode("utf-8")
+
+        # The path stays patched for the whole test: load() and the reload
+        # inside set() have to be the same file.
+        with (
+            patch.object(_ConfigManagerCls, "get_config_path", return_value=str(config_dir)),
+            patch("comfy_cli.config_manager.is_running", return_value=True),
+        ):
+            mgr = _ConfigManagerCls()
+            assert mgr.get(constants.CONFIG_KEY_DEFAULT_WORKSPACE) == legacy
+
+            # The reload inside set() has to read the cp1252 file, keep the path,
+            # and publish a UTF-8 file. A later load must not pass that UTF-8
+            # through cp1252.
+            mgr.set("added", "value")
+            assert mgr.get(constants.CONFIG_KEY_DEFAULT_WORKSPACE) == legacy
+            assert mgr.get("added") == "value"
+            reread = path.read_bytes()
+            assert reread.decode("utf-8")
+            assert legacy.encode("utf-8") in reread
+            assert b"\xe9" not in reread
+
+            reloaded = _ConfigManagerCls()
+            assert reloaded.get(constants.CONFIG_KEY_DEFAULT_WORKSPACE) == legacy
+            reloaded.set(constants.CONFIG_KEY_DEFAULT_WORKSPACE, updated)
+            assert path.read_bytes().decode("utf-8")
+            assert _ConfigManagerCls().get(constants.CONFIG_KEY_DEFAULT_WORKSPACE) == updated
+
+
 class TestWriteConfig:
     def test_creates_directory_if_missing(self, tmp_path):
         config_dir = tmp_path / "new-dir"
@@ -93,6 +147,37 @@ class TestWriteConfig:
         parser = configparser.ConfigParser()
         parser.read(config_mgr.get_config_file_path())
         assert parser["DEFAULT"]["my_key"] == "my_value"
+
+    def test_set_keeps_a_newer_value_from_another_writer(self, config_mgr):
+        config_mgr.set("keep", "disk")
+        path = config_mgr.get_config_file_path()
+        parser = configparser.ConfigParser()
+        parser.read(path)
+        parser["DEFAULT"]["keep"] = "newer"
+        with open(path, "w", encoding="utf-8") as handle:
+            parser.write(handle)
+        config_mgr.config["DEFAULT"]["keep"] = "stale"
+        config_mgr.set("added", "value")
+        saved = configparser.ConfigParser()
+        saved.read(path)
+        assert saved["DEFAULT"]["keep"] == "newer"
+        assert saved["DEFAULT"]["added"] == "value"
+        assert config_mgr.get("keep") == "newer"
+
+    def test_failed_replace_leaves_the_previous_file(self, config_mgr, monkeypatch):
+        config_mgr.set("keep", "yes")
+        path = config_mgr.get_config_file_path()
+        before = open(path, encoding="utf-8").read()
+
+        def refuse_replace(src, dst):
+            raise OSError("disk full")
+
+        monkeypatch.setattr("comfy_cli.file_utils.os.replace", refuse_replace)
+        with pytest.raises(OSError, match="disk full"):
+            config_mgr.set("added", "no")
+        assert open(path, encoding="utf-8").read() == before
+        assert config_mgr.get("keep") == "yes"
+        assert config_mgr.get("added") is None
 
 
 class TestGetBool:
@@ -178,11 +263,11 @@ class TestRemoveBackground:
         # The recorded logfile path must SURVIVE — after a stop or a crash it is
         # the only pointer to the log that server wrote, and `comfy logs` reports
         # staleness as metadata rather than by dropping the pointer.
-        config_mgr.config["DEFAULT"][constants.CONFIG_KEY_BACKGROUND] = "('h', 1, 2)"
-        config_mgr.config["DEFAULT"][constants.CONFIG_KEY_BACKGROUND_LOG] = "/ws/user/comfyui_8188.log"
-        config_mgr.background = ("h", 1, 2)
+        config_mgr.set(constants.CONFIG_KEY_BACKGROUND, "('h', 1, 2)")
+        config_mgr.set(constants.CONFIG_KEY_BACKGROUND_LOG, "/ws/user/comfyui_8188.log")
         config_mgr.remove_background()
-        assert config_mgr.config["DEFAULT"][constants.CONFIG_KEY_BACKGROUND_LOG] == "/ws/user/comfyui_8188.log"
+        assert config_mgr.get(constants.CONFIG_KEY_BACKGROUND_LOG) == "/ws/user/comfyui_8188.log"
+        assert constants.CONFIG_KEY_BACKGROUND not in config_mgr.config["DEFAULT"]
 
     def test_is_idempotent_when_no_background_recorded(self, config_mgr):
         # `comfy stop` races and the dead-pid cleanup can both reach this with
