@@ -1,0 +1,1 @@
+- `comfy model download --type <kind>` now works locally: the file goes into the folder the running ComfyUI scans for that kind (Comfy Desktop's model library, `extra_model_paths`), else `<workspace>/models/<kind>`. `--host/--port` pick which local ComfyUI is asked. Not combined with `--relative-path`.
