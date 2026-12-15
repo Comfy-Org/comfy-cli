@@ -336,3 +336,27 @@ class TestALocalTypeDownload:
         result, fake_download = self._invoke(tmp_path, ["--type", kind])
         assert result.exit_code == 1, result.output
         fake_download.assert_not_called()
+
+    def test_host_takes_host_colon_port(self, local_url, tmp_path, monkeypatch):
+        upscale = tmp_path / "lib2" / "upscale_models"
+        upscale.mkdir(parents=True)
+        server = _server(json.dumps({"upscale_models": [str(upscale)]}).encode())
+        try:
+            monkeypatch.setenv("COMFY_LOCAL_URL", "http://127.0.0.1:9")
+            monkeypatch.delenv("COMFY_WHERE", raising=False)
+            result, fake_download = self._invoke(
+                tmp_path, ["--type", "upscale_models", "--host", f"127.0.0.1:{server.server_port}"]
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert result.exit_code == 0, result.output
+        assert Path(fake_download.call_args.args[1]) == upscale / "RealESRGAN_x2.pth"
+
+    @pytest.mark.parametrize("address", [["--port", "99999"], ["--host", ""], ["--host", "127.0.0.1:abc"]])
+    def test_a_bad_address_is_refused_not_swallowed_into_the_workspace(self, local_url, tmp_path, address):
+        """The lookup fails open; a typo in the address must not ride that into the workspace folder."""
+        local_url(b"{}")
+        result, fake_download = self._invoke(tmp_path, ["--type", "upscale_models", *address])
+        assert result.exit_code != 0, result.output
+        fake_download.assert_not_called()

@@ -709,6 +709,33 @@ def _download_routes_to_cloud(where: str | None) -> bool:
         ) from None
 
 
+def _lookup_address(host: str | None, port: int | None) -> tuple[str | None, int | None]:
+    """Split and validate an explicit ``--host``/``--port`` before the folder lookup.
+
+    The lookup itself fails open onto the workspace folder, so a typo here
+    (``--port 99999``, ``--host ""``) would otherwise be swallowed inside it and
+    the file would land somewhere the caller did not ask for. ``--host`` takes
+    ``host:port`` like the run verbs; an explicit ``--port`` wins over the
+    embedded one.
+    """
+    from comfy_cli.host_port import parse_host_port_arg, resolve_host_port
+
+    try:
+        if host is not None:
+            host, embedded = parse_host_port_arg(host)
+            if port is None:
+                port = embedded
+        resolve_host_port(host, port)
+    except typer.BadParameter as e:
+        raise _download_failure(
+            code="invalid_argument",
+            message=f"invalid --host/--port: {e.message}",
+            hint="pass --host <host> (or host:port) and --port <1-65535>",
+            details={"options": ["--host", "--port"]},
+        ) from None
+    return host, port
+
+
 def _local_type_destination(kind: str, host: str | None, port: int | None) -> str:
     """Where a local ``--type <kind>`` download goes: the running ComfyUI's folder, else the workspace's.
 
@@ -882,6 +909,9 @@ def download(
             "or drop --type to name the folder exactly",
             details={"options": ["--type", "--relative-path"], "where": "local"},
         )
+
+    if host is not None or port is not None:
+        host, port = _lookup_address(host, port)
 
     if relative_path is not None:
         relative_path = os.path.expanduser(relative_path)
