@@ -2544,6 +2544,7 @@ def _saved_sub_order(node: dict | None, parent: str, subs: list[tuple[str, Any]]
         if (
             saved_order is not None
             and parent not in saved_order
+            and not any(parent.startswith(name + ".") for name in saved_order)
             and not (isinstance(node, dict) and isinstance(node.get("widgets_values_form"), dict))
         ):
             # Markers that name a sub-input but not its selector are a partial
@@ -2552,6 +2553,9 @@ def _saved_sub_order(node: dict | None, parent: str, subs: list[tuple[str, Any]]
             # included (``engine.saved_widget_order`` refuses the same partial
             # set when it has a Graph to check against). Ordering by them drops
             # the unnamed subs' slots and shifts every later value (#1152).
+            # A NESTED selector whose ancestor is marked is the exception: the
+            # outer saved order already retains it through its descendant's
+            # marker, so that marker is its layout, not a promoted sub.
             saved_order = None
         order = saved_sub_order(saved_order, parent, [name for name, _spec in subs])
         # An explicit order can record a selector with no children.
