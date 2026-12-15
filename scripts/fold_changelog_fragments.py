@@ -61,7 +61,8 @@ def read_fragments(directory: Path) -> list[tuple[Path, str, str]]:
         section = m and m.group("section").capitalize()
         if not m or section not in SECTIONS:
             errors.append(
-                f"{path.name}: name must be <slug>.<section>.md with section one of "
+                f"{path.name}: name must be <slug>.<section>.md, where <slug> uses only letters, digits, "
+                "'-' and '_' (no dots), and <section> is one of "
                 f"{', '.join(s.lower() for s in SECTIONS)}"
             )
             continue

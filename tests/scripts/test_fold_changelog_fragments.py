@@ -90,6 +90,13 @@ def test_check_counts_valid_fragments_without_writing(tmp_path, capsys):
     assert (root / "CHANGELOG.md").read_text(encoding="utf-8") == BASE
 
 
+def test_dot_in_slug_names_the_slug_rule(tmp_path, capsys):
+    root = _repo(tmp_path, {"v1.2-fix.fixed.md": "- x\n"})
+    assert fold_mod.main(["--root", str(root), "--check"]) == 1
+    captured = capsys.readouterr()
+    assert "(no dots)" in captured.out + captured.err
+
+
 def test_no_unreleased_heading_is_an_error(tmp_path):
     root = _repo(tmp_path, {"a.added.md": "- x\n"}, changelog="# Changelog\n\n## [1.0.0]\n")
     assert fold_mod.main(["--root", str(root)]) == 1
