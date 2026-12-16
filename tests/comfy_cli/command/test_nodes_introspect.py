@@ -374,6 +374,20 @@ class TestSearch:
         env = _run(["search", "openpose skeleton detector video zzfoo"], capsys)
         assert [r["name"] for r in env["data"]["rows"]] == ["PoseReader"], "the common word brings nothing along"
 
+    @pytest.mark.parametrize(
+        ("token", "text", "same"),
+        [
+            ("ken", "LTXVSetAudioRefTokens", False),
+            ("swap", "StringSwapcase", False),
+            ("openpose", "ConvertOpenPoseKeypoints", True),
+            ("upscaling", "ImageUpscale", True),
+            ("videos", "Load Video", True),
+            ("4k", "Upscale 4K", True),
+        ],
+    )
+    def test_a_partial_match_is_a_word_not_a_substring(self, token, text, same):
+        assert any(nodes_cmd._same_word(token, w) for w in nodes_cmd._partial_words(text)) is same
+
     def test_stopwords_alone_match_nothing(self, patched_loader, capsys):
         env = _run(["search", "i want the zzfoo"], capsys)
         assert env["data"]["partial_match"] is False

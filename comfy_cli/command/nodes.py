@@ -606,6 +606,28 @@ _PARTIAL_STOPWORDS = frozenset(
 _PARTIAL_MATCH_MAX = 10
 
 
+_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
+
+
+def _partial_words(text: str) -> frozenset[str]:
+    """The words of a class name or a sentence, lowercased, plus each pair of
+    neighbours joined, so 'openpose' finds ``OpenPose`` and '4k' finds ``4K``."""
+    words = [w.lower() for w in _WORD_RE.findall(text)]
+    return frozenset(words) | {a + b for a, b in zip(words, words[1:])}
+
+
+def _same_word(token: str, word: str) -> bool:
+    """Equal, or the same stem with another ending ('upscaling', 'upscaler').
+
+    Substrings are fine when every word of a query must match. Here one word can
+    decide, and 'ken' in ``RefTokens`` or 'swap' in ``Swapcase`` is noise.
+    """
+    if token == word:
+        return True
+    short, long = sorted((token, word), key=len)
+    return len(short) >= 4 and len(long) - len(short) <= 3 and long.startswith(short[:-1] if len(short) > 5 else short)
+
+
 def _partial_matches(tokens: list[str], catalog: list[Any]) -> list[tuple[Any, list[str]]]:
     """Nodes matching at least half of the query's meaningful words, best first,
     each with the words it matched. When none do, nodes named for a rare one.
@@ -619,17 +641,22 @@ def _partial_matches(tokens: list[str], catalog: list[Any]) -> list[tuple[Any, l
     if len(words) < 2:
         return []
     fields = [
-        (m, m.id.lower(), m.display_name.lower(), f"{m.description.lower()} {(m.category or '').lower()}")
+        (m, _partial_words(m.id), _partial_words(m.display_name), _partial_words(f"{m.description} {m.category or ''}"))
         for m in catalog
     ]
     hits: list[tuple[Any, list[tuple[str, int]]]] = []
     seen_in: dict[str, int] = dict.fromkeys(words, 0)
-    for m, name_l, display_l, rest_l in fields:
+    for m, name_w, display_w, rest_w in fields:
         matched = []
         for w in words:
             # A name says what a node is; a description may only mention the word.
             strength = next(
-                (s for s, field in ((3, name_l), (2, display_l), (1, rest_l)) if _all_tokens_in([w], field)), 0
+                (
+                    s
+                    for s, field in ((3, name_w), (2, display_w), (1, rest_w))
+                    if w in field or any(_same_word(w, f) for f in field)
+                ),
+                0,
             )
             if strength:
                 matched.append((w, strength))
