@@ -2986,6 +2986,9 @@ def _collapse_unreachable_warnings(warnings: list[dict], api_workflow: dict) -> 
             "you no longer need; a node that reaches no output is skipped entirely"
         ),
     }
+    # The singular class belongs to the representative node_id, even in a mixed group.
+    if "class_type" in unreachable[0]:
+        merged["class_type"] = unreachable[0]["class_type"]
     if api_ids != node_ids:
         merged["api_node_ids"] = api_ids
     template_ids = {str(w.get("node_id")): w["template_node_id"] for w in unreachable if "template_node_id" in w}
@@ -3190,7 +3193,7 @@ def validate_api_workflow(
 
         # The lowering reads each input's own `link` and never a row's slots,
         # so a broken row disappears in it; judge the canvas before it does.
-        link_errors, link_warnings = broken_link_findings(wf_data)
+        link_errors, link_warnings = broken_link_findings(wf_data, catalog=graph.object_info)
         ui_workflow = wf_data
         wf_data = converted
         converted_from_ui = True

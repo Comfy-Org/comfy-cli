@@ -1870,6 +1870,29 @@ class _LazyNodes(Mapping[str, Morphism]):
             _apply_annotation(m, node_pack, node_labels, disable_labels)
 
 
+def _stamp_finding_class_types(findings: list[dict], workflow: dict[str, Any], catalog: Mapping[str, Any]) -> None:
+    """Add ``class_type`` to every node-scoped finding whose node class is in the catalog.
+
+    A caller grouping findings by node type (the agent's validate metrics) otherwise has
+    to re-derive the class from ``node_id``, which for a converted UI workflow is a
+    lowered ``outer:inner`` id it cannot resolve. Only catalog classes are stamped: an
+    unknown or malformed class_type is model- or user-written text, so it is left out.
+    A finding that already names a class keeps it.
+    """
+    for finding in findings:
+        if not isinstance(finding, dict) or "class_type" in finding:
+            continue
+        node_id = finding.get("node_id")
+        if not isinstance(node_id, str):
+            continue
+        node = workflow.get(node_id)
+        if not isinstance(node, dict):
+            continue
+        class_type = node.get("class_type")
+        if isinstance(class_type, str) and class_type and class_type in catalog:
+            finding["class_type"] = class_type
+
+
 class Graph:
     """Indexed compatibility graph over ComfyUI node classes."""
 
@@ -3085,6 +3108,8 @@ class Graph:
                     }
                 )
 
+        _stamp_finding_class_types(errors, workflow, self._nodes)
+        _stamp_finding_class_types(warnings, workflow, self._nodes)
         return {
             "valid": len(errors) == 0,
             "errors": errors,
