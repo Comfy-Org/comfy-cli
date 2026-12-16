@@ -15,6 +15,7 @@ applyInteriorConnect) already accepts. Crossing a boundary is still refused.
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 from test_workflow_edit import (  # type: ignore[import-not-found]
@@ -248,26 +249,44 @@ def test_delete_interior_node_scrubs_its_links_from_the_boundary_slots(tmp_path,
     assert _sg(replayed)["outputs"] == result["outputs"]
 
 
-def test_delete_interior_node_refuses_a_promoted_widget_source_without_writing(tmp_path, capsys):
+def test_delete_interior_node_demotes_its_promotion_and_realigns_the_host(tmp_path, capsys):
+    """Deleting a node that backs a promoted widget removes the promotion too:
+    the definition loses that input and the host's remaining values shift onto
+    the surviving widgets (issue #1316) — declared and legacy alike."""
     base = _workflow()
     sg = _sg(base)
-    sg["inputs"] = [{"id": "in-text", "name": "prompt", "type": "STRING", "linkIds": [9101]}]
-    sg["links"].append(
-        {"id": 9101, "origin_id": -10, "origin_slot": 0, "target_id": 2011, "target_slot": 1, "type": "STRING"}
-    )
+    sg["inputs"] = [
+        {"id": "in-text", "name": "prompt", "type": "STRING", "linkIds": [9101]},
+        {"id": "in-tail", "name": "tail", "type": "STRING", "linkIds": [9103]},
+    ]
+    sg["links"] += [
+        {"id": 9101, "origin_id": -10, "origin_slot": 0, "target_id": 2011, "target_slot": 1, "type": "STRING"},
+        {"id": 9103, "origin_id": -10, "origin_slot": 1, "target_id": 2005, "target_slot": 0, "type": "STRING"},
+    ]
     _node(base, 2011)["inputs"][1]["link"] = 9101
+    _node(base, 2005)["inputs"][0]["link"] = 9103
+    base["nodes"][0]["widgets_values"] = ["the prompt text", "the tail text"]
+
     legacy = copy.deepcopy(_workflow())
-    legacy["nodes"][0]["properties"] = {"proxyWidgets": [["2012", "ckpt_name"]]}
+    legacy["nodes"][0]["properties"] = {"proxyWidgets": [["-1", "preview1"], ["2012", "ckpt_name"], ["2005", "value"]]}
+    legacy["nodes"][0]["widgets_values"] = ["p1", "b.safetensors", "v1"]
 
     for workflow, target in ((base, "70/2011"), (legacy, "70/2012")):
         path = _write(tmp_path, workflow)
-        before = path.read_bytes()
 
         env = _run(["delete-node", str(path), target], capsys)
 
-        assert env["ok"] is False, env
-        assert "backs the promoted widget" in env["error"]["message"]
-        assert path.read_bytes() == before
+        assert env["ok"] is True, env
+        result = json.loads(path.read_text())
+        rsg = _sg(result)
+        assert rsg["inputs"][0]["name"] != ("prompt" if target == "70/2011" else "ckpt_name")
+        assert [n["id"] for n in rsg["nodes"]] == ([2005, 2012] if target == "70/2011" else [2005, 2011])
+        kept_value = "the tail text" if target == "70/2011" else "v1"
+        assert result["nodes"][0]["widgets_values"] == [kept_value]
+
+        replayed = workflow_ops.apply_op(copy.deepcopy(workflow), env["data"]["op"], _graph())
+        assert _sg(replayed) == rsg
+        assert replayed["nodes"][0]["widgets_values"] == result["nodes"][0]["widgets_values"]
 
 
 def test_interior_set_widget_after_interior_delete_is_a_no_op_in_either_order():

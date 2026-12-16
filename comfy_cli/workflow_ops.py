@@ -2585,7 +2585,87 @@ def _interior_disconnect_scope(workflow: dict, to_node: Any) -> dict | None:
     return {"path": [str(seg) for seg in path], "definition": definition, "dst": dst}
 
 
-def _interior_delete_scope(workflow: dict, node_id: Any) -> dict | None:
+def _demote_promotions_backing_target(workflow, host, definition, target, graph, path):
+    """Plan the removal of every promotion backed by `target`, without mutating.
+
+    A promoted widget's value lives positionally in the host's
+    `widgets_values` (or, for a legacy promotion, in `proxyWidgets` order).
+    Deleting its source would shift every later value onto the wrong input,
+    so the demotion is part of the delete: the definition loses the demoted
+    inputs (and their boundary links), the host loses their input markers,
+    and the host's values are realigned to the surviving widgets. The
+    returned plan is carried in the op so replay reaches the same document in
+    any order; it names the migration ids for the legacy entries the flush
+    needs (deterministic from `path`, see `repair_ids`).
+
+    Returns `None` when the target backs nothing.
+    """
+    from comfy_cli.cql import engine as _engine
+    from comfy_cli.cql import promoted as _promoted
+
+    target_id = str(target.get("id"))
+    defs = _engine._subgraph_defs_by_id(workflow)
+    backed_declared = [
+        p
+        for p in _promoted.promoted_inputs(definition, defs)
+        if p.is_widget and (p.source_node is not None and str(p.source_node) == target_id)
+    ]
+    proxy = (host.get("properties") or {}).get("proxyWidgets") or []
+    backed_proxy = [
+        str(entry[1])
+        for entry in proxy
+        if isinstance(entry, list) and len(entry) >= 2 and str(entry[0]) == target_id
+    ]
+    if not backed_declared and not backed_proxy:
+        return None
+
+    removed = {p.name for p in backed_declared} | set(backed_proxy)
+
+    # The flush needs the catalog and derives the minted ids from the
+    # instance path; plan both here so the applier replays verbatim.
+    repair_ids = None
+    if _promoted._proxy_tuples(host):
+        if graph is None:
+            raise ValueError(
+                f"node {'/'.join([*path, target_id])} backs the promoted widget(s) {sorted(removed)} of subgraph "
+                f"{'/'.join(path)} behind legacy proxyWidgets entries; removing them needs the node "
+                "catalog — pass a catalog so the legacy layout can be migrated first"
+            )
+        repair_ids = _promoted.plan_repair_ids([str(seg) for seg in path], _promoted.plan_proxy_migration(workflow, host, graph, defs))
+
+    # Values of the survivors, read off a flushed replica: a legacy survivor
+    # only gains a declared slot at the flush, so nothing about it can be
+    # read reliably before the migration. The replica is also what the
+    # applier produces (same ids), so the planned values replay verbatim.
+    work = copy.deepcopy(workflow)
+    replica_host = _navigate_subgraph_path(work, [str(seg) for seg in path])
+    replica_defs = _engine._subgraph_defs_by_id(work)
+    replica_definition = replica_defs.get(str(replica_host.get("type", "")))
+    if _promoted._proxy_tuples(replica_host):
+        _promoted.flush_proxy_migration(
+            work, replica_host, graph, ids=repair_ids,
+            instance_path=[str(seg) for seg in path],
+        )
+    surviving = [
+        p
+        for p in _promoted.promoted_inputs(replica_definition, replica_defs)
+        if p.is_widget and p.name not in removed
+    ]
+    new_values: list[Any] = []
+    for p in surviving:
+        value = _promoted.host_value(replica_host, p)
+        if value is _promoted.UNSET:
+            value = _promoted.source_value(work, replica_definition, p, graph, replica_defs)
+        new_values.append(None if value is _promoted.UNSET else value)
+
+    return {
+        "removed": sorted(removed),
+        "new_widgets_values": new_values,
+        "repair_ids": repair_ids,
+    }
+
+
+def _interior_delete_scope(workflow: dict, node_id: Any, graph=None) -> dict | None:
     """Resolve an interior node delete to its owning single-instance definition."""
     from comfy_cli.cql import engine as _engine
 
@@ -2628,30 +2708,14 @@ def _interior_delete_scope(workflow: dict, node_id: Any) -> dict | None:
     # A promoted widget's value lives positionally in the host's
     # widgets_values (or, for a legacy promotion, in proxyWidgets order).
     # Deleting its source would shift every later value onto the wrong input,
-    # and neither this CLI nor the shared applier realigns the host, so refuse.
-    from comfy_cli.cql import promoted as _promoted
-
-    target_id = str(target.get("id"))
-    backed = [
-        p.name
-        for p in _promoted.promoted_inputs(definition, _engine._subgraph_defs_by_id(workflow))
-        if p.is_widget and str(p.source_node) == target_id
-    ]
-    backed += [
-        str(entry[1])
-        for entry in (host.get("properties") or {}).get("proxyWidgets") or []
-        if isinstance(entry, list) and len(entry) >= 2 and str(entry[0]) == target_id
-    ]
-    if backed:
-        raise ValueError(
-            f"node {'/'.join([*path, target_id])} backs the promoted widget(s) {sorted(set(backed))} of subgraph "
-            f"{'/'.join(path)}; deleting it would shift the subgraph's remaining widget values onto the wrong "
-            "inputs — delete-node refuses that; remove the promotion in the editor first"
-        )
+    # so the promotion is removed first and the remaining values realigned,
+    # leaving the delete to proceed (issue #1316).
+    demote = _demote_promotions_backing_target(workflow, host, definition, target, graph, path)
     return {
         "path": [str(seg) for seg in path],
         "definition": definition,
         "target": target,
+        "demote": demote,
     }
 
 
@@ -3223,7 +3287,7 @@ def _delete_node_impl(
     actor: str = "cli",
     base_version: int = 0,
 ) -> tuple[dict, dict]:
-    interior = _interior_delete_scope(workflow, node_id)
+    interior = _interior_delete_scope(workflow, node_id, graph)
     if interior is not None:
         target_id = interior["target"]["id"]
         removed = [
@@ -3239,6 +3303,7 @@ def _delete_node_impl(
             path=interior["path"],
             node_id=target_id,
             removed_links=removed,
+            demote_promotions=interior.get("demote"),
         )
         return apply_op(workflow, op, graph), op
     _require(workflow, node_id)
@@ -4122,7 +4187,7 @@ def apply_op(workflow: dict, op: dict, graph) -> dict:
         elif kind == "disconnect":
             _apply_disconnect(workflow, op)
         elif kind == "delete_node":
-            _apply_delete_node(workflow, op)
+            _apply_delete_node(workflow, op, graph)
         elif kind == "clear":
             _apply_clear(workflow, op)
         elif kind == "reset_doc":
@@ -4911,9 +4976,9 @@ def _apply_interior_disconnect(workflow: dict, op: dict) -> None:
         _remove_interior_link(definition, current)
 
 
-def _apply_delete_node(workflow: dict, op: dict) -> None:
+def _apply_delete_node(workflow: dict, op: dict, graph=None) -> None:
     if op.get("path"):
-        _apply_interior_delete_node(workflow, op)
+        _apply_interior_delete_node(workflow, op, graph)
         return
     node_id = str(op["node_id"])  # node identity is compared as a string (amendment v1.2)
     workflow["nodes"] = [n for n in workflow.get("nodes") or [] if str(n.get("id")) != node_id]
@@ -4941,7 +5006,51 @@ def _apply_delete_node(workflow: dict, op: dict) -> None:
             workflow.pop("_pending_dynamic_connects", None)
 
 
-def _apply_interior_delete_node(workflow: dict, op: dict) -> None:
+def _apply_delete_node_demotion(workflow: dict, op: dict, host: dict, definition: dict, graph) -> None:
+    """Apply the demotion plan a delete op carries, before the node goes.
+
+    The op carries the removed input names, the realigned host values and the
+    repair ids for a legacy flush, so replay reaches the same document the
+    creator planned. With a catalog the legacy entries flush first (their
+    plan is the creation-time one); without one there is nothing to flush
+    into, and the demoted inputs simply leave the definition.
+    """
+    from comfy_cli.cql import engine as _engine
+    from comfy_cli.cql import promoted as _promoted
+
+    plan = op.get("demote_promotions")
+    if not plan:
+        return
+    removed = set(plan.get("removed") or [])
+    if not removed:
+        return
+    defs = _engine._subgraph_defs_by_id(workflow)
+    if graph is not None and _promoted._proxy_tuples(host):
+        _promoted.flush_proxy_migration(
+            workflow,
+            host,
+            graph,
+            ids=plan.get("repair_ids") or None,
+            instance_path=[str(seg) for seg in op["path"]],
+        )
+    # The definition loses the demoted inputs; their boundary links are
+    # dropped with them, and the slot indices of every later input shift.
+    definition["inputs"] = [
+        inp
+        for inp in definition.get("inputs") or []
+        if not (isinstance(inp, dict) and inp.get("name") in removed)
+    ]
+    if isinstance(host.get("inputs"), list):
+        host["inputs"] = [
+            inp for inp in host["inputs"]
+            if not (isinstance(inp, dict) and inp.get("name") in removed)
+        ]
+    # Realigned host values: the surviving promoted widgets, declaration order.
+    host["widgets_values"] = list(plan.get("new_widgets_values") or [])
+    _promoted._invalidate_promotion_caches(defs, definition)
+
+
+def _apply_interior_delete_node(workflow: dict, op: dict, graph=None) -> None:
     """Apply a path-scoped delete inside one single-instance definition."""
     from comfy_cli.cql import engine as _engine
 
@@ -4952,6 +5061,7 @@ def _apply_interior_delete_node(workflow: dict, op: dict) -> None:
     definition = _engine._subgraph_defs_by_id(workflow).get(str(host.get("type", "")))
     if definition is None or _definition_instance_count(workflow, str(host.get("type", ""))) > 1:
         return
+    _apply_delete_node_demotion(workflow, op, host, definition, graph)
     node_id = str(op["node_id"])
     definition["nodes"] = [
         node
