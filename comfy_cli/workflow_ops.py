@@ -2405,9 +2405,46 @@ def disconnect(
             # creating connect materializes them. Preserve their convergence
             # identity so a disconnect replayed first can tombstone that link.
             op["grow_id"] = inp["grow_id"]
+        elif "grow" not in op:
+            # Stable input identity for replay (see _input_slot_by_name).
+            to_name = _concrete_input_name(dst.get("inputs"), in_idx)
+            if to_name is not None:
+                op["to_name"] = to_name
         return apply_op(workflow, op, graph), op
     except ValueError as e:
         raise _enrich_resolution_error(e, workflow, graph) from e
+
+
+def _input_slot_by_name(ins: Any, name: Any) -> int | None:
+    """The live slot of the input a concrete connect/disconnect addresses.
+
+    A demotion (``delete_node`` over a promoted-widget source) removes host
+    inputs and compacts the survivors, so the mint-time ``to_slot`` of an
+    independently minted op afterwards addresses whatever input took the
+    removed one's place: a connect to the demoted input rewires a surviving
+    sibling, and a disconnect unlinks the wrong one. The input NAME is the
+    stable identity (names are unique per node), so the op carries it next
+    to the slot and replay resolves the live slot from it. A name that no
+    longer exists means the demotion won: the op is a no-op, the same
+    totality rule a vanished destination node gets - delete wins, in either
+    order. Ops minted before this field existed replay by their slot, which
+    the demotion's own link remap keeps aimed at the surviving input.
+    """
+    if not isinstance(ins, list):
+        return None
+    return next(
+        (index for index, inp in enumerate(ins) if isinstance(inp, dict) and inp.get("name") == name),
+        None,
+    )
+
+
+def _concrete_input_name(ins: Any, idx: Any) -> str | None:
+    """The name of a resolved concrete input slot, when it has one."""
+    if isinstance(idx, int) and isinstance(ins, list) and 0 <= idx < len(ins) and isinstance(ins[idx], dict):
+        name = ins[idx].get("name")
+        if isinstance(name, str):
+            return name
+    return None
 
 
 def _connect_impl(
@@ -2468,6 +2505,13 @@ def _connect_impl(
             # Reconnecting an existing grown input writes the same identity
             # register as the connect that created it and a later disconnect.
             op["grow_id"] = grow_id
+        else:
+            # Stable input identity for replay (see _input_slot_by_name):
+            # the register stays slot-keyed for cross-replica compatibility
+            # with the shared package, but the op resolves its own slot live.
+            to_name = _concrete_input_name(dst.get("inputs"), in_idx)
+            if to_name is not None:
+                op["to_name"] = to_name
     return apply_op(workflow, op, graph), op
 
 
@@ -2642,55 +2686,34 @@ def _demote_promotions_backing_target(workflow, host, definition, target, graph,
             if p.is_widget and p.name not in removed
         ]
 
-    # Ancestor hosts whose promoted layout the demotion changes (a widget-
-    # backed input that resolves through this definition to a demoted
-    # input), outermost first: each carries its POST-demote surviving
-    # widget-backed names, read off a replica with the demoted inputs
-    # already removed - a nested input stops being widget-backed exactly
-    # when its resolution through this definition dies, which only the
-    # post-demotion document can answer. The applier re-derives the values
-    # live and only rewrites the array when the set actually changed.
+    # Ancestor hosts: for each depth, the pre-demote slot index of every
+    # widget-backed ancestor input, aligned by depth (an unreachable
+    # ancestor contributes an empty dict, never a skip, so the applier's
+    # ``depth-1`` subscript keeps meaning "this ancestor"). The applier
+    # uses these only while the live array still has the creation-time
+    # length - which is exactly the case the LIVE ordinal cannot answer:
+    # an unrelated op may have unbound a promoted input without realigning
+    # the array, and the live ordinal then re-indexes the survivors onto
+    # the head of the stale array (reading the WRONG value for every slot
+    # after the gap). Once any demotion has realigned that ancestor, the
+    # count no longer matches the plan and the live ordinal - read off the
+    # document the concurrent writes resolved against - is the honest read.
     _promoted._invalidate_promotion_caches(defs, definition)
-    replica_work = copy.deepcopy(workflow)
-    replica_defs_for_ancestors = _engine._subgraph_defs_by_id(replica_work)
-    replica_definition_for_ancestors = replica_defs_for_ancestors.get(str(definition.get("id", "")))
-    if replica_definition_for_ancestors is not None:
-        replica_definition_for_ancestors["inputs"] = [
-            inp
-            for inp in replica_definition_for_ancestors.get("inputs") or []
-            if not (isinstance(inp, dict) and inp.get("name") in removed)
-        ]
-        _promoted._invalidate_promotion_caches(replica_defs_for_ancestors, replica_definition_for_ancestors)
-    ancestor_survivors: list[list[str]] = []
     ancestor_pre_indices: list[dict[str, int]] = []
     for depth in range(1, len(path)):
         ancestor = _navigate_subgraph_path(workflow, [str(seg) for seg in path[:depth]])
         ancestor_def = defs.get(str(ancestor.get("type", "")))
         if ancestor_def is None:
+            ancestor_pre_indices.append({})
             continue
-        replica_ancestor = _navigate_subgraph_path(replica_work, [str(seg) for seg in path[:depth]])
-        replica_ancestor_def = replica_defs_for_ancestors.get(str(replica_ancestor.get("type", "")))
-        if replica_ancestor_def is None:
-            continue
-        names = [
-            pi.name
-            for pi in _promoted.promoted_inputs(replica_ancestor_def, replica_defs_for_ancestors)
-            if pi.is_widget
-        ]
-        ancestor_survivors.append(names)
-        # Pre-demote slot index of each survivor in the ancestor's array:
-        # the only honest read at replay time, because post-demote
-        # promoted_inputs re-indexes the survivors onto the head of the
-        # (still stale-length) array and would read the removed value for
-        # every survivor after the gap.
-        pre_indices = {pi.name: pi.value_index for pi in _promoted.promoted_inputs(ancestor_def, defs) if pi.is_widget}
-        ancestor_pre_indices.append({name: pre_indices[name] for name in names if name in pre_indices})
+        ancestor_pre_indices.append(
+            {pi.name: pi.value_index for pi in _promoted.promoted_inputs(ancestor_def, defs) if pi.is_widget}
+        )
 
     return {
         "removed": sorted(removed),
         "surviving": surviving,
         "repair_ids": repair_ids,
-        "ancestor_survivors": ancestor_survivors,
         "ancestor_pre_indices": ancestor_pre_indices,
     }
 
@@ -2838,6 +2861,11 @@ def _connect_interior(
     grow_id = (dst.get("inputs") or [])[in_idx].get("grow_id")
     if grow_id is not None:
         op["grow_id"] = grow_id
+    else:
+        # Stable input identity for replay (see _input_slot_by_name).
+        to_name = _concrete_input_name(dst.get("inputs"), in_idx)
+        if to_name is not None:
+            op["to_name"] = to_name
     return apply_op(workflow, op, graph), op
 
 
@@ -2883,6 +2911,11 @@ def _disconnect_interior(
     )
     if inp.get("grow_id") is not None:
         op["grow_id"] = inp["grow_id"]
+    elif "grow" not in op:
+        # Stable input identity for replay (see _input_slot_by_name).
+        to_name = _concrete_input_name(dst.get("inputs"), in_idx)
+        if to_name is not None:
+            op["to_name"] = to_name
     return apply_op(workflow, op, graph), op
 
 
@@ -2911,6 +2944,14 @@ def _apply_interior_connect(workflow: dict, op: dict) -> None:
             (index for index, inp in enumerate(ins) if isinstance(inp, dict) and inp.get("grow_id") == grow_id),
             None,
         )
+    elif grow_id is None and op.get("to_name") is not None:
+        # Identity replay: a demotion that removed this input compacted the
+        # survivors, so the mint-time slot now addresses a different input
+        # (or none). The name is the stable identity; a name that no longer
+        # exists lost to the demotion - delete wins, in either order.
+        to_idx = _input_slot_by_name(ins, op["to_name"])
+        if to_idx is None:
+            return
     else:
         to_idx = op["to_slot"]
     if (
@@ -4757,7 +4798,16 @@ def _apply_connect(workflow: dict, op: dict, graph) -> None:
     else:
         ins = dst.get("inputs")
         grow_id = op.get("grow_id")
-        if grow_id is not None and isinstance(ins, list):
+        if grow_id is None and op.get("to_name") is not None and isinstance(ins, list):
+            # Identity replay: a demotion that removed this input compacted
+            # the survivors, so the mint-time slot now addresses a different
+            # input (or none). The name is the stable identity; a name that
+            # no longer exists lost to the demotion - delete wins, in either
+            # order.
+            to_idx = _input_slot_by_name(ins, op["to_name"])
+            if to_idx is None:
+                return
+        elif grow_id is not None and isinstance(ins, list):
             to_idx = next(
                 (index for index, inp in enumerate(ins) if isinstance(inp, dict) and inp.get("grow_id") == grow_id),
                 None,
@@ -4897,6 +4947,16 @@ def _apply_disconnect(workflow: dict, op: dict) -> None:
     ins = dst.get("inputs")
     grow = op.get("grow")
     grow_id = op.get("grow_id")
+    if grow_id is None and grow is None and op.get("to_name") is not None and isinstance(ins, list):
+        # Identity replay: a demotion that removed this input compacted the
+        # survivors, so the mint-time slot now addresses a different input
+        # (or none). The name is the stable identity; a name that no longer
+        # exists lost to the demotion - delete wins, in either order.
+        to_idx = _input_slot_by_name(ins, op["to_name"])
+        if to_idx is None:
+            return
+    else:
+        to_idx = None
     if grow_id is not None or (grow is not None and grow.get("promoted")):
         if not _lww_gate(workflow, op):
             return
@@ -4936,7 +4996,8 @@ def _apply_disconnect(workflow: dict, op: dict) -> None:
                 # replay orders produce the same saved slot.
                 ins[to_idx]["grow_id"] = op["link_id"]
         return
-    to_idx = op["to_slot"]
+    if to_idx is None:
+        to_idx = op["to_slot"]
     if (
         not isinstance(ins, list)
         or not isinstance(to_idx, int)
@@ -4986,6 +5047,14 @@ def _apply_interior_disconnect(workflow: dict, op: dict) -> None:
             (index for index, inp in enumerate(ins) if isinstance(inp, dict) and inp.get("grow_id") == grow_id),
             None,
         )
+        if to_idx is None:
+            return
+    elif op.get("to_name") is not None:
+        # Identity replay: a demotion that removed this input compacted the
+        # survivors, so the mint-time slot now addresses a different input
+        # (or none). The name is the stable identity; a name that no longer
+        # exists lost to the demotion - delete wins, in either order.
+        to_idx = _input_slot_by_name(ins, op["to_name"])
         if to_idx is None:
             return
     else:
@@ -5076,6 +5145,28 @@ def _apply_delete_node_demotion(workflow: dict, op: dict, host: dict, definition
         )
     defs = _engine._subgraph_defs_by_id(workflow)
 
+    # Each ancestor's LIVE pre-demotion layout: the widget-backed input names
+    # and their slot in the ancestor's current array. Captured before anything
+    # mutates, because the realignment below must read the survivors' values
+    # out of the array CONCURRENT WRITES resolved against (name -> live slot),
+    # and because a planned count or mint-time index cannot know that an
+    # earlier op in this same replay already realigned the array. A concurrent
+    # autogrow that lengthened the array shows up as a name this map lacks.
+    pre_ancestor_maps: dict[int, dict[str, int]] = {}
+    ancestor_path = [str(seg) for seg in op["path"]]
+    for depth in range(1, len(ancestor_path)):
+        try:
+            ancestor_host = _navigate_subgraph_path(workflow, ancestor_path[:depth])
+        except ValueError:
+            continue
+        ancestor_def = defs.get(str(ancestor_host.get("type", "")))
+        if ancestor_def is None:
+            continue
+        _promoted._invalidate_promotion_caches(defs, ancestor_def)
+        pre_ancestor_maps[depth] = {
+            pi.name: pi.value_index for pi in _promoted.promoted_inputs(ancestor_def, defs) if pi.is_widget
+        }
+
     # Boundary links owned exclusively by a demoted input leave with it -
     # including links feeding a SURVIVING node (the input proxy fans out) -
     # so collect every linkId the demoted declarations hold BEFORE they go.
@@ -5144,7 +5235,7 @@ def _apply_delete_node_demotion(workflow: dict, op: dict, host: dict, definition
     # Realigned host values: the survivors, declaration order, live values.
     host["widgets_values"] = values
     _promoted._invalidate_promotion_caches(defs, definition)
-    _realign_ancestor_hosts(workflow, op, host, graph)
+    _realign_ancestor_hosts(workflow, op, host, graph, pre_ancestor_maps)
 
 
 def _promoted_host_input_demoted(workflow: dict, dst: dict, name: str) -> bool:
@@ -5216,6 +5307,13 @@ def _demote_host_inputs_and_links(workflow: dict, op: dict, host: dict, removed:
                 link[4] = remap[target_slot]
         kept_links.append(link)
     parent["links"] = kept_links
+    # A boundary input of the parent definition that kept a removed link in
+    # its linkIds would resolve through a dead link, and a demotion applied
+    # after an interior connect (which already scrubbed it) would otherwise
+    # leave the two replay orders disagreeing about the projection.
+    for boundary in parent.get("inputs") or []:
+        if isinstance(boundary, dict) and isinstance(boundary.get("linkIds"), list):
+            boundary["linkIds"] = [lid for lid in boundary["linkIds"] if str(lid) not in removed_link_ids]
     # Scrub the source outputs that only fed a demoted input.
     for node in parent.get("nodes") or []:
         if not isinstance(node, dict):
@@ -5226,64 +5324,79 @@ def _demote_host_inputs_and_links(workflow: dict, op: dict, host: dict, removed:
     host["inputs"] = [inp for idx, inp in enumerate(host_inputs) if idx not in removed_slots]
 
 
-def _realign_ancestor_hosts(workflow: dict, op: dict, host: dict, graph) -> None:
+def _realign_ancestor_hosts(workflow: dict, op: dict, host: dict, graph, pre_ancestor_maps: dict | None = None) -> None:
     """Realign every ancestor host whose promoted widgets changed underneath it.
 
     A widget-backed input of an ancestor that resolves (through a nested
     instance) to a demoted input stops being widget-backed, and the
-    ancestor's remaining widget slots shift. The plan carries each
-    ancestor's surviving widget-backed names as captured at creation time;
-    the applier re-derives the values from the live document (post-demote
-    resolution only knows the survivors) and rewrites the array only when
-    the surviving set actually changed, so a concurrent ancestor write
-    survives the demotion exactly like a same-level one does.
+    ancestor's remaining widget slots shift.
+
+    Everything here is read off the LIVE document, because no creation-time
+    number survives compounding replays: the planned survivor COUNT matches
+    a misaligned array in the two-independent-demotions case (the second
+    demote sees a length equal to its plan and skips, leaving a value on the
+    wrong input). The one reading the live document cannot answer is where a
+    survivor's value currently SITS - post-demote ``promoted_inputs``
+    re-indexes survivors onto the head of the (still stale-length) array -
+    and two sources supply it, in this order:
+
+    * the plan's pre-demote indices, valid exactly while the live array
+      still has the creation-time widget count (a demotion strictly shrinks
+      it, so a match means no earlier demotion touched this ancestor);
+    * otherwise the live pre-demotion ordinal (``pre_ancestor_maps``,
+      snapshotted before this op mutated anything) - the layout concurrent
+      writes resolved their name->index against.
+
+    A layout that is stale WITHOUT a demotion (an unrelated op unbound a
+    promoted input and never realigned the array) only the planned indices
+    can read. The value itself is always read live, so a concurrent write
+    to a survivor is preserved exactly like a same-level one.
+
+    Rewrite happens only when the desired array differs from the current one
+    (identity AND values), which keeps replay idempotent: an already
+    realigned document - or a concurrent write that landed afterwards - is
+    left untouched unless its layout really disagrees.
     """
     from comfy_cli.cql import engine as _engine
     from comfy_cli.cql import promoted as _promoted
 
     plan = op.get("demote_promotions") or {}
-    ancestor_survivors = plan.get("ancestor_survivors") or []
-    if not ancestor_survivors:
-        return
+    planned_indices = plan.get("ancestor_pre_indices") or []
     path = [str(seg) for seg in op["path"]]
     defs = _engine._subgraph_defs_by_id(workflow)
-    for depth, survivors in enumerate(ancestor_survivors, start=1):
+    for depth in range(1, len(path)):
         ancestor = _navigate_subgraph_path(workflow, path[:depth])
         ancestor_def = defs.get(str(ancestor.get("type", "")))
         if ancestor_def is None:
             continue
         _promoted._invalidate_promotion_caches(defs, ancestor_def)
+        # The live POST-demote widget-backed inputs are the only honest
+        # survivor set: an earlier op in this same replay may have demoted
+        # more of them than this plan ever saw, and only the live document
+        # can say which are left.
         now = [p for p in _promoted.promoted_inputs(ancestor_def, defs) if p.is_widget]
-        # post-demote resolution already knows the survivors by name, so the
-        # membership test cannot distinguish "already realigned" from "stale".
-        # The ancestor's own array can: a converged doc carries exactly one
-        # slot per widget-backed input. A concurrent ancestor write (same
-        # length, different value) is preserved by leaving it alone - but
-        # only when the values already agree with the post-demote reading:
-        # a stale-length array whose values coincidentally agree slot-by-slot
-        # is indistinguishable by length alone, and the planned survivors'
-        # live reads are then equal to the current ones only if every slot
-        # already holds the right value.
+        pre_map = (pre_ancestor_maps or {}).get(depth) or {}
+        creation_indices = planned_indices[depth - 1] if depth - 1 < len(planned_indices) else {}
         current = ancestor.get("widgets_values")
-        if isinstance(current, list) and len(current) == len(survivors):
+        if not isinstance(current, list):
             continue
-        pre_indices = (plan.get("ancestor_pre_indices") or [{}] * len(ancestor_survivors))[depth - 1]
-        current_values = ancestor.get("widgets_values")
+        # While the array still has its creation-time layout (no earlier
+        # demotion realigned it) the planned indices are the honest read;
+        # past that only the live ordinal knows where a survivor sits.
+        planned_layout = len(current) == len(creation_indices)
         values: list[Any] = []
         for p in now:
-            if p.name not in survivors:
-                continue
+            idx = creation_indices.get(p.name) if planned_layout else None
+            if idx is None or not 0 <= idx < len(current):
+                idx = pre_map.get(p.name)
             value = _promoted.UNSET
-            # the live array is still at its pre-demote length, so the
-            # survivor's value sits at its pre-demote index, not the
-            # post-demote value_index promoted_inputs now reports
-            idx = pre_indices.get(p.name, p.value_index)
-            if isinstance(current_values, list) and 0 <= idx < len(current_values):
-                value = current_values[idx]
+            if isinstance(idx, int) and 0 <= idx < len(current):
+                value = current[idx]
             if value is _promoted.UNSET:
                 value = _promoted.source_value(workflow, ancestor_def, p, graph, defs)
             values.append(None if value is _promoted.UNSET else value)
-        ancestor["widgets_values"] = values
+        if values != current:
+            ancestor["widgets_values"] = values
 
 
 def _apply_interior_delete_node(workflow: dict, op: dict, graph=None) -> None:
