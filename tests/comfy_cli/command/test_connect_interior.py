@@ -576,3 +576,98 @@ def test_instance_count_terminates_on_a_self_instantiating_definition():
     # A definition that names itself cannot be expanded; it must not hang and
     # must report it as shared (more than one live instance).
     assert workflow_ops._definition_instance_count(wf, SG) > 1
+
+
+def test_delete_preserves_a_concurrent_write_to_a_surviving_widget(tmp_path, capsys):
+    """Replay is identity-based: a write to a surviving widget that lands
+    between planning and applying this delete is not overwritten by the
+    creation-time values (issue #1316 + review)."""
+    base = _workflow()
+    sg = _sg(base)
+    sg["inputs"] = [
+        {"id": "in-a", "name": "a", "type": "STRING", "linkIds": [9101]},
+        {"id": "in-b", "name": "b", "type": "STRING", "linkIds": [9102]},
+    ]
+    sg["links"] += [
+        {"id": 9101, "origin_id": -10, "origin_slot": 0, "target_id": 2011, "target_slot": 1, "type": "STRING"},
+        {"id": 9102, "origin_id": -10, "origin_slot": 1, "target_id": 2005, "target_slot": 0, "type": "STRING"},
+    ]
+    _node(base, 2011)["inputs"][1]["link"] = 9101
+    _node(base, 2005)["inputs"][0]["link"] = 9102
+    base["nodes"][0]["widgets_values"] = ["a-value", "b-value"]
+
+    _, delete_op = workflow_ops.delete_node(copy.deepcopy(base), _graph(), "70/2011", actor="a", base_version=1)
+
+    # a concurrent write to the survivor lands first
+    concurrent = copy.deepcopy(base)
+    concurrent["nodes"][0]["widgets_values"] = ["a-value", "b-CHANGED"]
+    replayed = workflow_ops.apply_op(concurrent, copy.deepcopy(delete_op), _graph())
+
+    result = _sg(replayed)
+    assert [i["name"] for i in result["inputs"]] == ["b"]
+    assert replayed["nodes"][0]["widgets_values"] == ["b-CHANGED"]
+
+
+def test_two_demotions_of_sibling_inputs_compose(tmp_path, capsys):
+    """Two independently planned demotes applied in sequence leave the host
+    with neither value — no snapshot residue (issue #1316 + review)."""
+    base = _workflow()
+    sg = _sg(base)
+    sg["inputs"] = [
+        {"id": "in-a", "name": "a", "type": "STRING", "linkIds": [9101]},
+        {"id": "in-b", "name": "b", "type": "STRING", "linkIds": [9102]},
+    ]
+    sg["links"] += [
+        {"id": 9101, "origin_id": -10, "origin_slot": 0, "target_id": 2011, "target_slot": 1, "type": "STRING"},
+        {"id": 9102, "origin_id": -10, "origin_slot": 1, "target_id": 2005, "target_slot": 0, "type": "STRING"},
+    ]
+    _node(base, 2011)["inputs"][1]["link"] = 9101
+    _node(base, 2005)["inputs"][0]["link"] = 9102
+    base["nodes"][0]["widgets_values"] = ["a-value", "b-value"]
+
+    graph = _graph()
+    _, op_a = workflow_ops.delete_node(copy.deepcopy(base), graph, "70/2011", actor="a", base_version=1)
+    _, op_b = workflow_ops.delete_node(copy.deepcopy(base), graph, "70/2005", actor="b", base_version=1)
+
+    doc = copy.deepcopy(base)
+    workflow_ops.apply_op(doc, copy.deepcopy(op_a), graph)
+    workflow_ops.apply_op(doc, copy.deepcopy(op_b), graph)
+
+    assert _sg(doc)["inputs"] == []
+    assert doc["nodes"][0]["widgets_values"] == []
+
+
+def test_delete_removes_parent_links_into_the_demoted_input(tmp_path, capsys):
+    """A parent-scope link into a demoted host input is removed with it, the
+    surviving link re-indexes, and the source output drops the dead reference."""
+    base = _workflow()
+    sg = _sg(base)
+    sg["inputs"] = [
+        {"id": "in-a", "name": "a", "type": "STRING", "linkIds": [9101]},
+        {"id": "in-b", "name": "b", "type": "STRING", "linkIds": [9102]},
+    ]
+    sg["links"] += [
+        {"id": 9101, "origin_id": -10, "origin_slot": 0, "target_id": 2011, "target_slot": 1, "type": "STRING"},
+        {"id": 9102, "origin_id": -10, "origin_slot": 1, "target_id": 2005, "target_slot": 0, "type": "STRING"},
+    ]
+    _node(base, 2011)["inputs"][1]["link"] = 9101
+    _node(base, 2005)["inputs"][0]["link"] = 9102
+    base["nodes"][0]["widgets_values"] = ["a-value", "b-value"]
+    base["nodes"][0]["inputs"] = [
+        {"name": "a", "type": "STRING", "link": 4242},
+        {"name": "b", "type": "STRING", "link": 4243},
+    ]
+    base["links"] = [[4242, 99, 0, 70, 0, "STRING"], [4243, 99, 0, 70, 1, "STRING"]]
+    base["nodes"].append({
+        "id": 99, "type": "StringSource", "inputs": [],
+        "outputs": [{"name": "STRING", "type": "STRING", "links": [4242, 4243]}],
+        "widgets_values": ["src"],
+    })
+
+    out, _op = workflow_ops.delete_node(copy.deepcopy(base), _graph(), "70/2011", actor="a", base_version=1)
+
+    host = out["nodes"][0]
+    assert [i["name"] for i in host["inputs"]] == ["b"]
+    assert out["links"] == [[4243, 99, 0, 70, 0, "STRING"]]
+    src = next(n for n in out["nodes"] if n["id"] == 99)
+    assert src["outputs"][0]["links"] == [4243]

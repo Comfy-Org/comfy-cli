@@ -202,17 +202,25 @@ Spec form:
 Minted op fields: `node_id`, `removed_links` (ids of every link incident to the
 node at mint time). An interior address such as `70/22` additionally carries
 the owner-instance `path` (`["70"]`); it is refused when the definition is
-shared by multiple live instances, or when the node is the source of a
-promoted widget (its host value would shift onto the wrong input). Replay
-removes the node, drops incident links (both the recorded ones and any link
-whose endpoint is the node), and scrubs dangling input/output references in
-that same graph scope — for an interior delete, including the definition's
-boundary `inputs[].linkIds` and `outputs[].linkIds`.
+shared by multiple live instances. When the node is the source of a promoted
+widget, the op also carries `demote_promotions`: the demoted input names, the
+surviving widget-backed input names, and (for a legacy promotion) the proxy
+migration's repair ids. Replay then removes the demoted inputs from the
+definition (and their boundary links), removes the host's markers for them
+and the parent-scope links that fed them (re-indexing the surviving links
+onto their shifted slots), realigns the host's remaining values to the
+survivors in declaration order — read live, so a concurrent survivor write
+is preserved rather than overwritten by a creation-time snapshot — and
+finally removes the node. An offline replay (no catalog) of a legacy demote
+refuses before mutating anything, because the surviving widgets only acquire
+declared slots through a migration the applier cannot run offline.
 
 An interior delete reuses the `delete_node` kind, so a consumer that predates
 `path` cannot reject it. comfy-multi-player 0.3.11 and earlier ignore `path`,
 remove the top-level node with the same id, and report the op `applied`. Send
 interior deletes only to a doc host on comfy-multi-player 0.3.12 or later.
+A `demote_promotions` delete additionally requires a doc host that applies
+the field; gating on that version happens at the send site, not here.
 
 * Idempotency: `op_id` no-op; replaying a delete of an already-absent node is a
   no-op.
