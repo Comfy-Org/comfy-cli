@@ -3,7 +3,8 @@
 A caller counting findings by node type (the agent's validate metrics) cannot
 resolve ``node_id`` itself for a converted UI workflow, so each node-scoped
 finding carries ``class_type`` when that class is in the catalog. A class the
-catalog does not know is model- or user-written text and is never echoed.
+catalog does not know is model- or user-written text and is never stamped
+into ``class_type``. Diagnostic messages may still include it.
 """
 
 from typing import Any
@@ -51,7 +52,7 @@ def test_catalog_class_is_stamped_on_a_node_finding():
     assert all(e["class_type"] == "EmptyLatentImage" for e in above)
 
 
-def test_unknown_class_is_not_echoed():
+def test_unknown_class_is_not_stamped():
     wf = {
         "1": {"class_type": "customer_jane_doe", "inputs": {}},
         "2": {"class_type": "PreviewAny", "inputs": {"source": ["1", 0]}},

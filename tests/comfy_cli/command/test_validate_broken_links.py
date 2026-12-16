@@ -80,6 +80,7 @@ def test_a_link_to_a_missing_input_slot_is_an_error_with_the_rewire(tmp_path, ca
     assert data["valid"] is False
     (err,) = [e for e in data["errors"] if e["code"] == "link_slot_out_of_range"]
     assert err["node_id"] == "2"
+    assert err["class_type"] == "TextSink"
     assert err["field"] == "text"
     assert "`connect 1.0 2.text`" in err["hint"]
     assert "don't retype" in err["hint"]
@@ -106,6 +107,14 @@ def test_interior_rows_are_addressed_through_the_instance():
     (err,) = errors
     assert err["node_id"] == "70/2011"
     assert "`connect 70/2005.0 70/2011.text`" in err["hint"]
+
+
+def test_interior_link_class_requires_a_catalog_match():
+    wf = _interior_workflow()
+    errors, _ = broken_link_findings(wf, catalog={"CLIPTextEncode": {}})
+    assert errors[0]["class_type"] == "CLIPTextEncode"
+    errors, _ = broken_link_findings(wf, catalog=OBJECT_INFO)
+    assert "class_type" not in errors[0]
 
 
 def test_a_rewired_leftover_row_is_not_an_error():

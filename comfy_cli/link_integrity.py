@@ -173,14 +173,27 @@ def _scope_findings(nodes: list, links: Any, prefix: str | None) -> tuple[list[d
     return errors, warnings
 
 
-def broken_link_findings(workflow: dict) -> tuple[list[dict], list[dict]]:
+def broken_link_findings(workflow: dict, *, catalog: dict | None = None) -> tuple[list[dict], list[dict]]:
     """``(errors, warnings)`` for every broken link row in a canvas workflow,
     top level and inside each subgraph definition (addressed through its
     first instance, as ``slots``/``set-widget`` address interior nodes)."""
     if not isinstance(workflow, dict):
         return [], []
     nodes = [n for n in workflow.get("nodes") or [] if isinstance(n, dict)]
-    errors, warnings = _scope_findings(nodes, workflow.get("links"), None)
+
+    def collect(scope: list[dict], links: Any, prefix: str | None) -> tuple[list[dict], list[dict]]:
+        errors, warnings = _scope_findings(scope, links, prefix)
+        if catalog and (errors or warnings):
+            # Link findings use editable canvas addresses, even for nodes lost during lowering.
+            base = f"{prefix}/" if prefix else ""
+            classes = {f"{base}{node.get('id')}": node.get("type") for node in scope}
+            for finding in (*errors, *warnings):
+                name = classes.get(finding["node_id"])
+                if isinstance(name, str) and name in catalog:
+                    finding["class_type"] = name
+        return errors, warnings
+
+    errors, warnings = collect(nodes, workflow.get("links"), None)
 
     defs = (workflow.get("definitions") or {}) if isinstance(workflow.get("definitions"), dict) else {}
     subgraphs = [sg for sg in defs.get("subgraphs") or [] if isinstance(sg, dict) and sg.get("id")]
@@ -198,7 +211,7 @@ def broken_link_findings(workflow: dict) -> tuple[list[dict], list[dict]]:
     for def_id, pfx in prefix.items():
         sg = by_def[def_id]
         inner = [x for x in sg.get("nodes") or [] if isinstance(x, dict)]
-        e, w = _scope_findings(inner, sg.get("links"), pfx)
+        e, w = collect(inner, sg.get("links"), pfx)
         errors.extend(e)
         warnings.extend(w)
     return errors, warnings
