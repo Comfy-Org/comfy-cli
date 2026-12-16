@@ -1,0 +1,1 @@
+- `comfy validate` findings that point at a node now carry that node's `class_type` when the class is in the catalog, so callers can group failures by node type without resolving `node_id` themselves (a converted UI workflow's ids are lowered `outer:inner` ids). An unknown class is never echoed.
