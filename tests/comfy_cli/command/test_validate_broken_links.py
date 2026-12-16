@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 
+import pytest
 from test_connect_interior import _workflow as _interior_workflow  # type: ignore[import-not-found]
 from test_workflow_validate import _run, _write, reset_singleton  # type: ignore[import-not-found]  # noqa: F401
 
@@ -153,3 +154,13 @@ def test_link_finding_omits_empty_class_even_with_an_empty_catalog_key():
     errors, _ = broken_link_findings(wf, catalog={"": {}})
     assert errors[0]["node_id"] == "2"
     assert "class_type" not in errors[0]
+
+
+@pytest.mark.parametrize("annotation", ["Note", "MarkdownNote"])
+def test_broken_link_to_annotation_omits_colliding_catalog_class(annotation):
+    wf = _canvas([7, 1, 0, 2, 6, "STRING"])
+    wf["nodes"][1].update(type=annotation, inputs=[])
+    errors, warnings = broken_link_findings(wf, catalog={annotation: {}})
+    (finding,) = errors + warnings
+    assert finding["node_id"] == "2"
+    assert "class_type" not in finding

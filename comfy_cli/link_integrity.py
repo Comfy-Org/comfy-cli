@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from comfy_cli.layout import AUTHORABLE_VIRTUAL_NODE_TYPES
+
 _PROXY_IN = "-10"
 _PROXY_OUT = "-20"
 
@@ -189,7 +191,12 @@ def broken_link_findings(workflow: dict, *, catalog: dict | None = None) -> tupl
             classes = {f"{base}{node.get('id')}": node.get("type") for node in scope}
             for finding in (*errors, *warnings):
                 name = classes.get(finding["node_id"])
-                if isinstance(name, str) and name and isinstance(catalog.get(name), dict):
+                if (
+                    isinstance(name, str)
+                    and name
+                    and name not in AUTHORABLE_VIRTUAL_NODE_TYPES
+                    and isinstance(catalog.get(name), dict)
+                ):
                     finding["class_type"] = name
         return errors, warnings
 
