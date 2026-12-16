@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import re
 import shlex
 from typing import Annotated, Any
@@ -594,11 +595,72 @@ def _all_tokens_in(tokens: list[str], field: str) -> bool:
     return True
 
 
+# Words that say nothing about which node is meant. Dropped only when ranking
+# partial matches; a query that matches in full never reaches this list.
+_PARTIAL_STOPWORDS = frozenset(
+    "a an and any as at be by can do for from get how i in into is it me my need node nodes of on or "
+    "please some that the this to use using want which with".split()
+)
+
+# Partial rows are suggestions, so the list stays short even under a large --limit.
+_PARTIAL_MATCH_MAX = 10
+
+
+def _partial_matches(tokens: list[str], catalog: list[Any]) -> list[tuple[Any, list[str]]]:
+    """Nodes matching at least half of the query's meaningful words, best first,
+    each with the words it matched. When none do, nodes named for a rare one.
+
+    Words are weighted by rarity across the catalog, so in 'kling lipsync video'
+    a node matching the rare 'kling' and 'lipsync' outranks one matching the
+    common 'video'. A word no node contains counts towards the half that must
+    match: it is a real part of the request that nothing here answers.
+    """
+    words = list(dict.fromkeys(t for t in tokens if t not in _PARTIAL_STOPWORDS))
+    if len(words) < 2:
+        return []
+    fields = [
+        (m, m.id.lower(), m.display_name.lower(), f"{m.description.lower()} {(m.category or '').lower()}")
+        for m in catalog
+    ]
+    hits: list[tuple[Any, list[tuple[str, int]]]] = []
+    seen_in: dict[str, int] = dict.fromkeys(words, 0)
+    for m, name_l, display_l, rest_l in fields:
+        matched = []
+        for w in words:
+            # A name says what a node is; a description may only mention the word.
+            strength = next(
+                (s for s, field in ((3, name_l), (2, display_l), (1, rest_l)) if _all_tokens_in([w], field)), 0
+            )
+            if strength:
+                matched.append((w, strength))
+                seen_in[w] += 1
+        if matched:
+            hits.append((m, matched))
+    needed = (len(words) + 1) // 2
+    # Descriptions mention plenty in passing, so a node named for something the
+    # query asked for comes before any that only describe it.
+    named = [(m, matched) for m, matched in hits if any(strength > 1 for _, strength in matched)]
+    near = [(m, matched) for m, matched in named if len(matched) >= needed] or [
+        (m, matched) for m, matched in hits if len(matched) >= needed
+    ]
+    if not near:
+        # 'openpose skeleton detector': one word is enough when it is rare
+        # enough in the catalog to be the subject of the query.
+        rare = {w for w in words if 0 < seen_in[w] <= max(1, len(catalog) // 100)}
+        near = [(m, matched) for m, matched in named if any(w in rare and s > 1 for w, s in matched)]
+    ranked = []
+    for m, matched in near:
+        score = sum(math.log(1 + len(catalog) / seen_in[w]) * (1 + strength / 3) for w, strength in matched)
+        ranked.append((-score, m.id, m, [w for w, _ in matched]))
+    ranked.sort(key=lambda r: (r[0], r[1]))
+    return [(m, matched) for _, _, m, matched in ranked]
+
+
 @app.command(
     "search",
     help=(
         "Search node classes by name, display name, category, or description "
-        "(case-insensitive, word-order-independent; falls back to close-name matches)."
+        "(case-insensitive, word-order-independent; falls back to partial, then close-name matches)."
     ),
 )
 @tracking.track_command("nodes")
@@ -606,7 +668,9 @@ def search_cmd(
     query: Annotated[
         str,
         typer.Argument(
-            help=("Text to search for (case-insensitive, word-order-independent; falls back to close-name matches).")
+            help=(
+                "Text to search for (case-insensitive, word-order-independent; falls back to partial, then close-name matches)."
+            )
         ),
     ],
     limit: Annotated[int, typer.Option(help="Cap output to N rows.")] = 20,
@@ -698,10 +762,26 @@ def search_cmd(
         scored.append((score, m))
 
     scored.sort(key=lambda x: (x[0], x[1].id))
-    close_match = False
+    close_match = partial_match = False
+    matched_words: dict[str, list[str]] = {}
+    # A misspelt class name written with spaces ('ksampeler advanced') is nearer
+    # to that class than to everything sharing its one correct word.
+    misspelt = (
+        not scored
+        and len(tokens) > 1
+        and bool(difflib.get_close_matches(q_joined, [m.id.lower() for m in catalog], n=1, cutoff=0.85))
+    )
     if scored:
         total_matched = len(scored)
         matched = [m for _, m in scored[: max(0, limit)]]
+    elif not misspelt and (partial := _partial_matches(tokens, catalog)):
+        # No node has every word. Rank the ones that have most of them, and say
+        # per row which words matched, so the caller can judge the gap.
+        partial_match = True
+        total_matched = len(partial)
+        partial = partial[: max(0, min(limit, _PARTIAL_MATCH_MAX))]
+        matched = [m for m, _ in partial]
+        matched_words = {m.id: words for m, words in partial}
     else:
         # Zero hits: fall back to the closest node names, so a typo
         # ('KSampeler') still points the caller at 'KSampler'. Ids are bucketed
@@ -729,6 +809,9 @@ def search_cmd(
         # the search actually found nothing and is guessing. Always present, so
         # `data["close_match"]` is a stable check rather than a key-exists probe.
         "close_match": close_match,
+        # Same contract: true when no node matched every word of the query and
+        # the rows are the nearest partial matches.
+        "partial_match": partial_match,
         "rows": [
             {
                 "name": m.id,
@@ -742,6 +825,7 @@ def search_cmd(
                 "is_api_node": m.is_api_node,
                 **({"deprecated": True} if m.deprecated else {}),
                 **({"close_match": True} if close_match else {}),
+                **({"matched_words": matched_words[m.id]} if matched_words else {}),
             }
             for m in matched
         ],
@@ -791,6 +875,11 @@ def search_cmd(
         # printing "no nodes match" there contradicts the JSON's `total`.
         if not total_matched:
             rprint(f"[dim]No nodes match {query_safe}.[/dim]")
+        elif not matched and partial_match:
+            rprint(
+                f"[dim]No nodes match all of {query_safe}; {total_matched} match part of it "
+                f"but --limit {limit} returned none.[/dim]"
+            )
         elif not matched and close_match:
             # Guesses, not matches — say so, or --limit 0 would report the
             # fallback's finds as real hits and undo the distinction above.
@@ -801,7 +890,9 @@ def search_cmd(
         elif not matched:
             rprint(f"[dim]{total_matched} node(s) match {query_safe}; --limit {limit} returned none.[/dim]")
         else:
-            if close_match:
+            if partial_match:
+                rprint(f"[dim]No nodes match all of {query_safe} — showing the nearest partial matches.[/dim]")
+            elif close_match:
                 rprint(f"[dim]No nodes match {query_safe} — showing close name matches.[/dim]")
             from rich.table import Table
 

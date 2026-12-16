@@ -258,7 +258,7 @@ class TestNotesTolerateMalformedPayloads:
             pytest.param({"id": 1, "type": "Note"}, id="missing-widgets_values"),
             pytest.param({"id": 1, "type": "Note", "widgets_values": []}, id="empty-widgets_values"),
             pytest.param({"id": 1, "type": "Note", "widgets_values": None}, id="null-widgets_values"),
-            pytest.param({"id": 1, "type": "Note", "widgets_values": {"0": "x"}}, id="dict-widgets_values"),
+            pytest.param({"id": 1, "type": "Note", "widgets_values": {}}, id="empty-dict-widgets_values"),
             pytest.param({"id": 1, "type": "Note", "widgets_values": [None]}, id="null-first-widget"),
             pytest.param({"id": 1, "type": "Note", "widgets_values": [123]}, id="non-string-first-widget"),
         ],
@@ -558,3 +558,24 @@ def test_pretty_omits_empty_id_and_subgraph_label(tmp_path):
     assert "None" not in result.output
     assert "body text" in result.output
     assert "inner body" in result.output
+
+
+@pytest.mark.parametrize(
+    ("widgets", "want"),
+    [
+        ({"widgets_values": ["listed"]}, "listed"),
+        ({"widgets_values": {"text": "by name"}}, "by name"),
+        ({"widgets_values": {"": "blank name"}}, "blank name"),
+        ({"widgets_values_named": {"text": "named only"}}, "named only"),
+        ({"widgets_values": {"a": "x", "b": "y"}}, ""),
+        ({"widgets_values": {"text": 3}}, ""),
+        ({"widgets_values": None}, ""),
+        ({}, ""),
+    ],
+)
+def test_note_text_is_read_from_every_saved_form(widgets, want):
+    from comfy_cli.workflow_print import _note_comment
+
+    node = {"id": 1, "type": "MarkdownNote", **widgets}
+    assert workflow_cmd._extract_notes({"nodes": [node]})[0]["text"] == want
+    assert _note_comment(node) == f'# note 1 "MarkdownNote": {want}'
