@@ -189,7 +189,7 @@ def broken_link_findings(workflow: dict, *, catalog: dict | None = None) -> tupl
             classes = {f"{base}{node.get('id')}": node.get("type") for node in scope}
             for finding in (*errors, *warnings):
                 name = classes.get(finding["node_id"])
-                if isinstance(name, str) and name in catalog:
+                if isinstance(name, str) and isinstance(catalog.get(name), dict):
                     finding["class_type"] = name
         return errors, warnings
 

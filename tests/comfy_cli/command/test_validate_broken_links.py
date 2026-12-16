@@ -115,6 +115,8 @@ def test_interior_link_class_requires_a_catalog_match():
     assert errors[0]["class_type"] == "CLIPTextEncode"
     errors, _ = broken_link_findings(wf, catalog=OBJECT_INFO)
     assert "class_type" not in errors[0]
+    errors, _ = broken_link_findings(wf, catalog={"CLIPTextEncode": None})
+    assert "class_type" not in errors[0]
 
 
 def test_a_rewired_leftover_row_is_not_an_error():
