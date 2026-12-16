@@ -141,9 +141,6 @@ _ALIASES: dict[str, str] = {
     "hailuo": "minimax/video_generation",
     # Video — Runway Gen-3
     "runway-i2v": "runway/image_to_video",
-    # Video — Moonvalley
-    "moonvalley-t2v": "moonvalley/prompts/text-to-video",
-    "moonvalley-i2v": "moonvalley/prompts/image-to-video",
     # Video — Pika
     "pika": "pika/generate/2.2/t2v",
     "pika-i2v": "pika/generate/2.2/i2v",
@@ -200,9 +197,6 @@ _ROUTER_IDS: dict[str, tuple[str, str | None] | None] = {
     "kling-i2v": ("kling/{model}", "kling-v2-5-turbo"),  # same id; `image` selects image2video
     "kling-lipsync": ("kling/videos-lip-sync", None),
     "hailuo": None,
-    # Moonvalley left the Router catalog; its prompt routes stay on /proxy only.
-    "moonvalley-t2v": None,
-    "moonvalley-i2v": None,
     "pika": None,
     "pika-i2v": None,
     "vidu": None,
@@ -322,9 +316,6 @@ _ENDPOINT_ALLOWLIST: list[tuple[str, str, str | None]] = [
     ("minimax/video_generation", "text-to-video", "minimax"),
     # Video — Runway
     ("runway/image_to_video", "image-to-video", "runway"),
-    # Video — Moonvalley
-    ("moonvalley/prompts/text-to-video", "text-to-video", "moonvalley"),
-    ("moonvalley/prompts/image-to-video", "image-to-video", "moonvalley"),
     # Video — Pika
     ("pika/generate/2.2/t2v", "text-to-video", "pika"),
     ("pika/generate/2.2/i2v", "image-to-video", "pika"),
@@ -350,11 +341,17 @@ _RESUME_ONLY_ALIASES: dict[str, str] = {
     "kling-extend": "kling/v1/videos/video-extend",
     "luma": "luma/generations",
     "luma-i2v": "luma/generations/image",
+    # Moonvalley (Marey) retired 2026-11-30: the prompt routes now only
+    # refuse, but a job submitted before the shutdown can still be resumed.
+    "moonvalley-t2v": "moonvalley/prompts/text-to-video",
+    "moonvalley-i2v": "moonvalley/prompts/image-to-video",
 }
 _RESUME_ONLY_ALLOWLIST: list[tuple[str, str, str | None]] = [
     ("kling/v1/videos/video-extend", "video-extend", "kling"),
     ("luma/generations", "text-to-video", "luma"),
     ("luma/generations/image", "image-to-video", "luma"),
+    ("moonvalley/prompts/text-to-video", "text-to-video", "moonvalley"),
+    ("moonvalley/prompts/image-to-video", "image-to-video", "moonvalley"),
 ]
 
 
