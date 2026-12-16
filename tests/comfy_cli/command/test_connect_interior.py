@@ -746,3 +746,200 @@ def test_nested_demote_realigns_the_ancestor_host(tmp_path, capsys):
     replayed = workflow_ops.apply_op(copy.deepcopy(base), env["data"]["op"], _graph())
     assert replayed["nodes"][0]["widgets_values"] == ["OB-value"]
     assert _sg(replayed) == _sg(result)
+
+
+def _nested_ancestor_workflow() -> dict:
+    """The nested fixture with THREE promoted inputs: outer ``oa/ob/oc``
+    project through inner ``ia/ib/ic``, each backed by its own StringSource
+    (301/302/303). The OUTER host's ``widgets_values`` is the array under
+    realignment."""
+    base = _workflow()
+    sg = _sg(base)
+    sg["inputs"] = [
+        {"id": "in-oa", "name": "oa", "type": "STRING", "linkIds": [9201]},
+        {"id": "in-ob", "name": "ob", "type": "STRING", "linkIds": [9202]},
+        {"id": "in-oc", "name": "oc", "type": "STRING", "linkIds": [9203]},
+    ]
+    inner_def = {
+        "id": "inner-def-1",
+        "name": "Inner",
+        "inputs": [
+            {"id": "ia", "name": "ia", "type": "STRING", "linkIds": [9301]},
+            {"id": "ib", "name": "ib", "type": "STRING", "linkIds": [9302]},
+            {"id": "ic", "name": "ic", "type": "STRING", "linkIds": [9303]},
+        ],
+        "outputs": [],
+        "nodes": [
+            {
+                "id": nid,
+                "type": "StringSource",
+                "inputs": [{"name": "value", "type": "STRING", "widget": {"name": "value"}, "link": link}],
+                "outputs": [{"name": "STRING", "type": "STRING", "links": []}],
+                "widgets_values": [f"deep-{name}"],
+            }
+            for nid, name, link in ((301, "a", 9301), (302, "b", 9302), (303, "c", 9303))
+        ],
+        "links": [
+            {"id": 9301, "origin_id": -10, "origin_slot": 0, "target_id": 301, "target_slot": 0, "type": "STRING"},
+            {"id": 9302, "origin_id": -10, "origin_slot": 1, "target_id": 302, "target_slot": 0, "type": "STRING"},
+            {"id": 9303, "origin_id": -10, "origin_slot": 2, "target_id": 303, "target_slot": 0, "type": "STRING"},
+        ],
+    }
+    base["definitions"]["subgraphs"].append(inner_def)
+    sg["nodes"].append(
+        {
+            "id": 300,
+            "type": "inner-def-1",
+            "inputs": [
+                {"name": "ia", "type": "STRING", "link": 9201},
+                {"name": "ib", "type": "STRING", "link": 9202},
+                {"name": "ic", "type": "STRING", "link": 9203},
+            ],
+            "outputs": [],
+            "widgets_values": ["A", "B", "C"],
+        }
+    )
+    sg["links"] += [
+        {"id": 9201, "origin_id": -10, "origin_slot": 0, "target_id": 300, "target_slot": 0, "type": "STRING"},
+        {"id": 9202, "origin_id": -10, "origin_slot": 1, "target_id": 300, "target_slot": 1, "type": "STRING"},
+        {"id": 9203, "origin_id": -10, "origin_slot": 2, "target_id": 300, "target_slot": 2, "type": "STRING"},
+    ]
+    base["nodes"][0]["widgets_values"] = ["OA-value", "OB-value", "OC-value"]
+    return base
+
+
+def _two_input_nested() -> dict:
+    """The same nested fixture trimmed to two promoted inputs (oa/ob through
+    ia/ib) - the shape the interior-connect identity findings use."""
+    base = _nested_ancestor_workflow()
+    sg = _sg(base)
+    sg["inputs"] = sg["inputs"][:2]
+    inner = [d for d in base["definitions"]["subgraphs"] if d["id"] == "inner-def-1"][0]
+    inner["inputs"] = inner["inputs"][:2]
+    inner["nodes"] = inner["nodes"][:2]
+    inner["links"] = inner["links"][:2]
+    host = [n for n in sg["nodes"] if n["id"] == 300][0]
+    host["inputs"] = host["inputs"][:2]
+    host["widgets_values"] = host["widgets_values"][:2]
+    sg["links"] = [lk for lk in sg["links"] if lk["id"] in (9201, 9202)]
+    base["nodes"][0]["widgets_values"] = base["nodes"][0]["widgets_values"][:2]
+    return base
+
+
+def test_two_nested_demotions_realign_the_ancestor_live(tmp_path, capsys):
+    """Two INDEPENDENTLY planned nested demotions converge on one ancestor
+    array in either order. The plan's survivor count cannot decide it - the
+    second demote sees a length equal to its plan - so the ancestor's
+    widget set is read from the live document and each survivor's value from
+    the layout the writes resolved against (review: two independently
+    planned nested demotions satisfy the length check while the array stays
+    misaligned)."""
+    base = _nested_ancestor_workflow()
+    graph = _graph()
+    _, del_a = workflow_ops.delete_node(copy.deepcopy(base), graph, "70/300/301", actor="a", base_version=1)
+    _, del_b = workflow_ops.delete_node(copy.deepcopy(base), graph, "70/300/302", actor="b", base_version=1)
+
+    ab = copy.deepcopy(base)
+    workflow_ops.apply_op(ab, copy.deepcopy(del_a), graph)
+    workflow_ops.apply_op(ab, copy.deepcopy(del_b), graph)
+    ba = copy.deepcopy(base)
+    workflow_ops.apply_op(ba, copy.deepcopy(del_b), graph)
+    workflow_ops.apply_op(ba, copy.deepcopy(del_a), graph)
+
+    # Only oc is still widget-backed; its positional value is C's, not
+    # whatever slot the compaction left underneath it.
+    assert ab["nodes"][0]["widgets_values"] == ["OC-value"]
+    assert ba["nodes"][0]["widgets_values"] == ["OC-value"]
+    assert _sg(ab) == _sg(ba)
+
+
+def test_an_unrelated_unlink_does_not_shift_the_realigned_value(tmp_path, capsys):
+    """A demote replayed AFTER an interior connect (which unlinked the
+    promoted input's boundary link without realigning the ancestor array)
+    still reads each survivor's value from where it SITS: the live ordinal
+    re-indexes survivors onto the head of the stale array and would hand
+    `ob` the removed `oa`'s value."""
+    base = _two_input_nested()
+    graph = _graph()
+    wired, connect_op = workflow_ops.connect(copy.deepcopy(base), graph, "70/2005", "STRING", "70/300", "ia")
+    assert connect_op["to_name"] == "ia"
+    _, delete_op = workflow_ops.delete_node(copy.deepcopy(base), graph, "70/300/301", actor="d", base_version=1)
+
+    connect_first = copy.deepcopy(wired)
+    workflow_ops.apply_op(connect_first, copy.deepcopy(delete_op), graph)
+    delete_first = copy.deepcopy(base)
+    workflow_ops.apply_op(delete_first, copy.deepcopy(delete_op), graph)
+    workflow_ops.apply_op(delete_first, copy.deepcopy(connect_op), graph)
+
+    # connect-first leaves the array stale by one slot (nothing realigned it
+    # when the boundary link went); the demote must still land ob's value.
+    assert connect_first["nodes"][0]["widgets_values"] == ["OB-value"]
+    assert delete_first["nodes"][0]["widgets_values"] == ["OB-value"]
+    assert _sg(connect_first) == _sg(delete_first)
+    assert connect_first["nodes"] == delete_first["nodes"]
+    assert connect_first["links"] == delete_first["links"]
+
+
+def test_interior_connect_replays_by_input_name_not_slot(tmp_path, capsys):
+    """A connect into a host input that a concurrent demote removed replays
+    as the no-op it always was: the mint-time slot now addresses the
+    surviving sibling, so the op resolves its own slot from the input NAME
+    it carries (review: interior connect replay uses slot 0 without
+    checking its original identity, so it connects to ib)."""
+    base = _two_input_nested()
+    graph = _graph()
+    wired, connect_op = workflow_ops.connect(copy.deepcopy(base), graph, "70/2005", "STRING", "70/300", "ia")
+    assert connect_op["to_name"] == "ia"
+    assert connect_op["to_slot"] == 0
+    _, delete_op = workflow_ops.delete_node(copy.deepcopy(base), graph, "70/300/301", actor="d", base_version=1)
+
+    connect_first = copy.deepcopy(wired)
+    workflow_ops.apply_op(connect_first, copy.deepcopy(delete_op), graph)
+    delete_first = copy.deepcopy(base)
+    workflow_ops.apply_op(delete_first, copy.deepcopy(delete_op), graph)
+    workflow_ops.apply_op(delete_first, copy.deepcopy(connect_op), graph)
+
+    # delete wins in either order: no link of the stale connect survives,
+    # and ib keeps its OWN boundary link instead of being rewired.
+    link_id = connect_op["link_id"]
+    for doc in (connect_first, delete_first):
+        host_row = [n for n in _sg(doc)["nodes"] if n["id"] == 300][0]
+        assert [i["name"] for i in host_row["inputs"]] == ["ib"]
+        assert host_row["inputs"][0]["link"] == 9202
+        assert link_id not in [str(row.get("id")) for row in _sg(doc)["links"]]
+        assert all(
+            link_id not in (out.get("links") or []) for node in _sg(doc)["nodes"] for out in node.get("outputs") or []
+        )
+    assert _sg(connect_first) == _sg(delete_first)
+    assert connect_first["nodes"] == delete_first["nodes"]
+
+
+def test_interior_disconnect_replays_by_input_name_not_slot(tmp_path, capsys):
+    """A disconnect of the host input a concurrent demote removed replays as
+    the no-op it always was: the mint-time slot now addresses the surviving
+    sibling, so the op resolves its own slot from the input NAME it carries -
+    otherwise the replay unlinks the SIBLING's wire (the same finding as the
+    connect side, one operation over)."""
+    base = _two_input_nested()
+    graph = _graph()
+    wired, connect_op = workflow_ops.connect(copy.deepcopy(base), graph, "70/2005", "STRING", "70/300", "ia")
+    unlinked, disconnect_op = workflow_ops.disconnect(copy.deepcopy(wired), graph, "70/300", "ia")
+    assert disconnect_op["to_name"] == "ia"
+    assert disconnect_op["to_slot"] == 0
+    _, delete_op = workflow_ops.delete_node(copy.deepcopy(base), graph, "70/300/301", actor="d", base_version=1)
+
+    disconnect_first = copy.deepcopy(unlinked)
+    workflow_ops.apply_op(disconnect_first, copy.deepcopy(delete_op), graph)
+    delete_first = copy.deepcopy(wired)
+    workflow_ops.apply_op(delete_first, copy.deepcopy(delete_op), graph)
+    workflow_ops.apply_op(delete_first, copy.deepcopy(disconnect_op), graph)
+
+    # The connect's own link is gone in both orders, and ib keeps its OWN
+    # boundary link rather than being unlinked by the stale disconnect.
+    for doc in (disconnect_first, delete_first):
+        host_row = [n for n in _sg(doc)["nodes"] if n["id"] == 300][0]
+        assert [i["name"] for i in host_row["inputs"]] == ["ib"]
+        assert host_row["inputs"][0]["link"] == 9202
+        assert connect_op["link_id"] not in [str(row.get("id")) for row in _sg(doc)["links"]]
+    assert _sg(disconnect_first) == _sg(delete_first)
+    assert disconnect_first["nodes"] == delete_first["nodes"]
