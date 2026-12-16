@@ -658,11 +658,15 @@ def test_delete_removes_parent_links_into_the_demoted_input(tmp_path, capsys):
         {"name": "b", "type": "STRING", "link": 4243},
     ]
     base["links"] = [[4242, 99, 0, 70, 0, "STRING"], [4243, 99, 0, 70, 1, "STRING"]]
-    base["nodes"].append({
-        "id": 99, "type": "StringSource", "inputs": [],
-        "outputs": [{"name": "STRING", "type": "STRING", "links": [4242, 4243]}],
-        "widgets_values": ["src"],
-    })
+    base["nodes"].append(
+        {
+            "id": 99,
+            "type": "StringSource",
+            "inputs": [],
+            "outputs": [{"name": "STRING", "type": "STRING", "links": [4242, 4243]}],
+            "widgets_values": ["src"],
+        }
+    )
 
     out, _op = workflow_ops.delete_node(copy.deepcopy(base), _graph(), "70/2011", actor="a", base_version=1)
 
@@ -671,3 +675,74 @@ def test_delete_removes_parent_links_into_the_demoted_input(tmp_path, capsys):
     assert out["links"] == [[4243, 99, 0, 70, 0, "STRING"]]
     src = next(n for n in out["nodes"] if n["id"] == 99)
     assert src["outputs"][0]["links"] == [4243]
+
+
+def test_nested_demote_realigns_the_ancestor_host(tmp_path, capsys):
+    """Deleting the source behind a nested promoted input demotes it, and the
+    OUTER host's values shift with it: `ob` keeps its own value instead of
+    inheriting the removed `oa`'s slot (review finding on this PR)."""
+    base = _workflow()
+    sg = _sg(base)
+    sg["inputs"] = [
+        {"id": "in-oa", "name": "oa", "type": "STRING", "linkIds": [9201]},
+        {"id": "in-ob", "name": "ob", "type": "STRING", "linkIds": [9202]},
+    ]
+    inner_def = {
+        "id": "inner-def-1",
+        "name": "Inner",
+        "inputs": [
+            {"id": "ia", "name": "ia", "type": "STRING", "linkIds": [9301]},
+            {"id": "ib", "name": "ib", "type": "STRING", "linkIds": [9302]},
+        ],
+        "outputs": [],
+        "nodes": [
+            {
+                "id": 301,
+                "type": "StringSource",
+                "inputs": [{"name": "value", "type": "STRING", "widget": {"name": "value"}, "link": 9301}],
+                "outputs": [{"name": "STRING", "type": "STRING", "links": []}],
+                "widgets_values": ["deep-a"],
+            },
+            {
+                "id": 302,
+                "type": "StringSource",
+                "inputs": [{"name": "value", "type": "STRING", "widget": {"name": "value"}, "link": 9302}],
+                "outputs": [{"name": "STRING", "type": "STRING", "links": []}],
+                "widgets_values": ["deep-b"],
+            },
+        ],
+        "links": [
+            {"id": 9301, "origin_id": -10, "origin_slot": 0, "target_id": 301, "target_slot": 0, "type": "STRING"},
+            {"id": 9302, "origin_id": -10, "origin_slot": 1, "target_id": 302, "target_slot": 0, "type": "STRING"},
+        ],
+    }
+    base["definitions"]["subgraphs"].append(inner_def)
+    sg["nodes"].append(
+        {
+            "id": 300,
+            "type": "inner-def-1",
+            "inputs": [
+                {"name": "ia", "type": "STRING", "link": 9201},
+                {"name": "ib", "type": "STRING", "link": 9202},
+            ],
+            "outputs": [],
+            "widgets_values": ["A", "B"],
+        }
+    )
+    sg["links"] += [
+        {"id": 9201, "origin_id": -10, "origin_slot": 0, "target_id": 300, "target_slot": 0, "type": "STRING"},
+        {"id": 9202, "origin_id": -10, "origin_slot": 1, "target_id": 300, "target_slot": 1, "type": "STRING"},
+    ]
+    base["nodes"][0]["widgets_values"] = ["OA-value", "OB-value"]
+    path = _write(tmp_path, base)
+
+    env = _run(["delete-node", str(path), "70/300/301"], capsys)
+
+    assert env["ok"] is True, env
+    result = json.loads(path.read_text())
+    assert result["nodes"][0]["widgets_values"] == ["OB-value"]
+    inner_host = [n for n in _sg(result)["nodes"] if n["id"] == 300][0]
+    assert inner_host["widgets_values"] == ["B"]
+    replayed = workflow_ops.apply_op(copy.deepcopy(base), env["data"]["op"], _graph())
+    assert replayed["nodes"][0]["widgets_values"] == ["OB-value"]
+    assert _sg(replayed) == _sg(result)

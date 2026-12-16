@@ -1919,6 +1919,7 @@ carries the string, and no op minted at this version does.
 `tests/comfy_cli/test_op_vocabulary_contract.py` pins the minted value, the
 warning, the replay and the refusals.
 
+<<<<<<< HEAD
 ## 28. Amendment v1.19 — 2026-12-16 (`add_node`: `agent_note` marks a note an agent wrote)
 
 ### 28.1 The field
@@ -1948,3 +1949,41 @@ optional key for the annotation types of §18:
 node property, not an op. `tests/comfy_cli/command/test_add_node_virtual_notes.py`
 pins the mark and its refusals; `tests/comfy_cli/command/test_workflow_notes.py`
 pins the report.
+=======
+## 29. Amendment v1.20 — 2026-12-16 (`delete_node` demotes the promoted-widget source)
+
+**The change.** An interior `delete_node` whose target backs a promoted
+widget no longer refuses. The minted op carries `demote_promotions`:
+`{removed, surviving, repair_ids, ancestor_survivors,
+ancestor_pre_indices}` — stable input names (and pre-demote slot indices for
+ancestor survivors), never values. Replay removes the demoted inputs from
+the definition together with every boundary link they own (including links
+feeding a surviving node), scrubs the host's markers and the parent-scope
+links into them (re-indexing surviving link targets onto their shifted
+slots), realigns the host's `widgets_values` to the surviving promoted
+widgets in declaration order — values re-derived from the live document, so
+a concurrent survivor write is preserved — and realigns every ancestor host
+whose layout changed underneath it the same way. A legacy promotion whose
+migration needs the catalog refuses at mint time and at offline replay,
+before anything mutates, for the same reason the creator refuses: the
+survivors only acquire declared slots through the migration.
+
+**Why.** No command removed a promotion, so a headless agent could not
+delete a node behind one (issue #1316: the turbo LoRA branch of the stock
+`image_anima_base_v1` template was undeletable). The refusal was the safe
+answer only while the host realignment had no owner; the demote now owns it.
+
+**Compatibility.** `demote_promotions` is additive: an op without it applies
+exactly as before, and minting it never changes the result for a consumer
+that does not demote (only the demoted inputs' values are dropped, which is
+the delete the consumer asked for). A doc host that ignores the field
+diverges — the same send-site gating question as the interior `path`
+ (§1.4): consumers that apply interior deletes must be on a version that
+applies the demotion, and the gate is a send-site decision tracked with
+that rollout, not a replay decision.
+
+**No change to §§2-8 besides §1.4 / §8.7 wording.** No op kind was added,
+removed, or re-scoped; `FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are
+untouched. `tests/comfy_cli/command/test_connect_interior.py` pins the
+demote, the realignment, the replay equality and the offline refusal.
+>>>>>>> 31a533e7 (Replay demotions by promotion identity; clean parent links; refuse offline legacy replay)
