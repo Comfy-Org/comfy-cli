@@ -1889,7 +1889,7 @@ def _stamp_finding_class_types(findings: list[dict], workflow: dict[str, Any], c
         if not isinstance(node, dict):
             continue
         class_type = node.get("class_type")
-        if isinstance(class_type, str) and class_type in catalog:
+        if isinstance(class_type, str) and class_type and class_type in catalog:
             finding["class_type"] = class_type
 
 

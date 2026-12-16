@@ -72,3 +72,12 @@ def test_non_node_finding_gets_no_class():
     non_node = [w for w in result["warnings"] if w["code"] == "non_node_key"]
     assert non_node, result
     assert all("class_type" not in w for w in non_node)
+
+
+def test_missing_class_is_not_stamped_even_with_an_empty_catalog_key():
+    catalog = _object_info()
+    catalog[""] = {}
+    result = Graph.from_object_info(catalog).validate_workflow({"1": {"class_type": "", "inputs": {}}})
+    missing = [e for e in result["errors"] if e["code"] == "missing_class_type"]
+    assert missing, result
+    assert all("class_type" not in e for e in missing)

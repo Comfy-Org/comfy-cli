@@ -145,3 +145,11 @@ def test_a_non_integer_slot_is_an_error_like_print_marks_it(tmp_path, capsys):
     env = _validate(tmp_path, capsys, wf)
     (err,) = [e for e in env["data"]["errors"] if e["code"] == "link_slot_out_of_range"]
     assert "non-integer slot" in err["message"]
+
+
+def test_link_finding_omits_empty_class_even_with_an_empty_catalog_key():
+    wf = _canvas([7, 1, 0, 2, 6, "STRING"])
+    wf["nodes"][1]["type"] = ""
+    errors, _ = broken_link_findings(wf, catalog={"": {}})
+    assert errors[0]["node_id"] == "2"
+    assert "class_type" not in errors[0]
