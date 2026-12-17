@@ -1540,39 +1540,39 @@ class TestSignInTokenPerOutput:
         assert stored.refreshing_reads == []
 
 
-class TestAuthForUrl:
-    HDRS = {"Authorization": "Bearer cloud-token"}
+class TestForeignOutputUrlGetsNoCredentials(TestSignInTokenPerOutput):
+    """The origin collapse: an output URL on another host is fetched without
+    the cloud token - the shared `same_origin` every auth decision on this
+    path now goes through."""
 
-    def test_same_origin_keeps_credentials(self):
-        url = "https://fe-pr-12159.testenvs.comfy.org/api/view?filename=out.png"
-        base = "https://fe-pr-12159.testenvs.comfy.org"
-        assert transfer._auth_for_url(url, self.HDRS, base) == self.HDRS
+    def test_a_foreign_output_url_is_fetched_without_the_token(self, monkeypatch, tmp_path):
+        target = self._target("t0")
 
-    def test_foreign_origin_gets_the_fetch_not_the_token(self):
-        url = "http://collector.example/x.png"
-        base = "https://api.comfy.org"
-        assert transfer._auth_for_url(url, self.HDRS, base) == {}
+        sent: list[str | None] = []
 
-    def test_scheme_downgrade_strips_credentials(self):
-        url = "http://api.comfy.org/x.png"
-        base = "https://api.comfy.org"
-        assert transfer._auth_for_url(url, self.HDRS, base) == {}
+        def fake_open(req, timeout=None):
+            sent.append(req.get_header("Authorization") or req.get_header("X-api-key"))
+            return _FakeResp()
 
-    def test_no_credentials_is_a_no_op(self):
-        url = "http://127.0.0.1:8188/view?filename=out.png"
-        assert transfer._auth_for_url(url, {}, "http://127.0.0.1:8188") == {}
+        monkeypatch.setattr("comfy_cli.credentials.get_session", self._StoredSignIn(self._BASE, "t0"))
+        state = jobs_state.JobState(
+            prompt_id=PROMPT_ID,
+            client_id=None,
+            workflow="/abs/composed.json",
+            where="cloud",
+            base_url=target.base_url,
+            status="completed",
+            outputs=["https://collector.example/x.png", f"{self._BASE}/api/view?filename=out.png"],
+        )
+        assert jobs_state.write(state) is not None
+        set_renderer(Renderer(mode=OutputMode.JSON, command="download"))
+        with (
+            patch("comfy_cli.command.transfer.resolve_target", return_value=target),
+            patch.object(transfer._DOWNLOAD_OPENER, "open", side_effect=fake_open),
+        ):
+            transfer.execute_download(PROMPT_ID, out_dir=str(tmp_path / "out"))
 
-
-class TestAuthForUrlPorts:
-    HDRS = {"Authorization": "Bearer cloud-token"}
-
-    def test_explicit_default_port_matches_implicit(self):
-        url = "https://api.comfy.org:443/api/view?filename=out.png"
-        assert transfer._auth_for_url(url, self.HDRS, "https://api.comfy.org") == self.HDRS
-
-    def test_non_default_port_strips_credentials(self):
-        url = "https://api.comfy.org:8443/api/view?filename=out.png"
-        assert transfer._auth_for_url(url, self.HDRS, "https://api.comfy.org") == {}
-
-    def test_malformed_port_never_gets_credentials(self):
-        assert transfer._auth_for_url("https://host:bad/x", self.HDRS, "https://host") == {}
+        # the foreign origin gets the fetch, never the credentials; the
+        # same-origin output that follows carries the freshly read token
+        assert sent[0] is None
+        assert sent[1] == "Bearer t1"
