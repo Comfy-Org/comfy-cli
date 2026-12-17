@@ -289,6 +289,42 @@ def test_delete_interior_node_demotes_its_promotion_and_realigns_the_host(tmp_pa
         assert replayed["nodes"][0]["widgets_values"] == result["nodes"][0]["widgets_values"]
 
 
+def test_legacy_demote_removes_the_migration_name_of_the_deleted_entry(tmp_path, capsys):
+    """A legacy layout whose two entries expose the SAME widget name gets
+    migration names ``value`` and ``value_1``. Deleting the second entry's
+    source must remove ``value_1``: the raw proxy name no longer addresses
+    it, and removing IT would take the other node's promotion while keeping
+    the deleted one's value (second-round review finding)."""
+    legacy = copy.deepcopy(_workflow())
+    sg = _sg(legacy)
+    sg["nodes"].append(
+        {
+            "id": 2006,
+            "type": "StringSource",
+            "inputs": [{"name": "value", "type": "STRING", "widget": {"name": "value"}, "link": None}],
+            "outputs": [{"name": "STRING", "type": "STRING", "links": [9006]}],
+            "widgets_values": ["v2"],
+        }
+    )
+    legacy["nodes"][0]["properties"] = {"proxyWidgets": [["2005", "value"], ["2006", "value"]]}
+    legacy["nodes"][0]["widgets_values"] = ["v1", "v2"]
+    path = _write(tmp_path, legacy)
+
+    env = _run(["delete-node", str(path), "70/2006"], capsys)
+
+    assert env["ok"] is True, env
+    assert env["data"]["op"]["demote_promotions"]["removed"] == ["value_1"]
+    result = json.loads(path.read_text())
+    rsg = _sg(result)
+    assert [i["name"] for i in rsg["inputs"]] == ["value"]
+    assert result["nodes"][0]["widgets_values"] == ["v1"]
+    assert [n["id"] for n in rsg["nodes"]] == [2005, 2011, 2012]
+
+    replayed = workflow_ops.apply_op(copy.deepcopy(legacy), env["data"]["op"], _graph())
+    assert _sg(replayed) == rsg
+    assert replayed["nodes"][0]["widgets_values"] == ["v1"]
+
+
 def test_interior_set_widget_after_interior_delete_is_a_no_op_in_either_order():
     base = _workflow()
     graph = _graph()
