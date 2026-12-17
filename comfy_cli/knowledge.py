@@ -1228,6 +1228,23 @@ def _hit_ids(block: dict) -> list[str]:
     return [m["id"] for m in block["models"]] + [f"cap:{c}" for c in caps]
 
 
+def _add_model_fits(bundle: Bundle, block: dict) -> None:
+    """Use spare bytes for the same model constraints that knowledge pick exposes.
+
+    Adding these before _fit could evict a whole model, including its
+    availability and deprecation warnings. Try each surviving row in order.
+    """
+    for entry in block.get("models", []):
+        fits = bundle.models[entry["id"]].get("fits")
+        if not isinstance(fits, dict) or not fits:
+            continue
+        entry["fits"] = fits
+        if _block_bytes(block) > MAX_BLOCK_BYTES:
+            del entry["fits"]
+        else:
+            entry["fits"] = copy.deepcopy(fits)
+
+
 def _fit(block: dict) -> None:
     """Drop whole entries until the block fits MAX_BLOCK_BYTES.
 
@@ -1509,6 +1526,8 @@ def attach(
                 bundle=bundle,
             )
         if attached:
+            if not brief:
+                _add_model_fits(bundle, block)
             payload["knowledge"] = block
     except Exception:  # noqa: BLE001 — knowledge is additive; the payload ships unchanged on any failure
         return
