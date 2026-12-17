@@ -495,8 +495,9 @@ history.
   neither `--deps` nor `--workflow` fell into `os.path.expanduser(None)` and
   died with a `TypeError` traceback instead of the promised refusal. The
   install-deps refusal is emitted as a registered error envelope
-  (`install_deps_missing_source`) so `--json` callers stay inside the error
-  contract. The 3.9 check now compares `(major, minor)` as a tuple, so a
+  (`install_deps_missing_argument`) so `--json` callers stay inside the error
+  contract, and the Python-version refusal now emits one too
+  (`install_python_version_unsupported`) instead of a red line outside it. The 3.9 check now compares `(major, minor)` as a tuple, so a
   hypothetical Python 4.0 is not refused as below 3.9.
 
 - `comfy assets library ls` reports a 401 or 403 as `cloud_unauthorized` even

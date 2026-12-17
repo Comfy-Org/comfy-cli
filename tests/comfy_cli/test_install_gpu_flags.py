@@ -77,6 +77,43 @@ def test_python_below_39_exits_without_installing(stub_install_env):
     assert result.exit_code == 1
 
 
+def test_python_below_39_emits_the_registered_envelope_in_json_mode(stub_install_env):
+    """The version gate is a typer.Exit, which the outer envelope handler
+    treats as control flow: in --json mode its refusal left stdout empty and
+    exited 1, outside the error contract. It now emits the registered
+    envelope - and the version is spelled plainly, because
+    format_python_version wraps an old one in rich markup that would sit
+    inside the message as a literal "[bold red]"."""
+    import json
+
+    with patch("comfy_cli.cmdline.EnvChecker") as checker:
+        checker.return_value.python_version = MagicMock(major=3, minor=8, micro=1)
+        with patch("comfy_cli.cmdline.utils.get_os", return_value=constants.OS.LINUX):
+            result = runner.invoke(app, ["--json", "install", "--nvidia", "--skip-manager"])
+
+    assert result.exit_code == 1
+    stub_install_env.assert_not_called()
+    envelope = json.loads(result.output.strip())
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "install_python_version_unsupported"
+    assert "3.9 or higher" in envelope["error"]["message"]
+    assert "3.8.1" in envelope["error"]["message"]
+    assert "[bold red]" not in envelope["error"]["message"], "no rich markup in the envelope"
+    assert envelope["error"]["hint"], "the registered hint reaches JSON callers"
+
+
+def test_python_below_39_still_prints_the_refusal_in_pretty_mode(stub_install_env):
+    """Pretty mode keeps the message through the renderer's error panel."""
+    with patch("comfy_cli.cmdline.EnvChecker") as checker:
+        checker.return_value.python_version = MagicMock(major=3, minor=8)
+        with patch("comfy_cli.cmdline.utils.get_os", return_value=constants.OS.LINUX):
+            result = runner.invoke(app, ["install", "--nvidia", "--skip-manager"])
+
+    assert result.exit_code == 1
+    assert "3.9 or higher" in result.output
+    stub_install_env.assert_not_called()
+
+
 def test_python_4_dot_0_is_not_refused_as_below_39(stub_install_env):
     """`major < 3 or minor < 9` refused every hypothetical 4.x release
     (4 < 3 is false, but 0 < 9 is true) — cosmetic while the branch only
