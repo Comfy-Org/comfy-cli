@@ -165,6 +165,8 @@ class TestApplySpecsNotes:
         [
             ({"op": "add_node", "class_type": "VAEDecode", "agent_note": True}, "only valid for annotation nodes"),
             ({"op": "add_node", "class_type": "Note", "agent_note": "yes"}, "true or false"),
+            ({"op": "add_node", "class_type": ["Note"], "agent_note": True}, "only valid for annotation nodes"),
+            ({"op": "add_node", "class_type": {"t": "Note"}, "agent_note": True}, "only valid for annotation nodes"),
         ],
     )
     def test_agent_note_is_refused_where_it_means_nothing(self, spec, match):

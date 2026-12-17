@@ -383,10 +383,32 @@ class TestSearch:
             ("upscaling", "ImageUpscale", True),
             ("videos", "Load Video", True),
             ("4k", "Upscale 4K", True),
+            ("texture", "CLIPTextEncode", False),
+            ("upscaler", "ImageUpscale", True),
         ],
     )
     def test_a_partial_match_is_a_word_not_a_substring(self, token, text, same):
         assert any(nodes_cmd._same_word(token, w) for w in nodes_cmd._partial_words(text)) is same
+
+    def test_separators_in_a_query_word_match_the_joined_name(self, monkeypatch, capsys):
+        from comfy_cli.cql.engine import Graph
+
+        info = {
+            "ConvertOpenPoseKeypoints": {
+                "input": {"required": {}},
+                "output": ["IMAGE"],
+                "output_name": ["IMAGE"],
+                "category": "pose",
+                "display_name": "Convert OpenPose Keypoints",
+                "description": "",
+                "output_node": False,
+                "python_module": "nodes",
+            }
+        }
+        monkeypatch.setattr(nodes_cmd, "_get_graph", lambda *a, **kw: Graph.from_object_info(info))
+        for query in ("openpose zzfoo", "open-pose zzfoo"):
+            env = _run(["search", query], capsys)
+            assert [r["name"] for r in env["data"]["rows"]] == ["ConvertOpenPoseKeypoints"], query
 
     def test_stopwords_alone_match_nothing(self, patched_loader, capsys):
         env = _run(["search", "i want the zzfoo"], capsys)

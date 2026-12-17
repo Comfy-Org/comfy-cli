@@ -5359,7 +5359,9 @@ def _agent_note_flag(spec: dict, index: int) -> bool:
     value = spec.get("agent_note", False)
     if not isinstance(value, bool):
         raise ValueError(f"spec #{index} (add_node): `agent_note` must be true or false, got {value!r}")
-    if value and spec.get("class_type") not in AUTHORABLE_VIRTUAL_NODE_TYPES:
+    class_type = spec.get("class_type")
+    # A list or dict class_type is unhashable: check the type before the set.
+    if value and not (isinstance(class_type, str) and class_type in AUTHORABLE_VIRTUAL_NODE_TYPES):
         raise ValueError(
             f"spec #{index} (add_node): `agent_note` is only valid for annotation nodes "
             f"({', '.join(sorted(AUTHORABLE_VIRTUAL_NODE_TYPES))})"

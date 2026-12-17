@@ -616,16 +616,27 @@ def _partial_words(text: str) -> frozenset[str]:
     return frozenset(words) | {a + b for a, b in zip(words, words[1:])}
 
 
+# Endings that leave a word's meaning: 'upscaling', 'upscaler' and 'upscales'
+# are all 'upscal'. Longest first, so 'ings' is tried before 's'.
+_PARTIAL_ENDINGS = ("ings", "ing", "ers", "er", "ed", "es", "s", "e")
+
+
+def _stem(word: str) -> str:
+    """The word without one known ending, when at least four letters remain."""
+    for ending in _PARTIAL_ENDINGS:
+        if word.endswith(ending) and len(word) - len(ending) >= 4:
+            return word[: -len(ending)]
+    return word
+
+
 def _same_word(token: str, word: str) -> bool:
     """Equal, or the same stem with another ending ('upscaling', 'upscaler').
 
     Substrings are fine when every word of a query must match. Here one word can
-    decide, and 'ken' in ``RefTokens`` or 'swap' in ``Swapcase`` is noise.
+    decide, so 'ken' in ``RefTokens``, 'swap' in ``Swapcase`` and 'text' in
+    'texture' are noise: only a known ending may differ.
     """
-    if token == word:
-        return True
-    short, long = sorted((token, word), key=len)
-    return len(short) >= 4 and len(long) - len(short) <= 3 and long.startswith(short[:-1] if len(short) > 5 else short)
+    return token == word or (len(token) >= 4 and len(word) >= 4 and _stem(token) == _stem(word))
 
 
 def _partial_matches(tokens: list[str], catalog: list[Any]) -> list[tuple[Any, list[str]]]:
@@ -637,7 +648,10 @@ def _partial_matches(tokens: list[str], catalog: list[Any]) -> list[tuple[Any, l
     common 'video'. A word no node contains counts towards the half that must
     match: it is a real part of the request that nothing here answers.
     """
-    words = list(dict.fromkeys(t for t in tokens if t not in _PARTIAL_STOPWORDS))
+    # Catalog words are split from names without separators ('OpenPose' gives
+    # 'open', 'pose' and 'openpose'), so 'open-pose' is matched as 'openpose'.
+    words = list(dict.fromkeys(re.sub(r"[-_./]+", "", t) for t in tokens if t not in _PARTIAL_STOPWORDS))
+    words = [w for w in words if w]
     if len(words) < 2:
         return []
     fields = [
