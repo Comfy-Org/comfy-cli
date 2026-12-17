@@ -218,11 +218,26 @@ def test_poll_bfl_refuses_uppercase_scheme_polling_url():
     assert "non-https" in str(exc_info.value)
 
 
-def test_poll_bfl_allows_loopback_polling_url():
+def test_poll_bfl_allows_loopback_polling_url(no_sleep, monkeypatch):
     """A local partner stub on 127.0.0.1 keeps working: assert_safe_url
-    refuses plaintext HTTP only for non-loopback hosts, so a loopback URL
-    gets past the scheme guard and fails on the unreachable stub with a
-    connection error instead of the scheme refusal."""
-    with pytest.raises(Exception) as exc_info:
-        poll.poll_bfl({"polling_url": "http://127.0.0.1:9/poll"}, api_key="key", timeout=0.5)
-    assert "non-https" not in str(exc_info.value)
+    refuses plaintext HTTP only for non-loopback hosts, so the loopback URL
+    gets past the scheme guard and the poll runs.
+
+    The test drives a SUCCESSFUL poll and asserts it happened: a broad
+    "raised something that is not the refusal" assertion is satisfied by
+    any failure at all - a mutation raising TypeError on the first line of
+    poll_bfl passed the old form - while this one fails unless the guard
+    lets the poll through and client.get receives the loopback URL."""
+    captured = {}
+
+    def fake_get(url, **kwargs):
+        captured["url"] = url
+        captured["api_key"] = kwargs.get("api_key")
+        return _resp({"status": "Ready", "result": {"sample": "https://cdn/x.mp4"}})
+
+    monkeypatch.setattr("comfy_cli.command.generate.client.get", fake_get)
+    result = poll.poll_bfl({"polling_url": "http://127.0.0.1:9/poll"}, api_key="key", timeout=0.5)
+
+    assert result.status == "succeeded"
+    assert "https://cdn/x.mp4" in result.image_urls
+    assert captured == {"url": "http://127.0.0.1:9/poll", "api_key": "key"}
