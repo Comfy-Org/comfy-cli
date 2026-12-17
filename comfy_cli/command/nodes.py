@@ -639,7 +639,9 @@ def _same_word(token: str, word: str) -> bool:
     return token == word or (len(token) >= 4 and len(word) >= 4 and _stem(token) == _stem(word))
 
 
-def _partial_matches(tokens: list[str], catalog: list[Any]) -> list[tuple[Any, list[str]]]:
+def _partial_matches(
+    tokens: list[str], catalog: list[Any], spelled_as: list[str] | None = None
+) -> list[tuple[Any, list[str]]]:
     """Nodes matching at least half of the query's meaningful words, best first,
     each with the words it matched. When none do, nodes named for a rare one.
 
@@ -650,12 +652,14 @@ def _partial_matches(tokens: list[str], catalog: list[Any]) -> list[tuple[Any, l
     """
     # Catalog words are split from names without separators ('OpenPose' gives
     # 'open', 'pose' and 'openpose'), so 'open-pose' is matched as 'openpose'.
-    # matched_words reports each word as the caller wrote it.
+    # matched_words reports each word as the caller wrote it: spelled_as holds
+    # the query's words before lowercasing, one per token.
+    original = spelled_as if spelled_as is not None and len(spelled_as) == len(tokens) else tokens
     spelled: dict[str, str] = {}
-    for t in tokens:
+    for t, as_written in zip(tokens, original):
         joined = re.sub(r"[-_./]+", "", t)
         if t not in _PARTIAL_STOPWORDS and joined:
-            spelled.setdefault(joined, t)
+            spelled.setdefault(joined, as_written)
     words = list(spelled)
     if len(words) < 2:
         return []
@@ -820,7 +824,7 @@ def search_cmd(
     if scored:
         total_matched = len(scored)
         matched = [m for _, m in scored[: max(0, limit)]]
-    elif not misspelt and (partial := _partial_matches(tokens, catalog)):
+    elif not misspelt and (partial := _partial_matches(tokens, catalog, spelled_as=query.split())):
         # No node has every word. Rank the ones that have most of them, and say
         # per row which words matched, so the caller can judge the gap.
         partial_match = True

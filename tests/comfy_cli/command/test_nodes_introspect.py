@@ -406,10 +406,18 @@ class TestSearch:
             }
         }
         monkeypatch.setattr(nodes_cmd, "_get_graph", lambda *a, **kw: Graph.from_object_info(info))
-        for query in ("openpose zzfoo", "open-pose zzfoo"):
+        for query in ("openpose zzfoo", "open-pose zzfoo", "Open-Pose zzfoo"):
             env = _run(["search", query], capsys)
             assert [r["name"] for r in env["data"]["rows"]] == ["ConvertOpenPoseKeypoints"], query
             assert env["data"]["rows"][0]["matched_words"] == [query.split()[0]], "reported as the caller wrote it"
+
+    def test_a_longer_word_is_not_matched_by_its_prefix(self, patched_loader, capsys):
+        # Through the command, not the helper: with _same_word's earlier prefix
+        # rule ('text' accepted for 'texture'), CLIPTextEncode is returned here
+        # as a partial match on one word of two.
+        env = _run(["search", "texture zzfoo"], capsys)
+        assert "CLIPTextEncode" not in [r["name"] for r in env["data"]["rows"]]
+        assert env["data"]["partial_match"] is False
 
     def test_stopwords_alone_match_nothing(self, patched_loader, capsys):
         env = _run(["search", "i want the zzfoo"], capsys)
