@@ -2263,3 +2263,50 @@ class TestNamedModelDisambiguation:
         assert len(boundary_query) == 200
         assert knowledge.model_candidates(b, boundary_query) == sorted(ids)[:5]
         assert knowledge.model_candidates(b, boundary_query + " ") == []
+
+
+@pytest.mark.parametrize(
+    ("query", "expected", "inverse"),
+    [
+        ("convert video to an image", None, "image-to-video"),
+        ("image from video", None, "image-to-video"),
+        ("turn a video into an image", None, "image-to-video"),
+        ("audio to video", None, "text-to-audio"),
+        ("image to text", None, "text-to-image"),
+        ("create an image from text", "text-to-image", "text-in-image"),
+        ("text into an image", "text-to-image", "text-in-image"),
+        ("put text in image", "text-in-image", None),
+        ("text into speech", "text-to-speech", "speech-to-text"),
+        ("text from speech", "speech-to-text", "text-to-speech"),
+        ("turn an image into a video", "image-to-video", None),
+        ("make a video from this image", "image-to-video", None),
+        ("video to audio", "text-to-audio", None),
+    ],
+)
+def test_pick_respects_conversion_direction(tmp_path, monkeypatch, capsys, query, expected, inverse):
+    path = _env_bundle(tmp_path, monkeypatch, manifest=None)
+    data = json.loads(path.read_text())
+    data["capabilities"] = {
+        cid: {"id": cid, "description": cid, "picks": []}
+        for cid in (
+            "image-to-video",
+            "text-to-speech",
+            "speech-to-text",
+            "text-to-audio",
+            "text-to-image",
+            "text-in-image",
+        )
+    }
+    data["capabilities"]["text-to-audio"]["aliases"] = ["Video to Audio"]
+    path.write_text(json.dumps(data))
+    rc, envelope = _run(["pick", query], capsys)
+    assert rc == 0
+    result = envelope["data"]
+    _validate(result)
+    assert result["zero_hit"] is (expected is None)
+    assert result.get("capability") == expected
+    bundle = knowledge.load_bundle()
+    assert knowledge._lookup(bundle, [query])[1] == ([expected] if expected else [])
+    if inverse:
+        assert inverse not in {row["id"] for row in result.get("candidates", [])}
+        assert inverse not in knowledge.capability_candidates(bundle, query)

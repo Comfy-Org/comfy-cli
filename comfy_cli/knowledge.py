@@ -943,6 +943,35 @@ def _key_counter(count_items: tuple[tuple[str, int], ...]) -> Counter:
     return Counter(dict(count_items))
 
 
+def _conversion_keys(bundle: Bundle, query: str) -> dict[tuple[tuple[str, int], ...], set[str]]:
+    """Keep word order for explicit conversions between two single-word media.
+
+    The word counts for "text to speech" and "speech to text" coincide.
+    Constrain only that pair, and only if the bundle names a conversion
+    in at least one direction. A different key such as "transcribe audio"
+    can still match. If both directions are requested, retain both.
+    """
+    words = _split(query)
+    allowed: dict[tuple[tuple[str, int], ...], set[str]] = defaultdict(set)
+    for i, word in enumerate(words):
+        if not i or word not in {"to", "into", "from"}:
+            continue
+        j = i + 1
+        if j < len(words) and words[j] in {"a", "an", "the", "this", "my", "your"}:
+            j += 1
+        if j >= len(words):
+            continue
+        src, dst = words[i - 1], words[j]
+        if word == "from":
+            src, dst = dst, src
+        if src == dst:
+            continue
+        key = _normalize(f"{src} to {dst}")
+        if key in bundle.normalized_capabilities or _normalize(f"{dst} to {src}") in bundle.normalized_capabilities:
+            allowed[tuple(sorted(_counts(f"{src} {dst}").items()))].add(key)
+    return allowed
+
+
 def _score_capabilities(bundle: Bundle, query: str) -> dict[str, tuple[float, int, int, int]]:
     """Every capability ``query`` touches at all, keyed to its match score.
 
@@ -973,8 +1002,11 @@ def _score_capabilities(bundle: Bundle, query: str) -> dict[str, tuple[float, in
         return {}
     words = frozenset(counts)
     literal = _normalize(query)
+    conversions = _conversion_keys(bundle, query)
     scored: dict[str, tuple[float, int, int, int]] = {}
     for count_items, key_norm, cid in bundle.capability_tokens:
+        if count_items in conversions and key_norm not in conversions[count_items]:
+            continue
         key_counts = _key_counter(count_items)
         # Normalization intentionally ignores punctuation, but a normalized key
         # may also be a prefix of a longer word ("video to videogame").  A
