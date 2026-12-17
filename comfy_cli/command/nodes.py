@@ -650,8 +650,13 @@ def _partial_matches(tokens: list[str], catalog: list[Any]) -> list[tuple[Any, l
     """
     # Catalog words are split from names without separators ('OpenPose' gives
     # 'open', 'pose' and 'openpose'), so 'open-pose' is matched as 'openpose'.
-    words = list(dict.fromkeys(re.sub(r"[-_./]+", "", t) for t in tokens if t not in _PARTIAL_STOPWORDS))
-    words = [w for w in words if w]
+    # matched_words reports each word as the caller wrote it.
+    spelled: dict[str, str] = {}
+    for t in tokens:
+        joined = re.sub(r"[-_./]+", "", t)
+        if t not in _PARTIAL_STOPWORDS and joined:
+            spelled.setdefault(joined, t)
+    words = list(spelled)
     if len(words) < 2:
         return []
     fields = [
@@ -692,7 +697,7 @@ def _partial_matches(tokens: list[str], catalog: list[Any]) -> list[tuple[Any, l
     ranked = []
     for m, matched in near:
         score = sum(math.log(1 + len(catalog) / seen_in[w]) * (1 + strength / 3) for w, strength in matched)
-        ranked.append((-score, m.id, m, [w for w, _ in matched]))
+        ranked.append((-score, m.id, m, [spelled[w] for w, _ in matched]))
     ranked.sort(key=lambda r: (r[0], r[1]))
     return [(m, matched) for _, _, m, matched in ranked]
 

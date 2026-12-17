@@ -409,6 +409,7 @@ class TestSearch:
         for query in ("openpose zzfoo", "open-pose zzfoo"):
             env = _run(["search", query], capsys)
             assert [r["name"] for r in env["data"]["rows"]] == ["ConvertOpenPoseKeypoints"], query
+            assert env["data"]["rows"][0]["matched_words"] == [query.split()[0]], "reported as the caller wrote it"
 
     def test_stopwords_alone_match_nothing(self, patched_loader, capsys):
         env = _run(["search", "i want the zzfoo"], capsys)
