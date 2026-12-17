@@ -650,6 +650,7 @@ def _extract_notes(workflow: dict) -> list[dict]:
                     "type": node_type,
                     "title": _str_or_none(n.get("title")),
                     "text": text,
+                    "agent_note": isinstance(n.get("properties"), dict) and n["properties"].get("agent_note") is True,
                     "pos": n.get("pos"),
                     "size": n.get("size"),
                     "subgraph": subgraph,

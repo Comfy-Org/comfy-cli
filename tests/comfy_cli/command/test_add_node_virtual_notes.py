@@ -151,6 +151,26 @@ class TestApplySpecsNotes:
         assert by_id[ops[0]["node_id"]]["type"] == "Note"
         assert by_id[ops[1]["node_id"]]["type"] == "MarkdownNote"
 
+    def test_an_agent_note_is_marked_in_its_properties(self):
+        specs = [
+            {"op": "add_node", "class_type": "MarkdownNote", "text": "# what I built", "agent_note": True},
+            {"op": "add_node", "class_type": "Note", "text": "a person's note"},
+        ]
+        _, ops, _ = workflow_ops.apply_specs(_base_workflow(), _graph(), specs)
+        assert ops[0]["node"]["properties"] == {"agent_note": True}, "the op carries the marker into the document"
+        assert ops[1]["node"]["properties"] == {}, "unmarked unless asked"
+
+    @pytest.mark.parametrize(
+        ("spec", "match"),
+        [
+            ({"op": "add_node", "class_type": "VAEDecode", "agent_note": True}, "only valid for annotation nodes"),
+            ({"op": "add_node", "class_type": "Note", "agent_note": "yes"}, "true or false"),
+        ],
+    )
+    def test_agent_note_is_refused_where_it_means_nothing(self, spec, match):
+        with pytest.raises(ValueError, match=match):
+            workflow_ops.apply_specs(_base_workflow(), _graph(), [spec])
+
     def test_note_without_text_is_empty_and_a_real_node_still_adds(self):
         specs = [
             {"op": "add_node", "class_type": "Note"},

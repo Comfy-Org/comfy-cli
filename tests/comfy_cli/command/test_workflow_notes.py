@@ -147,6 +147,7 @@ class TestNotes:
             "type": "MarkdownNote",
             "title": "Trigger words",
             "text": "Use **ohwx man** to fire the LoRA.",
+            "agent_note": False,
             "pos": [100, 200],
             "size": [400, 180],
             "subgraph": None,
@@ -156,6 +157,7 @@ class TestNotes:
             "type": "Note",
             "title": None,
             "text": "Set steps to 30 for the final render.",
+            "agent_note": False,
             "pos": [600, 200],
             "size": [300, 120],
             "subgraph": None,
@@ -579,3 +581,17 @@ def test_note_text_is_read_from_every_saved_form(widgets, want):
     node = {"id": 1, "type": "MarkdownNote", **widgets}
     assert workflow_cmd._extract_notes({"nodes": [node]})[0]["text"] == want
     assert _note_comment(node) == f'# note 1 "MarkdownNote": {want}'
+
+
+def test_notes_report_which_ones_an_agent_wrote(tmp_path, capsys):
+    wf = {
+        "nodes": [
+            {"id": 1, "type": "MarkdownNote", "properties": {"agent_note": True}, "widgets_values": ["mine"]},
+            {"id": 2, "type": "Note", "properties": {}, "widgets_values": ["theirs"]},
+            {"id": 3, "type": "Note", "properties": {"agent_note": "true"}, "widgets_values": ["not a bool"]},
+            {"id": 4, "type": "Note", "widgets_values": ["no properties"]},
+        ],
+        "links": [],
+    }
+    env = _run(["notes", str(_write_workflow(tmp_path, wf))], capsys)
+    assert [n["agent_note"] for n in env["data"]["notes"]] == [True, False, False, False]
