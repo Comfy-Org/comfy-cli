@@ -1191,3 +1191,31 @@ class TestRepeatedWordKeys:
     )
     def test_the_repeated_word_is_not_a_catch_all(self, query, expected):
         assert knowledge._resolve_tokens(_repeated_word_key_bundle(), query) == expected
+
+
+def test_full_search_carries_fit_constraints_only_in_spare_bytes(monkeypatch):
+    bundle = knowledge.load_bundle(cache_only=True)
+    model = bundle.models["testvid"]
+    plain = _attach(queries=["Testvid 3.0"])["knowledge"]
+    fits = {"vram_gb": {"base": 12, "large": 24}, "max_refs": 3, "source": "fixture"}
+    monkeypatch.setitem(model, "fits", fits)
+    block = _attach(queries=["Testvid 3.0"])["knowledge"]
+    assert block["models"][0]["fits"] == fits
+    block["models"][0]["fits"]["vram_gb"]["base"] = 99
+    assert fits["vram_gb"]["base"] == 12
+    assert "fits" not in _attach(queries=["Testvid 3.0"], brief=True)["knowledge"]["models"][0]
+
+    monkeypatch.setattr(knowledge, "MAX_BLOCK_BYTES", knowledge._block_bytes(plain))
+    assert _attach(queries=["Testvid 3.0"])["knowledge"] == plain
+
+
+def test_oversize_model_constraints_leave_room_for_later_rows(monkeypatch):
+    bundle = knowledge.load_bundle(cache_only=True)
+    monkeypatch.setitem(bundle.models["testvid"], "fits", {"source": "x" * knowledge.MAX_BLOCK_BYTES})
+    monkeypatch.setitem(bundle.models["lipco-3"], "fits", {"max_refs": 2})
+    block = _attach(queries=["testvid", "lipco-3"])["knowledge"]
+    first, second = block["models"]
+    assert first["id"] == "testvid" and "fits" not in first
+    assert second["fits"] == {"max_refs": 2}
+    assert block["hit_ids"] == ["testvid", "lipco-3"]
+    assert knowledge._block_bytes(block) <= knowledge.MAX_BLOCK_BYTES
