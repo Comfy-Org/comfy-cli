@@ -274,3 +274,34 @@ class TestRemoveBackground:
         # the key already gone; it must not raise.
         config_mgr.clear_background_process()
         assert config_mgr.background is None
+
+
+class TestWriteMergesForeignKeys:
+    def test_another_process_key_survives_this_write(self, config_mgr):
+        """write_config publishes this object's memory; a key another comfy
+        process wrote since this one loaded used to be erased by that write."""
+        config_mgr.config["DEFAULT"]["mine"] = "1"
+        config_mgr.write_config()
+        # another process writes its own key directly to the file
+        with open(config_mgr.get_config_file_path(), "a", encoding="utf-8") as f:
+            f.write("theirs = 2\n")
+        # this process changes only its own key in memory and saves
+        config_mgr.config["DEFAULT"]["mine"] = "1b"
+        config_mgr.write_config()
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk["DEFAULT"]["mine"] == "1b", "this process's change lands"
+        assert on_disk["DEFAULT"]["theirs"] == "2", "the other process's key survives"
+
+    def test_this_process_key_wins_over_the_same_key_on_disk(self, config_mgr):
+        """A key both touched resolves to memory, not to the on-disk value."""
+        config_mgr.config["DEFAULT"]["shared"] = "mine"
+        config_mgr.write_config()
+        with open(config_mgr.get_config_file_path(), "w", encoding="utf-8") as f:
+            f.write("[DEFAULT]\nshared = theirs\n")
+        config_mgr.write_config()
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk["DEFAULT"]["shared"] == "mine"

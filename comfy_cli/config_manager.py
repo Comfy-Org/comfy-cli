@@ -66,8 +66,20 @@ class ConfigManager:
 
         The bytes land in a sibling temp file and replace ``config.ini`` only
         when the write finishes, so a full disk cannot leave an empty file.
+
+        The on-disk state is re-read under the lock first and its FOREIGN keys -
+        ones this process never touched, written by another comfy process since
+        this one loaded - are merged in: this object's own keys win, and a key
+        the other process ADDED survives instead of being erased by this write.
         """
-        self._replace_config_file(self.config)
+        from comfy_cli import locking
+
+        path = Path(self.get_config_file_path())
+        with locking.file_lock(path.with_name("config.ini.lock")):
+            fresh = _parser_from_path(path)
+            for option, value in fresh["DEFAULT"].items():
+                self.config["DEFAULT"].setdefault(option, value)
+            self._replace_config_file(self.config)
 
     def update(self, changes: dict[str, str | None]) -> None:
         """Change only ``changes`` in the config file that is on disk now.
