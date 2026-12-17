@@ -961,3 +961,52 @@ def test_load_raw_spec_recovers_from_invalid_utf8(tmp_path, monkeypatch):
         assert cache.with_suffix(cache.suffix + ".corrupt").exists()
     finally:
         spec.load_raw_spec.cache_clear()
+
+
+def test_a_second_corrupt_cache_is_quarantined_too(tmp_path, monkeypatch):
+    """``Path.rename`` refuses when the quarantine target already exists, so
+    the second corrupt cache used to stay in place - and stay selected by
+    mtime for the rest of the TTL. ``os.replace`` makes the quarantine
+    idempotent on both platforms."""
+    cache = tmp_path / "openapi-cache.yml"
+    monkeypatch.setattr(spec, "_USER_CACHE", cache)
+    try:
+        cache.write_text("not: [valid: yaml", encoding="utf-8")
+        spec.load_raw_spec.cache_clear()
+        spec.load_raw_spec()
+        assert not cache.exists(), "the first corruption is quarantined"
+
+        cache.write_text("still: [bad: yaml", encoding="utf-8")
+        spec.load_raw_spec.cache_clear()
+        parsed = spec.load_raw_spec()
+        assert not cache.exists(), "the second corruption is quarantined too"
+        assert isinstance(parsed.get("paths"), dict), "vendored spec won"
+        assert cache.with_suffix(cache.suffix + ".corrupt").exists()
+    finally:
+        spec.load_raw_spec.cache_clear()
+
+
+def test_a_recovered_process_takes_the_next_refresh(tmp_path, monkeypatch):
+    """The recovered fallback is memoized for the life of the process
+    (``lru_cache`` stores the return value, which is why no inner
+    ``cache_clear`` is issued), and only a successful refresh re-selects the
+    file - the path that matters for the next corruption."""
+    cache = tmp_path / "openapi-cache.yml"
+    monkeypatch.setattr(spec, "_USER_CACHE", cache)
+    try:
+        cache.write_text("not: [valid: yaml", encoding="utf-8")
+        spec.load_raw_spec.cache_clear()
+        spec.load_raw_spec()
+        assert not cache.exists()
+
+        spec.write_cache(_VALID_JSON_SPEC)
+        assert spec.load_raw_spec()["openapi"] == "3.1.0", "the refresh's cache is selected again"
+
+        # and the fresh cache is corrupted: the same recovery runs again
+        cache.write_text("not: [valid: yaml", encoding="utf-8")
+        spec.load_raw_spec.cache_clear()
+        parsed = spec.load_raw_spec()
+        assert not cache.exists()
+        assert isinstance(parsed.get("paths"), dict)
+    finally:
+        spec.load_raw_spec.cache_clear()

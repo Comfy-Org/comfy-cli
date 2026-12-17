@@ -374,6 +374,21 @@ def _select_spec_path() -> Path:
     return _BUNDLED_SPEC
 
 
+def _quarantine(path: Path) -> None:
+    """Move a corrupt cache aside, so the vendored spec is what loads.
+
+    ``os.replace`` rather than ``Path.rename``: a rename refuses when the
+    quarantine target already exists (Windows: FileExistsError), which left
+    the SECOND corrupt cache unquarantined and selected by mtime for the
+    rest of the TTL - the very behaviour this recovery ends. A replace is
+    idempotent on both platforms.
+    """
+    try:
+        os.replace(path, path.with_suffix(path.suffix + ".corrupt"))
+    except OSError:
+        pass
+
+
 @lru_cache(maxsize=1)
 def load_raw_spec() -> dict[str, Any]:
     path = _select_spec_path()
@@ -390,22 +405,14 @@ def load_raw_spec() -> dict[str, Any]:
         # to None without raising, a cut inside a UTF-8 sequence raises
         # UnicodeDecodeError, a structural break raises YAMLError. Quarantine
         # the cache and fall back to the vendored spec; the next refresh
-        # rewrites it.
-        try:
-            path.rename(path.with_suffix(path.suffix + ".corrupt"))
-        except OSError:
-            pass
-        load_raw_spec.cache_clear()
+        # rewrites it (write_cache clears the caches itself).
+        _quarantine(path)
         with _BUNDLED_SPEC.open("r", encoding="utf-8") as f:
             return yaml.load(f, Loader=_YamlLoader)
     if not isinstance(parsed, dict) or not isinstance(parsed.get("paths"), dict):
         # syntactically valid but unusable (an interrupted write that happened
         # to land on a document boundary, or a stranger kind of truncation)
-        try:
-            path.rename(path.with_suffix(path.suffix + ".corrupt"))
-        except OSError:
-            pass
-        load_raw_spec.cache_clear()
+        _quarantine(path)
         with _BUNDLED_SPEC.open("r", encoding="utf-8") as f:
             return yaml.load(f, Loader=_YamlLoader)
     return parsed
