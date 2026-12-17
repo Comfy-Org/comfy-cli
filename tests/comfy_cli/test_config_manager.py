@@ -305,3 +305,40 @@ class TestWriteMergesForeignKeys:
         on_disk = configparser.ConfigParser()
         on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
         assert on_disk["DEFAULT"]["shared"] == "mine"
+
+    def test_a_removed_key_resurrects_here_and_why_removals_use_update(self, config_mgr):
+        """The merge is one-directional (memory wins), so a key this process
+        dropped from memory comes back from disk on the next write_config -
+        pinned so the contract is explicit: removals belong to
+        update({key: None}), which re-reads under the lock and writes the file
+        without the key."""
+        config_mgr.config["DEFAULT"]["gone"] = "1"
+        config_mgr.write_config()
+        # the caller removes it from memory directly, without update()
+        del config_mgr.config["DEFAULT"]["gone"]
+        config_mgr.write_config()
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert "gone" in on_disk["DEFAULT"], "write_config publishes the snapshot; the disk key survives it"
+
+        # the documented path for a removal
+        config_mgr.update({"gone": None})
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert "gone" not in on_disk["DEFAULT"], "update removes it for good"
+
+    def test_a_concurrent_removal_on_disk_does_not_survive_this_snapshot(self, config_mgr):
+        """The mirror image, pinned with it: a value another process CHANGED on
+        disk after this one read it loses to this process's memory, which is
+        why consent-style keys (tracking opt-out, cleared endpoint) are written
+        through update(), not write_config."""
+        config_mgr.config["DEFAULT"]["tracking_enabled"] = "true"
+        config_mgr.write_config()
+        with open(config_mgr.get_config_file_path(), "w", encoding="utf-8") as f:
+            f.write("[DEFAULT]\ntracking_enabled = false\n")
+        config_mgr.write_config()
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk["DEFAULT"]["tracking_enabled"] == "true", "memory wins; update() is the cross-process write"

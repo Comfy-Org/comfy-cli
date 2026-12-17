@@ -67,10 +67,21 @@ class ConfigManager:
         The bytes land in a sibling temp file and replace ``config.ini`` only
         when the write finishes, so a full disk cannot leave an empty file.
 
-        The on-disk state is re-read under the lock first and its FOREIGN keys -
-        ones this process never touched, written by another comfy process since
-        this one loaded - are merged in: this object's own keys win, and a key
-        the other process ADDED survives instead of being erased by this write.
+        The on-disk state is re-read under the lock first and its FOREIGN
+        ``DEFAULT`` keys - ones this process never touched, written by another
+        comfy process since this one loaded - are merged in: this object's own
+        keys win, and a key the other process ADDED survives instead of being
+        erased by this write. Only ``DEFAULT`` is merged, which is every
+        section the config writer produces.
+
+        The merge is one-directional: memory wins. A key this process REMOVED
+        from memory and then saved here comes back from disk, so removals
+        belong to ``update({key: None})``, which re-reads under the lock and
+        writes the file without the key - and a value another process changed
+        on disk after this one read it (a tracking opt-out, a cleared endpoint)
+        likewise loses to this process's memory, so writers of those keys use
+        ``update`` rather than ``write_config``. ``write_config`` publishes a
+        snapshot; ``update`` is the cross-process write.
         """
         from comfy_cli import locking
 
