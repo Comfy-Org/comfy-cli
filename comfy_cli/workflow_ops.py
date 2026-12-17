@@ -2680,6 +2680,19 @@ def _demote_promotions_backing_target(workflow, host, definition, target, graph,
             ids=repair_ids,
             instance_path=[str(seg) for seg in path],
         )
+        # The migration renames the target's own entries: a widget name the
+        # definition already declares (another node's promotion, say) gets a
+        # collision suffix, so the raw proxy names no longer address them.
+        # The demoted inputs are the ones the deleted node still backs IN
+        # THE REPLICA - by whatever name the migration gave them - or the
+        # applier would remove the wrong node's promotion and keep the
+        # deleted one's value (a legacy layout with two nodes exposing the
+        # same widget name had exactly that inversion).
+        removed = {
+            p.name
+            for p in _promoted.promoted_inputs(replica_definition, replica_defs)
+            if p.is_widget and p.source_node is not None and str(p.source_node) == target_id
+        }
         surviving = [
             p.name
             for p in _promoted.promoted_inputs(replica_definition, replica_defs)
