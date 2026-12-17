@@ -619,8 +619,8 @@ def _str_or_none(value: Any) -> str | None:
 def _extract_notes(workflow: dict) -> list[dict]:
     """Collect Note/MarkdownNote nodes from the top-level graph and subgraph defs.
 
-    Note text is serialized at ``widgets_values[0]`` (the sole widget both note
-    types register — see ComfyUI_frontend ``src/extensions/core/noteNode.ts``).
+    Both note types register one widget, the text; :func:`note_text` reads it
+    from each form a save can hold it in.
 
     Every container is type-checked before it is walked: ``_is_frontend_format``
     only vouches for the top-level ``nodes`` list, so ``definitions.subgraphs``,
@@ -628,6 +628,8 @@ def _extract_notes(workflow: dict) -> list[dict]:
     for a malformed-but-parseable file. A wrong type there must degrade to "no
     notes found", never to an uncaught ``TypeError``.
     """
+    from comfy_cli.workflow_print import note_text
+
     out: list[dict] = []
 
     def _scan(nodes, subgraph):
@@ -641,14 +643,14 @@ def _extract_notes(workflow: dict) -> list[dict]:
             node_type = n.get("type")
             if not isinstance(node_type, str) or node_type not in _NOTE_NODE_TYPES:
                 continue
-            wv = n.get("widgets_values")
-            text = wv[0] if isinstance(wv, list) and wv and isinstance(wv[0], str) else ""
+            text = note_text(n)
             out.append(
                 {
                     "id": n.get("id"),
                     "type": node_type,
                     "title": _str_or_none(n.get("title")),
                     "text": text,
+                    "agent_note": isinstance(n.get("properties"), dict) and n["properties"].get("agent_note") is True,
                     "pos": n.get("pos"),
                     "size": n.get("size"),
                     "subgraph": subgraph,

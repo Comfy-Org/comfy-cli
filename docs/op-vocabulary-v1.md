@@ -1910,3 +1910,33 @@ carries the string, and no op minted at this version does.
 `FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched.
 `tests/comfy_cli/test_op_vocabulary_contract.py` pins the minted value, the
 warning, the replay and the refusals.
+
+## 28. Amendment v1.19 — 2026-12-16 (`add_node`: `agent_note` marks a note an agent wrote)
+
+### 28.1 The field
+
+An agent that leaves notes on a canvas needs to tell its own notes from the
+ones a person wrote: it keeps its own current and leaves a person's alone. The
+node carries no record of who added it, so the `add_node` spec gains one
+optional key for the annotation types of §18:
+
+```json
+{"op": "add_node", "class_type": "MarkdownNote", "text": "what I built", "agent_note": true}
+```
+
+* `agent_note` (bool, default `false`). When `true`, the minted node stores
+  `properties.agent_note = true`. `op.node` is authoritative for replay (§8.5),
+  so the mark reaches every replica with the node; no replica needs to know the
+  key.
+* A non-bool value is `ValueError` at mint time, and so is `agent_note: true`
+  on any class outside `AUTHORABLE_VIRTUAL_NODE_TYPES`, including a non-string
+  `class_type` (batch: aborts atomically, `applied_count == 0`, §4).
+* `false` or absent mints the node exactly as §18 does, with `properties == {}`.
+* `comfy workflow notes` reports `agent_note` on every note: `true` only when
+  `properties.agent_note` is the boolean `true`.
+
+**No change to §§2-8.** No op kind was added, removed, or re-scoped;
+`FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched. The mark is a
+node property, not an op. `tests/comfy_cli/command/test_add_node_virtual_notes.py`
+pins the mark and its refusals; `tests/comfy_cli/command/test_workflow_notes.py`
+pins the report.
