@@ -2422,8 +2422,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "side of it, which Asset Manager answers the same way. Comfy's admins administer Comfy's side and the "
         "person a grant is to the other; only that person may accept it. Nothing changed.",
         "check the id `comfy storage grant offer` printed, and that you signed in as one of Comfy's admins or as the "
-        "person the grant is to, in the workspace its scope names; a person administering neither side gets this "
-        "answer for every id",
+        "person the grant is to, in the workspace its scope names; a person administering neither side of this "
+        "grant gets this answer for it",
     ),
     ErrorCode(
         "storage_invalid_scope",

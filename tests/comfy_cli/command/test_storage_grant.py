@@ -422,7 +422,7 @@ def test_a_missing_grant_says_a_caller_administering_neither_side_gets_it_too(ad
     error = _envelope(_invoke(*_COMMANDS[command][0]))["error"]
 
     assert error["code"] == "storage_grant_not_found"
-    assert error["hint"].endswith("a person administering neither side gets this answer for every id")
+    assert error["hint"].endswith("a person administering neither side of this grant gets this answer for it")
 
 
 def test_a_missing_grant_on_accept_says_only_the_person_it_is_to_may_accept(admin_api) -> None:
@@ -432,7 +432,9 @@ def test_a_missing_grant_on_accept_says_only_the_person_it_is_to_may_accept(admi
 
     assert error["code"] == "storage_grant_not_found"
     assert "signed in as the person the grant is to" in error["hint"]
-    assert error["hint"].endswith("one of Comfy's admins cannot accept a grant")
+    assert error["hint"].endswith(
+        "anyone else gets this answer for this grant, the admin who offered it to another person included"
+    )
 
 
 def test_the_revoke_itself_refused_exits_1_with_its_code(admin_api) -> None:
