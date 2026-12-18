@@ -15,6 +15,13 @@ def _get_python_binary(env_path: str) -> str:
     return os.path.join(env_path, "bin", "python")
 
 
+def _get_conda_python_binary(conda_prefix: str) -> str:
+    # conda keeps python.exe in the environment root on Windows, not in Scripts.
+    if platform.system() == "Windows":
+        return os.path.join(conda_prefix, "python.exe")
+    return os.path.join(conda_prefix, "bin", "python")
+
+
 def _is_externally_managed() -> bool:
     """Detect PEP 668 externally-managed Python (e.g. Ubuntu 24.04 system Python)."""
     stdlib = sysconfig.get_path("stdlib")
@@ -28,7 +35,7 @@ def resolve_workspace_python(workspace_path: str | None = None) -> str:
             return python
 
     if conda_prefix := os.environ.get("CONDA_PREFIX"):
-        python = _get_python_binary(conda_prefix)
+        python = _get_conda_python_binary(conda_prefix)
         if os.path.isfile(python):
             return python
 
