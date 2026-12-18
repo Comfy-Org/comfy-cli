@@ -2675,9 +2675,8 @@ def _demote_promotions_backing_target(workflow, host, definition, target, graph,
                 f"{'/'.join(path)} behind legacy proxyWidgets entries; removing them needs the node "
                 "catalog — pass a catalog so the legacy layout can be migrated first"
             )
-        repair_ids = _promoted.plan_repair_ids(
-            [str(seg) for seg in path], _promoted.plan_proxy_migration(workflow, host, graph, defs)
-        )
+        migration_entries = _promoted.plan_proxy_migration(workflow, host, graph, defs)
+        repair_ids = _promoted.plan_repair_ids([str(seg) for seg in path], migration_entries)
         work = copy.deepcopy(workflow)
         replica_host = _navigate_subgraph_path(work, [str(seg) for seg in path])
         replica_defs = _engine._subgraph_defs_by_id(work)
@@ -2702,11 +2701,41 @@ def _demote_promotions_backing_target(workflow, host, definition, target, graph,
             for p in _promoted.promoted_inputs(replica_definition, replica_defs)
             if p.is_widget and p.source_node is not None and str(p.source_node) == target_id
         }
+        # A legacy PrimitiveNode promotion is not backed by its own node in
+        # the migrated layout: the migration bypasses the primitive and wires
+        # its consumers, so the promoted input's source_node names a
+        # CONSUMER and the replica read above finds nothing. The migration
+        # entry still knows the original (primitive) node, and its resolved
+        # name is the declaration the demotion must remove - otherwise the
+        # primitive is deleted while its proxy tuple and positional value
+        # stay behind.
+        removed |= {
+            str(e.name)
+            for e in migration_entries
+            if getattr(e, "name", None) and str(getattr(e, "source_node", "")) == target_id
+        }
         surviving = [
             p.name
             for p in _promoted.promoted_inputs(replica_definition, replica_defs)
             if p.is_widget and p.name not in removed
         ]
+
+    # An ancestor whose values still sit in proxyWidgets order is a layout
+    # this plan cannot read: the indices below are declaration-ordered while
+    # that ancestor's array is proxy-ordered, so the realignment would read
+    # the wrong slot (review finding). Reconciling an ancestor means flushing
+    # its legacy tuples, which needs the catalog and per-ancestor repair ids
+    # this plan does not carry yet - so refuse BEFORE anything mutates,
+    # instead of demoting into a misalignment no later flush can repair.
+    for depth in range(1, len(path)):
+        ancestor = _navigate_subgraph_path(workflow, [str(seg) for seg in path[:depth]])
+        if _promoted._proxy_tuples(ancestor):
+            raise ValueError(
+                f"node {'/'.join([*path, target_id])} backs a promoted widget of subgraph {'/'.join(path)} "
+                f"whose ancestor at {'/'.join([*path[:depth]])} still holds legacy proxyWidgets entries; "
+                "removing them needs that ancestor's value layout reconciled first (a catalog flush of "
+                "its own tuples), which this operation does not carry yet"
+            )
 
     # Ancestor hosts: for each depth, the pre-demote slot index of every
     # widget-backed ancestor input, aligned by depth (an unreachable
@@ -2969,10 +2998,20 @@ def _apply_interior_connect(workflow: dict, op: dict) -> None:
     elif grow_id is None and op.get("to_name") is not None:
         # Identity replay: a demotion that removed this input compacted the
         # survivors, so the mint-time slot now addresses a different input
-        # (or none). The name is the stable identity; a name that no longer
-        # exists lost to the demotion - delete wins, in either order.
+        # (or none), and the name is the stable identity. Two refusals:
+        # a name that no longer exists lost to the demotion (delete wins),
+        # and a name that resolved to a DIFFERENT slot than this op minted
+        # is refused too - the LWW register is slot-keyed on both sides of
+        # the wire, so an op minted before the compaction cannot claim the
+        # register a post-compaction op minted against the same name holds;
+        # letting it through would make the winner arrival-ordered, which
+        # is the order dependence the register exists to remove. The shared
+        # package no-ops this op (its minted slot does not exist there),
+        # so refusing keeps the two implementations convergent, and the
+        # single-writer path is unaffected: the demotion re-maps the
+        # surviving link onto its shifted slot itself.
         to_idx = _input_slot_by_name(ins, op["to_name"])
-        if to_idx is None:
+        if to_idx is None or to_idx != op.get("to_slot"):
             return
     else:
         to_idx = op["to_slot"]
@@ -4824,11 +4863,15 @@ def _apply_connect(workflow: dict, op: dict, graph) -> None:
         if grow_id is None and op.get("to_name") is not None and isinstance(ins, list):
             # Identity replay: a demotion that removed this input compacted
             # the survivors, so the mint-time slot now addresses a different
-            # input (or none). The name is the stable identity; a name that
-            # no longer exists lost to the demotion - delete wins, in either
-            # order.
+            # input (or none). The name is the stable identity: a name that
+            # no longer exists lost to the demotion (delete wins), and a name
+            # that resolved to a different slot than this op minted is refused
+            # on the same register-identity grounds the interior branch
+            # documents - the register is slot-keyed on both sides of the
+            # wire, and the shared package no-ops a minted slot that no
+            # longer exists there.
             to_idx = _input_slot_by_name(ins, op["to_name"])
-            if to_idx is None:
+            if to_idx is None or to_idx != op.get("to_slot"):
                 return
         elif grow_id is not None and isinstance(ins, list):
             to_idx = next(
@@ -5166,6 +5209,18 @@ def _apply_delete_node_demotion(workflow: dict, op: dict, host: dict, definition
             "proxyWidgets entry whose surviving widgets only acquire declared slots through "
             "the proxy migration"
         )
+    # The same guard for an ANCESTOR that still holds legacy tuples: its value
+    # layout is proxy-ordered, the realignment below would read the wrong
+    # slot, and the plan carries no repair ids for the ancestor's own
+    # flush - so refuse here too, before anything mutates.
+    for depth in range(1, len(op["path"])):
+        ancestor = _navigate_subgraph_path(workflow, [str(seg) for seg in op["path"][:depth]])
+        if _promoted._proxy_tuples(ancestor):
+            raise ValueError(
+                "replaying this delete needs the ancestor's legacy layout reconciled first: the "
+                f"host at {'/'.join([str(s) for s in op['path'][:depth]])} still holds proxyWidgets "
+                "entries, so its value order is not the declaration order this demotion aligns by"
+            )
     defs = _engine._subgraph_defs_by_id(workflow)
 
     # Each ancestor's LIVE pre-demotion layout: the widget-backed input names

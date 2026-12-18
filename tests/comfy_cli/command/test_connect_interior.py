@@ -979,3 +979,100 @@ def test_interior_disconnect_replays_by_input_name_not_slot(tmp_path, capsys):
         assert connect_op["link_id"] not in [str(row.get("id")) for row in _sg(doc)["links"]]
     assert _sg(disconnect_first) == _sg(delete_first)
     assert disconnect_first["nodes"] == delete_first["nodes"]
+
+
+def test_a_connect_minted_before_the_compaction_loses_to_one_minted_after():
+    """The LWW register is slot-keyed on both sides of the wire, so a connect
+    minted BEFORE the demotion cannot claim the register a connect minted
+    AFTER it holds against the same name: refusing the shifted replay keeps
+    the winner independent of arrival order, which is what the register
+    exists for (review finding)."""
+    base = _two_input_nested()
+    graph = _graph()
+    # X minted against the pre-delete layout: ib sits at slot 1
+    _, x = workflow_ops.connect(copy.deepcopy(base), graph, "70/2005", "STRING", "70/300", "ib")
+    assert x["to_slot"] == 1 and x["to_name"] == "ib"
+    # the delete removes ia and compacts ib onto slot 0
+    deleted, delete_op = workflow_ops.delete_node(copy.deepcopy(base), graph, "70/300/301", actor="d", base_version=1)
+    # Y minted against the post-delete layout: ib sits at slot 0
+    _, y = workflow_ops.connect(copy.deepcopy(deleted), graph, "70/2005", "STRING", "70/300", "ib")
+    assert y["to_slot"] == 0
+
+    for first, second in ((x, y), (y, x)):
+        doc = copy.deepcopy(base)
+        workflow_ops.apply_op(doc, copy.deepcopy(delete_op), graph)
+        workflow_ops.apply_op(doc, copy.deepcopy(first), graph)
+        workflow_ops.apply_op(doc, copy.deepcopy(second), graph)
+        host = [n for n in _sg(doc)["nodes"] if n["id"] == 300][0]
+        assert host["inputs"][0]["link"] == y["link_id"], "the post-compaction connect wins in either order"
+        assert x["link_id"] not in [str(row.get("id")) for row in _sg(doc)["links"]]
+
+    # single writer: the demotion re-maps the surviving link itself, so the
+    # refusal above costs the replay path nothing
+    doc = copy.deepcopy(base)
+    wired, solo = workflow_ops.connect(doc, graph, "70/2005", "STRING", "70/300", "ib")
+    workflow_ops.apply_op(wired, copy.deepcopy(delete_op), graph)
+    host = [n for n in _sg(wired)["nodes"] if n["id"] == 300][0]
+    assert host["inputs"][0]["link"] == solo["link_id"], "the link survives the compaction, re-targeted"
+
+
+def test_deleting_a_legacy_primitive_source_removes_its_promotion(tmp_path, capsys):
+    """A legacy PrimitiveNode promotion is migrated to its CONSUMERS, so the
+    promoted input's source_node names a consumer, not the primitive: reading
+    the demoted names off the replica alone finds nothing, the primitive is
+    deleted, and its proxy tuple and positional value stay behind (review
+    finding). The migration entry knows the original node, and its resolved
+    name is what the demotion removes."""
+    base = _workflow()
+    sg = _sg(base)
+    sg["nodes"].append(
+        {
+            "id": 301,
+            "type": "PrimitiveNode",
+            "outputs": [{"name": "STRING", "type": "STRING", "links": [9501], "widget": {"name": "text"}}],
+            "widgets_values": ["old prompt"],
+        }
+    )
+    sg["links"].append(
+        {"id": 9501, "origin_id": 301, "origin_slot": 0, "target_id": 2011, "target_slot": 1, "type": "STRING"}
+    )
+    _node(base, 2011)["inputs"][1]["link"] = 9501
+    base["nodes"][0]["properties"] = {"proxyWidgets": [["301", "value"]]}
+    base["nodes"][0]["widgets_values"] = ["old prompt"]
+    path = _write(tmp_path, base)
+
+    env = _run(["delete-node", str(path), "70/301"], capsys)
+
+    assert env["ok"] is True, env
+    assert env["data"]["op"]["demote_promotions"]["removed"] == ["value"]
+    result = json.loads(path.read_text())
+    host = result["nodes"][0]
+    assert [n["id"] for n in _sg(result)["nodes"]] == [2005, 2011, 2012], "the primitive is gone"
+    assert "value" not in [i["name"] for i in _sg(result)["inputs"]], "its promotion is removed with it"
+    assert "proxyWidgets" not in host.get("properties", {}), "the legacy tuple is flushed"
+    assert host["widgets_values"] == [], "and the positional value with it"
+
+
+def test_a_nested_delete_refuses_while_an_ancestor_holds_legacy_tuples(tmp_path, capsys):
+    """An ancestor whose values still sit in proxyWidgets order is a layout
+    the demotion cannot read: its indices are declaration-ordered while that
+    ancestor's array is proxy-ordered, so the realignment would read the
+    wrong slot. Refusing before any mutation beats demoting into a
+    misalignment no later flush can repair (review finding)."""
+    base = _two_input_nested()
+    # the OUTER host (node 70) keeps its two values in proxy order, pending
+    # migration: OA declared first, but the array holds OB's value first
+    base["nodes"][0]["properties"] = {"proxyWidgets": [["300", "ob"], ["300", "oa"]]}
+    base["nodes"][0]["widgets_values"] = ["OB-value", "OA-value"]
+    path = _write(tmp_path, base)
+    before = path.read_text()
+
+    env = _run(["delete-node", str(path), "70/300/301"], capsys)
+
+    assert env["ok"] is False, env
+    assert "legacy proxyWidgets" in env["error"]["message"]
+    assert path.read_text() == before, "nothing was written"
+    # and the op it did not mint replays to a refusal, not a mutation
+    graph = _graph()
+    with pytest.raises(ValueError, match="value layout reconciled first"):
+        workflow_ops.delete_node(copy.deepcopy(base), graph, "70/300/301", actor="a", base_version=1)
