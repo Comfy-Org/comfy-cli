@@ -278,6 +278,9 @@ def test_an_empty_id_is_refused_before_any_call(admin_api, command, location_id)
     result = _invoke(command, location_id)
 
     assert result.exit_code == 2
+    error = _envelope(result)["error"]
+    assert error["code"] == "usage_error"
+    assert "a storage location id is not empty" in error["message"]
     assert admin_api.received == []
 
 
