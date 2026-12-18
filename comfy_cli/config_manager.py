@@ -88,9 +88,18 @@ class ConfigManager:
         path = Path(self.get_config_file_path())
         with locking.file_lock(path.with_name("config.ini.lock")):
             fresh = _parser_from_path(path)
-            for option, value in fresh.items("DEFAULT", raw=True):
-                self.config["DEFAULT"].setdefault(option, value)
-            self._replace_config_file(self.config)
+            # This object's own keys win; keys only ANOTHER process wrote are
+            # written through without being adopted into this object's memory.
+            # Adopting one (a setdefault) would copy that process's value into
+            # a long-lived singleton, and this process's next save would then
+            # write the stale copy back over the owner's later change - a
+            # background launch's second save could undo a tracking opt-out
+            # made in between. Membership is tested, never the value: reading
+            # an existing value runs interpolation, and a legitimate workspace
+            # path carrying %(name)s syntax must not make the save raise.
+            for option in self.config["DEFAULT"]:
+                fresh["DEFAULT"][option] = self.config["DEFAULT"].get(option, raw=True)
+            self._replace_config_file(fresh)
 
     def update(self, changes: dict[str, str | None]) -> None:
         """Change only ``changes`` in the config file that is on disk now.

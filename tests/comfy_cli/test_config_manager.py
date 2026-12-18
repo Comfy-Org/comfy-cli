@@ -357,6 +357,52 @@ class TestWriteMergesForeignKeys:
 
         on_disk = configparser.ConfigParser()
         on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
-        assert on_disk["DEFAULT"].get("foreign", raw=True) == "50%%"
-        assert config_mgr.config["DEFAULT"]["foreign"] == "50%", "the merged value round-trips"
+        assert on_disk["DEFAULT"].get("foreign", raw=True) == "50%%", "the file keeps the escape"
         assert on_disk["DEFAULT"]["foreign"] == "50%"
+        # the foreign value is written THROUGH, not adopted into memory: a
+        # long-lived singleton holding another process's value would write it
+        # back over that process's later change
+        assert "foreign" not in config_mgr.config["DEFAULT"], "the singleton does not adopt it"
+
+    def test_an_adopted_key_does_not_overwrite_a_later_change_by_its_owner(self, config_mgr):
+        """The SingletonShape: launch saves twice, and another process writes
+        in between. If the first save copied the foreign value into this
+        object's memory, the second save would write that stale copy back
+        over the owner's change - undoing a tracking opt-out (review
+        finding, with a repro on 0962d66b)."""
+        config_mgr.config["DEFAULT"]["mine"] = "1"
+        config_mgr.write_config()
+        # a concurrent process sets the consent key; our first save writes it
+        # through, WITHOUT adopting it
+        with open(config_mgr.get_config_file_path(), "a", encoding="utf-8") as f:
+            f.write("tracking_enabled = True\n")
+        config_mgr.write_config()
+        # the OWNING process turns tracking off - it has its own singleton, so
+        # it rewrites the file directly (this object's memory never sees that
+        # write, which is exactly what the stale snapshot would clobber)
+        with open(config_mgr.get_config_file_path(), "w", encoding="utf-8") as f:
+            f.write("[DEFAULT]\nmine = 1\ntracking_enabled = False\n")
+        # our second save must not resurrect the value we merely wrote through
+        config_mgr.config["DEFAULT"]["mine"] = "2"
+        config_mgr.write_config()
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk["DEFAULT"]["tracking_enabled"] == "False", "the opt-out survives our second save"
+        assert on_disk["DEFAULT"]["mine"] == "2"
+
+    def test_a_path_with_interpolation_syntax_does_not_break_the_save(self, config_mgr):
+        """Membership is tested, never the value: a workspace path carrying
+        %(name)s syntax must not make write_config raise - a setdefault on an
+        existing option would read it through interpolation (review finding)."""
+        config_mgr.config["DEFAULT"]["mine"] = "1"
+        config_mgr.write_config()
+        with open(config_mgr.get_config_file_path(), "a", encoding="utf-8") as f:
+            f.write("background_log = /tmp/Comfy%(missing)s/log.txt\n")
+
+        config_mgr.config["DEFAULT"]["mine"] = "2"
+        config_mgr.write_config()  # must not raise InterpolationMissingOptionError
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk.get("DEFAULT", "background_log", raw=True) == "/tmp/Comfy%(missing)s/log.txt"
