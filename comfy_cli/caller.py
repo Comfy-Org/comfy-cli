@@ -142,9 +142,12 @@ def detect_mcp_client(env: Mapping[str, str] | None = None) -> str | None:
     """
     e = env if env is not None else os.environ
     value = (e.get("COMFY_MCP_CLIENT") or "").strip().lower()
-    # Drop anything up to the last "@" first: collapsing characters below would
-    # otherwise turn "user:secret@host" into a slug that still holds the secret.
-    value = _MCP_CLIENT_DISALLOWED.sub("-", value.rsplit("@", 1)[-1]).strip("-")
+    # Drop any query or fragment, then anything up to the last "@", before the
+    # collapse below: it turns ":", "?", "=", "#" into "-", after which neither
+    # "https://host/?token=secret" nor "user:secret@host" reads as a URL any
+    # more, and the secret would ride on as slug text.
+    value = re.split(r"[?#]", value, maxsplit=1)[0].rsplit("@", 1)[-1]
+    value = _MCP_CLIENT_DISALLOWED.sub("-", value).strip("-")
     if not value or value in _BOOLEAN_TOKENS:
         return None
     return value

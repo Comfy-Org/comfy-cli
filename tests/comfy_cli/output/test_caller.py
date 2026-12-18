@@ -267,6 +267,21 @@ class TestDetectMcpClient:
     def test_userinfo_is_dropped_before_collapsing(self):
         assert detect_mcp_client(env={"COMFY_MCP_CLIENT": "https://svc:s3cret@client.example/x"}) == "client.example/x"
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "https://client.example/?token=s3cret#private",
+            "https://client.example/#private?token=s3cret",
+            "https://u:s3cret@client.example/?token=s3cret",
+            "client?private=s3cret",
+        ],
+    )
+    def test_query_and_fragment_are_dropped_before_collapsing(self, value):
+        name = detect_mcp_client(env={"COMFY_MCP_CLIENT": value})
+        assert name is not None
+        for secret in ("s3cret", "private", "token"):
+            assert secret not in name, f"{secret!r} survived in {name!r} from {value!r}"
+
     def test_name_is_stripped_and_lowercased(self):
         assert detect_mcp_client(env={"COMFY_MCP_CLIENT": " Cursor-VSCode "}) == "cursor-vscode"
 
