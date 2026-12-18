@@ -289,9 +289,17 @@ _caller_kind = _sanitize_caller_kind(_caller.kind)
 _caller_kind_is_custom = _caller.source_env == "COMFY_USER_AGENT"
 # The assistant behind an MCP server driving this CLI (``COMFY_MCP_CLIENT``),
 # sanitized like a custom caller label, or None when no server named one. Sent
-# as ``mcp_client`` on consent-gated events only; see ``_dispatch``.
-_mcp_client_raw = detect_mcp_client()
-_mcp_client = _sanitize_caller_kind(_mcp_client_raw) if _mcp_client_raw else None
+# as ``mcp_client`` on consent-gated events only; see ``_dispatch``. Only for an
+# agentic caller: a stale value inherited by a human at a TTY would otherwise
+# credit their usage to an assistant beside ``caller_kind="user"``.
+
+
+def _resolve_mcp_client(caller, env=None) -> str | None:
+    raw = detect_mcp_client(env) if caller.agentic else None
+    return _sanitize_caller_kind(raw) if raw else None
+
+
+_mcp_client = _resolve_mcp_client(_caller)
 
 
 def _intrinsic_caller_kind() -> str:
@@ -907,7 +915,7 @@ def _dispatch(
     distinct_id: str | None,
     mixpanel_name: str | None = None,
     caller_kind: str | None = None,
-    include_mcp_client: bool = True,
+    include_mcp_client: bool = False,
 ):
     """Fan an event out to every provider. Enriches with cli_version/tracing_id/caller_kind.
 
@@ -921,9 +929,9 @@ def _dispatch(
     passes the narrowed one (see ``_intrinsic_caller_kind``).
 
     ``mcp_client`` is added only when an MCP server named its client, and only
-    when ``include_mcp_client`` is set. Like a custom ``COMFY_USER_AGENT``
-    label it is free text from the environment, so the unconsented feedback
-    path leaves it out.
+    when the caller opts in with ``include_mcp_client``. Like a custom
+    ``COMFY_USER_AGENT`` label it is free text from the environment, so it is
+    off by default and only the consent-gated paths turn it on.
     """
     properties = {
         **properties,
@@ -958,7 +966,7 @@ def track_event(event_name: str, properties: Any = None, *, mixpanel_name: str |
     if not enable_tracking and not _session_only_tracking:
         return
 
-    _dispatch(event_name, properties, distinct_id=user_id, mixpanel_name=mixpanel_name)
+    _dispatch(event_name, properties, distinct_id=user_id, mixpanel_name=mixpanel_name, include_mcp_client=True)
 
 
 def _ensure_user_id(*, persist: bool = True) -> str:
@@ -1011,7 +1019,6 @@ def submit_feedback(message: str = "", *, scores: dict[str, str | None] | None =
         properties,
         distinct_id=_ensure_user_id(persist=bool(consented)),
         caller_kind=_intrinsic_caller_kind(),
-        include_mcp_client=False,
     )
     return True
 
@@ -1033,7 +1040,7 @@ def submit_agent_review(summary: str = "", *, properties: dict[str, Any] | None 
         payload.update({k: v for k, v in properties.items() if v is not None})
     if not payload:
         return False
-    _dispatch("agent_review_submitted", payload, distinct_id=user_id)
+    _dispatch("agent_review_submitted", payload, distinct_id=user_id, include_mcp_client=True)
     return True
 
 

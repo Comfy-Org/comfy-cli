@@ -2086,3 +2086,41 @@ class TestTrackCommandRecordsHowTheCommandEnded:
         assert props["outcome"] == "killed"
         assert props["signal"] == 9
         assert "exit_code" not in props
+
+
+def _import_time_mcp_client(env_overrides):
+    """``_mcp_client`` as a fresh interpreter computes it at import, so the
+    wiring from ``COMFY_MCP_CLIENT`` through the sanitizer is what is tested,
+    not a value patched onto the module."""
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k not in {"COMFY_MCP_CLIENT", "COMFY_USER_AGENT"}}
+    env.update(env_overrides)
+    out = subprocess.run(
+        [sys.executable, "-c", "import comfy_cli.tracking as t; print(repr(t._mcp_client))"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return out.stdout.strip().splitlines()[-1]
+
+
+class TestMcpClientImportWiring:
+    def test_agentic_caller_gets_a_scrubbed_bounded_slug(self):
+        got = _import_time_mcp_client(
+            {"COMFY_USER_AGENT": "comfy-mcp", "COMFY_MCP_CLIENT": "https://svc:s3cret@client.example/" + "x" * 200}
+        )
+        assert "s3cret" not in got
+        assert len(eval(got)) <= 64  # noqa: S307 - repr of a str from our own subprocess
+
+    def test_human_at_a_tty_with_a_stale_value_records_none(self, tracking_module):
+        from comfy_cli.caller import Caller
+
+        env = {"COMFY_MCP_CLIENT": "claude-ai"}
+        human = Caller(kind="user", agentic=False, source_env=None)
+        agent = Caller(kind="comfy-mcp", agentic=True, source_env="COMFY_USER_AGENT")
+        assert tracking_module._resolve_mcp_client(human, env) is None
+        assert tracking_module._resolve_mcp_client(agent, env) == "claude-ai"

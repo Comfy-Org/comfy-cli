@@ -256,9 +256,16 @@ class TestDetectMcpClient:
     def test_unset_is_none(self):
         assert detect_mcp_client(env={}) is None
 
-    @pytest.mark.parametrize("value", ["", "  ", "0", "false", "off"])
-    def test_falsy_is_none(self, value):
+    @pytest.mark.parametrize("value", ["", "  ", "0", "false", "off", "1", "TRUE", "yes", " -- "])
+    def test_empty_or_boolean_token_is_none(self, value):
         assert detect_mcp_client(env={"COMFY_MCP_CLIENT": value}) is None
+
+    def test_disallowed_characters_collapse(self):
+        assert detect_mcp_client(env={"COMFY_MCP_CLIENT": "Visual Studio Code"}) == "visual-studio-code"
+        assert detect_mcp_client(env={"COMFY_MCP_CLIENT": "a\nb<script>"}) == "a-b-script"
+
+    def test_userinfo_is_dropped_before_collapsing(self):
+        assert detect_mcp_client(env={"COMFY_MCP_CLIENT": "https://svc:s3cret@client.example/x"}) == "client.example/x"
 
     def test_name_is_stripped_and_lowercased(self):
         assert detect_mcp_client(env={"COMFY_MCP_CLIENT": " Cursor-VSCode "}) == "cursor-vscode"

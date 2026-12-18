@@ -29,6 +29,7 @@ Tested in ``tests/comfy_cli/output/test_caller.py``.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -133,16 +134,24 @@ def detect_mcp_client(env: Mapping[str, str] | None = None) -> str | None:
     ``cursor-vscode``, ...) and forwards it here, so local usage can be split by
     assistant the way hosted usage already is.
 
-    Free text from the environment, lowercased and stripped like a
-    ``COMFY_USER_AGENT`` label; ``tracking`` scrubs and bounds it before it is
-    sent. Unset, empty or falsy means unknown, and the property is omitted
-    rather than sent as an empty string.
+    A name, not a flag: lowercased, and every run of characters outside
+    ``[a-z0-9._/-]`` collapsed to ``-`` (real names are slugs like these).
+    Unset, empty, or a bare boolean token (``1``, ``true``, ``no``...) means
+    unknown and the property is omitted, so a harness that sets it the way it
+    sets ``AI_AGENT=1`` does not record ``"1"`` as an assistant.
     """
     e = env if env is not None else os.environ
-    value = e.get("COMFY_MCP_CLIENT")
-    if not value or not _truthy(value):
+    value = (e.get("COMFY_MCP_CLIENT") or "").strip().lower()
+    # Drop anything up to the last "@" first: collapsing characters below would
+    # otherwise turn "user:secret@host" into a slug that still holds the secret.
+    value = _MCP_CLIENT_DISALLOWED.sub("-", value.rsplit("@", 1)[-1]).strip("-")
+    if not value or value in _BOOLEAN_TOKENS:
         return None
-    return value.strip().lower()
+    return value
+
+
+_MCP_CLIENT_DISALLOWED = re.compile(r"[^a-z0-9._/-]+")
+_BOOLEAN_TOKENS = frozenset({"0", "1", "true", "false", "yes", "no", "on", "off"})
 
 
 # A custom COMFY_USER_AGENT is arbitrary user-supplied text, and the value
