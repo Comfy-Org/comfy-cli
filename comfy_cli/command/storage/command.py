@@ -437,15 +437,24 @@ def location_test_cmd(location_id: _LocationID) -> None:
             console.print(Text(f"  WARNING: {sanitize_value(warning)}"), soft_wrap=True)
         console.print(Text(f"  STATE AFTER IT: {sanitize_value(result['state'])}"), soft_wrap=True)
     if outcome != "succeeded":
-        step = f" at its {result['failed_step']} step" if result.get("failed_step") else ""
+        failed_step = result.get("failed_step")
+        step = f" at its {failed_step} step" if failed_step else ""
         error = f": {result['error']}" if result.get("error") else ""
+        hint = (
+            f"fix what the error names at the {failed_step} step, most often the IAM binding the bucket's owner adds "
+            "for the location's principal, then run the test again"
+            if failed_step
+            else "the test ran no step: fix what the error names, such as a location with no principal, then run the "
+            "test again"
+        )
         renderer.error(
             code="storage_location_test_failed",
             message=f"storage location {location_id} failed its test{step} with {outcome}{error}",
+            hint=hint,
             details={"operation": "test", "storage_location_id": location_id, "result": result},
             command=_LOCATION_TEST,
         )
         raise typer.Exit(code=1)
     if renderer.is_pretty():
         renderer.success(f"Storage location {location_id} passed its test.")
-    renderer.emit({"storage_location_id": location_id, **result}, command=_LOCATION_TEST)
+    renderer.emit({**result, "storage_location_id": location_id}, command=_LOCATION_TEST)

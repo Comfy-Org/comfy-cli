@@ -2410,8 +2410,9 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "A storage location's test ran and its outcome was not `succeeded`. `details.result` holds Asset Manager's "
         "whole answer: the outcome, the failed step (write, read or delete) where one failed, the error the "
         "storage answered, any warnings and the location's state after it.",
-        "fix what `details.result.error` names at its failed step, most often the IAM binding the bucket's owner "
-        "adds for the location's principal, then run `comfy storage location test` again",
+        "fix what `details.result.error` names: at `details.result.failed_step` where one is named, most often the "
+        "IAM binding the bucket's owner adds for the location's principal; where none is, the test ran no step, as "
+        "for a location with no principal. Then run `comfy storage location test` again",
     ),
 )
 

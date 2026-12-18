@@ -18,7 +18,6 @@ import jsonschema
 import pytest
 from typer.testing import CliRunner
 
-from comfy_cli import storage_api
 from comfy_cli.cmdline import app
 
 _SCHEMAS = Path(__file__).resolve().parents[3] / "comfy_cli" / "schemas"
@@ -106,7 +105,9 @@ def _invoke(*args: str, pretty: bool = False, columns: int = 400):
 
 
 def _envelope(result) -> dict:
-    envelope = json.loads([line for line in result.stdout.splitlines() if line.strip()][-1])
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    assert len(lines) == 1, f"stdout holds more than one envelope line: {lines}"
+    envelope = json.loads(lines[0])
     jsonschema.Draft202012Validator(
         json.loads((_SCHEMAS / "envelope.json").read_text(encoding="utf-8")),
         registry=_registry(),
@@ -316,6 +317,14 @@ def test_a_passing_test_json_holds_the_answer(admin_api) -> None:
     _validate(envelope["data"], "storage_location_test")
 
 
+def test_a_passing_test_names_the_location_it_tested_whatever_the_answer_holds(admin_api) -> None:
+    admin_api.replies = [Reply(200, {**_PASSED, "storage_location_id": "another-location"})]
+
+    data = _envelope(_invoke("test", "assets"))["data"]
+
+    assert data["storage_location_id"] == "assets"
+
+
 # --- Scenario 4: a test that fails --------------------------------------------
 
 _FAILED = [
@@ -333,6 +342,7 @@ _FAILED = [
         "warnings": [],
         "state": "active",
     },
+    {"outcome": "unsupported", "error": "the location names no principal", "warnings": [], "state": "pending"},
     {"outcome": "some_outcome_not_yet_defined", "warnings": [], "state": "active"},
 ]
 
@@ -350,6 +360,10 @@ def test_any_other_outcome_exits_1_with_the_whole_answer(admin_api, answer) -> N
     assert envelope["error"]["code"] == "storage_location_test_failed"
     assert answer["outcome"] in envelope["error"]["message"]
     assert envelope["error"]["details"] == {"operation": "test", "storage_location_id": "cli-proof-1", "result": answer}
+    if "failed_step" in answer:
+        assert f"at the {answer['failed_step']} step" in envelope["error"]["hint"]
+    else:
+        assert envelope["error"]["hint"].startswith("the test ran no step")
     assert len(admin_api.received) == 1
 
 
@@ -446,20 +460,23 @@ def test_a_test_no_daemon_answers_in_30_seconds_is_unavailable_never_a_timeout(a
 
 
 def test_only_the_test_reads_past_the_default_30_seconds(admin_api, monkeypatch) -> None:
+    from comfy_cli import http
+
     timeouts: dict[str, float] = {}
-    real = storage_api.request_json
+    real_open = http._AUTHED_OPENER.open
 
-    def spy(url, target, **kwargs):
-        timeouts[kwargs["method"]] = kwargs.get("timeout", 30.0)
-        return real(url, target, **kwargs)
+    def recording_open(request, *args, timeout, **kwargs):
+        timeouts[urllib.parse.urlsplit(request.full_url).path] = timeout
+        return real_open(request, *args, timeout=timeout, **kwargs)
 
-    monkeypatch.setattr(storage_api, "request_json", spy)
-    admin_api.replies = [Reply(200, {"storage_locations": [_ASSETS]}), Reply(200, _PASSED)]
+    monkeypatch.setattr(http._AUTHED_OPENER, "open", recording_open)
+    admin_api.replies = [Reply(200, {"storage_locations": [_ASSETS]}), Reply(200, _ASSETS), Reply(200, _PASSED)]
 
     assert _invoke("ls").exit_code == 0
+    assert _invoke("show", "assets").exit_code == 0
     assert _invoke("test", "assets").exit_code == 0
 
-    assert timeouts == {"GET": 30.0, "POST": 60.0}
+    assert timeouts == {_ROUTE: 30.0, f"{_ROUTE}/assets": 30.0, f"{_ROUTE}/assets/test": 60.0}
 
 
 def test_a_refusals_other_fields_stay_in_details_beside_the_operation(admin_api) -> None:
@@ -478,6 +495,39 @@ def test_a_refusals_other_fields_stay_in_details_beside_the_operation(admin_api)
     }
 
 
+_MALFORMED = [
+    ("show", (("show", "assets"),), Reply(200, {"storage_location_id": "assets"})),
+    ("show", (("show", "assets"),), Reply(200, {**_ASSETS, "storage_location_id": ""})),
+    ("show", (("show", "assets"),), Reply(200, {**_ASSETS, "principal": None})),
+    ("ls", (("ls",),), Reply(200, {"storage_locations": [{}]})),
+    ("test", (("test", "assets"),), Reply(200, {**_PASSED, "warnings": [7]})),
+    ("test", (("test", "assets"),), Reply(200, {**_PASSED, "outcome": ""})),
+]
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "reply"),
+    _MALFORMED,
+    ids=[
+        "show-id-only",
+        "show-empty-id",
+        "show-null-principal",
+        "ls-empty-row",
+        "test-number-warning",
+        "test-no-outcome",
+    ],
+)
+def test_an_answer_its_schema_would_refuse_is_a_server_error_not_a_success(admin_api, command, args, reply) -> None:
+    admin_api.replies = [reply]
+
+    result = _invoke(*args[0])
+
+    assert result.exit_code == 1
+    error = _envelope(result)["error"]
+    assert error["code"] == "storage_server_error"
+    assert error["details"] == {"operation": {"ls": "list"}.get(command, command)}
+
+
 # --- Scenario 6: machine output -----------------------------------------------
 
 
@@ -487,6 +537,7 @@ def test_discover_lists_each_command_with_its_schema() -> None:
     command_schemas = json.loads(result.stdout)["data"]["command_schemas"]
     for command in ("ls", "show", "test"):
         name = command_schemas[f"comfy storage location {command}"]
+        assert name == f"storage_location_{command}"
         assert (_SCHEMAS / f"{name}.json").is_file()
 
 

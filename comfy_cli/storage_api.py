@@ -167,6 +167,32 @@ def _shape_error(operation: str, what: str) -> StorageAPIError:
     )
 
 
+def _is_location(value: object) -> bool:
+    """Whether an answer holds every field a storage location's schema requires, each of its type."""
+    if not isinstance(value, dict) or not isinstance(value.get("storage_location_id"), str):
+        return False
+    return (
+        bool(value["storage_location_id"])
+        and all(isinstance(value.get(key), str) for key in ("provider", "bucket", "prefix", "state", "created_at"))
+        and isinstance(value.get("principal", ""), str)
+    )
+
+
+def _is_test_result(value: object) -> bool:
+    """Whether a test's answer holds a non-empty outcome, string warnings and a state, and only string details."""
+    if not isinstance(value, dict):
+        return False
+    outcome, warnings = value.get("outcome"), value.get("warnings")
+    return (
+        isinstance(outcome, str)
+        and bool(outcome)
+        and isinstance(warnings, list)
+        and all(isinstance(warning, str) for warning in warnings)
+        and isinstance(value.get("state"), str)
+        and all(isinstance(value.get(key, ""), str) for key in ("failed_step", "error"))
+    )
+
+
 def check_credential_id(credential_id: str) -> None:
     """Refuse an id Asset Manager never issues: an empty one, or one with a dot, such as a pasted secret."""
     if not credential_id.strip() or "." in credential_id:
@@ -273,7 +299,10 @@ class StorageClient:
 
     def list_locations(self) -> list[dict]:
         """GET every page of Comfy's storage locations, in every state, newest first."""
-        return self._list_every_page("list", _LOCATIONS_PATH, "storage_locations", _LOCATION_REFUSALS)
+        locations = self._list_every_page("list", _LOCATIONS_PATH, "storage_locations", _LOCATION_REFUSALS)
+        if not all(_is_location(location) for location in locations):
+            raise _shape_error("list", "holds a storage location lacking a field one holds")
+        return locations
 
     def get_location(self, storage_location_id: str) -> dict:
         """GET one storage location, in any state."""
@@ -283,8 +312,8 @@ class StorageClient:
             (_LOCATIONS_PATH, urllib.parse.quote(storage_location_id, safe="")),
             refusals=_LOCATION_REFUSALS,
         )
-        if not isinstance(location, dict) or not isinstance(location.get("storage_location_id"), str):
-            raise _shape_error("show", "holds no storage location")
+        if not _is_location(location):
+            raise _shape_error("show", "lacks a field a storage location holds")
         return location
 
     def test_location(self, storage_location_id: str) -> dict:
@@ -296,14 +325,8 @@ class StorageClient:
             refusals=_LOCATION_TEST_REFUSALS,
             timeout=TEST_READ_TIMEOUT,
         )
-        if (
-            not isinstance(result, dict)
-            or not isinstance(result.get("outcome"), str)
-            or not result["outcome"]
-            or not isinstance(result.get("warnings"), list)
-            or not isinstance(result.get("state"), str)
-        ):
-            raise _shape_error("test", "lacks outcome, warnings or state")
+        if not _is_test_result(result):
+            raise _shape_error("test", "lacks an outcome, string warnings or a state")
         return result
 
     def _list_every_page(
