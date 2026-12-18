@@ -2343,7 +2343,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "Asset Manager answered HTTP 503 `unavailable`: it could not check the token yet and nothing changed, or, "
         "for a revoke, the credential is revoked but claims begun before it were still running 10 seconds later; "
         "or, for a location test, the replica already waited on 8 tests and queued nothing, or it stopped while "
-        "the test ran.",
+        "the test ran; or, for a registration, no principal could be made, so the location stays pending with no "
+        "principal until the same registration succeeds.",
         "run the same command again",
     ),
     ErrorCode(
@@ -2450,6 +2451,34 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "`comfy storage grant revoke` needs confirmation, and nothing could answer the prompt. The grant was read "
         "but not revoked.",
         "pass --yes to revoke without prompting",
+    ),
+    # --- registering and removing storage locations -------------------------
+    ErrorCode(
+        "storage_invalid_location",
+        "Asset Manager answered HTTP 400 `invalid_request` to a registration: the id or the bucket is not one it "
+        "registers, as its message says. Nothing changed.",
+        "fix the id or bucket the message names, then register again",
+    ),
+    ErrorCode(
+        "storage_location_id_taken",
+        "Asset Manager answered HTTP 409 `id_taken` to a registration: another location holds the id or held it and "
+        "was removed, the location at the id names another bucket, or the id is one of Comfy's own stores. An id "
+        "is never given again. Nothing changed.",
+        "register under a new id; `comfy storage location show <id>` reads a location that holds the id",
+    ),
+    ErrorCode(
+        "storage_location_in_use",
+        "Asset Manager answered HTTP 409 `in_use` to a removal: something still uses the location. Details hold the "
+        "counts of its asset rows, deleted ones included, its waiting or leased upload commands, the workspaces "
+        "whose default it is and its accepted grants, each stopping at 1000, and whether it is Comfy's bucket's "
+        "location. Nothing changed.",
+        "a location is removed only once every count is 0; revoke its accepted grants with "
+        "`comfy storage grant revoke`, and wait for its upload commands to end",
+    ),
+    ErrorCode(
+        "storage_remove_needs_confirm",
+        "`comfy storage location remove` needs confirmation, and nothing could answer the prompt. Nothing was sent.",
+        "pass --yes to remove without prompting",
     ),
 )
 

@@ -181,6 +181,9 @@ _SENSITIVE_EXACT = frozenset(
         # workspace or person it is to.
         "grant_id",
         "grant_scope",
+        # `storage location register --bucket` names a bucket, which can name a
+        # customer, like `location_id`.
+        "bucket",
     }
 )
 

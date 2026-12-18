@@ -30,6 +30,8 @@ _CREDENTIALS_PATH: Final = "storage-daemon-credentials"
 _LOCATIONS_PATH: Final = "storage-locations"
 _GRANTS_PATH: Final = "storage-location-grants"
 _MAX_JSON: Final = 5 * 1024 * 1024
+#: The one storage service Asset Manager registers a bucket of.
+_REGISTER_PROVIDER: Final = "gcs"
 #: The most rows one page may hold, each list route's own cap.
 _PAGE_SIZE: Final = 100
 #: A test's answer waits up to 30 seconds for a storage daemon's result, and
@@ -52,6 +54,11 @@ _STATUS_CODES: Final = {
 }
 _CREDENTIAL_REFUSALS: Final = {(404, "missing"): {"code": "storage_credential_not_found"}}
 _LOCATION_REFUSALS: Final = {(404, "missing"): {"code": "storage_location_not_found"}}
+_LOCATION_REGISTER_REFUSALS: Final = {
+    (400, "invalid_request"): {"code": "storage_invalid_location"},
+    (409, "id_taken"): {"code": "storage_location_id_taken"},
+}
+_LOCATION_REMOVE_REFUSALS: Final = {**_LOCATION_REFUSALS, (409, "in_use"): {"code": "storage_location_in_use"}}
 _LOCATION_TEST_REFUSALS: Final = {
     **_LOCATION_REFUSALS,
     (404, "storage_location_removed"): {"code": "storage_location_removed"},
@@ -213,7 +220,13 @@ def _location_faults(value: object) -> list[str]:
         faults.append("storage_location_id")
     if not isinstance(value.get("principal", ""), str):
         faults.append("principal")
+    if "binding" in value and not _is_binding(value["binding"]):
+        faults.append("binding")
     return faults
+
+
+def _is_binding(value: object) -> bool:
+    return isinstance(value, dict) and all(isinstance(value.get(key), str) and value[key] for key in ("member", "role"))
 
 
 def _test_result_faults(value: object) -> list[str]:
@@ -288,8 +301,9 @@ class StorageClient:
         *,
         refusals: dict[tuple[int, str], dict],
         timeout: float | None = None,
+        body: dict | None = None,
     ) -> object:
-        return self._exchange(operation, method, parts, params, refusals=refusals, timeout=timeout)[1]
+        return self._exchange(operation, method, parts, params, refusals=refusals, timeout=timeout, body=body)[1]
 
     def _exchange(
         self,
@@ -330,7 +344,7 @@ class StorageClient:
         except (TimeoutError, urllib.error.URLError) as error:
             raise _transport_error(operation, error) from error
         except (OSError, http.client.HTTPException) as error:
-            # The answer was cut off after its status line, so an issue may have made a credential: never resent.
+            # The answer was cut off after its status line, so an issue or a registration may have acted: never resent.
             raise StorageAPIError(
                 code="storage_server_error",
                 message=f"Asset Manager's answer was cut off: {error!r}",
@@ -398,6 +412,41 @@ class StorageClient:
         if faults := _test_result_faults(result):
             raise _fields_error("test", faults)
         return result
+
+    def register_location(self, storage_location_id: str, bucket: str) -> dict:
+        """POST a registration of the whole bucket, answered with the pending location, its principal and binding.
+
+        A repeat of the same id and bucket answers 200 with the same location, and gives one an earlier 503 left
+        with no principal its principal, so a person may run it again; a cut-off answer is never resent.
+        """
+        location = self._call(
+            "register",
+            "POST",
+            (_LOCATIONS_PATH,),
+            refusals=_LOCATION_REGISTER_REFUSALS,
+            body={"storage_location_id": storage_location_id, "provider": _REGISTER_PROVIDER, "bucket": bucket},
+        )
+        faults = _location_faults(location)
+        if not faults and "binding" not in location:
+            faults = ["binding"]
+        if faults:
+            raise _fields_error("register", faults)
+        return location
+
+    def remove_location(self, storage_location_id: str) -> dict:
+        """DELETE a location nothing uses, answered with its state after: removed, or removing on the way there.
+
+        A 409 ``storage_location_in_use`` error keeps Asset Manager's counts of what uses it in ``details``.
+        """
+        location = self._call(
+            "remove",
+            "DELETE",
+            (_LOCATIONS_PATH, urllib.parse.quote(storage_location_id, safe="")),
+            refusals=_LOCATION_REMOVE_REFUSALS,
+        )
+        if faults := _location_faults(location):
+            raise _fields_error("remove", faults)
+        return location
 
     def offer_grant(self, storage_location_id: str, scope: str) -> tuple[dict, bool]:
         """POST an offer of the location to the scope, as written; True where it made or re-offered a grant."""
