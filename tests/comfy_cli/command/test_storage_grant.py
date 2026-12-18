@@ -247,7 +247,7 @@ def test_revoke_reads_the_grant_warns_naming_it_asks_then_prints_revoked(admin_a
     output = " ".join(_lines(result))
     assert f"Once revoked, {_USER_SCOPE} can no longer use storage location assets through this grant." in output
     # A person's grant of Comfy's bucket is not the workspace's, so no workspace's uploads end with it.
-    assert "Comfy's own bucket" in output
+    assert "Comfy's own bucket" not in output
     assert f"Revoked grant g-1 of storage location assets to {_USER_SCOPE}." in output
 
 
