@@ -106,8 +106,11 @@ class ConfigManager:
             # before Popen on a value it did not write.
             merged = configparser.RawConfigParser()
             merged["DEFAULT"] = dict(fresh.items("DEFAULT", raw=True))
-            for section in fresh.sections():
-                merged[section] = dict(fresh.items(section, raw=True))
+            # ``items(section)`` merges DEFAULT into every named section, so
+            # copying through it would FLATTEN DEFAULT into them; main writes
+            # the explicitly stored options only, and so does this copy.
+            for section, options in fresh._sections.items():
+                merged[section] = dict(options)
             for option in self.config["DEFAULT"]:
                 merged["DEFAULT"][option] = self.config["DEFAULT"].get(option, raw=True)
             self._replace_config_file(merged)
