@@ -426,3 +426,17 @@ class TestWriteMergesForeignKeys:
         on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
         assert on_disk.get("DEFAULT", "external", raw=True) == "100%", "the bare percent round-trips"
         assert on_disk.get("DEFAULT", "mine", raw=True) == "2"
+
+    def test_a_named_section_keeps_its_own_options_only(self, config_mgr):
+        # suite pattern: everything after construction addresses the real
+        # config path (the fixture's patch lives only for cls())
+        path = config_mgr.get_config_file_path()
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("[other]\nown = 1\n")
+        config_mgr.config["DEFAULT"]["only_default_key"] = "v1"
+        config_mgr.write_config()
+
+        text = open(path, encoding="utf-8").read()
+        assert "[other]" in text and "own = 1" in text, "the named section survives"
+        assert "only_default_key = v1" in text
+        assert text.count("only_default_key = v1") == 1, "DEFAULT is not flattened into the named section"
