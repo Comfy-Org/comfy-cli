@@ -1,7 +1,11 @@
 """Video lengths can pass ordinary range validation but lose frames in the latent."""
 
-import pytest
+import json
 
+import pytest
+from typer.testing import CliRunner
+
+from comfy_cli.cmdline import app
 from comfy_cli.cql.engine import Graph
 
 
@@ -31,6 +35,59 @@ def validate(node, length, step=8, minimum=1, maximum=16384, connected=True):
 
 def findings(result):
     return [w for w in result["warnings"] if w["code"] == "video_length_alignment"]
+
+
+def validate_cli(tmp_path, length):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    object_info = tmp_path / "object_info.json"
+    object_info.write_text(
+        json.dumps(
+            {
+                "WanFirstLastFrameToVideo": {
+                    "input": {"required": {"length": ["INT", {"min": 1, "max": 16384, "step": 4}]}},
+                    "output": ["LATENT"],
+                    "output_name": ["samples"],
+                },
+                "SaveLatent": {
+                    "input": {"required": {"samples": ["LATENT"]}},
+                    "output": [],
+                    "output_node": True,
+                },
+            }
+        )
+    )
+    workflow = tmp_path / "workflow.json"
+    workflow.write_text(
+        json.dumps(
+            {
+                "1": {"class_type": "WanFirstLastFrameToVideo", "inputs": {"length": length}},
+                "2": {"class_type": "SaveLatent", "inputs": {"samples": ["1", 0]}},
+            }
+        )
+    )
+    original = workflow.read_text()
+    result = CliRunner().invoke(
+        app,
+        ["--json", "validate", "--workflow", str(workflow), "--input", str(object_info)],
+        env={"COMFY_WHERE": "local"},
+    )
+    assert workflow.read_text() == original
+    return result, json.loads(result.stdout.strip().splitlines()[-1])["data"]
+
+
+def test_integral_float_gets_the_same_cli_advisory_without_rewriting_workflow(tmp_path):
+    integer_result, integer_data = validate_cli(tmp_path / "integer", 80)
+    float_result, float_data = validate_cli(tmp_path / "float", 80.0)
+    assert integer_result.exit_code == float_result.exit_code == 0
+    assert findings(integer_data) == findings(float_data)
+
+
+@pytest.mark.parametrize("length", [True, 80.5])
+def test_cli_keeps_invalid_int_shapes_out_of_the_advisory(tmp_path, length):
+    result, data = validate_cli(tmp_path, length)
+    assert result.exit_code == 1
+    assert not findings(data)
+    assert any(error["code"] == "shape_mismatch" for error in data["errors"])
 
 
 @pytest.mark.parametrize(

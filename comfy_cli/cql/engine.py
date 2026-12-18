@@ -3462,8 +3462,12 @@ _VIDEO_LENGTH_STRIDES = {
 
 def _video_length_warning(node_id: str, class_type: str, port: Port, value: Any) -> dict | None:
     stride = _VIDEO_LENGTH_STRIDES.get(class_type)
-    if stride is None or port.type != "INT" or type(value) is not int:
+    if stride is None or port.type != "INT" or type(value) not in (int, float):
         return None
+    if type(value) is float:
+        if not value.is_integer():
+            return None
+        value = int(value)
     opts = port.options
     if opts.step != stride or opts.min is None or opts.min < 1 or (opts.min - 1) % stride:
         return None
