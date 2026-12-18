@@ -210,6 +210,10 @@ comfy storage daemon-credential
 comfy storage daemon-credential issue
 comfy storage daemon-credential ls
 comfy storage daemon-credential revoke
+comfy storage location
+comfy storage location ls
+comfy storage location show
+comfy storage location test
 comfy system-stats
 comfy templates
 comfy templates _refresh-cache	[hidden]

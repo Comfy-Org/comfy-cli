@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/storage_location_test.json",
+  "title": "comfy storage location test --json data payload",
+  "description": "A test that succeeded: the location tested and Asset Manager's answer. A test with any other outcome exits 1 with error code storage_location_test_failed, the answer in error.details.result.",
+  "type": "object",
+  "required": [
+    "storage_location_id",
+    "outcome",
+    "warnings",
+    "state"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "storage_location_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "outcome": {
+      "const": "succeeded"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "What the test found that does not stop it passing, such as cors_missing; empty where none."
+    },
+    "state": {
+      "type": "string",
+      "description": "The location's state read after the result."
+    }
+  }
+}

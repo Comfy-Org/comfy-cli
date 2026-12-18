@@ -173,6 +173,9 @@ _SENSITIVE_EXACT = frozenset(
         # `credential_id` names one of Comfy's storage daemon credentials.
         "secret_file",
         "credential_id",
+        # `storage location`: `location_id` names one of Comfy's storage
+        # locations, which can name a bucket or a customer.
+        "location_id",
     }
 )
 
