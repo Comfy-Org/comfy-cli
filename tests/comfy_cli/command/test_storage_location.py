@@ -544,4 +544,4 @@ def test_discover_lists_each_command_with_its_schema() -> None:
 def test_the_location_id_is_redacted_in_tracking() -> None:
     from comfy_cli.tracking import filter_command_kwargs
 
-    assert filter_command_kwargs({"location_id": "assets"}) == {"location_id": "assets"}
+    assert filter_command_kwargs({"location_id": "assets"}) == {"location_id": "<redacted>"}
