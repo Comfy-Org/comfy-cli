@@ -692,14 +692,16 @@ def test_register_with_an_empty_id_asks_for_the_new_id_before_any_call(admin_api
     assert admin_api.received == []
 
 
-def test_register_answered_removing_prints_no_bind_command_or_test(admin_api) -> None:
+def test_register_answered_removing_shows_the_bind_command_not_to_run_and_no_test(admin_api) -> None:
     admin_api.replies = [Reply(200, {**_PENDING, "state": "removing"})]
 
     result = _invoke("register", "cli-proof-1", "--bucket", "comfy-release-check-test", pretty=True)
 
     assert result.exit_code == 0, result.output
-    assert _lines(result)[-1] == "Asset Manager is removing this location, so it needs no binding and no test."
-    assert "gcloud" not in result.output
+    assert _lines(result)[-2:] == [
+        "Asset Manager is removing this location: do not run its binding command, shown here:",
+        f"# {_BIND_COMMAND}",
+    ]
     assert "comfy storage location test" not in result.output
 
 

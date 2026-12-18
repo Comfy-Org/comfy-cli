@@ -497,7 +497,8 @@ def location_register_cmd(
         _print_location(renderer, location)
         if location["state"] == "removing":
             # A repeat during a removal answers the location as it is; a test passes there without activating it.
-            renderer.print(Text("Asset Manager is removing this location, so it needs no binding and no test."))
+            renderer.print(Text("Asset Manager is removing this location: do not run its binding command, shown here:"))
+            console.print(Text(f"  # {_bind_command(location)}"), soft_wrap=True)
         else:
             renderer.print(Text("Next: the bucket's owner adds the location's principal to the bucket:"))
             console.print(Text(f"  {_bind_command(location)}"), soft_wrap=True)
@@ -541,7 +542,7 @@ def location_remove_cmd(
         renderer.info("Not removed.")
         return
     try:
-        # After the question, so a remove nobody confirms reads no sign-in and refreshes no token.
+        # After the question, so a remove nobody confirms builds no client, refreshes no token and sends nothing.
         location = StorageClient.from_credentials().remove_location(location_id)
     except StorageAPIError as error:
         raise _fail(renderer, error, _LOCATION_REMOVE) from error

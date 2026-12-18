@@ -2473,8 +2473,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "whose default it is and its accepted grants, each stopping at 1000, and whether it is Comfy's bucket's "
         "location. Nothing changed.",
         "Comfy's bucket's location, comfy_bucket true, is never removed. Any other location is removed once every "
-        "count is 0: revoke its accepted grants with `comfy storage grant revoke`, and wait for its upload commands "
-        "to end",
+        "count is 0: revoke its accepted grants with `comfy storage grant revoke`, wait for its upload commands to "
+        "end, then run the remove again",
     ),
     ErrorCode(
         "storage_remove_needs_confirm",
