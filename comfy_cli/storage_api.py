@@ -76,7 +76,16 @@ _GRANT_OFFER_REFUSALS: Final = {
     (409, "implicit_grant"): {"code": "storage_implicit_grant"},
 }
 _GRANT_REFUSALS: Final = {**_GRANT_NOT_THROUGH_CLI, (404, "missing"): {"code": "storage_grant_not_found"}}
-_GRANT_ACCEPT_REFUSALS: Final = {**_GRANT_REFUSALS, (409, "revoked"): {"code": "storage_grant_revoked"}}
+_GRANT_ACCEPT_REFUSALS: Final = {
+    **_GRANT_NOT_THROUGH_CLI,
+    # Only the person a grant is to may accept it: Asset Manager answers one of Comfy's admins 404 too.
+    (404, "missing"): {
+        "code": "storage_grant_not_found",
+        "hint": "check the id `comfy storage grant offer` printed, and that you signed in as the person the grant "
+        "is to, in the workspace its scope names; one of Comfy's admins cannot accept a grant",
+    },
+    (409, "revoked"): {"code": "storage_grant_revoked"},
+}
 _ENDPOINT_NOT_FOUND: Final = {"code": "storage_endpoint_not_found"}
 _SERVER_ERROR: Final = {"code": "storage_server_error"}
 

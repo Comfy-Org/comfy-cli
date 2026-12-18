@@ -1,6 +1,6 @@
 """`comfy storage grant offer|accept|show|revoke` against a loopback stub of Asset Manager's admin API.
 
-Each test reads what the stub received, so a resend or a request that should never have gone out shows.
+A test that reads every request the stub received shows a resend or a request that should never have gone out.
 """
 
 from __future__ import annotations
@@ -68,6 +68,18 @@ def test_a_new_offer_prints_the_grant_id_and_offered(admin_api) -> None:
     assert "g-1" in lines
     assert "STATE: offered" in lines
     assert "already holds" not in result.output
+    assert "Next: the person it is to runs `comfy storage grant accept g-1`." in " ".join(lines)
+
+
+def test_an_offer_to_a_workspace_says_nobody_can_accept_it_yet(admin_api) -> None:
+    admin_api.replies = [Reply(201, {**_OFFERED, "storage_location_id": "cli-proof-1", "scope": _WORKSPACE_SCOPE})]
+
+    result = _invoke("offer", "cli-proof-1", "--scope", _WORKSPACE_SCOPE, pretty=True)
+
+    assert result.exit_code == 0, result.output
+    output = " ".join(_lines(result))
+    assert "Nobody can accept a workspace's grant yet: Asset Manager admits no workspace admin" in output
+    assert "grant accept" not in output
 
 
 def test_a_new_offer_json_is_the_grant_and_changed(admin_api) -> None:
@@ -103,7 +115,7 @@ def test_an_offer_passes_the_scope_as_written(admin_api) -> None:
 
     _invoke("offer", "assets", "--scope", " Workspace:W-7 ")
 
-    assert admin_api.received[0].body == {"scope": " Workspace:W-7 "}
+    assert [request.body for request in admin_api.received] == [{"scope": " Workspace:W-7 "}]
 
 
 def test_an_offer_escapes_the_location_id_in_the_path(admin_api) -> None:
@@ -251,12 +263,13 @@ def test_revoke_reads_the_grant_warns_naming_it_asks_then_prints_revoked(admin_a
     assert f"Revoked grant g-1 of storage location assets to {_USER_SCOPE}." in output
 
 
-def test_revoking_a_workspaces_grant_of_comfys_bucket_warns_its_uploads_end(admin_api, monkeypatch) -> None:
+@pytest.mark.parametrize("flags", [(), ("--yes",)], ids=["asked", "yes"])
+def test_revoking_a_workspaces_grant_of_comfys_bucket_warns_its_uploads_end(admin_api, monkeypatch, flags) -> None:
     grant = {**_ACCEPTED, "scope": _WORKSPACE_SCOPE}
     admin_api.replies = [Reply(200, grant), Reply(204)]
     _promptable(monkeypatch, True, [])
 
-    output = " ".join(_lines(_invoke("revoke", "g-1", pretty=True)))
+    output = " ".join(_lines(_invoke("revoke", "g-1", *flags, pretty=True)))
 
     assert f"Once revoked, {_WORKSPACE_SCOPE} can no longer use storage location assets through this grant." in output
     assert "This is Comfy's own bucket: the workspace's uploads there end too, unless something else grants it" in (
@@ -290,9 +303,11 @@ def test_revoke_yes_skips_the_question_but_not_the_read(admin_api, monkeypatch) 
     admin_api.replies = [Reply(200, _ACCEPTED), Reply(204)]
     monkeypatch.setattr("comfy_cli.interaction._ask_confirm", lambda _question: pytest.fail("asked despite --yes"))
 
-    envelope = _envelope(_invoke("revoke", "g-1", "--yes"))
+    result = _invoke("revoke", "g-1", "--yes")
+    envelope = _envelope(result)
 
     assert _sent(admin_api) == [("GET", f"{_GRANTS}/g-1"), ("DELETE", f"{_GRANTS}/g-1")]
+    assert "can no longer use storage location assets through this grant" in result.stderr
     assert envelope["ok"] is True
     assert envelope["command"] == "storage grant revoke"
     # Asset Manager answers a repeated revoke the same way, so whether anything changed is unknown.
@@ -400,16 +415,24 @@ def test_an_offer_to_a_missing_location_says_a_caller_who_is_not_an_admin_gets_i
     assert "a person who is not one of Comfy's admins gets this answer for every id" in error["hint"]
 
 
-def test_a_missing_grant_says_a_caller_administering_neither_side_gets_it_too(admin_api) -> None:
-    from comfy_cli.error_codes import REGISTRY
-
+@pytest.mark.parametrize("command", ["show", "revoke"])
+def test_a_missing_grant_says_a_caller_administering_neither_side_gets_it_too(admin_api, command) -> None:
     admin_api.default = Reply(404, {"code": "missing", "message": "no such grant"})
 
-    error = _envelope(_invoke("show", "g-1"))["error"]
+    error = _envelope(_invoke(*_COMMANDS[command][0]))["error"]
 
-    registered = next(entry for entry in REGISTRY if entry.code == "storage_grant_not_found")
-    assert "you administer neither side of it" in registered.meaning
-    assert error["hint"] == registered.hint
+    assert error["code"] == "storage_grant_not_found"
+    assert error["hint"].endswith("a person administering neither side gets this answer for every id")
+
+
+def test_a_missing_grant_on_accept_says_only_the_person_it_is_to_may_accept(admin_api) -> None:
+    admin_api.default = Reply(404, {"code": "missing", "message": "no such grant"})
+
+    error = _envelope(_invoke("accept", "g-1"))["error"]
+
+    assert error["code"] == "storage_grant_not_found"
+    assert "signed in as the person the grant is to" in error["hint"]
+    assert error["hint"].endswith("one of Comfy's admins cannot accept a grant")
 
 
 def test_the_revoke_itself_refused_exits_1_with_its_code(admin_api) -> None:

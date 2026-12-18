@@ -2419,9 +2419,11 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ErrorCode(
         "storage_grant_not_found",
         "Asset Manager answered HTTP 404 `missing` on a grant route: no grant has that id, or you administer neither "
-        "side of it, which Asset Manager answers the same way. Nothing changed.",
+        "side of it, which Asset Manager answers the same way. Comfy's admins administer Comfy's side and the "
+        "person a grant is to the other; only that person may accept it. Nothing changed.",
         "check the id `comfy storage grant offer` printed, and that you signed in as one of Comfy's admins or as the "
-        "person the grant is to, in the workspace its scope names",
+        "person the grant is to, in the workspace its scope names; a person administering neither side gets this "
+        "answer for every id",
     ),
     ErrorCode(
         "storage_invalid_scope",

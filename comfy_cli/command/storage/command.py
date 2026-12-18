@@ -567,7 +567,7 @@ def grant_offer_cmd(
             renderer.info(f"The scope already holds grant {grant_id} of this location, {state}; nothing changed.")
         _print_grant(renderer, grant)
         if grant["state"] == "offered":
-            renderer.print(Text(f"Next: the scope's admin runs `comfy storage grant accept {grant_id}`."))
+            renderer.print(_accept_step(grant))
     renderer.emit(grant, command=_GRANT_OFFER, changed=changed)
 
 
@@ -608,6 +608,15 @@ def grant_show_cmd(grant_id: _GrantID) -> None:
     renderer.emit(grant, command=_GRANT_SHOW, changed=False)
 
 
+def _accept_step(grant: dict) -> Text:
+    # Asset Manager admits nobody as a workspace scope's admin, so only a person's grant can be accepted.
+    if grant["scope"].startswith("workspace:"):
+        return Text(
+            "Nobody can accept a workspace's grant yet: Asset Manager admits no workspace admin, so the offer waits."
+        )
+    return Text(f"Next: the person it is to runs `comfy storage grant accept {sanitize_value(grant['grant_id'])}`.")
+
+
 def _revoke_warning(grant: dict) -> str:
     location, scope = sanitize_value(grant["storage_location_id"]), sanitize_value(grant["scope"])
     warning = f"Once revoked, {scope} can no longer use storage location {location} through this grant."
@@ -642,8 +651,7 @@ def grant_revoke_cmd(
         grant = client.get_grant(grant_id)
     except StorageAPIError as error:
         raise _fail(renderer, error, _GRANT_REVOKE) from error
-    if renderer.is_pretty() and not yes:
-        renderer.warn(_revoke_warning(grant))
+    renderer.warn(_revoke_warning(grant))
     # `confirm` refuses through the renderer, which otherwise names the root command.
     renderer.command = _GRANT_REVOKE
     if not confirm(
