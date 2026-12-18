@@ -1,0 +1,1 @@
+- **Breaking:** Include structured node exception details in failed `comfy jobs wait` rows (`error` locally and `execution_error` on cloud), so scripts can diagnose failures without a second status request.
