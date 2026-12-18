@@ -1,6 +1,6 @@
-"""``comfy storage``: Comfy's storage daemon credentials and storage locations.
+"""``comfy storage``: Comfy's storage daemon credentials, storage locations and their grants.
 
-Asset Manager answers only Comfy's admins, signed in with ``comfy cloud login``.
+Asset Manager answers only Comfy's admins, and on a grant the person it is to, signed in with ``comfy cloud login``.
 """
 
 from __future__ import annotations
@@ -21,7 +21,10 @@ from comfy_cli.output import get_renderer
 from comfy_cli.output.renderer import Renderer
 from comfy_cli.output.sanitize import sanitize_value
 
-app = typer.Typer(no_args_is_help=True, help="Comfy's storage daemons and storage locations (Comfy admins only).")
+app = typer.Typer(
+    no_args_is_help=True,
+    help="Comfy's storage daemons and storage locations (Comfy admins only), and grants of a location.",
+)
 credential_app = typer.Typer(
     no_args_is_help=True,
     help=(
@@ -43,6 +46,17 @@ location_app = typer.Typer(
     ),
 )
 app.add_typer(location_app, name="location")
+grant_app = typer.Typer(
+    no_args_is_help=True,
+    help=(
+        "Offer one of Comfy's storage locations to a workspace or a person, accept an offer, show a grant and revoke "
+        "it. Comfy's admins offer; the person a grant is to accepts it; either side shows and revokes it. Calls "
+        "COMFY_ASSET_MANAGER_URL, else the production platform API, with your `comfy cloud login` sign-in or "
+        "COMFY_CLOUD_AUTH_TOKEN. Until production serves Asset Manager, set "
+        "COMFY_ASSET_MANAGER_URL=https://testplatformapi.comfy.org/asset-manager for dev."
+    ),
+)
+app.add_typer(grant_app, name="grant")
 
 
 def _next_step(secret_file: Path | None) -> Text:
@@ -466,3 +480,210 @@ def location_test_cmd(location_id: _LocationID) -> None:
     if renderer.is_pretty():
         renderer.success(f"Storage location {location_id} passed its test.")
     renderer.emit({**result, "storage_location_id": location_id}, command=_LOCATION_TEST)
+
+
+_GRANT_OFFER = "storage grant offer"
+_GRANT_ACCEPT = "storage grant accept"
+_GRANT_SHOW = "storage grant show"
+_GRANT_REVOKE = "storage grant revoke"
+
+#: Comfy's own bucket's storage location, which every workspace holding no grant of it uploads to.
+_COMFY_BUCKET_LOCATION_ID = "assets"
+
+_GRANT_FIELDS = (
+    ("LOCATION", "storage_location_id"),
+    ("SCOPE", "scope"),
+    ("STATE", "state"),
+    ("OFFERED", "created_at"),
+    ("ACCEPTED", "accepted_at"),
+    ("REVOKED", "revoked_at"),
+)
+
+
+def _grant_id_given(value: str) -> str:
+    # An empty id would address another route, so it is refused before any call; Asset Manager checks the rest.
+    if not value.strip():
+        raise typer.BadParameter("a grant id is not empty; pass the grant id `comfy storage grant offer` printed")
+    return value
+
+
+def _scope_given(value: str) -> str:
+    if not value.strip():
+        raise typer.BadParameter("a scope is not empty; pass workspace:<id> or user:<id>@workspace:<id>")
+    return value
+
+
+_GrantID = Annotated[
+    str,
+    typer.Argument(
+        help="The grant's id, as `comfy storage grant offer` printed it.",
+        show_default=False,
+        callback=_grant_id_given,
+    ),
+]
+
+
+def _print_grant(renderer: Renderer, grant: dict) -> None:
+    console = renderer.console()
+    console.print(Text(sanitize_value(grant["grant_id"])), soft_wrap=True)
+    for heading, key in _GRANT_FIELDS:
+        console.print(Text(f"  {heading}: {sanitize_value(grant.get(key) or '-')}"), soft_wrap=True)
+
+
+@grant_app.command(
+    "offer",
+    help=(
+        "Offer one of Comfy's storage locations to a workspace or a person, as one of Comfy's admins. The scope's "
+        "uploads may use the location once its admin accepts the grant. Offering to a scope that already holds an "
+        "offered or accepted grant changes nothing."
+    ),
+)
+@tracking.track_command("storage")
+def grant_offer_cmd(
+    location_id: _LocationID,
+    grant_scope: Annotated[
+        str,
+        typer.Option(
+            "--scope",
+            help="Who the offer is to, workspace:<id> or user:<id>@workspace:<id>, passed to Asset Manager as written.",
+            show_default=False,
+            callback=_scope_given,
+        ),
+    ],
+) -> None:
+    from comfy_cli.storage_api import StorageAPIError, StorageClient
+
+    renderer = get_renderer()
+    try:
+        grant, changed = StorageClient.from_credentials().offer_grant(location_id, grant_scope)
+    except StorageAPIError as error:
+        raise _fail(renderer, error, _GRANT_OFFER) from error
+
+    if renderer.is_pretty():
+        grant_id, state = sanitize_value(grant["grant_id"]), sanitize_value(grant["state"])
+        if changed:
+            renderer.success(f"Offered storage location {sanitize_value(location_id)}: grant {grant_id}, {state}.")
+        else:
+            renderer.info(f"The scope already holds grant {grant_id} of this location, {state}; nothing changed.")
+        _print_grant(renderer, grant)
+        if grant["state"] == "offered":
+            renderer.print(_accept_step(grant))
+    renderer.emit(grant, command=_GRANT_OFFER, changed=changed)
+
+
+@grant_app.command(
+    "accept",
+    help="Accept a grant, as the person it is to, so the scope's uploads may use its storage location.",
+)
+@tracking.track_command("storage")
+def grant_accept_cmd(grant_id: _GrantID) -> None:
+    from comfy_cli.storage_api import StorageAPIError, StorageClient
+
+    renderer = get_renderer()
+    try:
+        grant = StorageClient.from_credentials().accept_grant(grant_id)
+    except StorageAPIError as error:
+        raise _fail(renderer, error, _GRANT_ACCEPT) from error
+
+    if renderer.is_pretty():
+        renderer.success(f"Grant {sanitize_value(grant['grant_id'])} is {sanitize_value(grant['state'])}.")
+        _print_grant(renderer, grant)
+    # No `changed`: Asset Manager answers a grant already accepted the same way.
+    renderer.emit(grant, command=_GRANT_ACCEPT)
+
+
+@grant_app.command("show", help="Show one grant, in any state, as an admin of either side.")
+@tracking.track_command("storage")
+def grant_show_cmd(grant_id: _GrantID) -> None:
+    from comfy_cli.storage_api import StorageAPIError, StorageClient
+
+    renderer = get_renderer()
+    try:
+        grant = StorageClient.from_credentials().get_grant(grant_id)
+    except StorageAPIError as error:
+        raise _fail(renderer, error, _GRANT_SHOW) from error
+
+    if renderer.is_pretty():
+        _print_grant(renderer, grant)
+    renderer.emit(grant, command=_GRANT_SHOW, changed=False)
+
+
+def _accept_step(grant: dict) -> Text:
+    # Asset Manager admits nobody as a workspace scope's admin, so only a person's grant can be accepted.
+    if grant["scope"].startswith("workspace:"):
+        return Text(
+            "Nobody can accept a workspace's grant yet: Asset Manager admits no workspace admin, so the offer waits."
+        )
+    return Text(f"Next: the person it is to runs `comfy storage grant accept {sanitize_value(grant['grant_id'])}`.")
+
+
+def _revoke_warning(grant: dict) -> str:
+    location, scope = sanitize_value(grant["storage_location_id"]), sanitize_value(grant["scope"])
+    warning = f"Once revoked, {scope} can no longer use storage location {location} through this grant."
+    if grant["storage_location_id"] == _COMFY_BUCKET_LOCATION_ID and grant["scope"].startswith("workspace:"):
+        warning += (
+            " This is Comfy's own bucket: the workspace's uploads there end too, unless something else grants it "
+            "the bucket."
+        )
+    return warning
+
+
+@grant_app.command(
+    "revoke",
+    help=(
+        "Revoke a grant, as an admin of either side. It reads the grant first and names the location and scope it "
+        "ends; only a new offer restores it."
+    ),
+)
+@tracking.track_command("storage")
+def grant_revoke_cmd(
+    ctx: typer.Context,
+    grant_id: _GrantID,
+    yes: Annotated[
+        bool, typer.Option("--yes", "-y", help="Skip the confirmation prompt; the grant is still read.")
+    ] = False,
+) -> None:
+    from comfy_cli.storage_api import StorageAPIError, StorageClient
+
+    renderer = get_renderer()
+    try:
+        client = StorageClient.from_credentials()
+        grant = client.get_grant(grant_id)
+    except StorageAPIError as error:
+        raise _fail(renderer, error, _GRANT_REVOKE) from error
+    renderer.warn(_revoke_warning(grant))
+    # `confirm` refuses through the renderer, which otherwise names the root command.
+    renderer.command = _GRANT_REVOKE
+    if not confirm(
+        f"Revoke grant {sanitize_value(grant_id)} of storage location "
+        f"{sanitize_value(grant['storage_location_id'])} to {sanitize_value(grant['scope'])}?",
+        yes=yes,
+        error_code="storage_grant_revoke_needs_confirm",
+        details={
+            "grant_id": grant_id,
+            "storage_location_id": grant["storage_location_id"],
+            "scope": grant["scope"],
+        },
+        ctx=ctx,
+    ):
+        renderer.info("Not revoked.")
+        return
+    try:
+        client.revoke_grant(grant_id)
+    except StorageAPIError as error:
+        raise _fail(renderer, error, _GRANT_REVOKE) from error
+    if renderer.is_pretty():
+        renderer.success(
+            f"Revoked grant {sanitize_value(grant_id)} of storage location "
+            f"{sanitize_value(grant['storage_location_id'])} to {sanitize_value(grant['scope'])}."
+        )
+    # No `changed`: Asset Manager answers 204 for a grant already revoked, too.
+    renderer.emit(
+        {
+            "grant_id": grant_id,
+            "storage_location_id": grant["storage_location_id"],
+            "scope": grant["scope"],
+            "revoked": True,
+        },
+        command=_GRANT_REVOKE,
+    )

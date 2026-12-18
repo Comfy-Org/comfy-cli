@@ -176,6 +176,11 @@ _SENSITIVE_EXACT = frozenset(
         # `storage location`: `location_id` names one of Comfy's storage
         # locations, which can name a bucket or a customer.
         "location_id",
+        # `storage grant`: `grant_id` names a grant, and `--scope`, kept as
+        # `grant_scope` so `skills --scope` stays measurable, names the
+        # workspace or person it is to.
+        "grant_id",
+        "grant_scope",
     }
 )
 
