@@ -1,6 +1,7 @@
 """Tests for the openapi registry — verify the curated image allowlist resolves
 against the vendored spec and classifies each endpoint correctly."""
 
+import os
 import re
 from unittest import mock
 
@@ -1008,5 +1009,62 @@ def test_a_recovered_process_takes_the_next_refresh(tmp_path, monkeypatch):
         parsed = spec.load_raw_spec()
         assert not cache.exists()
         assert isinstance(parsed.get("paths"), dict)
+    finally:
+        spec.load_raw_spec.cache_clear()
+
+
+def test_quarantine_leaves_a_republished_cache_alone(tmp_path):
+    """A concurrent refresh can publish a VALID cache between this process's
+    read and its quarantine; the rename moves the pathname, so without the
+    identity check the newer valid cache would be moved aside and every later
+    command would fall back to the vendored spec (review finding)."""
+    cache = tmp_path / "openapi-cache.yml"
+    cache.write_text("not: [valid: yaml", encoding="utf-8")
+    observed = cache.stat()
+    # the concurrent refresh: same pathname, new bytes and a new mtime
+    cache.write_text("openapi: 3.1.0\npaths: {}\n", encoding="utf-8")
+    os.utime(cache, (observed.st_mtime + 50, observed.st_mtime + 50))
+
+    spec._quarantine(cache, observed)
+
+    assert cache.exists(), "the republished cache is not ours to move"
+    assert not cache.with_suffix(cache.suffix + ".corrupt").exists()
+    assert cache.read_text(encoding="utf-8") == "openapi: 3.1.0\npaths: {}\n"
+
+
+def test_quarantine_still_moves_an_unchanged_corrupt_cache(tmp_path):
+    """The identity check must not disable the quarantine it guards: a cache
+    whose bytes are still the ones we read is moved aside as before."""
+    cache = tmp_path / "openapi-cache.yml"
+    cache.write_text("not: [valid: yaml", encoding="utf-8")
+    observed = cache.stat()
+
+    spec._quarantine(cache, observed)
+
+    assert not cache.exists()
+    assert cache.with_suffix(cache.suffix + ".corrupt").exists()
+
+
+def test_a_cache_that_disappears_before_the_open_is_a_miss(tmp_path, monkeypatch):
+    """Two commands can select the same corrupt cache; if one quarantines it
+    before the other opens it, that open raised FileNotFoundError - uncaught -
+    instead of loading the vendored spec (review finding)."""
+    from pathlib import Path
+
+    cache = tmp_path / "openapi-cache.yml"
+    cache.write_text("not: [valid: yaml", encoding="utf-8")
+    monkeypatch.setattr(spec, "_USER_CACHE", cache)
+    real_open = Path.open
+
+    def fake_open(self, *args, **kwargs):
+        if self == cache:
+            raise FileNotFoundError(str(self))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fake_open)
+    spec.load_raw_spec.cache_clear()
+    try:
+        parsed = spec.load_raw_spec()
+        assert isinstance(parsed.get("paths"), dict), "the vendored spec won"
     finally:
         spec.load_raw_spec.cache_clear()
