@@ -167,30 +167,39 @@ def _shape_error(operation: str, what: str) -> StorageAPIError:
     )
 
 
-def _is_location(value: object) -> bool:
-    """Whether an answer holds every field a storage location's schema requires, each of its type."""
-    if not isinstance(value, dict) or not isinstance(value.get("storage_location_id"), str):
-        return False
-    return (
-        bool(value["storage_location_id"])
-        and all(isinstance(value.get(key), str) for key in ("provider", "bucket", "prefix", "state", "created_at"))
-        and isinstance(value.get("principal", ""), str)
-    )
-
-
-def _is_test_result(value: object) -> bool:
-    """Whether a test's answer holds a non-empty outcome, string warnings and a state, and only string details."""
+def _location_faults(value: object) -> list[str]:
+    """The fields a storage location's schema requires that the answer lacks or holds as the wrong type."""
     if not isinstance(value, dict):
-        return False
-    outcome, warnings = value.get("outcome"), value.get("warnings")
-    return (
-        isinstance(outcome, str)
-        and bool(outcome)
-        and isinstance(warnings, list)
-        and all(isinstance(warning, str) for warning in warnings)
-        and isinstance(value.get("state"), str)
-        and all(isinstance(value.get(key, ""), str) for key in ("failed_step", "error"))
-    )
+        return ["the storage location itself"]
+    faults = [
+        key
+        for key in ("storage_location_id", "provider", "bucket", "prefix", "state", "created_at")
+        if not isinstance(value.get(key), str)
+    ]
+    if "storage_location_id" not in faults and not value["storage_location_id"]:
+        faults.append("storage_location_id")
+    if not isinstance(value.get("principal", ""), str):
+        faults.append("principal")
+    return faults
+
+
+def _test_result_faults(value: object) -> list[str]:
+    """The fields a test's answer requires that it lacks or holds as the wrong type."""
+    if not isinstance(value, dict):
+        return ["the test result itself"]
+    faults = []
+    if not isinstance(value.get("outcome"), str) or not value["outcome"]:
+        faults.append("outcome")
+    warnings = value.get("warnings")
+    if not isinstance(warnings, list) or not all(isinstance(warning, str) for warning in warnings):
+        faults.append("warnings")
+    faults += [key for key in ("state",) if not isinstance(value.get(key), str)]
+    faults += [key for key in ("failed_step", "error") if not isinstance(value.get(key, ""), str)]
+    return faults
+
+
+def _fields_error(operation: str, faults: list[str]) -> StorageAPIError:
+    return _shape_error(operation, f"has these fields missing or of the wrong type: {', '.join(faults)}")
 
 
 def check_credential_id(credential_id: str) -> None:
@@ -300,8 +309,9 @@ class StorageClient:
     def list_locations(self) -> list[dict]:
         """GET every page of Comfy's storage locations, in every state, newest first."""
         locations = self._list_every_page("list", _LOCATIONS_PATH, "storage_locations", _LOCATION_REFUSALS)
-        if not all(_is_location(location) for location in locations):
-            raise _shape_error("list", "holds a storage location lacking a field one holds")
+        for location in locations:
+            if faults := _location_faults(location):
+                raise _fields_error("list", faults)
         return locations
 
     def get_location(self, storage_location_id: str) -> dict:
@@ -312,8 +322,8 @@ class StorageClient:
             (_LOCATIONS_PATH, urllib.parse.quote(storage_location_id, safe="")),
             refusals=_LOCATION_REFUSALS,
         )
-        if not _is_location(location):
-            raise _shape_error("show", "lacks a field a storage location holds")
+        if faults := _location_faults(location):
+            raise _fields_error("show", faults)
         return location
 
     def test_location(self, storage_location_id: str) -> dict:
@@ -325,8 +335,8 @@ class StorageClient:
             refusals=_LOCATION_TEST_REFUSALS,
             timeout=TEST_READ_TIMEOUT,
         )
-        if not _is_test_result(result):
-            raise _shape_error("test", "lacks an outcome, string warnings or a state")
+        if faults := _test_result_faults(result):
+            raise _fields_error("test", faults)
         return result
 
     def _list_every_page(

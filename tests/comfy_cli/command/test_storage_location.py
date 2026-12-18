@@ -362,8 +362,10 @@ def test_any_other_outcome_exits_1_with_the_whole_answer(admin_api, answer) -> N
     assert envelope["error"]["details"] == {"operation": "test", "storage_location_id": "cli-proof-1", "result": answer}
     if "failed_step" in answer:
         assert f"at the {answer['failed_step']} step" in envelope["error"]["hint"]
-    else:
+    elif "error" in answer:
         assert envelope["error"]["hint"].startswith("the test ran no step")
+    else:
+        assert envelope["error"]["hint"].startswith(f"the outcome {answer['outcome']} names no step or error")
     assert len(admin_api.received) == 1
 
 
@@ -496,35 +498,40 @@ def test_a_refusals_other_fields_stay_in_details_beside_the_operation(admin_api)
 
 
 _MALFORMED = [
-    ("show", (("show", "assets"),), Reply(200, {"storage_location_id": "assets"})),
-    ("show", (("show", "assets"),), Reply(200, {**_ASSETS, "storage_location_id": ""})),
-    ("show", (("show", "assets"),), Reply(200, {**_ASSETS, "principal": None})),
-    ("ls", (("ls",),), Reply(200, {"storage_locations": [{}]})),
-    ("test", (("test", "assets"),), Reply(200, {**_PASSED, "warnings": [7]})),
-    ("test", (("test", "assets"),), Reply(200, {**_PASSED, "outcome": ""})),
+    ("show", ("show", "assets"), {"storage_location_id": "assets"}, "provider, bucket, prefix, state, created_at"),
+    ("show", ("show", "assets"), {**_ASSETS, "storage_location_id": ""}, "storage_location_id"),
+    ("show", ("show", "assets"), {**_ASSETS, "principal": None}, "principal"),
+    ("ls", ("ls",), {"storage_locations": [_ASSETS, {**_ASSETS, "state": 3}]}, "state"),
+    ("test", ("test", "assets"), {**_PASSED, "warnings": [7]}, "warnings"),
+    ("test", ("test", "assets"), {**_PASSED, "outcome": ""}, "outcome"),
+    ("test", ("test", "assets"), {**_PASSED, "error": 500}, "error"),
 ]
 
 
 @pytest.mark.parametrize(
-    ("command", "args", "reply"),
+    ("command", "args", "body", "fields"),
     _MALFORMED,
     ids=[
         "show-id-only",
         "show-empty-id",
         "show-null-principal",
-        "ls-empty-row",
+        "ls-number-state",
         "test-number-warning",
         "test-no-outcome",
+        "test-number-error",
     ],
 )
-def test_an_answer_its_schema_would_refuse_is_a_server_error_not_a_success(admin_api, command, args, reply) -> None:
-    admin_api.replies = [reply]
+def test_an_answer_its_schema_would_refuse_is_a_server_error_naming_its_fields(
+    admin_api, command, args, body, fields
+) -> None:
+    admin_api.replies = [Reply(200, body)]
 
-    result = _invoke(*args[0])
+    result = _invoke(*args)
 
     assert result.exit_code == 1
     error = _envelope(result)["error"]
     assert error["code"] == "storage_server_error"
+    assert error["message"].endswith(f"missing or of the wrong type: {fields}")
     assert error["details"] == {"operation": {"ls": "list"}.get(command, command)}
 
 

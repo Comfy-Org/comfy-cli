@@ -440,13 +440,21 @@ def location_test_cmd(location_id: _LocationID) -> None:
         failed_step = result.get("failed_step")
         step = f" at its {failed_step} step" if failed_step else ""
         error = f": {result['error']}" if result.get("error") else ""
-        hint = (
-            f"fix what the error names at the {failed_step} step, most often the IAM binding the bucket's owner adds "
-            "for the location's principal, then run the test again"
-            if failed_step
-            else "the test ran no step: fix what the error names, such as a location with no principal, then run the "
-            "test again"
-        )
+        if failed_step:
+            hint = (
+                f"fix what the error names at the {failed_step} step, most often the IAM binding the bucket's owner "
+                "adds for the location's principal, then run the test again"
+            )
+        elif result.get("error"):
+            hint = (
+                "the test ran no step: fix what the error names, such as a location with no principal, then run the "
+                "test again"
+            )
+        else:
+            hint = (
+                f"the outcome {outcome} names no step or error: check `comfy storage location show` for the "
+                "location's state and principal, then run the test again"
+            )
         renderer.error(
             code="storage_location_test_failed",
             message=f"storage location {location_id} failed its test{step} with {outcome}{error}",

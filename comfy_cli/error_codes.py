@@ -2412,7 +2412,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "storage answered, any warnings and the location's state after it.",
         "fix what `details.result.error` names: at `details.result.failed_step` where one is named, most often the "
         "IAM binding the bucket's owner adds for the location's principal; where none is, the test ran no step, as "
-        "for a location with no principal. Then run `comfy storage location test` again",
+        "for a location with no principal; where neither is, check `comfy storage location show`. Then run "
+        "`comfy storage location test` again",
     ),
 )
 
