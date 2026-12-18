@@ -644,6 +644,8 @@ def grant_revoke_cmd(
         raise _fail(renderer, error, _GRANT_REVOKE) from error
     if renderer.is_pretty() and not yes:
         renderer.warn(_revoke_warning(grant))
+    # `confirm` refuses through the renderer, which otherwise names the root command.
+    renderer.command = _GRANT_REVOKE
     if not confirm(
         f"Revoke grant {sanitize_value(grant_id)} of storage location "
         f"{sanitize_value(grant['storage_location_id'])} to {sanitize_value(grant['scope'])}?",

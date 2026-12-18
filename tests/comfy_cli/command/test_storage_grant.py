@@ -312,7 +312,9 @@ def test_revoke_without_yes_where_nothing_can_answer_sends_only_the_read(admin_a
     result = _invoke("revoke", "g-1")
 
     assert result.exit_code == 1
-    error = _envelope(result)["error"]
+    envelope = _envelope(result)
+    assert envelope["command"] == "storage grant revoke"
+    error = envelope["error"]
     assert error["code"] == "storage_grant_revoke_needs_confirm"
     assert error["details"]["grant_id"] == "g-1"
     assert error["details"]["storage_location_id"] == "assets"
