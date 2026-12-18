@@ -685,7 +685,9 @@ def test_register_without_a_bucket_is_refused_before_any_call(admin_api) -> None
     result = _invoke("register", "cli-proof-1")
 
     assert result.exit_code == 2
-    assert _envelope(result)["error"]["code"] == "usage_error"
+    error = _envelope(result)["error"]
+    assert error["code"] == "usage_error"
+    assert error["message"] == "Missing option '--bucket'."
     assert admin_api.received == []
 
 
@@ -847,13 +849,11 @@ def test_show_prints_the_bindings_member_and_role(admin_api) -> None:
     ]
 
 
-def test_show_json_with_a_binding_validates(admin_api) -> None:
-    admin_api.replies = [Reply(200, _PENDING)]
-
-    envelope = _envelope(_invoke("show", "cli-proof-1"))
-
-    assert envelope["data"] == _PENDING
-    _validate(envelope["data"], "storage_location_show")
+@pytest.mark.parametrize("schema", ["storage_location_show", "storage_location_register", "storage_location_remove"])
+def test_each_location_schema_holds_a_binding_to_its_member_and_role(schema) -> None:
+    _validate(_PENDING, schema)
+    with pytest.raises(jsonschema.ValidationError):
+        _validate({**_PENDING, "binding": {"member": _PENDING["binding"]["member"]}}, schema)
 
 
 @pytest.mark.parametrize("binding", [None, {"member": "serviceAccount:x@p"}, {"member": "", "role": "r"}])
