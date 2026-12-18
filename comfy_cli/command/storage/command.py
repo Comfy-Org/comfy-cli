@@ -373,6 +373,12 @@ def _location_id_given(value: str) -> str:
     return value
 
 
+def _new_location_id_given(value: str) -> str:
+    if not value.strip():
+        raise typer.BadParameter("a storage location id is not empty; pass the new location's id")
+    return value
+
+
 _LocationID = Annotated[
     str,
     typer.Argument(
@@ -463,7 +469,7 @@ def location_register_cmd(
         typer.Argument(
             help="The new location's id, which Asset Manager never gives to another location, even once removed.",
             show_default=False,
-            callback=_location_id_given,
+            callback=_new_location_id_given,
         ),
     ],
     bucket: Annotated[
@@ -489,10 +495,14 @@ def location_register_cmd(
         location_name = sanitize_value(location["storage_location_id"])
         renderer.success(f"Storage location {location_name} is registered, {sanitize_value(location['state'])}.")
         _print_location(renderer, location)
-        renderer.print(Text("Next: the bucket's owner adds the location's principal to the bucket:"))
-        console.print(Text(f"  {_bind_command(location)}"), soft_wrap=True)
-        renderer.print(Text("Then test it; a passing test makes the location active:"))
-        console.print(Text(f"  comfy storage location test {shlex.quote(location_name)}"), soft_wrap=True)
+        if location["state"] == "removing":
+            # A repeat during a removal answers the location as it is; a test passes there without activating it.
+            renderer.print(Text("Asset Manager is removing this location, so it needs no binding and no test."))
+        else:
+            renderer.print(Text("Next: the bucket's owner adds the location's principal to the bucket:"))
+            console.print(Text(f"  {_bind_command(location)}"), soft_wrap=True)
+            renderer.print(Text("Then test it; a passing test makes the location active:"))
+            console.print(Text(f"  comfy storage location test {shlex.quote(location_name)}"), soft_wrap=True)
     # No `changed`: a repeat answers 200 even where it gave the location the principal an earlier attempt lacked.
     renderer.emit(location, command=_LOCATION_REGISTER)
 
@@ -514,10 +524,6 @@ def location_remove_cmd(
     from comfy_cli.storage_api import StorageAPIError, StorageClient
 
     renderer = get_renderer()
-    try:
-        client = StorageClient.from_credentials()
-    except StorageAPIError as error:
-        raise _fail(renderer, error, _LOCATION_REMOVE) from error
     location_name = sanitize_value(location_id)
     renderer.warn(
         f"Removing storage location {location_name} is final: it takes no upload and serves no read, and its id "
@@ -535,7 +541,8 @@ def location_remove_cmd(
         renderer.info("Not removed.")
         return
     try:
-        location = client.remove_location(location_id)
+        # After the question, so a remove nobody confirms reads no sign-in and refreshes no token.
+        location = StorageClient.from_credentials().remove_location(location_id)
     except StorageAPIError as error:
         raise _fail(renderer, error, _LOCATION_REMOVE) from error
     if renderer.is_pretty():

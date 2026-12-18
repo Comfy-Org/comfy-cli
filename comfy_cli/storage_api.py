@@ -220,7 +220,13 @@ def _location_faults(value: object) -> list[str]:
         faults.append("storage_location_id")
     if not isinstance(value.get("principal", ""), str):
         faults.append("principal")
-    if "binding" in value and not _is_binding(value["binding"]):
+    return faults
+
+
+def _shown_location_faults(value: object) -> list[str]:
+    """`_location_faults`, plus a binding lacking its member or role, for the one-location answers that print it."""
+    faults = _location_faults(value)
+    if isinstance(value, dict) and "binding" in value and not _is_binding(value["binding"]):
         faults.append("binding")
     return faults
 
@@ -396,7 +402,7 @@ class StorageClient:
             (_LOCATIONS_PATH, urllib.parse.quote(storage_location_id, safe="")),
             refusals=_LOCATION_REFUSALS,
         )
-        if faults := _location_faults(location):
+        if faults := _shown_location_faults(location):
             raise _fields_error("show", faults)
         return location
 
@@ -426,7 +432,7 @@ class StorageClient:
             refusals=_LOCATION_REGISTER_REFUSALS,
             body={"storage_location_id": storage_location_id, "provider": _REGISTER_PROVIDER, "bucket": bucket},
         )
-        faults = _location_faults(location)
+        faults = _shown_location_faults(location)
         if not faults and "binding" not in location:
             faults = ["binding"]
         if faults:
@@ -444,7 +450,7 @@ class StorageClient:
             (_LOCATIONS_PATH, urllib.parse.quote(storage_location_id, safe="")),
             refusals=_LOCATION_REMOVE_REFUSALS,
         )
-        if faults := _location_faults(location):
+        if faults := _shown_location_faults(location):
             raise _fields_error("remove", faults)
         return location
 

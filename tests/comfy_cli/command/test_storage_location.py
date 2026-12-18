@@ -681,6 +681,28 @@ def test_an_empty_bucket_is_refused_before_any_call(admin_api, bucket) -> None:
     assert admin_api.received == []
 
 
+@pytest.mark.parametrize("location_id", ["", "  "], ids=["empty", "blank"])
+def test_register_with_an_empty_id_asks_for_the_new_id_before_any_call(admin_api, location_id) -> None:
+    result = _invoke("register", location_id, "--bucket", "comfy-release-check-test")
+
+    assert result.exit_code == 2
+    error = _envelope(result)["error"]
+    assert error["code"] == "usage_error"
+    assert "pass the new location's id" in error["message"]
+    assert admin_api.received == []
+
+
+def test_register_answered_removing_prints_no_bind_command_or_test(admin_api) -> None:
+    admin_api.replies = [Reply(200, {**_PENDING, "state": "removing"})]
+
+    result = _invoke("register", "cli-proof-1", "--bucket", "comfy-release-check-test", pretty=True)
+
+    assert result.exit_code == 0, result.output
+    assert _lines(result)[-1] == "Asset Manager is removing this location, so it needs no binding and no test."
+    assert "gcloud" not in result.output
+    assert "comfy storage location test" not in result.output
+
+
 def test_register_without_a_bucket_is_refused_before_any_call(admin_api) -> None:
     result = _invoke("register", "cli-proof-1")
 
@@ -743,8 +765,17 @@ def test_remove_json_is_the_location_with_no_changed(admin_api) -> None:
     _validate(envelope["data"], "storage_location_remove")
 
 
-def test_remove_declined_sends_nothing(admin_api, monkeypatch) -> None:
+def _no_sign_in_read(monkeypatch) -> None:
+    def read(*_args, **_kwargs):
+        pytest.fail("read the sign-in before the remove was confirmed")
+
+    monkeypatch.setattr("comfy_cli.storage_api.credentials.platform_env_token", read)
+    monkeypatch.setattr("comfy_cli.storage_api.credentials.get_session", read)
+
+
+def test_remove_declined_sends_nothing_and_reads_no_sign_in(admin_api, monkeypatch) -> None:
     _promptable(monkeypatch, False, [])
+    _no_sign_in_read(monkeypatch)
 
     result = _invoke("remove", "cli-proof-1", pretty=True)
 
@@ -753,7 +784,9 @@ def test_remove_declined_sends_nothing(admin_api, monkeypatch) -> None:
     assert admin_api.received == []
 
 
-def test_remove_without_yes_where_nothing_can_answer_sends_nothing(admin_api) -> None:
+def test_remove_without_yes_where_nothing_can_answer_sends_nothing_and_reads_no_sign_in(admin_api, monkeypatch) -> None:
+    _no_sign_in_read(monkeypatch)
+
     result = _invoke("remove", "cli-proof-1")
 
     assert result.exit_code == 1
@@ -854,6 +887,15 @@ def test_each_location_schema_holds_a_binding_to_its_member_and_role(schema) -> 
     _validate(_PENDING, schema)
     with pytest.raises(jsonschema.ValidationError):
         _validate({**_PENDING, "binding": {"member": _PENDING["binding"]["member"]}}, schema)
+
+
+def test_ls_lists_a_location_whatever_its_binding_holds(admin_api) -> None:
+    odd = {**_PENDING, "binding": {"member": "", "role": "roles/storage.objectUser"}}
+    admin_api.replies = [Reply(200, {"storage_locations": [odd, _ASSETS]})]
+
+    envelope = _envelope(_invoke("ls"))
+
+    assert envelope["data"]["storage_locations"] == [odd, _ASSETS]
 
 
 @pytest.mark.parametrize("binding", [None, {"member": "serviceAccount:x@p"}, {"member": "", "role": "r"}])
