@@ -2085,6 +2085,19 @@ class Graph:
             self._free_types = frozenset(free)
         return self._free_types
 
+    @staticmethod
+    def _is_direct_converter(node: Morphism, source: str, target: str) -> bool:
+        """Prefer a converter fed by one required link over a generator or sink.
+
+        A target input or source output can indicate passthrough. Count
+        sockets individually because a two-video mixer needs a second link.
+        """
+        if node.is_api_node or node.is_output_node or not node.has_output(target):
+            return False
+        if node.has_input(target) or node.has_output(source):
+            return False
+        return [p.type for p in node.inputs if p.is_link and p.required] == [source]
+
     def search_paths(
         self,
         from_type: str,
@@ -2169,6 +2182,10 @@ class Graph:
                     if consumers:
                         result["depth_limited"] = True
                     continue
+                if exact and not steps and from_type != to_type and to_type != "*":
+                    # Rank before max_paths can discard a direct conversion.
+                    # Keep ID order on ties and leave the shared index intact.
+                    consumers = sorted(consumers, key=lambda m: not self._is_direct_converter(m, from_type, to_type))
                 available = free | produced | {from_type}
                 for consumer in consumers:
                     if exact and not consumer.can_apply(available):
