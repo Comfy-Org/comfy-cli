@@ -406,3 +406,23 @@ class TestWriteMergesForeignKeys:
         on_disk = configparser.ConfigParser()
         on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
         assert on_disk.get("DEFAULT", "background_log", raw=True) == "/tmp/Comfy%(missing)s/log.txt"
+
+    def test_a_hand_edited_bare_percent_does_not_break_the_save(self, tmp_path):
+        """A hand-edited ``external = 100%`` LOADS (nothing validates on
+        read), so it reaches memory - and the merge overlay must write it
+        back unchanged. Assigning it into an interpolating parser runs
+        before_set, which refuses a bare ``%``; background launch calls
+        write_config before Popen (review finding on 59fab5be)."""
+        config_dir = tmp_path / "comfy-cli"
+        config_dir.mkdir()
+        (config_dir / "config.ini").write_text("[DEFAULT]\nexternal = 100%\n", encoding="utf-8")
+        config_mgr = _make_config_manager(config_dir)
+        assert config_mgr.config.get("DEFAULT", "external", raw=True) == "100%", "it loads"
+
+        config_mgr.config["DEFAULT"]["mine"] = "2"
+        config_mgr.write_config()  # must not raise ValueError
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk.get("DEFAULT", "external", raw=True) == "100%", "the bare percent round-trips"
+        assert on_disk.get("DEFAULT", "mine", raw=True) == "2"

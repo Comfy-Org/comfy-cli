@@ -97,9 +97,20 @@ class ConfigManager:
             # made in between. Membership is tested, never the value: reading
             # an existing value runs interpolation, and a legitimate workspace
             # path carrying %(name)s syntax must not make the save raise.
+            #
+            # The overlay is built and written through a RAW parser: assigning
+            # into a ConfigParser runs BasicInterpolation.before_set, which
+            # validates ``%`` and refuses a hand-edited value such as
+            # ``external = 100%`` - a file that loads and that ``main``'s write
+            # path round-trips unchanged - so background launch would die
+            # before Popen on a value it did not write.
+            merged = configparser.RawConfigParser()
+            merged["DEFAULT"] = dict(fresh.items("DEFAULT", raw=True))
+            for section in fresh.sections():
+                merged[section] = dict(fresh.items(section, raw=True))
             for option in self.config["DEFAULT"]:
-                fresh["DEFAULT"][option] = self.config["DEFAULT"].get(option, raw=True)
-            self._replace_config_file(fresh)
+                merged["DEFAULT"][option] = self.config["DEFAULT"].get(option, raw=True)
+            self._replace_config_file(merged)
 
     def update(self, changes: dict[str, str | None]) -> None:
         """Change only ``changes`` in the config file that is on disk now.
