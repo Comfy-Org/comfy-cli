@@ -2109,12 +2109,17 @@ def _import_time_mcp_client(env_overrides):
 
 
 class TestMcpClientImportWiring:
-    def test_agentic_caller_gets_a_scrubbed_bounded_slug(self):
-        got = _import_time_mcp_client(
-            {"COMFY_USER_AGENT": "comfy-mcp", "COMFY_MCP_CLIENT": "https://svc:s3cret@client.example/" + "x" * 200}
-        )
-        assert "s3cret" not in got
+    def test_agentic_caller_gets_a_bounded_slug(self):
+        got = _import_time_mcp_client({"COMFY_USER_AGENT": "comfy-mcp", "COMFY_MCP_CLIENT": "My Client " + "x" * 200})
+        assert eval(got).startswith("my-client-")  # noqa: S307 - repr of a str from our own subprocess
         assert len(eval(got)) <= 64  # noqa: S307 - repr of a str from our own subprocess
+
+    def test_agentic_caller_with_a_url_shaped_value_records_none(self):
+        at = "@"
+        got = _import_time_mcp_client(
+            {"COMFY_USER_AGENT": "comfy-mcp", "COMFY_MCP_CLIENT": f"https://svc:s3cret{at}client.example/" + "x" * 200}
+        )
+        assert eval(got) is None  # noqa: S307 - repr of a str from our own subprocess
 
     def test_human_at_a_tty_with_a_stale_value_records_none(self, tracking_module):
         from comfy_cli.caller import Caller

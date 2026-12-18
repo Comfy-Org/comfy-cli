@@ -138,15 +138,15 @@ def detect_mcp_client(env: Mapping[str, str] | None = None) -> str | None:
     ``[a-z0-9._/-]`` collapsed to ``-`` (real names are slugs like these).
     Unset, empty, or a bare boolean token (``1``, ``true``, ``no``...) means
     unknown and the property is omitted, so a harness that sets it the way it
-    sets ``AI_AGENT=1`` does not record ``"1"`` as an assistant.
+    sets ``AI_AGENT=1`` does not record ``"1"`` as an assistant. A value holding
+    any of ``@ : ? #`` is URL-shaped and may carry a credential or a token; no
+    scrub can be trusted to cut it out (each split order leaves a different
+    piece behind), so it is omitted whole.
     """
     e = env if env is not None else os.environ
     value = (e.get("COMFY_MCP_CLIENT") or "").strip().lower()
-    # Drop any query or fragment, then anything up to the last "@", before the
-    # collapse below: it turns ":", "?", "=", "#" into "-", after which neither
-    # "https://host/?token=secret" nor "user:secret@host" reads as a URL any
-    # more, and the secret would ride on as slug text.
-    value = re.split(r"[?#]", value, maxsplit=1)[0].rsplit("@", 1)[-1]
+    if not _MCP_CLIENT_URL_MARKS.isdisjoint(value):
+        return None
     value = _MCP_CLIENT_DISALLOWED.sub("-", value).strip("-")
     if not value or value in _BOOLEAN_TOKENS:
         return None
@@ -154,6 +154,7 @@ def detect_mcp_client(env: Mapping[str, str] | None = None) -> str | None:
 
 
 _MCP_CLIENT_DISALLOWED = re.compile(r"[^a-z0-9._/-]+")
+_MCP_CLIENT_URL_MARKS = frozenset("@:?#")
 _BOOLEAN_TOKENS = frozenset({"0", "1", "true", "false", "yes", "no", "on", "off"})
 
 
