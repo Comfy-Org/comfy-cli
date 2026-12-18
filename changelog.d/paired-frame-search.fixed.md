@@ -1,0 +1,1 @@
+- Video capability search now recognizes paired start and end frames, including in an image-to-video request. The picker and tool suggestions use the same match.
