@@ -2316,7 +2316,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "storage_not_permitted",
         "Asset Manager answered HTTP 403 `not_permitted`: the token's person is not on the environment's list of "
         "Comfy's admins, is not signed in to Comfy's workspace, or the token is not from `comfy cloud login` "
-        "(another client's token is refused). Nothing changed.",
+        "(another client's token is refused). On a grant route only the last applies. Nothing changed.",
         "if COMFY_CLOUD_AUTH_TOKEN is set, replace or unset it, since it is sent first; otherwise sign in with "
         "`comfy cloud login` as one of Comfy's admins, in Comfy's workspace",
     ),
@@ -2327,8 +2327,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ),
     ErrorCode(
         "storage_endpoint_not_found",
-        "The URL answered HTTP 404 naming no credential or storage location, so Asset Manager's admin API is not "
-        "served there. "
+        "The URL answered HTTP 404 naming no credential, storage location or grant, so Asset Manager's admin API is "
+        "not served there. "
         "Production's platform API, the default, does not serve it yet.",
         "for dev, set COMFY_ASSET_MANAGER_URL=https://testplatformapi.comfy.org/asset-manager",
     ),
@@ -2414,6 +2414,40 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "IAM binding the bucket's owner adds for the location's principal; where none is, the test ran no step, as "
         "for a location with no principal; where neither is, check `comfy storage location show`. Then run "
         "`comfy storage location test` again",
+    ),
+    # --- storage location grants (`comfy storage grant`) --------------------
+    ErrorCode(
+        "storage_grant_not_found",
+        "Asset Manager answered HTTP 404 `missing` on a grant route: no grant has that id, or you administer neither "
+        "side of it, which Asset Manager answers the same way. Nothing changed.",
+        "check the id `comfy storage grant offer` printed, and that you signed in as one of Comfy's admins or as the "
+        "person the grant is to, in the workspace its scope names",
+    ),
+    ErrorCode(
+        "storage_invalid_scope",
+        "Asset Manager answered HTTP 400 `invalid_scope` to an offer: the scope is neither workspace:<id> nor "
+        "user:<id>@workspace:<id>. Nothing was offered.",
+        "pass --scope workspace:<id> or --scope user:<id>@workspace:<id>",
+    ),
+    ErrorCode(
+        "storage_implicit_grant",
+        "Asset Manager answered HTTP 409 `implicit_grant` to an offer: the location is Comfy's own bucket, which a "
+        "workspace holding no grant of it already uploads to, and an offer would end that use until the workspace "
+        "accepted it. Nothing was offered.",
+        "the workspace needs no grant to upload to Comfy's bucket; to offer it to one person there, pass "
+        "--scope user:<id>@workspace:<id>",
+    ),
+    ErrorCode(
+        "storage_grant_revoked",
+        "Asset Manager answered HTTP 409 `revoked` to an accept: the grant is revoked, and only a new offer restores "
+        "it. Nothing changed.",
+        "ask one of Comfy's admins to offer the location to the scope again, then accept the grant that offer prints",
+    ),
+    ErrorCode(
+        "storage_grant_revoke_needs_confirm",
+        "`comfy storage grant revoke` needs confirmation, and nothing could answer the prompt. The grant was read "
+        "but not revoked.",
+        "pass --yes to revoke without prompting",
     ),
 )
 

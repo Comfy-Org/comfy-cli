@@ -1,4 +1,4 @@
-"""A client for Asset Manager's admin API: Comfy's storage daemon credentials and storage locations.
+"""A client for Asset Manager's admin API: Comfy's storage daemon credentials, storage locations and their grants.
 
 It sends only a person's Cloud token, never a workspace API key, which Asset Manager refuses.
 """
@@ -28,6 +28,7 @@ DEFAULT_ASSET_MANAGER_URL: Final = "https://platformapi.comfy.org/asset-manager"
 ASSET_MANAGER_URL_ENV: Final = "COMFY_ASSET_MANAGER_URL"
 _CREDENTIALS_PATH: Final = "storage-daemon-credentials"
 _LOCATIONS_PATH: Final = "storage-locations"
+_GRANTS_PATH: Final = "storage-location-grants"
 _MAX_JSON: Final = 5 * 1024 * 1024
 #: The most rows one page may hold, each list route's own cap.
 _PAGE_SIZE: Final = 100
@@ -40,8 +41,9 @@ TEST_READ_TIMEOUT: Final = 60.0
 MAX_PAGES: Final = 1000
 
 # Asset Manager's refusal statuses, mapped to this CLI's registered codes. Each
-# call first maps the (status, Asset Manager code) pairs its route defines; a
-# 404 none of them names means the URL serves no such route, Asset Manager's or not.
+# call first maps the (status, Asset Manager code) pairs its route defines, each
+# to a code and, where the route alone needs one, a hint; a 404 none of them
+# names means the URL serves no such route, Asset Manager's or not.
 _STATUS_CODES: Final = {
     400: {"code": "storage_bad_request"},
     401: {"code": "storage_not_signed_in"},
@@ -55,6 +57,26 @@ _LOCATION_TEST_REFUSALS: Final = {
     (404, "storage_location_removed"): {"code": "storage_location_removed"},
     (503, "storage_location_unavailable"): {"code": "storage_location_unavailable"},
 }
+# A grant route refuses with 403 only a token from another client: it answers a person on neither side 404.
+_GRANT_NOT_THROUGH_CLI: Final = {
+    (403, "not_permitted"): {
+        "code": "storage_not_permitted",
+        "hint": "if COMFY_CLOUD_AUTH_TOKEN is set, replace or unset it, since it is sent first; otherwise sign in "
+        "with `comfy cloud login`",
+    }
+}
+_GRANT_OFFER_REFUSALS: Final = {
+    **_GRANT_NOT_THROUGH_CLI,
+    (400, "invalid_scope"): {"code": "storage_invalid_scope"},
+    (404, "missing"): {
+        "code": "storage_location_not_found",
+        "hint": "check the id with `comfy storage location ls`; a person who is not one of Comfy's admins gets this "
+        "answer for every id, so check that you signed in as one",
+    },
+    (409, "implicit_grant"): {"code": "storage_implicit_grant"},
+}
+_GRANT_REFUSALS: Final = {**_GRANT_NOT_THROUGH_CLI, (404, "missing"): {"code": "storage_grant_not_found"}}
+_GRANT_ACCEPT_REFUSALS: Final = {**_GRANT_REFUSALS, (409, "revoked"): {"code": "storage_grant_revoked"}}
 _ENDPOINT_NOT_FOUND: Final = {"code": "storage_endpoint_not_found"}
 _SERVER_ERROR: Final = {"code": "storage_server_error"}
 
@@ -132,8 +154,9 @@ def _http_error(
     server_code, server_message, rest = _error_body(error, url)
     status = error.code
     mapped = refusals.get((status, server_code)) if server_code is not None else None
+    hint = None
     if mapped is not None:
-        code = mapped["code"]
+        code, hint = mapped["code"], mapped.get("hint")
     elif status == 404:
         code = _ENDPOINT_NOT_FOUND["code"]
     else:
@@ -147,7 +170,7 @@ def _http_error(
         details["server_code"] = server_code
     for key, value in rest.items():
         details.setdefault(key, value)
-    return StorageAPIError(code, message, details=details)
+    return StorageAPIError(code, message, details=details, hint=hint)
 
 
 def _transport_error(operation: str, error: TimeoutError | urllib.error.URLError) -> StorageAPIError:
@@ -198,6 +221,19 @@ def _test_result_faults(value: object) -> list[str]:
     return faults
 
 
+def _grant_faults(value: object) -> list[str]:
+    """The fields a grant's schema requires that the answer lacks or holds as the wrong type."""
+    if not isinstance(value, dict):
+        return ["the grant itself"]
+    faults = [
+        key
+        for key in ("grant_id", "storage_location_id", "scope", "state", "created_at")
+        if not isinstance(value.get(key), str) or not value[key]
+    ]
+    faults += [key for key in ("accepted_at", "revoked_at") if not isinstance(value.get(key, ""), str)]
+    return faults
+
+
 def _fields_error(operation: str, faults: list[str]) -> StorageAPIError:
     return _shape_error(operation, f"has these fields missing or of the wrong type: {', '.join(faults)}")
 
@@ -243,17 +279,31 @@ class StorageClient:
         refusals: dict[tuple[int, str], dict],
         timeout: float | None = None,
     ) -> object:
+        return self._exchange(operation, method, parts, params, refusals=refusals, timeout=timeout)[1]
+
+    def _exchange(
+        self,
+        operation: str,
+        method: str,
+        parts: tuple[str, ...],
+        params: dict | None = None,
+        *,
+        refusals: dict[tuple[int, str], dict],
+        timeout: float | None = None,
+        body: dict | None = None,
+    ) -> tuple[int, object]:
+        """The answer's status and parsed body, for a call whose success statuses mean different things."""
         url = self.target.url(*parts)
         if params:
             url = f"{url}?{urllib.parse.urlencode(params)}"
         read_timeout = {} if timeout is None else {"timeout": timeout}
 
         def send() -> tuple[int, dict | list | None]:
-            return request_json(url, self.target, method=method, max_bytes=_MAX_JSON, **read_timeout)
+            return request_json(url, self.target, method=method, body=body, max_bytes=_MAX_JSON, **read_timeout)
 
         try:
             try:
-                _, parsed = send()
+                status, parsed = send()
             except urllib.error.HTTPError as error:
                 # The access token lasts fifteen minutes. Asset Manager checks
                 # the token before acting, so a 401 changed nothing and the one
@@ -264,7 +314,7 @@ class StorageClient:
                 if token is None:
                     raise
                 self.target = replace(self.target, auth_token=token)
-                _, parsed = send()
+                status, parsed = send()
         except urllib.error.HTTPError as error:
             raise _http_error(operation, error, url, refusals) from error
         except (TimeoutError, urllib.error.URLError) as error:
@@ -280,7 +330,7 @@ class StorageClient:
             raise StorageAPIError(
                 code="storage_server_error", message=str(error), details={"operation": operation}
             ) from error
-        return parsed
+        return status, parsed
 
     def issue_credential(self) -> dict:
         """POST: a new credential of Comfy's scope, ``{credential_id, secret}``; the secret is shown only here."""
@@ -338,6 +388,46 @@ class StorageClient:
         if faults := _test_result_faults(result):
             raise _fields_error("test", faults)
         return result
+
+    def offer_grant(self, storage_location_id: str, scope: str) -> tuple[dict, bool]:
+        """POST an offer of the location to the scope, as written; True where it made or re-offered a grant."""
+        status, grant = self._exchange(
+            "offer",
+            "POST",
+            (_LOCATIONS_PATH, urllib.parse.quote(storage_location_id, safe=""), "grants"),
+            refusals=_GRANT_OFFER_REFUSALS,
+            body={"scope": scope},
+        )
+        if status not in (200, 201):
+            raise _shape_error("offer", f"came with HTTP {status}, which is neither 201 for a new offer nor 200")
+        if faults := _grant_faults(grant):
+            raise _fields_error("offer", faults)
+        return grant, status == 201
+
+    def accept_grant(self, grant_id: str) -> dict:
+        """POST an accept, for an admin of the grant's scope; a grant already accepted keeps its first accept."""
+        grant = self._call(
+            "accept",
+            "POST",
+            (_GRANTS_PATH, urllib.parse.quote(grant_id, safe=""), "accept"),
+            refusals=_GRANT_ACCEPT_REFUSALS,
+        )
+        if faults := _grant_faults(grant):
+            raise _fields_error("accept", faults)
+        return grant
+
+    def get_grant(self, grant_id: str) -> dict:
+        """GET one grant, for an admin of either side, in any state."""
+        grant = self._call(
+            "show", "GET", (_GRANTS_PATH, urllib.parse.quote(grant_id, safe="")), refusals=_GRANT_REFUSALS
+        )
+        if faults := _grant_faults(grant):
+            raise _fields_error("show", faults)
+        return grant
+
+    def revoke_grant(self, grant_id: str) -> None:
+        """DELETE, for an admin of either side; a grant already revoked keeps its first revoke time."""
+        self._call("revoke", "DELETE", (_GRANTS_PATH, urllib.parse.quote(grant_id, safe="")), refusals=_GRANT_REFUSALS)
 
     def _list_every_page(
         self, operation: str, path: str, key: str, refusals: dict[tuple[int, str], dict]

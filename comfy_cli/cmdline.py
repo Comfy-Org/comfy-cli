@@ -3232,7 +3232,7 @@ _RootGroup.lazy_subcommands = {
     "deploy": LazySubcommand("comfy_cli.command.deploy", help="Create and manage serverless deployments."),
     "storage": LazySubcommand(
         "comfy_cli.command.storage",
-        help="Comfy's storage: daemon credentials, and listing, showing and testing storage locations.",
+        help="Comfy's storage: daemon credentials, storage locations and their grants.",
     ),
     "project": LazySubcommand("comfy_cli.command.project", help="Project conventions: init and status."),
     "assets": LazySubcommand(

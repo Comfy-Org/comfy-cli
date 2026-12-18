@@ -38,6 +38,8 @@ class Received:
     path: str
     query: dict[str, list[str]]
     authorization: str | None
+    #: The parsed JSON body, None where the request sent none.
+    body: object = None
 
 
 @dataclass
@@ -65,12 +67,14 @@ def admin_api(monkeypatch) -> Iterator[AdminAPI]:
 
         def _answer(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
+            sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             reply = api.answer(
                 Received(
                     method=self.command,
                     path=parsed.path,
                     query=urllib.parse.parse_qs(parsed.query),
                     authorization=self.headers.get("Authorization"),
+                    body=json.loads(sent) if sent else None,
                 )
             )
             time.sleep(reply.delay)
@@ -82,7 +86,7 @@ def admin_api(monkeypatch) -> Iterator[AdminAPI]:
             self.end_headers()
             self.wfile.write(payload)
 
-        do_GET = do_POST = _answer
+        do_GET = do_POST = do_DELETE = _answer
 
         def log_message(self, *_args) -> None:
             pass
