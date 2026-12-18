@@ -342,3 +342,21 @@ class TestWriteMergesForeignKeys:
         on_disk = configparser.ConfigParser()
         on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
         assert on_disk["DEFAULT"]["tracking_enabled"] == "true", "memory wins; update() is the cross-process write"
+
+    def test_a_foreign_percent_survives_the_merge_escaped(self, config_mgr):
+        """The merge must read the other process's value RAW: ``items()``
+        interpolates, so a foreign ``50%%`` would come back as ``50%`` and
+        the re-write would then raise instead of saving (review finding)."""
+        config_mgr.config["DEFAULT"]["mine"] = "1"
+        config_mgr.write_config()
+        with open(config_mgr.get_config_file_path(), "a", encoding="utf-8") as f:
+            f.write("foreign = 50%%\n")
+
+        config_mgr.config["DEFAULT"]["mine"] = "2"
+        config_mgr.write_config()  # must not raise
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk["DEFAULT"].get("foreign", raw=True) == "50%%"
+        assert config_mgr.config["DEFAULT"]["foreign"] == "50%", "the merged value round-trips"
+        assert on_disk["DEFAULT"]["foreign"] == "50%"

@@ -88,7 +88,7 @@ class ConfigManager:
         path = Path(self.get_config_file_path())
         with locking.file_lock(path.with_name("config.ini.lock")):
             fresh = _parser_from_path(path)
-            for option, value in fresh["DEFAULT"].items():
+            for option, value in fresh.items("DEFAULT", raw=True):
                 self.config["DEFAULT"].setdefault(option, value)
             self._replace_config_file(self.config)
 
