@@ -2327,7 +2327,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ),
     ErrorCode(
         "storage_endpoint_not_found",
-        "The URL answered HTTP 404 naming no credential, so Asset Manager's admin API is not served there. "
+        "The URL answered HTTP 404 naming no credential or storage location, so Asset Manager's admin API is not "
+        "served there. "
         "Production's platform API, the default, does not serve it yet.",
         "for dev, set COMFY_ASSET_MANAGER_URL=https://testplatformapi.comfy.org/asset-manager",
     ),
@@ -2340,7 +2341,9 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ErrorCode(
         "storage_unavailable",
         "Asset Manager answered HTTP 503 `unavailable`: it could not check the token yet and nothing changed, or, "
-        "for a revoke, the credential is revoked but claims begun before it were still running 10 seconds later.",
+        "for a revoke, the credential is revoked but claims begun before it were still running 10 seconds later; "
+        "or, for a location test, the replica already waited on 8 tests and queued nothing, or it stopped while "
+        "the test ran.",
         "run the same command again",
     ),
     ErrorCode(
@@ -2381,6 +2384,34 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "`comfy storage daemon-credential revoke` needs confirmation, and nothing could answer the prompt. "
         "Nothing was revoked.",
         "pass --yes to revoke without prompting",
+    ),
+    # --- storage locations (`comfy storage location`) -----------------------
+    ErrorCode(
+        "storage_location_not_found",
+        "Asset Manager answered HTTP 404 `missing`: Comfy holds no storage location with that id. Nothing was queued.",
+        "check the id with `comfy storage location ls`",
+    ),
+    ErrorCode(
+        "storage_location_removed",
+        "Asset Manager answered HTTP 404 `storage_location_removed` to a test: the location is removed, which is "
+        "final, so it takes no test. Nothing was queued.",
+        "test a location `comfy storage location ls` shows in another state",
+    ),
+    ErrorCode(
+        "storage_location_unavailable",
+        "Asset Manager answered HTTP 503 `storage_location_unavailable` to a test: no storage daemon's result came "
+        "within 30 seconds of queueing it, so the outcome is unknown and the location's state is unchanged. A test "
+        "no daemon took within 30 seconds expires; a result reported later is still recorded.",
+        "check that Comfy's storage daemons are polling (`comfy storage daemon-credential ls` shows each "
+        "credential's last poll), then run the test again",
+    ),
+    ErrorCode(
+        "storage_location_test_failed",
+        "A storage location's test ran and its outcome was not `succeeded`. `details.result` holds Asset Manager's "
+        "whole answer: the outcome, the failed step (write, read or delete) where one failed, the error the "
+        "storage answered, any warnings and the location's state after it.",
+        "fix what `details.result.error` names at its failed step, most often the IAM binding the bucket's owner "
+        "adds for the location's principal, then run `comfy storage location test` again",
     ),
 )
 

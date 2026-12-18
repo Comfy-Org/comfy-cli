@@ -1,4 +1,4 @@
-"""``comfy storage daemon-credential``: issue, list and revoke Comfy's storage daemon credentials.
+"""``comfy storage``: Comfy's storage daemon credentials and storage locations.
 
 Asset Manager answers only Comfy's admins, signed in with ``comfy cloud login``.
 """
@@ -21,7 +21,7 @@ from comfy_cli.output import get_renderer
 from comfy_cli.output.renderer import Renderer
 from comfy_cli.output.sanitize import sanitize_value
 
-app = typer.Typer(no_args_is_help=True, help="Comfy's storage daemons (Comfy admins only).")
+app = typer.Typer(no_args_is_help=True, help="Comfy's storage daemons and storage locations (Comfy admins only).")
 credential_app = typer.Typer(
     no_args_is_help=True,
     help=(
@@ -33,6 +33,16 @@ credential_app = typer.Typer(
     ),
 )
 app.add_typer(credential_app, name="daemon-credential")
+location_app = typer.Typer(
+    no_args_is_help=True,
+    help=(
+        "List, show and test the storage locations Comfy's storage daemons serve. Calls COMFY_ASSET_MANAGER_URL, "
+        "else the production platform API, with your `comfy cloud login` sign-in or COMFY_CLOUD_AUTH_TOKEN. Until "
+        "production serves Asset Manager, set COMFY_ASSET_MANAGER_URL=https://testplatformapi.comfy.org/asset-manager "
+        "for dev."
+    ),
+)
+app.add_typer(location_app, name="location")
 
 
 def _next_step(secret_file: Path | None) -> Text:
@@ -236,15 +246,15 @@ _COLUMNS = (
 )
 
 
-def _print_credentials(renderer: Renderer, credentials: list[dict]) -> None:
-    """A table where it fits whole; otherwise one block per credential, so no id or time is ever cut short."""
+def _print_rows(renderer: Renderer, rows: list[dict], columns: tuple[tuple[str, str], ...]) -> None:
+    """A table where it fits whole; otherwise one block per row, so no id or time is ever cut short."""
     from rich.measure import Measurement
     from rich.table import Table
 
     console = renderer.console()
-    cells = [[sanitize_value(row.get(key) or "-") for _, key in _COLUMNS] for row in credentials]
+    cells = [[sanitize_value(row.get(key) or "-") for _, key in columns] for row in rows]
     table = Table(box=None, pad_edge=False)
-    for heading, _ in _COLUMNS:
+    for heading, _ in columns:
         table.add_column(heading, no_wrap=True)
     for row in cells:
         table.add_row(*(Text(cell) for cell in row))
@@ -256,7 +266,7 @@ def _print_credentials(renderer: Renderer, credentials: list[dict]) -> None:
         if index:
             console.print()
         console.print(Text(row[0]), soft_wrap=True)
-        for (heading, _), cell in zip(_COLUMNS[1:], row[1:]):
+        for (heading, _), cell in zip(columns[1:], row[1:]):
             console.print(Text(f"  {heading}: {cell}"), soft_wrap=True)
 
 
@@ -275,7 +285,7 @@ def ls_cmd() -> None:
         if not credentials:
             renderer.info("No storage daemon credentials.")
         else:
-            _print_credentials(renderer, credentials)
+            _print_rows(renderer, credentials, _COLUMNS)
     renderer.emit({"credentials": credentials}, command=_LS, changed=False)
 
 
@@ -323,3 +333,119 @@ def revoke_cmd(
         renderer.success(f"Revoked storage daemon credential {credential_id}.")
     # No `changed`: Asset Manager answers 204 for a credential already revoked, too.
     renderer.emit({"credential_id": credential_id, "revoked": True}, command=_REVOKE)
+
+
+_LOCATION_LS = "storage location ls"
+_LOCATION_SHOW = "storage location show"
+_LOCATION_TEST = "storage location test"
+
+_LOCATION_COLUMNS = (
+    ("ID", "storage_location_id"),
+    ("PROVIDER", "provider"),
+    ("BUCKET", "bucket"),
+    ("STATE", "state"),
+    ("PRINCIPAL", "principal"),
+    ("REGISTERED", "created_at"),
+)
+
+
+def _location_id_given(value: str) -> str:
+    # An empty id would address the list route, so it is refused before any call; Asset Manager checks the rest.
+    if not value.strip():
+        raise typer.BadParameter("a storage location id is not empty; pass an id `comfy storage location ls` shows")
+    return value
+
+
+_LocationID = Annotated[
+    str,
+    typer.Argument(
+        help="The storage location's id, as `comfy storage location ls` shows it.",
+        show_default=False,
+        callback=_location_id_given,
+    ),
+]
+
+
+@location_app.command("ls", help="List Comfy's storage locations, newest first, in every state.")
+@tracking.track_command("storage")
+def location_ls_cmd() -> None:
+    from comfy_cli.storage_api import StorageAPIError, StorageClient
+
+    renderer = get_renderer()
+    try:
+        locations = StorageClient.from_credentials().list_locations()
+    except StorageAPIError as error:
+        raise _fail(renderer, error, _LOCATION_LS) from error
+
+    if renderer.is_pretty():
+        if not locations:
+            renderer.info("No storage locations.")
+        else:
+            _print_rows(renderer, locations, _LOCATION_COLUMNS)
+    renderer.emit({"storage_locations": locations}, command=_LOCATION_LS, changed=False)
+
+
+@location_app.command("show", help="Show one of Comfy's storage locations, in any state.")
+@tracking.track_command("storage")
+def location_show_cmd(location_id: _LocationID) -> None:
+    from comfy_cli.storage_api import StorageAPIError, StorageClient
+
+    renderer = get_renderer()
+    try:
+        location = StorageClient.from_credentials().get_location(location_id)
+    except StorageAPIError as error:
+        raise _fail(renderer, error, _LOCATION_SHOW) from error
+
+    if renderer.is_pretty():
+        console = renderer.console()
+        console.print(Text(sanitize_value(location["storage_location_id"])), soft_wrap=True)
+        for heading, key in _LOCATION_COLUMNS[1:3] + (("PREFIX", "prefix"),) + _LOCATION_COLUMNS[3:]:
+            value = location.get(key)
+            if key == "prefix" and value == "":
+                value = "(whole bucket)"
+            console.print(Text(f"  {heading}: {sanitize_value(value or '-')}"), soft_wrap=True)
+    renderer.emit(location, command=_LOCATION_SHOW, changed=False)
+
+
+@location_app.command(
+    "test",
+    help=(
+        "Test a storage location: one of Comfy's storage daemons writes, reads and deletes one object there as the "
+        "location's principal. Waits up to 30 seconds for the result, and exits 1 unless the test succeeded."
+    ),
+)
+@tracking.track_command("storage")
+def location_test_cmd(location_id: _LocationID) -> None:
+    from comfy_cli.storage_api import StorageAPIError, StorageClient
+
+    renderer = get_renderer()
+    try:
+        client = StorageClient.from_credentials()
+        if renderer.is_pretty():
+            renderer.info(f"Testing storage location {location_id}; this waits up to 30 seconds for a storage daemon.")
+        result = client.test_location(location_id)
+    except StorageAPIError as error:
+        raise _fail(renderer, error, _LOCATION_TEST) from error
+
+    outcome = result["outcome"]
+    if renderer.is_pretty():
+        console = renderer.console()
+        for heading, key in (("OUTCOME", "outcome"), ("FAILED STEP", "failed_step"), ("ERROR", "error")):
+            if result.get(key):
+                console.print(Text(f"  {heading}: {sanitize_value(result[key])}"), soft_wrap=True)
+        for warning in result["warnings"]:
+            console.print(Text(f"  WARNING: {sanitize_value(warning)}"), soft_wrap=True)
+        console.print(Text(f"  STATE AFTER IT: {sanitize_value(result['state'])}"), soft_wrap=True)
+    if outcome != "succeeded":
+        step = f" at its {result['failed_step']} step" if result.get("failed_step") else ""
+        error = f": {result['error']}" if result.get("error") else ""
+        renderer.error(
+            code="storage_location_test_failed",
+            message=f"storage location {location_id} failed its test{step} with {outcome}{error}",
+            details={"operation": "test", "storage_location_id": location_id, "result": result},
+            command=_LOCATION_TEST,
+        )
+        raise typer.Exit(code=1)
+    if renderer.is_pretty():
+        renderer.success(f"Storage location {location_id} passed its test.")
+    renderer.emit({"storage_location_id": location_id, **result}, command=_LOCATION_TEST)

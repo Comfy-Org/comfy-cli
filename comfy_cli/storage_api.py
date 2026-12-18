@@ -1,4 +1,4 @@
-"""A client for Asset Manager's admin API, which issues Comfy's storage daemon credentials.
+"""A client for Asset Manager's admin API: Comfy's storage daemon credentials and storage locations.
 
 It sends only a person's Cloud token, never a workspace API key, which Asset Manager refuses.
 """
@@ -27,23 +27,34 @@ from comfy_cli.target import Target
 DEFAULT_ASSET_MANAGER_URL: Final = "https://platformapi.comfy.org/asset-manager"
 ASSET_MANAGER_URL_ENV: Final = "COMFY_ASSET_MANAGER_URL"
 _CREDENTIALS_PATH: Final = "storage-daemon-credentials"
+_LOCATIONS_PATH: Final = "storage-locations"
 _MAX_JSON: Final = 5 * 1024 * 1024
-#: The most credentials one page may hold, the route's own cap.
+#: The most rows one page may hold, each list route's own cap.
 _PAGE_SIZE: Final = 100
+#: A test's answer waits up to 30 seconds for a storage daemon's result, and
+#: Asset Manager's admin write timeout is 50 seconds, so the default 30-second
+#: read would give up before Asset Manager's own `storage_location_unavailable`.
+TEST_READ_TIMEOUT: Final = 60.0
 #: Ceiling on pages one listing walks, the deploy client's: a server that
 #: always answers with a fresh page token would otherwise spin forever.
 MAX_PAGES: Final = 1000
 
-# Asset Manager's refusal statuses, mapped to this CLI's registered codes. A
-# 404 is mapped by its body: only `missing` names a credential; any other 404
-# means the URL serves no such route, Asset Manager's or not.
+# Asset Manager's refusal statuses, mapped to this CLI's registered codes. Each
+# call first maps the (status, Asset Manager code) pairs its route defines; a
+# 404 none of them names means the URL serves no such route, Asset Manager's or not.
 _STATUS_CODES: Final = {
     400: {"code": "storage_bad_request"},
     401: {"code": "storage_not_signed_in"},
     403: {"code": "storage_not_permitted"},
     503: {"code": "storage_unavailable"},
 }
-_CREDENTIAL_NOT_FOUND: Final = {"code": "storage_credential_not_found"}
+_CREDENTIAL_REFUSALS: Final = {(404, "missing"): {"code": "storage_credential_not_found"}}
+_LOCATION_REFUSALS: Final = {(404, "missing"): {"code": "storage_location_not_found"}}
+_LOCATION_TEST_REFUSALS: Final = {
+    **_LOCATION_REFUSALS,
+    (404, "storage_location_removed"): {"code": "storage_location_removed"},
+    (503, "storage_location_unavailable"): {"code": "storage_location_unavailable"},
+}
 _ENDPOINT_NOT_FOUND: Final = {"code": "storage_endpoint_not_found"}
 _SERVER_ERROR: Final = {"code": "storage_server_error"}
 
@@ -97,37 +108,45 @@ def _checked_base_url() -> str:
     return url
 
 
-def _error_body(error: urllib.error.HTTPError, url: str) -> tuple[str | None, str | None]:
-    """Asset Manager's ``{code, message}``, or Nones for a body that is not one."""
+def _error_body(error: urllib.error.HTTPError, url: str) -> tuple[str | None, str | None, dict]:
+    """Asset Manager's ``{code, message}`` and the body's other fields, or Nones for a body that is not one."""
     try:
         raw = read_capped(error, url, max_bytes=_MAX_JSON)
     except (OSError, http.client.HTTPException, ResponseTooLarge):
-        return None, None
+        return None, None, {}
     try:
         parsed = json.loads(raw) if raw else None
     # Any ValueError: json.loads also raises a plain one, e.g. for an integer past the digit limit.
     except (ValueError, RecursionError):
-        return None, None
+        return None, None, {}
     if not isinstance(parsed, dict):
-        return None, None
+        return None, None, {}
     code, message = parsed.get("code"), parsed.get("message")
-    return (code if isinstance(code, str) else None, message if isinstance(message, str) else None)
+    rest = {key: value for key, value in parsed.items() if key not in ("code", "message")}
+    return (code if isinstance(code, str) else None, message if isinstance(message, str) else None, rest)
 
 
-def _http_error(operation: str, error: urllib.error.HTTPError, url: str) -> StorageAPIError:
-    server_code, server_message = _error_body(error, url)
+def _http_error(
+    operation: str, error: urllib.error.HTTPError, url: str, refusals: dict[tuple[int, str], dict]
+) -> StorageAPIError:
+    server_code, server_message, rest = _error_body(error, url)
     status = error.code
-    if status == 404:
-        code = (_CREDENTIAL_NOT_FOUND if server_code == "missing" else _ENDPOINT_NOT_FOUND)["code"]
+    mapped = refusals.get((status, server_code)) if server_code is not None else None
+    if mapped is not None:
+        code = mapped["code"]
+    elif status == 404:
+        code = _ENDPOINT_NOT_FOUND["code"]
     else:
         code = _STATUS_CODES.get(status, _SERVER_ERROR)["code"]
     message = server_message or f"Asset Manager answered HTTP {status} {error.reason or ''}".rstrip()
     if code == _ENDPOINT_NOT_FOUND["code"] and not server_message:
         where = url.split("?", 1)[0]
-        message = f"{where} answered 404 with no credential named, so Asset Manager's admin API is not served there"
+        message = f"{where} answered 404 naming nothing Asset Manager holds, so its admin API is not served there"
     details: dict = {"operation": operation, "status": status}
     if server_code is not None:
         details["server_code"] = server_code
+    for key, value in rest.items():
+        details.setdefault(key, value)
     return StorageAPIError(code, message, details=details)
 
 
@@ -159,7 +178,7 @@ def check_credential_id(credential_id: str) -> None:
 
 
 class StorageClient:
-    """Calls Asset Manager's ``/v1/storage-daemon-credentials`` routes with a person's Cloud token."""
+    """Calls Asset Manager's admin routes with a person's Cloud token."""
 
     def __init__(self, base_url: str, token: str, *, refreshes_on_401: bool = False) -> None:
         self.target = Target(kind="cloud", base_url=base_url, path_prefix="/v1", auth_token=token)
@@ -179,13 +198,23 @@ class StorageClient:
             raise _not_signed_in()
         return cls(base_url, session.access_token, refreshes_on_401=True)
 
-    def _call(self, operation: str, method: str, parts: tuple[str, ...], params: dict | None = None) -> object:
+    def _call(
+        self,
+        operation: str,
+        method: str,
+        parts: tuple[str, ...],
+        params: dict | None = None,
+        *,
+        refusals: dict[tuple[int, str], dict],
+        timeout: float | None = None,
+    ) -> object:
         url = self.target.url(*parts)
         if params:
             url = f"{url}?{urllib.parse.urlencode(params)}"
+        read_timeout = {} if timeout is None else {"timeout": timeout}
 
         def send() -> tuple[int, dict | list | None]:
-            return request_json(url, self.target, method=method, max_bytes=_MAX_JSON)
+            return request_json(url, self.target, method=method, max_bytes=_MAX_JSON, **read_timeout)
 
         try:
             try:
@@ -202,7 +231,7 @@ class StorageClient:
                 self.target = replace(self.target, auth_token=token)
                 _, parsed = send()
         except urllib.error.HTTPError as error:
-            raise _http_error(operation, error, url) from error
+            raise _http_error(operation, error, url, refusals) from error
         except (TimeoutError, urllib.error.URLError) as error:
             raise _transport_error(operation, error) from error
         except (OSError, http.client.HTTPException) as error:
@@ -220,7 +249,7 @@ class StorageClient:
 
     def issue_credential(self) -> dict:
         """POST: a new credential of Comfy's scope, ``{credential_id, secret}``; the secret is shown only here."""
-        issued = self._call("issue", "POST", (_CREDENTIALS_PATH,))
+        issued = self._call("issue", "POST", (_CREDENTIALS_PATH,), refusals=_CREDENTIAL_REFUSALS)
         if not isinstance(issued, dict):
             raise _shape_error("issue", "holds no credential")
         credential_id, secret = issued.get("credential_id"), issued.get("secret")
@@ -230,6 +259,56 @@ class StorageClient:
 
     def list_credentials(self) -> list[dict]:
         """GET every page, newest first, revoked credentials included."""
+        return self._list_every_page("list", _CREDENTIALS_PATH, "credentials", _CREDENTIAL_REFUSALS)
+
+    def revoke_credential(self, credential_id: str) -> None:
+        """DELETE: answered once the credential is revoked and every claim begun before it has ended."""
+        check_credential_id(credential_id)
+        self._call(
+            "revoke",
+            "DELETE",
+            (_CREDENTIALS_PATH, urllib.parse.quote(credential_id, safe="")),
+            refusals=_CREDENTIAL_REFUSALS,
+        )
+
+    def list_locations(self) -> list[dict]:
+        """GET every page of Comfy's storage locations, in every state, newest first."""
+        return self._list_every_page("list", _LOCATIONS_PATH, "storage_locations", _LOCATION_REFUSALS)
+
+    def get_location(self, storage_location_id: str) -> dict:
+        """GET one storage location, in any state."""
+        location = self._call(
+            "show",
+            "GET",
+            (_LOCATIONS_PATH, urllib.parse.quote(storage_location_id, safe="")),
+            refusals=_LOCATION_REFUSALS,
+        )
+        if not isinstance(location, dict) or not isinstance(location.get("storage_location_id"), str):
+            raise _shape_error("show", "holds no storage location")
+        return location
+
+    def test_location(self, storage_location_id: str) -> dict:
+        """POST a test, answered with the storage daemon's result once it reports, within 30 seconds."""
+        result = self._call(
+            "test",
+            "POST",
+            (_LOCATIONS_PATH, urllib.parse.quote(storage_location_id, safe=""), "test"),
+            refusals=_LOCATION_TEST_REFUSALS,
+            timeout=TEST_READ_TIMEOUT,
+        )
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("outcome"), str)
+            or not result["outcome"]
+            or not isinstance(result.get("warnings"), list)
+            or not isinstance(result.get("state"), str)
+        ):
+            raise _shape_error("test", "lacks outcome, warnings or state")
+        return result
+
+    def _list_every_page(
+        self, operation: str, path: str, key: str, refusals: dict[tuple[int, str], dict]
+    ) -> list[dict]:
         listed: list[dict] = []
         page_token: str | None = None
         seen: set[str] = set()
@@ -237,10 +316,10 @@ class StorageClient:
             params: dict = {"page_size": _PAGE_SIZE}
             if page_token is not None:
                 params["page_token"] = page_token
-            page = self._call("list", "GET", (_CREDENTIALS_PATH,), params)
-            rows = page.get("credentials") if isinstance(page, dict) else None
+            page = self._call(operation, "GET", (path,), params, refusals=refusals)
+            rows = page.get(key) if isinstance(page, dict) else None
             if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-                raise _shape_error("list", "holds no credentials array of objects")
+                raise _shape_error(operation, f"holds no {key} array of objects")
             listed.extend(rows)
             next_token = page.get("next_page_token")
             if not isinstance(next_token, str) or not next_token:
@@ -249,17 +328,12 @@ class StorageClient:
                 raise StorageAPIError(
                     code="storage_server_error",
                     message="Asset Manager repeated a page token",
-                    details={"operation": "list", "page_token": next_token},
+                    details={"operation": operation, "page_token": next_token},
                 )
             seen.add(next_token)
             page_token = next_token
         raise StorageAPIError(
             code="storage_server_error",
             message=f"Asset Manager paginated past {MAX_PAGES} pages",
-            details={"operation": "list", "pages": MAX_PAGES},
+            details={"operation": operation, "pages": MAX_PAGES},
         )
-
-    def revoke_credential(self, credential_id: str) -> None:
-        """DELETE: answered once the credential is revoked and every claim begun before it has ended."""
-        check_credential_id(credential_id)
-        self._call("revoke", "DELETE", (_CREDENTIALS_PATH, urllib.parse.quote(credential_id, safe="")))
