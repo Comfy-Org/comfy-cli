@@ -124,6 +124,27 @@ def detect_caller(
     return Caller(kind="user", agentic=False, source_env=None)
 
 
+def detect_mcp_client(env: Mapping[str, str] | None = None) -> str | None:
+    """Name of the assistant behind an MCP server that drives this CLI, or None.
+
+    ``COMFY_USER_AGENT`` says *what* is driving the CLI (``comfy-mcp``); it
+    cannot also say *who* is driving that server. An MCP server learns that from
+    the client's ``initialize`` handshake (``clientInfo.name``: ``claude-ai``,
+    ``cursor-vscode``, ...) and forwards it here, so local usage can be split by
+    assistant the way hosted usage already is.
+
+    Free text from the environment, lowercased and stripped like a
+    ``COMFY_USER_AGENT`` label; ``tracking`` scrubs and bounds it before it is
+    sent. Unset, empty or falsy means unknown, and the property is omitted
+    rather than sent as an empty string.
+    """
+    e = env if env is not None else os.environ
+    value = e.get("COMFY_MCP_CLIENT")
+    if not value or not _truthy(value):
+        return None
+    return value.strip().lower()
+
+
 # A custom COMFY_USER_AGENT is arbitrary user-supplied text, and the value
 # derived from it rides a request body the server bills against, so bound it
 # the way `tracking._sanitize_caller_kind` bounds `caller_kind` rather than

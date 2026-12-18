@@ -158,6 +158,43 @@ class TestCallerKindEnrichment:
         assert properties["caller_kind"] == "my-harness"
 
 
+class TestMcpClientEnrichment:
+    """An MCP server driving the CLI names its assistant in ``COMFY_MCP_CLIENT``;
+    consent-gated events carry it as ``mcp_client`` so local MCP usage can be
+    split by assistant. Patched onto the module because ``_mcp_client`` is
+    evaluated once at import, like ``_caller_kind``."""
+
+    def test_unset_client_is_omitted(self, tracking_module):
+        tracking_module.config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        with patch.object(tracking_module, "_mcp_client", None):
+            tracking_module.track_event("some_event")
+        _, _, properties = _first_track_call(tracking_module.provider)
+        assert "mcp_client" not in properties
+
+    def test_named_client_rides_consented_events(self, tracking_module):
+        tracking_module.config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        with patch.object(tracking_module, "_mcp_client", "claude-ai"):
+            tracking_module.track_event("some_event")
+            _, _, properties = _first_track_call(tracking_module.provider)
+            assert properties["mcp_client"] == "claude-ai"
+
+            tracking_module.submit_agent_review("went fine")
+            _, _, properties = _newest_track_call(tracking_module.provider)
+            assert properties["mcp_client"] == "claude-ai"
+
+    def test_feedback_path_leaves_the_client_out(self, tracking_module):
+        with patch.object(tracking_module, "_mcp_client", "claude-ai"):
+            tracking_module.submit_feedback("nice tool")
+        _, _, properties = _first_track_call(tracking_module.provider)
+        assert "mcp_client" not in properties
+        assert "claude-ai" not in str(properties)
+
+    def test_client_name_is_scrubbed_and_bounded(self, tracking_module):
+        assert tracking_module._sanitize_caller_kind("x" * 900) == "x" * tracking_module._CALLER_KIND_MAX_LEN
+        scrubbed = tracking_module._sanitize_caller_kind("https://svc:s3cret@client.example/x")
+        assert "s3cret" not in scrubbed
+
+
 class TestSanitizeCallerKind:
     """``COMFY_USER_AGENT`` is arbitrary user-supplied text that detect_caller
     only lowercases, and the resulting label now rides EVERY event — including

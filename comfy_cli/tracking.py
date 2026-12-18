@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import typer
 
 from comfy_cli import constants, logging, ui
-from comfy_cli.caller import detect_caller, stream_is_tty
+from comfy_cli.caller import detect_caller, detect_mcp_client, stream_is_tty
 from comfy_cli.config_manager import ConfigManager
 from comfy_cli.workspace_manager import WorkspaceManager
 
@@ -287,6 +287,11 @@ _caller_kind = _sanitize_caller_kind(_caller.kind)
 # string "user" while being exactly the self-attributed case, so a set-membership
 # test would let an agentic caller pass itself off as a human.
 _caller_kind_is_custom = _caller.source_env == "COMFY_USER_AGENT"
+# The assistant behind an MCP server driving this CLI (``COMFY_MCP_CLIENT``),
+# sanitized like a custom caller label, or None when no server named one. Sent
+# as ``mcp_client`` on consent-gated events only; see ``_dispatch``.
+_mcp_client_raw = detect_mcp_client()
+_mcp_client = _sanitize_caller_kind(_mcp_client_raw) if _mcp_client_raw else None
 
 
 def _intrinsic_caller_kind() -> str:
@@ -902,6 +907,7 @@ def _dispatch(
     distinct_id: str | None,
     mixpanel_name: str | None = None,
     caller_kind: str | None = None,
+    include_mcp_client: bool = True,
 ):
     """Fan an event out to every provider. Enriches with cli_version/tracing_id/caller_kind.
 
@@ -913,6 +919,11 @@ def _dispatch(
     across the whole stream. Purely additive, so no existing dashboard breaks.
     Defaults to the full label; a caller that ships on a weaker consent basis
     passes the narrowed one (see ``_intrinsic_caller_kind``).
+
+    ``mcp_client`` is added only when an MCP server named its client, and only
+    when ``include_mcp_client`` is set. Like a custom ``COMFY_USER_AGENT``
+    label it is free text from the environment, so the unconsented feedback
+    path leaves it out.
     """
     properties = {
         **properties,
@@ -920,6 +931,8 @@ def _dispatch(
         "tracing_id": tracing_id,
         "caller_kind": caller_kind if caller_kind is not None else _caller_kind,
     }
+    if include_mcp_client and _mcp_client:
+        properties["mcp_client"] = _mcp_client
     for provider in _get_providers():
         provider_event_name = (
             mixpanel_name if (mixpanel_name is not None and isinstance(provider, MixpanelProvider)) else event_name
@@ -992,12 +1005,13 @@ def submit_feedback(message: str = "", *, scores: dict[str, str | None] | None =
     consented = config_manager.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING)
     # Narrowed caller_kind: this is the one path that sends without passive
     # consent, so it carries the closed set of intrinsic kinds rather than a
-    # free-text COMFY_USER_AGENT label.
+    # free-text COMFY_USER_AGENT label, and no free-text MCP client name.
     _dispatch(
         "feedback_submitted",
         properties,
         distinct_id=_ensure_user_id(persist=bool(consented)),
         caller_kind=_intrinsic_caller_kind(),
+        include_mcp_client=False,
     )
     return True
 
