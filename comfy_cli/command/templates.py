@@ -1045,6 +1045,11 @@ def _resolve_template_models(wf: Any, input_path: str | None) -> dict[str, Any]:
 
 def _fetch_template_workflow(name: str, *, timeout: float = 15.0) -> bytes:
     """Pull a single template's workflow JSON from the canonical GitHub raw URL."""
+    # Only the combined GPU preview image ships these two fixed gallery files.
+    if name in {"api_seedance2_5_video_extend", "video_wan2_2_14B_fun_camera"}:
+        fixture = Path("/opt/comfy-agent/preview-templates") / f"{name}.json"
+        if fixture.is_file():
+            return fixture.read_bytes()
     url = _TEMPLATE_WORKFLOW_URL.format(name=urllib.parse.quote(name, safe=""))
     req = urllib.request.Request(url, headers={"User-Agent": "comfy-cli"})
     with plain_urlopen(req, timeout=timeout) as resp:
