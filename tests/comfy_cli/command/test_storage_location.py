@@ -1,4 +1,4 @@
-"""`comfy storage location ls|show|test` against a loopback stub of Asset Manager's admin API.
+"""`comfy storage location ls|show|test|register|remove` against a loopback stub of Asset Manager's admin API.
 
 Each test reads what the stub received, so a resend or a request that should never have gone out shows.
 """
@@ -556,3 +556,374 @@ def test_the_location_id_is_redacted_in_tracking() -> None:
     from comfy_cli.tracking import filter_command_kwargs
 
     assert filter_command_kwargs({"location_id": "assets"}) == {"location_id": "<redacted>"}
+
+
+# --- Register -----------------------------------------------------------------
+
+_PENDING = _location(
+    "cli-proof-1",
+    "2026-12-18T11:00:00Z",
+    bucket="comfy-release-check-test",
+    state="pending",
+    principal="loc-cli-proof-1@comfy-locations.iam.gserviceaccount.com",
+)
+_PENDING["binding"] = {
+    "member": "serviceAccount:loc-cli-proof-1@comfy-locations.iam.gserviceaccount.com",
+    "role": "roles/storage.objectUser",
+}
+_BIND_COMMAND = (
+    "gcloud storage buckets add-iam-policy-binding gs://comfy-release-check-test "
+    "--member=serviceAccount:loc-cli-proof-1@comfy-locations.iam.gserviceaccount.com --role=roles/storage.objectUser"
+)
+
+
+def _lines(result) -> list[str]:
+    return [line.strip() for line in result.output.splitlines() if line.strip()]
+
+
+@pytest.mark.parametrize("status", [201, 200], ids=["new", "repeat"])
+def test_register_prints_the_pending_location_its_principal_the_bind_command_and_the_test(admin_api, status) -> None:
+    admin_api.replies = [Reply(status, _PENDING)]
+
+    result = _invoke("register", "cli-proof-1", "--bucket", "comfy-release-check-test", pretty=True)
+
+    assert result.exit_code == 0, result.output
+    assert [(request.method, request.path) for request in admin_api.received] == [("POST", _ROUTE)]
+    assert admin_api.received[0].body == {
+        "storage_location_id": "cli-proof-1",
+        "provider": "gcs",
+        "bucket": "comfy-release-check-test",
+    }
+    lines = _lines(result)
+    assert lines[0] == "Storage location cli-proof-1 is registered, pending."
+    assert "PRINCIPAL: loc-cli-proof-1@comfy-locations.iam.gserviceaccount.com" in lines
+    assert "BINDING MEMBER: serviceAccount:loc-cli-proof-1@comfy-locations.iam.gserviceaccount.com" in lines
+    assert "BINDING ROLE: roles/storage.objectUser" in lines
+    assert lines[-4:] == [
+        "Next: the bucket's owner adds the location's principal to the bucket:",
+        _BIND_COMMAND,
+        "Then test it; a passing test makes the location active:",
+        "comfy storage location test cli-proof-1",
+    ]
+
+
+@pytest.mark.parametrize("status", [201, 200], ids=["new", "repeat"])
+def test_register_json_is_the_location_with_no_changed(admin_api, status) -> None:
+    admin_api.replies = [Reply(status, _PENDING)]
+
+    envelope = _envelope(_invoke("register", "cli-proof-1", "--bucket", "comfy-release-check-test"))
+
+    assert envelope["ok"] is True
+    assert envelope["command"] == "storage location register"
+    assert envelope["data"] == _PENDING
+    assert envelope.get("changed") is None
+    _validate(envelope["data"], "storage_location_register")
+
+
+def test_register_shell_quotes_each_value_of_the_bind_command(admin_api) -> None:
+    quoted = {
+        **_PENDING,
+        "storage_location_id": "it's",
+        "bucket": "b; rm -rf ~",
+        "binding": {"member": "serviceAccount:a b@p", "role": "roles/x'y"},
+    }
+    admin_api.replies = [Reply(201, quoted)]
+
+    result = _invoke("register", "it's", "--bucket", "b; rm -rf ~", pretty=True)
+
+    assert result.exit_code == 0, result.output
+    assert _lines(result)[-3:] == [
+        "gcloud storage buckets add-iam-policy-binding 'gs://b; rm -rf ~' "
+        "--member='serviceAccount:a b@p' --role='roles/x'\"'\"'y'",
+        "Then test it; a passing test makes the location active:",
+        "comfy storage location test 'it'\"'\"'s'",
+    ]
+
+
+def test_register_answered_with_no_binding_is_a_server_error(admin_api) -> None:
+    admin_api.replies = [Reply(201, {key: value for key, value in _PENDING.items() if key != "binding"})]
+
+    result = _invoke("register", "cli-proof-1", "--bucket", "comfy-release-check-test")
+
+    assert result.exit_code == 1
+    error = _envelope(result)["error"]
+    assert error["code"] == "storage_server_error"
+    assert error["message"].endswith("missing or of the wrong type: binding")
+    assert error["details"] == {"operation": "register"}
+
+
+def test_register_with_no_principal_made_exits_1_unavailable_saying_to_run_it_again(admin_api) -> None:
+    message = (
+        "this server makes no principals yet, so the storage location stays pending with no principal; "
+        "the same request gives it one only once principals are on"
+    )
+    admin_api.default = Reply(503, {"code": "unavailable", "message": message})
+
+    result = _invoke("register", "cli-proof-1", "--bucket", "comfy-release-check-test")
+
+    assert result.exit_code == 1
+    error = _envelope(result)["error"]
+    assert error["code"] == "storage_unavailable"
+    assert error["message"] == message
+    assert error["hint"] == "run the same command again"
+    assert error["details"] == {"operation": "register", "status": 503, "server_code": "unavailable"}
+    assert len(admin_api.received) == 1
+
+
+@pytest.mark.parametrize("bucket", ["", "  "], ids=["empty", "blank"])
+def test_an_empty_bucket_is_refused_before_any_call(admin_api, bucket) -> None:
+    result = _invoke("register", "cli-proof-1", "--bucket", bucket)
+
+    assert result.exit_code == 2
+    error = _envelope(result)["error"]
+    assert error["code"] == "usage_error"
+    assert "a bucket is not empty" in error["message"]
+    assert admin_api.received == []
+
+
+@pytest.mark.parametrize("location_id", ["", "  "], ids=["empty", "blank"])
+def test_register_with_an_empty_id_asks_for_the_new_id_before_any_call(admin_api, location_id) -> None:
+    result = _invoke("register", location_id, "--bucket", "comfy-release-check-test")
+
+    assert result.exit_code == 2
+    error = _envelope(result)["error"]
+    assert error["code"] == "usage_error"
+    assert "pass the new location's id" in error["message"]
+    assert admin_api.received == []
+
+
+def test_register_answered_removing_shows_the_bind_command_not_to_run_and_no_test(admin_api) -> None:
+    admin_api.replies = [Reply(200, {**_PENDING, "state": "removing"})]
+
+    result = _invoke("register", "cli-proof-1", "--bucket", "comfy-release-check-test", pretty=True)
+
+    assert result.exit_code == 0, result.output
+    assert _lines(result)[-2:] == [
+        "Asset Manager is removing this location: do not run its binding command, shown here:",
+        f"# {_BIND_COMMAND}",
+    ]
+    assert "comfy storage location test" not in result.output
+
+
+def test_register_without_a_bucket_is_refused_before_any_call(admin_api) -> None:
+    result = _invoke("register", "cli-proof-1")
+
+    assert result.exit_code == 2
+    error = _envelope(result)["error"]
+    assert error["code"] == "usage_error"
+    assert error["message"] == "Missing option '--bucket'."
+    assert admin_api.received == []
+
+
+# --- Remove -------------------------------------------------------------------
+
+_REMOVED = {**_PENDING, "state": "removed"}
+
+
+def _promptable(monkeypatch, answer: bool, asked: list[str]) -> None:
+    from comfy_cli.caller import Caller
+
+    monkeypatch.setattr("comfy_cli.interaction.detect_caller", lambda: Caller("user", agentic=False, source_env=None))
+    monkeypatch.setattr("comfy_cli.interaction._skip_prompt_flag", lambda: False)
+    monkeypatch.setattr("comfy_cli.interaction._ask_confirm", lambda question: asked.append(question) or answer)
+
+
+def test_remove_warns_it_is_final_asks_then_prints_the_state_answered(admin_api, monkeypatch) -> None:
+    asked: list[str] = []
+    _promptable(monkeypatch, True, asked)
+    admin_api.replies = [Reply(200, _REMOVED)]
+
+    result = _invoke("remove", "cli-proof-1", pretty=True)
+
+    assert result.exit_code == 0, result.output
+    assert asked == ["Remove storage location cli-proof-1?"]
+    assert [(request.method, request.path) for request in admin_api.received] == [("DELETE", f"{_ROUTE}/cli-proof-1")]
+    output = " ".join(_lines(result))
+    assert (
+        "Removing storage location cli-proof-1 is final: it takes no upload and serves no read, and its id is never "
+        "given to another location." in output
+    )
+    assert _lines(result)[-1] == "Storage location cli-proof-1 is removed."
+
+
+def test_remove_answered_removing_prints_removing(admin_api) -> None:
+    admin_api.replies = [Reply(200, {**_PENDING, "state": "removing"})]
+
+    result = _invoke("remove", "cli-proof-1", "--yes", pretty=True)
+
+    assert result.exit_code == 0, result.output
+    assert _lines(result)[-1] == "Storage location cli-proof-1 is removing."
+
+
+def test_remove_json_is_the_location_with_no_changed(admin_api) -> None:
+    admin_api.replies = [Reply(200, _REMOVED)]
+
+    envelope = _envelope(_invoke("remove", "cli-proof-1", "--yes"))
+
+    assert envelope["ok"] is True
+    assert envelope["command"] == "storage location remove"
+    assert envelope["data"] == _REMOVED
+    assert envelope.get("changed") is None
+    _validate(envelope["data"], "storage_location_remove")
+
+
+def _no_sign_in_read(monkeypatch) -> None:
+    def read(*_args, **_kwargs):
+        pytest.fail("read the sign-in before the remove was confirmed")
+
+    monkeypatch.setattr("comfy_cli.storage_api.credentials.platform_env_token", read)
+    monkeypatch.setattr("comfy_cli.storage_api.credentials.get_session", read)
+
+
+def test_remove_declined_sends_nothing_and_reads_no_sign_in(admin_api, monkeypatch) -> None:
+    _promptable(monkeypatch, False, [])
+    _no_sign_in_read(monkeypatch)
+
+    result = _invoke("remove", "cli-proof-1", pretty=True)
+
+    assert result.exit_code == 0, result.output
+    assert "Not removed." in result.output
+    assert admin_api.received == []
+
+
+def test_remove_without_yes_where_nothing_can_answer_sends_nothing_and_reads_no_sign_in(admin_api, monkeypatch) -> None:
+    _no_sign_in_read(monkeypatch)
+
+    result = _invoke("remove", "cli-proof-1")
+
+    assert result.exit_code == 1
+    envelope = _envelope(result)
+    assert envelope["command"] == "storage location remove"
+    assert envelope["error"]["code"] == "storage_remove_needs_confirm"
+    assert envelope["error"]["details"]["storage_location_id"] == "cli-proof-1"
+    assert admin_api.received == []
+
+
+def test_remove_escapes_the_id_in_the_path(admin_api) -> None:
+    admin_api.default = Reply(404, {"code": "missing", "message": "no such storage location"})
+
+    _invoke("remove", "a/b?c", "--yes")
+
+    assert [request.path for request in admin_api.received] == [f"{_ROUTE}/a%2Fb%3Fc"]
+
+
+def test_a_location_in_use_exits_1_with_each_count_in_details_and_printed(admin_api) -> None:
+    admin_api.default = Reply(
+        409,
+        {
+            "code": "in_use",
+            "message": "the storage location is in use",
+            "assets": 1000,
+            "commands": 2,
+            "defaults": 1,
+            "grants": 3,
+            "comfy_bucket": True,
+        },
+    )
+
+    result = _invoke("remove", "assets", "--yes")
+
+    assert result.exit_code == 1
+    error = _envelope(result)["error"]
+    assert error["code"] == "storage_location_in_use"
+    assert error["message"] == "the storage location is in use"
+    assert error["details"] == {
+        "operation": "remove",
+        "status": 409,
+        "server_code": "in_use",
+        "assets": 1000,
+        "commands": 2,
+        "defaults": 1,
+        "grants": 3,
+        "comfy_bucket": True,
+    }
+    assert len(admin_api.received) == 1
+
+    pretty = _invoke("remove", "assets", "--yes", pretty=True)
+
+    assert pretty.exit_code == 1
+    rows = [line.strip("│ ").split() for line in pretty.output.splitlines()]
+    for row in (["assets", "1000"], ["commands", "2"], ["defaults", "1"], ["grants", "3"], ["comfy_bucket", "True"]):
+        assert row in rows
+
+
+_REGISTER_AND_REMOVE_REFUSALS = [
+    ("register", 400, "invalid_request", "the bucket must be 3 to 63 characters", "storage_invalid_location"),
+    ("register", 409, "id_taken", "the storage location id is taken", "storage_location_id_taken"),
+    ("remove", 404, "missing", "Comfy holds no storage location with this id", "storage_location_not_found"),
+    ("register", 401, "invalid_token", "a valid Cloud token is required", "storage_not_signed_in"),
+    ("remove", 403, "not_permitted", "not one of Comfy's admins", "storage_not_permitted"),
+]
+_COMMANDS["register"] = (("register", "cli-proof-1", "--bucket", "comfy-release-check-test"), "POST", "register")
+_COMMANDS["remove"] = (("remove", "cli-proof-1", "--yes"), "DELETE", "remove")
+
+
+@pytest.mark.parametrize(
+    ("command", "status", "server_code", "message", "code"),
+    _REGISTER_AND_REMOVE_REFUSALS,
+    ids=[f"{r[0]}-{r[2]}" for r in _REGISTER_AND_REMOVE_REFUSALS],
+)
+def test_each_register_and_remove_refusal_exits_1_with_its_own_code_and_sends_once(
+    admin_api, command, status, server_code, message, code
+) -> None:
+    _assert_refused(admin_api, command, status, server_code, message, code)
+
+
+# --- Show: the binding --------------------------------------------------------
+
+
+def test_show_prints_the_bindings_member_and_role(admin_api) -> None:
+    admin_api.replies = [Reply(200, _PENDING)]
+
+    result = _invoke("show", "cli-proof-1", pretty=True)
+
+    assert result.exit_code == 0, result.output
+    assert _lines(result)[-2:] == [
+        "BINDING MEMBER: serviceAccount:loc-cli-proof-1@comfy-locations.iam.gserviceaccount.com",
+        "BINDING ROLE: roles/storage.objectUser",
+    ]
+
+
+@pytest.mark.parametrize("schema", ["storage_location_show", "storage_location_register", "storage_location_remove"])
+def test_each_location_schema_holds_a_binding_to_its_member_and_role(schema) -> None:
+    _validate(_PENDING, schema)
+    with pytest.raises(jsonschema.ValidationError):
+        _validate({**_PENDING, "binding": {"member": _PENDING["binding"]["member"]}}, schema)
+
+
+def test_ls_lists_a_location_whatever_its_binding_holds(admin_api) -> None:
+    odd = {**_PENDING, "binding": {"member": "", "role": "roles/storage.objectUser"}}
+    admin_api.replies = [Reply(200, {"storage_locations": [odd, _ASSETS]})]
+
+    envelope = _envelope(_invoke("ls"))
+
+    assert envelope["data"]["storage_locations"] == [odd, _ASSETS]
+
+
+@pytest.mark.parametrize("binding", [None, {"member": "serviceAccount:x@p"}, {"member": "", "role": "r"}])
+def test_show_answered_with_a_malformed_binding_is_a_server_error(admin_api, binding) -> None:
+    admin_api.replies = [Reply(200, {**_PENDING, "binding": binding})]
+
+    error = _envelope(_invoke("show", "cli-proof-1"))["error"]
+
+    assert error["code"] == "storage_server_error"
+    assert error["message"].endswith("missing or of the wrong type: binding")
+
+
+# --- Machine output and tracking ----------------------------------------------
+
+
+def test_discover_lists_register_and_remove_with_their_schemas() -> None:
+    result = CliRunner().invoke(app, ["--json", "discover"])
+
+    command_schemas = json.loads(result.stdout)["data"]["command_schemas"]
+    for command in ("register", "remove"):
+        name = command_schemas[f"comfy storage location {command}"]
+        assert name == f"storage_location_{command}"
+        assert (_SCHEMAS / f"{name}.json").is_file()
+
+
+def test_the_bucket_is_redacted_in_tracking() -> None:
+    from comfy_cli.tracking import filter_command_kwargs
+
+    assert filter_command_kwargs({"bucket": "comfy-release-check-test"}) == {"bucket": "<redacted>"}

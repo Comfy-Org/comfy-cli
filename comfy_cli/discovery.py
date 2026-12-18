@@ -87,6 +87,8 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy storage location ls": "storage_location_ls",
     "comfy storage location show": "storage_location_show",
     "comfy storage location test": "storage_location_test",
+    "comfy storage location register": "storage_location_register",
+    "comfy storage location remove": "storage_location_remove",
     "comfy storage grant offer": "storage_grant_offer",
     "comfy storage grant accept": "storage_grant_accept",
     "comfy storage grant show": "storage_grant_show",

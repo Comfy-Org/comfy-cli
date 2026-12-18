@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import getpass
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -39,10 +40,10 @@ app.add_typer(credential_app, name="daemon-credential")
 location_app = typer.Typer(
     no_args_is_help=True,
     help=(
-        "List, show and test the storage locations Comfy's storage daemons serve. Calls COMFY_ASSET_MANAGER_URL, "
-        "else the production platform API, with your `comfy cloud login` sign-in or COMFY_CLOUD_AUTH_TOKEN. Until "
-        "production serves Asset Manager, set COMFY_ASSET_MANAGER_URL=https://testplatformapi.comfy.org/asset-manager "
-        "for dev."
+        "List, show, test, register and remove the storage locations Comfy's storage daemons serve. Calls "
+        "COMFY_ASSET_MANAGER_URL, else the production platform API, with your `comfy cloud login` sign-in or "
+        "COMFY_CLOUD_AUTH_TOKEN. Until production serves Asset Manager, set "
+        "COMFY_ASSET_MANAGER_URL=https://testplatformapi.comfy.org/asset-manager for dev."
     ),
 )
 app.add_typer(location_app, name="location")
@@ -352,6 +353,8 @@ def revoke_cmd(
 _LOCATION_LS = "storage location ls"
 _LOCATION_SHOW = "storage location show"
 _LOCATION_TEST = "storage location test"
+_LOCATION_REGISTER = "storage location register"
+_LOCATION_REMOVE = "storage location remove"
 
 _LOCATION_COLUMNS = (
     ("ID", "storage_location_id"),
@@ -367,6 +370,12 @@ def _location_id_given(value: str) -> str:
     # An empty id would address the list route, so it is refused before any call; Asset Manager checks the rest.
     if not value.strip():
         raise typer.BadParameter("a storage location id is not empty; pass an id `comfy storage location ls` shows")
+    return value
+
+
+def _new_location_id_given(value: str) -> str:
+    if not value.strip():
+        raise typer.BadParameter("a storage location id is not empty; pass the new location's id")
     return value
 
 
@@ -411,14 +420,136 @@ def location_show_cmd(location_id: _LocationID) -> None:
         raise _fail(renderer, error, _LOCATION_SHOW) from error
 
     if renderer.is_pretty():
-        console = renderer.console()
-        console.print(Text(sanitize_value(location["storage_location_id"])), soft_wrap=True)
-        for heading, key in _LOCATION_COLUMNS[1:3] + (("PREFIX", "prefix"),) + _LOCATION_COLUMNS[3:]:
-            value = location.get(key)
-            if key == "prefix" and value == "":
-                value = "(whole bucket)"
-            console.print(Text(f"  {heading}: {sanitize_value(value or '-')}"), soft_wrap=True)
+        _print_location(renderer, location)
     renderer.emit(location, command=_LOCATION_SHOW, changed=False)
+
+
+def _print_location(renderer: Renderer, location: dict) -> None:
+    console = renderer.console()
+    console.print(Text(sanitize_value(location["storage_location_id"])), soft_wrap=True)
+    for heading, key in _LOCATION_COLUMNS[1:3] + (("PREFIX", "prefix"),) + _LOCATION_COLUMNS[3:]:
+        value = location.get(key)
+        if key == "prefix" and value == "":
+            value = "(whole bucket)"
+        console.print(Text(f"  {heading}: {sanitize_value(value or '-')}"), soft_wrap=True)
+    if binding := location.get("binding"):
+        console.print(Text(f"  BINDING MEMBER: {sanitize_value(binding['member'])}"), soft_wrap=True)
+        console.print(Text(f"  BINDING ROLE: {sanitize_value(binding['role'])}"), soft_wrap=True)
+
+
+def _bind_command(location: dict) -> str:
+    """The gcloud command the bucket's owner runs, each value from Asset Manager's answer and shell-quoted."""
+    binding = location["binding"]
+    bucket, member, role = (sanitize_value(value) for value in (location["bucket"], binding["member"], binding["role"]))
+    return (
+        f"gcloud storage buckets add-iam-policy-binding {shlex.quote(f'gs://{bucket}')} "
+        f"--member={shlex.quote(member)} --role={shlex.quote(role)}"
+    )
+
+
+def _bucket_given(value: str) -> str:
+    if not value.strip():
+        raise typer.BadParameter("a bucket is not empty; pass the Google Cloud Storage bucket's name")
+    return value
+
+
+@location_app.command(
+    "register",
+    help=(
+        "Register a whole Google Cloud Storage bucket as one of Comfy's storage locations, pending until a test "
+        "passes. Asset Manager makes the location a principal of its own and answers the IAM binding the bucket's "
+        "owner adds; this prints the gcloud command that adds it, and never runs it. Registering the same id and "
+        "bucket again changes nothing, except to give the location a principal an earlier attempt could not make."
+    ),
+)
+@tracking.track_command("storage")
+def location_register_cmd(
+    location_id: Annotated[
+        str,
+        typer.Argument(
+            help="The new location's id, which Asset Manager never gives to another location, even once removed.",
+            show_default=False,
+            callback=_new_location_id_given,
+        ),
+    ],
+    bucket: Annotated[
+        str,
+        typer.Option(
+            "--bucket",
+            help="The Google Cloud Storage bucket's name, passed to Asset Manager as written.",
+            show_default=False,
+            callback=_bucket_given,
+        ),
+    ],
+) -> None:
+    from comfy_cli.storage_api import StorageAPIError, StorageClient
+
+    renderer = get_renderer()
+    try:
+        location = StorageClient.from_credentials().register_location(location_id, bucket)
+    except StorageAPIError as error:
+        raise _fail(renderer, error, _LOCATION_REGISTER) from error
+
+    if renderer.is_pretty():
+        console = renderer.console()
+        location_name = sanitize_value(location["storage_location_id"])
+        renderer.success(f"Storage location {location_name} is registered, {sanitize_value(location['state'])}.")
+        _print_location(renderer, location)
+        if location["state"] == "removing":
+            # A repeat during a removal answers the location as it is; a test passes there without activating it.
+            renderer.print(Text("Asset Manager is removing this location: do not run its binding command, shown here:"))
+            console.print(Text(f"  # {_bind_command(location)}"), soft_wrap=True)
+        else:
+            renderer.print(Text("Next: the bucket's owner adds the location's principal to the bucket:"))
+            console.print(Text(f"  {_bind_command(location)}"), soft_wrap=True)
+            renderer.print(Text("Then test it; a passing test makes the location active:"))
+            console.print(Text(f"  comfy storage location test {shlex.quote(location_name)}"), soft_wrap=True)
+    # No `changed`: a repeat answers 200 even where it gave the location the principal an earlier attempt lacked.
+    renderer.emit(location, command=_LOCATION_REGISTER)
+
+
+@location_app.command(
+    "remove",
+    help=(
+        "Remove one of Comfy's storage locations that nothing uses. Removal is final: the location takes no upload "
+        "and serves no read, and its id is never given to another location. Asset Manager refuses a location "
+        "that assets, upload commands, workspace defaults or accepted grants use, and counts each."
+    ),
+)
+@tracking.track_command("storage")
+def location_remove_cmd(
+    ctx: typer.Context,
+    location_id: _LocationID,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip the confirmation prompt.")] = False,
+) -> None:
+    from comfy_cli.storage_api import StorageAPIError, StorageClient
+
+    renderer = get_renderer()
+    location_name = sanitize_value(location_id)
+    renderer.warn(
+        f"Removing storage location {location_name} is final: it takes no upload and serves no read, and its id "
+        "is never given to another location."
+    )
+    # `confirm` refuses through the renderer, which otherwise names the root command.
+    renderer.command = _LOCATION_REMOVE
+    if not confirm(
+        f"Remove storage location {location_name}?",
+        yes=yes,
+        error_code="storage_remove_needs_confirm",
+        details={"storage_location_id": location_id},
+        ctx=ctx,
+    ):
+        renderer.info("Not removed.")
+        return
+    try:
+        # After the question, so a remove nobody confirms builds no client, refreshes no token and sends nothing.
+        location = StorageClient.from_credentials().remove_location(location_id)
+    except StorageAPIError as error:
+        raise _fail(renderer, error, _LOCATION_REMOVE) from error
+    if renderer.is_pretty():
+        renderer.success(f"Storage location {location_name} is {sanitize_value(location['state'])}.")
+    # No `changed`: Asset Manager answers a location already removed the same way.
+    renderer.emit(location, command=_LOCATION_REMOVE)
 
 
 @location_app.command(
