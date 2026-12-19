@@ -727,6 +727,36 @@ class TestIndex:
         top["rank"] = 99
         assert data == snapshot
 
+    def test_pick_without_fits_detaches_nested_pick_metadata_both_ways(self):
+        data = {
+            "models": {"a": {"id": "a"}},
+            "capabilities": {
+                "cap": {
+                    "picks": [
+                        {
+                            "model": "a",
+                            "rank": 1,
+                            "metadata": {"labels": ["curated"], "details": {"source": "author"}},
+                        }
+                    ]
+                }
+            },
+        }
+        bundle = knowledge._index(data, None, source="env", stale=False, path="p", mtime=0.0)
+
+        returned = knowledge.pick(bundle, "cap", with_fits=False)["picks"][0]
+        returned["metadata"]["labels"].append("returned")
+        bundle.capabilities["cap"]["picks"][0]["metadata"]["details"]["source"] = "bundle"
+
+        assert returned["metadata"] == {
+            "labels": ["curated", "returned"],
+            "details": {"source": "author"},
+        }
+        assert bundle.capabilities["cap"]["picks"][0]["metadata"] == {
+            "labels": ["curated"],
+            "details": {"source": "bundle"},
+        }
+
 
 # ---------------------------------------------------------------------------
 # CLI

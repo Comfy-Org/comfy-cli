@@ -413,7 +413,7 @@ def pick(bundle: Bundle, capability: str, *, with_fits: bool = True) -> dict | N
     # omits its own ``id`` must not send the caller back to the raw phrase.
     out["id"] = cap_id
     ranked = sorted(picks, key=_rank_key)
-    out["picks"] = [_with_fits(bundle, p) for p in ranked] if with_fits else [dict(p) for p in ranked]
+    out["picks"] = [_with_fits(bundle, p) for p in ranked] if with_fits else [copy.deepcopy(p) for p in ranked]
     return out
 
 
