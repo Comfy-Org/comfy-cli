@@ -1200,6 +1200,39 @@ def test_initialize_project_config_without_git_repository(tmp_path, monkeypatch,
     assert "not required to publish" in out
 
 
+def test_initialize_project_config_writes_utf8_under_a_legacy_locale(tmp_path, monkeypatch):
+    """`comfy node init` writes the UTF-8 that `extract_node_configuration` reads.
+
+    On Windows with UTF-8 mode off, ``open()`` without an encoding uses the ANSI
+    code page (cp1252 on a Western install). That default is mocked here, since
+    the test machine's locale is usually UTF-8. A folder name with ``ó`` was
+    saved as cp1252 and could not be parsed back by `comfy node publish`; one
+    with ``ノード`` raised ``UnicodeEncodeError`` after the scaffold was written.
+    """
+    import builtins
+
+    from comfy_cli.registry import config_parser
+
+    def cp1252_default_open(file, mode="r", *args, **kwargs):
+        if "b" not in mode:
+            kwargs.setdefault("encoding", "cp1252")
+        return builtins.open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(config_parser, "open", cp1252_default_open, raising=False)
+
+    target = tmp_path / "ComfyUI-Nó-ノード"
+    target.mkdir()
+    monkeypatch.chdir(target)
+
+    initialize_project_config()
+
+    data = tomlkit.parse((target / "pyproject.toml").read_bytes().decode("utf-8"))
+    assert data["tool"]["comfy"]["DisplayName"] == "ComfyUI-Nó-ノード"
+    config = extract_node_configuration(str(target / "pyproject.toml"))
+    assert config is not None
+    assert config.tool_comfy.display_name == "ComfyUI-Nó-ノード"
+
+
 def test_initialize_project_config_git_repo_without_origin(tmp_path, monkeypatch, capsys):
     target = tmp_path / "ComfyUI-NoRemote"
     target.mkdir()
