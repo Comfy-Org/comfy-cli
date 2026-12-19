@@ -118,6 +118,11 @@ REASON_SIGNED_OUT = (
 )
 REASON_FETCH_FAILED = "fetch from COMFY_KNOWLEDGE_URL failed and no cached bundle exists"
 
+_CountItems = tuple[tuple[str, int], ...]
+_ConversionPairs = tuple[tuple[_CountItems, frozenset[str]], ...]
+_CapabilitySpelling = tuple[_CountItems, _ConversionPairs]
+_CapabilityScore = tuple[float, int, int, int]
+
 
 @dataclass(frozen=True)
 class Bundle:
@@ -149,11 +154,13 @@ class Bundle:
     # exact path decides it; a real id always keeps its own key.
     normalized_aliases: dict[str, str] = field(default_factory=dict)
     normalized_capabilities: dict[str, str] = field(default_factory=dict)
-    # (word multiset, normalized key, capability id) for every capability id and alias,
-    # so an intent phrase reaches the row its own wording names. A multiset, not a set,
-    # so a key that repeats a word is not fully matched by one of it. See
-    # :func:`_resolve_tokens`.
-    capability_tokens: tuple[tuple[tuple[tuple[str, int], ...], str, str], ...] = ()
+    # (word multiset, normalized key, conversion pairs, capability id) for
+    # every capability id and alias, so an intent phrase reaches the row its
+    # own wording names. Each conversion pair retains its own word multiset and
+    # directions; an alias can contain extra words or more than one pair. The
+    # outer word multiset is not a set, so a key that repeats a word is not
+    # fully matched by one of it. See :func:`_resolve_tokens`.
+    capability_tokens: tuple[tuple[_CountItems, str, _ConversionPairs, str], ...] = ()
     capability_context: dict[str, frozenset[str]] = field(default_factory=dict)
     # Raw lookup spellings whose final resolution has the same target and whose
     # spelling is eligible for suggestions. Kept raw because lower() can hide
@@ -271,6 +278,60 @@ def _counts(s: str) -> Counter[str]:
     turns its capability into a catch-all.
     """
     return Counter(w for w in map(_stem, _split(s)) if w not in _FILLER_STEMS)
+
+
+def _stemmed_key(s: str) -> str:
+    """Ordered normalized key with each word stemmed independently."""
+    return "".join(map(_stem, _split(s)))
+
+
+_PLACEMENT_VERBS = frozenset({"add", "put", "insert", "overlay", "place", "attach"})
+
+
+def _ordered_conversion_keys(
+    text: str, *, skip_placement: bool = False
+) -> list[tuple[tuple[tuple[str, int], ...], str, str]]:
+    """Return ``(word counts, direction, reverse)`` for simple media pairs.
+
+    ``from`` reverses its written endpoints; ``to`` and ``into`` do not.  The
+    same parser is used for bundle keys and queries so an alias such as
+    ``Image from Text`` has the same canonical direction as ``text-to-image``.
+    Query-only placement phrasing is excluded: ``add text to image`` describes
+    where to put text, not necessarily a request to generate an image.
+    """
+    words = _split(text)
+    keys: list[tuple[tuple[tuple[str, int], ...], str, str]] = []
+    for i, word in enumerate(words):
+        if not i or word not in {"to", "into", "from"}:
+            continue
+        j = i + 1
+        if j < len(words) and words[j] in {"a", "an", "the", "this", "my", "your"}:
+            j += 1
+        if j >= len(words):
+            continue
+        # Only bypass a direction that the placement verb directly governs.
+        # An earlier clause such as "do not add a watermark, convert video to
+        # image" must not disable the later conversion guard.
+        if skip_placement and i >= 2 and words[i - 2] in _PLACEMENT_VERBS:
+            continue
+        src, dst = words[i - 1], words[j]
+        if word == "from":
+            src, dst = dst, src
+        if src == dst:
+            continue
+        counts = tuple(sorted(_counts(f"{src} {dst}").items()))
+        key = _stemmed_key(f"{src} to {dst}")
+        reverse = _stemmed_key(f"{dst} to {src}")
+        keys.append((counts, key, reverse))
+    return keys
+
+
+def _conversion_pairs(text: str) -> _ConversionPairs:
+    """Canonical directions grouped by the two-word pair that produced them."""
+    grouped: dict[tuple[tuple[str, int], ...], set[str]] = defaultdict(set)
+    for count_items, direction, _ in _ordered_conversion_keys(text):
+        grouped[count_items].add(direction)
+    return tuple((count_items, frozenset(directions)) for count_items, directions in grouped.items())
 
 
 def _short_key(key: str) -> bool:
@@ -834,12 +895,17 @@ def _index(data: dict, manifest: dict | None, *, source: str, stale: bool, path:
                 capability_keys.setdefault(alias, cid)
 
     capability_tokens = tuple(
-        (tuple(sorted(counts.items())), _normalize(key), cid)
+        (
+            tuple(sorted(counts.items())),
+            _normalize(key),
+            _conversion_pairs(key),
+            cid,
+        )
         for key, cid in capability_keys.items()
         if (counts := _counts(key)) and not _short_key(key)
     )
     key_words: dict[str, set[str]] = defaultdict(set)
-    for count_items, _, cid in capability_tokens:
+    for count_items, _, _, cid in capability_tokens:
         key_words[cid] |= {word for word, _ in count_items}
     capability_context = {
         cid: _tokens(_CONTEXT_END.split(desc, maxsplit=1)[0]) - key_words[cid]
@@ -943,7 +1009,30 @@ def _key_counter(count_items: tuple[tuple[str, int], ...]) -> Counter:
     return Counter(dict(count_items))
 
 
-def _score_capabilities(bundle: Bundle, query: str) -> dict[str, tuple[float, int, int, int]]:
+def _conversion_keys(bundle: Bundle, query: str) -> dict[tuple[tuple[str, int], ...], set[str]]:
+    """Keep word order for explicit conversions between two single-word media.
+
+    The word counts for "text to speech" and "speech to text" coincide.
+    Constrain only that pair, and only if the bundle names a conversion
+    in at least one direction. A different key such as "transcribe audio"
+    can still match. If both directions are requested, retain both.
+    """
+    allowed: dict[tuple[tuple[str, int], ...], set[str]] = defaultdict(set)
+    capability_keys = {
+        direction
+        for _, _, conversion_pairs, _ in bundle.capability_tokens
+        for _, directions in conversion_pairs
+        for direction in directions
+    }
+    for count_items, key, reverse in _ordered_conversion_keys(query, skip_placement=True):
+        if key in capability_keys or reverse in capability_keys:
+            allowed[count_items].add(key)
+    return allowed
+
+
+def _score_capabilities(
+    bundle: Bundle, query: str
+) -> tuple[dict[str, _CapabilityScore], dict[str, tuple[_CapabilitySpelling, ...]]]:
     """Every capability ``query`` touches at all, keyed to its match score.
 
     Split out of :func:`_resolve_tokens` so the ranking has exactly one
@@ -970,11 +1059,20 @@ def _score_capabilities(bundle: Bundle, query: str) -> dict[str, tuple[float, in
         # second caller does not have that guard, so a query with no scoring
         # tokens ("generate", "???", non-Latin text) would crash the miss path
         # instead of answering it.
-        return {}
+        return {}, {}
     words = frozenset(counts)
     literal = _normalize(query)
-    scored: dict[str, tuple[float, int, int, int]] = {}
-    for count_items, key_norm, cid in bundle.capability_tokens:
+    conversions = _conversion_keys(bundle, query)
+    scored: dict[str, _CapabilityScore] = {}
+    winning_spellings: dict[str, list[_CapabilitySpelling]] = {}
+    for count_items, key_norm, conversion_pairs, cid in bundle.capability_tokens:
+        relevant_pairs = [
+            (pair_counts, directions) for pair_counts, directions in conversion_pairs if pair_counts in conversions
+        ]
+        if relevant_pairs and any(
+            directions.isdisjoint(conversions[pair_counts]) for pair_counts, directions in relevant_pairs
+        ):
+            continue
         key_counts = _key_counter(count_items)
         # Normalization intentionally ignores punctuation, but a normalized key
         # may also be a prefix of a longer word ("video to videogame").  A
@@ -995,9 +1093,14 @@ def _score_capabilities(bundle: Bundle, query: str) -> dict[str, tuple[float, in
         # Distinct overlap breaks ties: repeating one generic word must not tie a
         # specialist key that matched two different words.
         score = (hit / (hit + missing), len(overlap), len(key_norm) if literal_hit else 0, context)
-        if score > scored.get(cid, (0.0, 0, 0, 0)):
+        previous = scored.get(cid, (0.0, 0, 0, 0))
+        spelling = (count_items, conversion_pairs)
+        if score > previous:
             scored[cid] = score
-    return scored
+            winning_spellings[cid] = [spelling]
+        elif score == previous:
+            winning_spellings.setdefault(cid, []).append(spelling)
+    return scored, {cid: tuple(spellings) for cid, spellings in winning_spellings.items()}
 
 
 def _resolve_tokens(bundle: Bundle, query: str) -> str | None:
@@ -1010,12 +1113,27 @@ def _resolve_tokens(bundle: Bundle, query: str) -> str | None:
     Ambiguity resolves to nothing rather than to a guess, matching
     :func:`_normalized_map`: a tie between two capabilities is not an answer.
     """
-    scored = _score_capabilities(bundle, query)
+    scored, winning_spellings = _score_capabilities(bundle, query)
     if not scored:
         return None
     best = max(scored.values())
     winners = [cid for cid, score in scored.items() if score == best]
-    return winners[0] if len(winners) == 1 else None
+    if len(winners) != 1:
+        return None
+
+    winner = winners[0]
+    conversions = _conversion_keys(bundle, query)
+    # Keep nondirectional pair-only spellings available as candidates, but do
+    # not let one become a confident conversion answer when the bundle names
+    # only the opposite direction. The veto applies only when every spelling
+    # that earned this capability's winning score is such a pair-only match;
+    # an unrelated winning id or alias remains eligible.
+    if conversions and all(
+        count_items in conversions and not conversion_pairs
+        for count_items, conversion_pairs in winning_spellings[winner]
+    ):
+        return None
+    return winner
 
 
 def capability_candidates(bundle: Bundle, query: str, limit: int = MAX_CANDIDATES) -> list[str]:
@@ -1030,7 +1148,7 @@ def capability_candidates(bundle: Bundle, query: str, limit: int = MAX_CANDIDATE
     Ordering is the full score tuple descending, then id ascending so the list is
     stable for the same bundle and query.
     """
-    scored = _score_capabilities(bundle, query)
+    scored, _ = _score_capabilities(bundle, query)
     ranked = sorted(scored.items(), key=lambda kv: (tuple(-part for part in kv[1]), kv[0]))
     return [cid for cid, _ in ranked[: max(0, limit)]]
 

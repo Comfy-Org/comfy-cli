@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/storage_grant_show.json",
+  "title": "comfy storage grant show --json data payload",
+  "description": "One grant, in any state, as the admin API answered it.",
+  "type": "object",
+  "required": [
+    "grant_id",
+    "storage_location_id",
+    "scope",
+    "state",
+    "created_at"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "grant_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The grant's id; nothing about its form is promised."
+    },
+    "storage_location_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Who the grant is to, workspace:<id> or user:<id>@workspace:<id>."
+    },
+    "state": {
+      "type": "string",
+      "minLength": 1,
+      "description": "offered, accepted or revoked; treat any other state as one that lets the scope use nothing."
+    },
+    "created_at": {
+      "type": "string",
+      "minLength": 1,
+      "description": "When the grant was first offered, RFC 3339; offering it again after a revoke keeps it."
+    },
+    "accepted_at": {
+      "type": "string",
+      "description": "When it was accepted, RFC 3339; absent while it is only offered."
+    },
+    "revoked_at": {
+      "type": "string",
+      "description": "When it was first revoked, RFC 3339; absent while it is not."
+    }
+  }
+}

@@ -1211,8 +1211,13 @@ def add_node(
     base_version: int = 0,
     allow_deprecated: bool = False,
     text: str | None = None,
+    agent_note: bool = False,
 ) -> tuple[dict, dict]:
     """Mint one node and apply it.
+
+    ``agent_note`` marks an annotation node as written by an agent
+    (``properties.agent_note``), so a later turn can tell its own notes from a
+    person's. It is refused on a catalog class.
 
     ``text`` is only meaningful for the authorable annotation nodes
     (:data:`AUTHORABLE_VIRTUAL_NODE_TYPES`): it becomes the single positional
@@ -1222,6 +1227,8 @@ def add_node(
     """
     if not isinstance(class_type, str) or not class_type:
         raise ValueError(f"node class_type must be a non-empty string, got {class_type!r}")
+    if agent_note and class_type not in AUTHORABLE_VIRTUAL_NODE_TYPES:
+        raise ValueError(f"agent_note is only valid for annotation nodes, not {class_type!r}")
     # Annotation classes are decided by NAME, before the catalog is consulted:
     # the frontend treats "Note"/"MarkdownNote" as editor-only regardless of
     # what a backend registers, so a custom pack that happens to register a
@@ -1297,6 +1304,8 @@ def add_node(
         node = _build_subgraph_instance(mint_id(), class_type, subgraph_template, pos, size, title=title)
     elif m is None:
         node = _build_note_node(mint_id(), class_type, pos, size, text or "", title=title)
+        if agent_note:
+            node["properties"]["agent_note"] = True
     else:
         node = _build_node(mint_id(), class_type, m, graph, pos, size, title=title)
     if mode:
@@ -3863,6 +3872,7 @@ def apply_specs(
                         base_version=base_version,
                         allow_deprecated=bool(spec.get("allow_deprecated")),
                         text=spec.get("text"),
+                        agent_note=_agent_note_flag(spec, i),
                     )
                     alias = spec.get("as")
                     if alias:
@@ -5342,6 +5352,21 @@ def _build_node(node_id: int, class_type: str, m, graph, pos: list, size: list, 
     node["properties"] = {}
     node["widgets_values"] = widgets
     return node
+
+
+def _agent_note_flag(spec: dict, index: int) -> bool:
+    """The add_node spec's ``agent_note``: a bool, and only on an annotation class."""
+    value = spec.get("agent_note", False)
+    if not isinstance(value, bool):
+        raise ValueError(f"spec #{index} (add_node): `agent_note` must be true or false, got {value!r}")
+    class_type = spec.get("class_type")
+    # A list or dict class_type is unhashable: check the type before the set.
+    if value and not (isinstance(class_type, str) and class_type in AUTHORABLE_VIRTUAL_NODE_TYPES):
+        raise ValueError(
+            f"spec #{index} (add_node): `agent_note` is only valid for annotation nodes "
+            f"({', '.join(sorted(AUTHORABLE_VIRTUAL_NODE_TYPES))})"
+        )
+    return value
 
 
 def _build_note_node(node_id: int, class_type: str, pos: list, size: list, text: str, title: str | None = None) -> dict:

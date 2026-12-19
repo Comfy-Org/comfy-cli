@@ -4,6 +4,7 @@ import logging
 import ntpath
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -50,6 +51,11 @@ _MAX_FOLDER_PATHS_BYTES = 1 << 20
 # :func:`_folder_paths_within_deadline`.
 _FOLDER_PATHS_SOCKET_TIMEOUT_S = 2.0
 _FOLDER_PATHS_DEADLINE_S = 3.0
+
+# A local `--type`: one models folder name as ComfyUI keys them (checkpoints,
+# text_encoders, upscale_models). Same rule `workflow models` applies to a folder
+# taken from a workflow's download notes.
+_MODEL_KIND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 _CIVITAI_SUBDOMAIN_SUFFIXES = tuple(f".{h}" for h in constants.CIVITAI_ALLOWED_HOSTS)
 
@@ -114,7 +120,7 @@ def _usable_model_folder(folder: object) -> str | None:
     return normalized if os.path.isdir(normalized) else None
 
 
-def _folder_paths_body() -> dict | list | None:
+def _folder_paths_body(host: str | None = None, port: int | None = None) -> dict | list | None:
     """``/internal/folder_paths`` from the ComfyUI on this machine, or None.
 
     The Target is built with :func:`target.local_target` rather than resolved
@@ -123,6 +129,10 @@ def _folder_paths_body() -> dict | list | None:
     whenever a session, ``COMFY_WHERE`` or ``where_default`` says cloud — which
     both skips the server we meant to ask and spends a credential refresh (and,
     on a fatal refresh, the stored session) on a Target that is then discarded.
+
+    ``host``/``port`` name the server to ask (``model download --host/--port``);
+    unset, the usual precedence picks it (``COMFY_LOCAL_URL``, the recorded
+    background server, the default). A non-loopback answer is never asked for.
     """
     from comfy_cli.cql._net import is_loopback_host
     from comfy_cli.env_checker import _unbracket_host
@@ -133,7 +143,7 @@ def _folder_paths_body() -> dict | list | None:
     # `resolve_host_port` brackets IPv6 literals for URL use; `local_target`
     # re-brackets idempotently and `Target.host` is documented as the raw
     # literal, so the bare form is what goes in.
-    host, port = resolve_host_port(None, None)
+    host, port = resolve_host_port(host, port)
     bare_host = _unbracket_host(host)
     if not is_loopback_host(bare_host):
         return None
@@ -147,7 +157,7 @@ def _folder_paths_body() -> dict | list | None:
     return body
 
 
-def _probe_server_model_folder(kind: str) -> str | None:
+def _probe_server_model_folder(kind: str, host: str | None = None, port: int | None = None) -> str | None:
     """Ask the local ComfyUI for its ``kind`` folder and check it. Blocking.
 
     The server lists its default folder for a kind first, so only the first entry
@@ -155,13 +165,13 @@ def _probe_server_model_folder(kind: str) -> str | None:
     the strength of existing locally is how a container path with a familiar name
     gets picked over the workspace.
     """
-    body = _folder_paths_body()
+    body = _folder_paths_body(host, port)
     folders = body.get(kind) if isinstance(body, dict) else None
     first = folders[0] if isinstance(folders, list) and folders else None
     return _usable_model_folder(first)
 
 
-def _server_model_folder_within_deadline(kind: str) -> str | None:
+def _server_model_folder_within_deadline(kind: str, host: str | None = None, port: int | None = None) -> str | None:
     """:func:`_probe_server_model_folder` under a wall-clock cap, or None.
 
     ``request_json``'s ``timeout`` is urllib's *per-socket-operation* inactivity
@@ -186,7 +196,7 @@ def _server_model_folder_within_deadline(kind: str) -> str | None:
 
     def run() -> None:
         try:
-            answered.append(_probe_server_model_folder(kind))
+            answered.append(_probe_server_model_folder(kind, host, port))
         except Exception as e:  # noqa: BLE001 - optional lookup; the workspace path still works
             failed.append(e)
 
@@ -202,7 +212,7 @@ def _server_model_folder_within_deadline(kind: str) -> str | None:
     return answered[0]
 
 
-def _server_model_folder(kind: str) -> str | None:
+def _server_model_folder(kind: str, host: str | None = None, port: int | None = None) -> str | None:
     """The folder the local ComfyUI saves ``kind`` to by default, or None if it won't say.
 
     Comfy Desktop keeps models in a shared library set by `--extra-model-paths-config`,
@@ -222,15 +232,20 @@ def _server_model_folder(kind: str) -> str | None:
     if workspace_manager.workspace_type is WorkspaceType.SPECIFIED:
         logger.debug("--workspace was given explicitly; not asking a local server where to save")
         return None
-    return _server_model_folder_within_deadline(kind)
+    return _server_model_folder_within_deadline(kind, host, port)
 
 
-def _default_destination(model_path: str, basemodel: str) -> str:
-    """Where a typed download goes when the caller gave no `--relative-path`."""
-    folder = _server_model_folder(model_path)
+def _default_destination(model_path: str, basemodel: str, host: str | None = None, port: int | None = None) -> str:
+    """Where a typed download goes when the caller gave no `--relative-path`.
+
+    ``basemodel`` empty (a local ``--type`` download) means the kind's folder
+    itself, with no base-model subfolder.
+    """
+    sub = (basemodel,) if basemodel else ()
+    folder = _server_model_folder(model_path, host, port)
     if folder is None:
-        return os.path.join(DEFAULT_COMFY_MODEL_PATH, model_path, basemodel)
-    destination = os.path.join(folder, basemodel)
+        return os.path.join(DEFAULT_COMFY_MODEL_PATH, model_path, *sub)
+    destination = os.path.join(folder, *sub)
     # `sanitize_markup`, not `escape`: the folder is server-supplied text, so it
     # needs the control-character strip as well as the markup escape — `escape`
     # alone leaves an ANSI/OSC sequence intact to repaint the terminal and spoof
@@ -694,6 +709,52 @@ def _download_routes_to_cloud(where: str | None) -> bool:
         ) from None
 
 
+def _lookup_address(host: str | None, port: int | None) -> tuple[str | None, int | None]:
+    """Split and validate an explicit ``--host``/``--port`` before the folder lookup.
+
+    The lookup itself fails open onto the workspace folder, so a typo here
+    (``--port 99999``, ``--host ""``) would otherwise be swallowed inside it and
+    the file would land somewhere the caller did not ask for. ``--host`` takes
+    ``host:port`` like the run verbs; an explicit ``--port`` wins over the
+    embedded one.
+    """
+    from comfy_cli.host_port import parse_host_port_arg, resolve_host_port
+
+    try:
+        if host is not None:
+            host, embedded = parse_host_port_arg(host)
+            if port is None:
+                port = embedded
+        resolve_host_port(host, port)
+    except typer.BadParameter as e:
+        raise _download_failure(
+            code="invalid_argument",
+            message=f"invalid --host/--port: {e.message}",
+            hint="pass --host <host> (or host:port) and --port <1-65535>",
+            details={"options": ["--host", "--port"]},
+        ) from None
+    return host, port
+
+
+def _local_type_destination(kind: str, host: str | None, port: int | None) -> str:
+    """Where a local ``--type <kind>`` download goes: the running ComfyUI's folder, else the workspace's.
+
+    ``kind`` names one models folder (``loras``, ``upscale_models``), never a
+    path: it is the server's folder key, and a workflow's download notes (third
+    party content) are where agents get it, so a separator, ``..`` or an
+    absolute path is refused rather than joined.
+    """
+    kind = kind.strip()
+    if not _MODEL_KIND_RE.fullmatch(kind) or ".." in kind:
+        raise _download_failure(
+            code="invalid_argument",
+            message=f"--type must be one models folder name, like loras or checkpoints: {kind!r}",
+            hint="pass the folder name alone; name an exact path with --relative-path instead",
+            details={"option": "--type", "value": kind},
+        )
+    return _default_destination(kind, "", host, port)
+
+
 def _import_to_cloud(url: str, folder: str | None, *, local_only: dict[str, Any]) -> None:
     """`model download --where cloud`: import ``url`` into the Comfy Cloud model library."""
     from comfy_cli.command.assets_library import run_import
@@ -746,9 +807,24 @@ def download(
         typer.Option(
             "--type",
             show_default=False,
-            help="With --where cloud: the model folder to import into (e.g. loras, checkpoints, vae); "
-            "`comfy model list-folders --where cloud` lists them.",
+            help="The model folder (e.g. loras, checkpoints, vae). With --where cloud: the folder to import into; "
+            "`comfy model list-folders --where cloud` lists them. Locally: save into the folder the running "
+            "ComfyUI scans for that type (Comfy Desktop's library, extra_model_paths), else "
+            "<workspace>/models/<type>. Not with --relative-path.",
         ),
+    ] = None,
+    host: Annotated[
+        str | None,
+        typer.Option(
+            "--host",
+            show_default=False,
+            help="Local download only: the ComfyUI asked where --type (or a typed CivitAI/Hugging Face download) "
+            "saves, as host or host:port. Default: COMFY_LOCAL_URL, the background server, 127.0.0.1:8188.",
+        ),
+    ] = None,
+    port: Annotated[
+        int | None,
+        typer.Option("--port", show_default=False, help="Local download only: that ComfyUI's port."),
     ] = None,
     relative_path: Annotated[
         str | None,
@@ -820,19 +896,27 @@ def download(
                 "--set-hf-api-token": set_hf_api_token,
                 "--downloader": downloader,
                 "--background": background or None,
+                "--host": host,
+                "--port": port,
             },
         )
         return
-    if folder is not None:
+    if folder is not None and relative_path is not None:
         raise _download_failure(
             code="model_download_option_conflict",
-            message="--type applies only to --where cloud; a local download picks its folder with --relative-path.",
-            hint="drop --type, or pass --where cloud to import the model into Comfy Cloud",
-            details={"options": ["--type"], "where": "local"},
+            message="--type and --relative-path both name where the file goes; pass one.",
+            hint="drop --relative-path to save where the running ComfyUI scans for that type, "
+            "or drop --type to name the folder exactly",
+            details={"options": ["--type", "--relative-path"], "where": "local"},
         )
+
+    if host is not None or port is not None:
+        host, port = _lookup_address(host, port)
 
     if relative_path is not None:
         relative_path = os.path.expanduser(relative_path)
+    elif folder is not None:
+        relative_path = _local_type_destination(folder, host, port)
 
     local_filename = None
     headers = None
@@ -876,7 +960,7 @@ def download(
             if model_path is None:
                 model_path = ui.prompt_input("Enter model type path (e.g. loras, checkpoints, ...)", default="")
 
-            relative_path = _default_destination(model_path, basemodel)
+            relative_path = _default_destination(model_path, basemodel, host, port)
     elif is_civitai_api_url:
         local_filename, url, model_type, basemodel = _resolve_civitai_source(
             lambda: request_civitai_model_version_api(version_id, headers), url
@@ -889,7 +973,7 @@ def download(
             if model_path is None:
                 model_path = ui.prompt_input("Enter model type path (e.g. loras, checkpoints, ...)", default="")
 
-            relative_path = _default_destination(model_path, basemodel)
+            relative_path = _default_destination(model_path, basemodel, host, port)
     elif is_huggingface_url:
         model_id = "/".join(url.split("/")[-2:])
 
@@ -898,7 +982,7 @@ def download(
         if relative_path is None:
             model_path = ui.prompt_input("Enter model type path (e.g. loras, checkpoints, ...)", default="")
             basemodel = ui.prompt_input("Enter base model (e.g. SD1.5, SDXL, ...)", default="")
-            relative_path = _default_destination(model_path, basemodel)
+            relative_path = _default_destination(model_path, basemodel, host, port)
     elif is_huggingface_page_url(url):
         # A Hugging Face PAGE, not a file. This has to refuse BEFORE the generic
         # branch below, because that branch's "treat it as a direct file URL" is
@@ -1318,7 +1402,7 @@ def _spawn_download_worker(state_file: pathlib.Path, log_file: pathlib.Path) -> 
     stdin is /dev/null and stdout/stderr are *appended* to the download's log so
     a crashed worker leaves a trace. POSIX gets its own session (so the worker
     outlives the terminal and `download-cancel` can signal one process group);
-    Windows gets DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP for the equivalent,
+    Windows gets CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP for the equivalent,
     plus CREATE_BREAKAWAY_FROM_JOB so a parent Job Object closing doesn't take
     the worker down with it (see :mod:`comfy_cli.detach`).
     """
@@ -1375,7 +1459,10 @@ def _submit_background_download(
         renderer.error(
             code="download_state_unwritable",
             message=f"Could not create the background download state: {e}",
-            hint=f"check that {workspace} is writable, or run without --background",
+            hint=(
+                f"check that {download_state.state_base(workspace).parent} is writable, set "
+                f"{download_state.STATE_DIR_ENV} to a writable absolute directory, or run without --background"
+            ),
         )
         raise typer.Exit(code=1) from e
 
@@ -1931,7 +2018,14 @@ def _in_flight_failure(
     the selected workspace, so the hint has to select the competitor's.
     """
     kind = "foreground" if competitor.is_foreground else "background"
-    comfy = f'comfy --workspace "{workspace}"' if workspace is not None else "comfy"
+    if workspace is None:
+        comfy = "comfy"
+    elif download_state.state_override() is not None:
+        # `--workspace` does not move the lookup while our own override is set,
+        # so select the holder's state parent through the same variable.
+        comfy = f'{download_state.STATE_DIR_ENV}="{workspace}" comfy'
+    else:
+        comfy = f'comfy --workspace "{workspace}"'
     stop = (
         "interrupt it with Ctrl-C in the terminal running it"
         if competitor.is_foreground
@@ -1958,7 +2052,7 @@ def _holder_workspace(payload: dict | None) -> pathlib.Path | None:
     if payload is None:
         return None
     try:
-        own = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        own = download_state.state_base(pathlib.Path(get_workspace()))
         record_file = download_state.claim_holder_state_file(payload, own)
     except (OSError, ValueError, KeyError):
         return None
@@ -1981,7 +2075,7 @@ def _dest_claim_path(dest: pathlib.Path) -> pathlib.Path | None:
     bookkeeping, and the caller degrades to the advisory guard.
     """
     try:
-        state_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        state_dir = download_state.state_base(pathlib.Path(get_workspace()))
         key = _dest_key(dest)
     except (OSError, ValueError):
         return None
@@ -2078,7 +2172,7 @@ def _holder_record_or_none(payload: dict | None) -> download_state.DownloadState
     to stop it. Not reconciled, as before: wording a refusal rewrites nothing.
     """
     try:
-        default_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        default_dir = download_state.state_base(pathlib.Path(get_workspace()))
         holder, _ = _claim_holder(payload, default_dir)
     except (OSError, ValueError):
         return None
@@ -2117,7 +2211,7 @@ def _spawn_gap_holder(holder_id: str, payload: dict | None = None) -> Any:
     if payload is None:
         payload = {"download_id": holder_id}
     try:
-        default_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        default_dir = download_state.state_base(pathlib.Path(get_workspace()))
     except (OSError, ValueError):
         return None
     record, record_file = _claim_holder(payload, default_dir)

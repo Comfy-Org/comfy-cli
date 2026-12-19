@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/storage_grant_revoke.json",
+  "title": "comfy storage grant revoke --json data payload",
+  "description": "Asset Manager answered that the grant is revoked, so it no longer lets its scope use the location. A grant already revoked answers the same and keeps its first revoke time. The location and scope are those the read before the revoke answered.",
+  "type": "object",
+  "required": [
+    "grant_id",
+    "storage_location_id",
+    "scope",
+    "revoked"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "grant_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "storage_location_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "type": "string",
+      "minLength": 1
+    },
+    "revoked": {
+      "const": true
+    }
+  }
+}

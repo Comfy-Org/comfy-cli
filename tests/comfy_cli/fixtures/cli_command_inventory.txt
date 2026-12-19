@@ -205,6 +205,22 @@ comfy skills uninstall
 comfy skills validate
 comfy standalone
 comfy stop
+comfy storage
+comfy storage daemon-credential
+comfy storage daemon-credential issue
+comfy storage daemon-credential ls
+comfy storage daemon-credential revoke
+comfy storage grant
+comfy storage grant accept
+comfy storage grant offer
+comfy storage grant revoke
+comfy storage grant show
+comfy storage location
+comfy storage location ls
+comfy storage location register
+comfy storage location remove
+comfy storage location show
+comfy storage location test
 comfy system-stats
 comfy templates
 comfy templates _refresh-cache	[hidden]
@@ -244,6 +260,7 @@ comfy workflow get
 comfy workflow insert-workflow
 comfy workflow list
 comfy workflow ls-nodes
+comfy workflow models
 comfy workflow notes
 comfy workflow print
 comfy workflow reset-doc

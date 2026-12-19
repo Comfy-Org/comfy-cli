@@ -1,0 +1,1 @@
+- `comfy validate` now includes the catalog class of the node identified by `node_id` in `class_type`. For grouped warnings this describes the first node only. Unknown classes are omitted from this field but may appear in diagnostic messages.

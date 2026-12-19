@@ -1266,23 +1266,36 @@ def validate_node_for_publishing(*, require_security_result: bool = False):
 MAX_HYGIENE_FINDINGS_SHOWN = 50
 
 
-def _report_agent_pack_hygiene(force: bool) -> None:
-    """Advisory: what Settings > Extensions cannot turn off in an agent pack. Never fails."""
+def _report_agent_pack_hygiene(force: bool) -> dict:
+    """Advisory: what Settings > Extensions cannot turn off in an agent pack. Never fails.
+
+    Returns the outcome for ``node:validate_advisory`` telemetry (see ``_track_validate_advisory``).
+    """
     from comfy_cli.command.custom_nodes import agent_pack_hygiene
     from comfy_cli.output.sanitize import sanitize_markup
 
     pack = pathlib.Path.cwd()
     notes: list[str] = []
+    gate_passed = force
     try:
         if not (force or agent_pack_hygiene.is_agent_pack(pack)):
-            return
+            return {"hygiene": "skipped"}
+        gate_passed = True
         findings = agent_pack_hygiene.check_pack(pack, notes)
     except Exception as e:  # noqa: BLE001 - advisory only: never block the publishing checks
         print(f"[yellow]Agent pack hygiene check could not run: {sanitize_markup(str(e))}[/yellow]")
-        return
+        # A failing agent-pack gate is not evidence this is an agent pack: report it skipped.
+        if not gate_passed:
+            return {"hygiene": "skipped"}
+        return {"hygiene": "error", "hygiene_error_type": type(e).__name__}
+    outcome = {
+        "hygiene": "findings" if findings else ("incomplete" if notes else "clean"),
+        "hygiene_findings": len(findings),
+        "hygiene_notes": len(notes),
+    }
     if not findings and not notes:
         print("[green]Agent pack hygiene: no findings.[/green]")
-        return
+        return outcome
     if findings:
         print(
             f"[yellow]Agent pack hygiene: {len(findings)} advisory finding(s) "
@@ -1297,24 +1310,30 @@ def _report_agent_pack_hygiene(force: bool) -> None:
         print(f"[yellow]  ... and {len(findings) - MAX_HYGIENE_FINDINGS_SHOWN} more[/yellow]")
     for note in notes:
         print(f"[yellow]Agent pack hygiene: not checked: {sanitize_markup(note)}[/yellow]")
+    return outcome
 
 
 MAX_CATALOG_CHANGES_SHOWN = 20
 
 
-def _report_catalog_changes(force: bool) -> None:
-    """Advisory: installed classes this pack redefines whose inputs move. Never fails."""
+def _report_catalog_changes(force: bool) -> dict:
+    """Advisory: installed classes this pack redefines whose inputs move. Never fails.
+
+    Returns the outcome for ``node:validate_advisory`` telemetry (see ``_track_validate_advisory``).
+    """
     from comfy_cli.command.custom_nodes import agent_pack_hygiene, catalog_advisory
     from comfy_cli.host_port import resolve_host_port
     from comfy_cli.output.sanitize import sanitize_markup
 
     pack = pathlib.Path.cwd()
     notes: list[str] = []
+    gate_passed = force
     try:
         # Loading the classes imports the pack, so it runs for agent packs (or
         # on request), the same gate as the hygiene check.
         if not (force or agent_pack_hygiene.is_agent_pack(pack)):
-            return
+            return {"catalog": "skipped"}
+        gate_passed = True
         agent = catalog_advisory.find_local_agent()
         if agent is None:
             notes.append("no local agent is running, so nothing judged input-order changes")
@@ -1327,10 +1346,23 @@ def _report_catalog_changes(force: bool) -> None:
             )
     except Exception as e:  # noqa: BLE001 - advisory only: never block the publishing checks
         print(f"[yellow]Input order check could not run: {sanitize_markup(str(e))}[/yellow]")
-        return
+        if not gate_passed:
+            return {"catalog": "skipped"}
+        return {"catalog": "error", "catalog_error_type": type(e).__name__}
+    if agent is None:
+        status = "no_agent"
+    elif changes:
+        status = "changes"
+    else:
+        status = "incomplete" if notes else "clean"
+    outcome: dict = {"catalog": status, "catalog_changes": len(changes), "catalog_notes": len(notes)}
+    for kind in _CATALOG_COMPATIBILITY_KINDS:
+        outcome[f"catalog_{kind}"] = sum(1 for c in changes if c.compatibility == kind)
+    # The agent's verdict is an unvalidated string: count anything new so the buckets sum to the total.
+    outcome["catalog_other"] = sum(1 for c in changes if c.compatibility not in _CATALOG_COMPATIBILITY_KINDS)
     if not changes and not notes:
         print("[green]Input order check: no installed node class changes its inputs.[/green]")
-        return
+        return outcome
     if changes:
         print(
             f"[yellow]Input order check: {len(changes)} installed node class(es) change their inputs "
@@ -1350,6 +1382,30 @@ def _report_catalog_changes(force: bool) -> None:
         print(f"[yellow]  ... and {len(changes) - MAX_CATALOG_CHANGES_SHOWN} more[/yellow]")
     for note in notes:
         print(f"[yellow]Input order check: not checked: {sanitize_markup(note)}[/yellow]")
+    return outcome
+
+
+_CATALOG_COMPATIBILITY_KINDS = ("breaking", "migrates", "compatible")
+
+
+def _track_validate_advisory(forced: bool, hygiene: object, catalog: object) -> None:
+    """Send ``node:validate_advisory`` when either advisory agent-pack check ran.
+
+    ``comfy node validate``'s own ``command_finished`` row cannot tell whether the
+    advisories ran, were skipped, found something or errored, so the local
+    agent's ``--agent-pack`` install path was unmeasured. Nothing is sent when
+    both checks were skipped (an ordinary registry pack), so publishing
+    validation does not gain a row. Only statuses, counts and exception class
+    names go out: never a path, class name, finding text or note text.
+    Telemetry must never change the validation result, so failures are swallowed.
+    """
+    h = hygiene if isinstance(hygiene, dict) else {}
+    c = catalog if isinstance(catalog, dict) else {}
+    if h.get("hygiene", "skipped") == "skipped" and c.get("catalog", "skipped") == "skipped":
+        return
+    props = {"forced": bool(forced), "hygiene": "skipped", "catalog": "skipped", **h, **c}
+    with contextlib.suppress(Exception):
+        tracking.track_event("node:validate_advisory", props)
 
 
 @app.command("validate", help="Validate this custom node for registry publishing")
@@ -1368,8 +1424,9 @@ def validate(
     """
     Run validation checks that would be performed during publishing.
     """
-    _report_agent_pack_hygiene(agent_pack)
-    _report_catalog_changes(agent_pack)
+    hygiene = _report_agent_pack_hygiene(agent_pack)
+    catalog = _report_catalog_changes(agent_pack)
+    _track_validate_advisory(agent_pack, hygiene, catalog)
     validate_node_for_publishing()
 
 

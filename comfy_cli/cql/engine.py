@@ -1757,6 +1757,51 @@ def _apply_annotation(
     m.cloud_disabled = any(label in disable_labels for label in m.labels)
 
 
+def migrate_default_input(object_info: dict[str, Any]) -> dict[str, Any]:
+    """Apply the frontend's ``defaultInput`` migration to an ``/object_info`` payload.
+
+    Mirrors ``ComfyNodeDefImpl._migrateDefaultInput``: on a REQUIRED input
+    ``defaultInput`` has no effect (the input stays a widget); on an OPTIONAL
+    input it becomes ``forceInput`` (a link). The UI-to-API converter reads the
+    migrated payload, so it agrees with the frontend on which inputs own a
+    ``widgets_values`` slot.
+
+    ``Graph.from_object_info`` does not apply it yet: an optional
+    ``defaultInput`` input still counts in ``widget_order`` there, because
+    dropping it changes the widget catalog shape the cloud agent's doc host
+    pins for stored documents (the same hold as the NUMBER change reverted in
+    #1302). Apply it there together with a doc host migration.
+
+    Only classes that use ``defaultInput`` on an optional input are copied; the
+    rest are shared with the input. Idempotent.
+    """
+    migrated: dict[str, Any] | None = None
+    for class_name, schema in object_info.items():
+        input_block = schema.get("input") if isinstance(schema, dict) else None
+        optional = input_block.get("optional") if isinstance(input_block, dict) else None
+        if not isinstance(optional, dict):
+            continue
+        names = [
+            name
+            for name, spec in optional.items()
+            if isinstance(spec, (list, tuple))
+            and len(spec) > 1
+            and isinstance(spec[1], dict)
+            and spec[1].get("defaultInput")
+            and not spec[1].get("forceInput")
+        ]
+        if not names:
+            continue
+        new_optional = dict(optional)
+        for name in names:
+            spec = optional[name]
+            new_optional[name] = [spec[0], {**spec[1], "forceInput": True}, *spec[2:]]
+        if migrated is None:
+            migrated = dict(object_info)
+        migrated[class_name] = {**schema, "input": {**input_block, "optional": new_optional}}
+    return object_info if migrated is None else migrated
+
+
 class _LazyNodes(Mapping[str, Morphism]):
     """Class name -> ``Morphism`` over a raw ``/object_info`` payload, parsing
     each class on first access.
@@ -1823,6 +1868,29 @@ class _LazyNodes(Mapping[str, Morphism]):
         self._annotations.append((node_pack, node_labels, disable_labels))
         for m in self._parsed.values():
             _apply_annotation(m, node_pack, node_labels, disable_labels)
+
+
+def _stamp_finding_class_types(findings: list[dict], workflow: dict[str, Any], catalog: Mapping[str, Any]) -> None:
+    """Add ``class_type`` to every node-scoped finding whose node class is in the catalog.
+
+    A caller grouping findings by node type (the agent's validate metrics) otherwise has
+    to re-derive the class from ``node_id``, which for a converted UI workflow is a
+    lowered ``outer:inner`` id it cannot resolve. Only catalog classes are stamped: an
+    unknown or malformed class_type is model- or user-written text, so it is left out.
+    A finding that already names a class keeps it.
+    """
+    for finding in findings:
+        if not isinstance(finding, dict) or "class_type" in finding:
+            continue
+        node_id = finding.get("node_id")
+        if not isinstance(node_id, str):
+            continue
+        node = workflow.get(node_id)
+        if not isinstance(node, dict):
+            continue
+        class_type = node.get("class_type")
+        if isinstance(class_type, str) and class_type and class_type in catalog:
+            finding["class_type"] = class_type
 
 
 class Graph:
@@ -3040,6 +3108,8 @@ class Graph:
                     }
                 )
 
+        _stamp_finding_class_types(errors, workflow, self._nodes)
+        _stamp_finding_class_types(warnings, workflow, self._nodes)
         return {
             "valid": len(errors) == 0,
             "errors": errors,

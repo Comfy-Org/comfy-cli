@@ -81,6 +81,18 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy deploy models add": "deploy_models",
     "comfy deploy models ls": "deploy_models",
     "comfy deploy models rm": "deploy_models",
+    "comfy storage daemon-credential issue": "storage_daemon_credential_issue",
+    "comfy storage daemon-credential ls": "storage_daemon_credential_ls",
+    "comfy storage daemon-credential revoke": "storage_daemon_credential_revoke",
+    "comfy storage location ls": "storage_location_ls",
+    "comfy storage location show": "storage_location_show",
+    "comfy storage location test": "storage_location_test",
+    "comfy storage location register": "storage_location_register",
+    "comfy storage location remove": "storage_location_remove",
+    "comfy storage grant offer": "storage_grant_offer",
+    "comfy storage grant accept": "storage_grant_accept",
+    "comfy storage grant show": "storage_grant_show",
+    "comfy storage grant revoke": "storage_grant_revoke",
     "comfy jobs ls": "jobs",
     "comfy jobs status": "jobs",
     "comfy jobs watch": "jobs",
@@ -143,6 +155,8 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy workflow fragment validate": "workflow",
     # Comfy Cloud coverage: its own payload (verdict, blocking[], models[]).
     "comfy workflow check": "workflow_check",
+    # Local model coverage: missing[] with each file's folder and download link.
+    "comfy workflow models": "workflow_models",
     # the local comfy agent's approvals
     "comfy agent permissions": "agent",
     "comfy agent allow": "agent",

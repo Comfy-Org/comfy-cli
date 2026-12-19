@@ -46,16 +46,6 @@ KNOWN_UNREDACTED_PATHS: dict[str, frozenset[str]] = {
             "comfy node publish",
         }
     ),
-    "custom_nodes_dir": frozenset(
-        {
-            "comfy build init",
-            "comfy build pull",
-            "comfy build push",
-            "comfy build status",
-            "comfy build update",
-            "comfy build validate",
-        }
-    ),
     "data_dir_opt": frozenset(
         {
             "comfy agent allow",
@@ -66,11 +56,6 @@ KNOWN_UNREDACTED_PATHS: dict[str, frozenset[str]] = {
     "definition_file": frozenset(
         {
             "comfy workflow define-subgraph",
-        }
-    ),
-    "deps": frozenset(
-        {
-            "comfy node install-deps",
         }
     ),
     "filename": frozenset(
@@ -98,110 +83,7 @@ KNOWN_UNREDACTED_PATHS: dict[str, frozenset[str]] = {
             "comfy templates show",
         }
     ),
-    "input_path": frozenset(
-        {
-            "comfy nodes categories",
-            "comfy nodes downstream",
-            "comfy nodes ls",
-            "comfy nodes path",
-            "comfy nodes search",
-            "comfy nodes show",
-            "comfy nodes types",
-            "comfy nodes upstream",
-            "comfy nodes widget-catalog",
-            "comfy templates fetch",
-            "comfy validate",
-            "comfy workflow add-node",
-            "comfy workflow apply",
-            "comfy workflow capture",
-            "comfy workflow connect",
-            "comfy workflow decompose",
-            "comfy workflow delete-node",
-            "comfy workflow delete-nodes",
-            "comfy workflow disconnect",
-            "comfy workflow foreach",
-            "comfy workflow print",
-            "comfy workflow set-slot",
-            "comfy workflow set-widget",
-            "comfy workflow slots",
-            "comfy workflow validate",
-            "comfy workflow vary",
-        }
-    ),
-    "lib": frozenset(
-        {
-            "comfy workflow compose",
-            "comfy workflow decompose",
-            "comfy workflow fragment ls",
-            "comfy workflow fragment show",
-            "comfy workflow fragment validate",
-        }
-    ),
-    "ops_file": frozenset(
-        {
-            "comfy workflow apply",
-        }
-    ),
-    "out_dir": frozenset(
-        {
-            "comfy download",
-            "comfy workflow foreach",
-            "comfy workflow vary",
-        }
-    ),
-    "output": frozenset(
-        {
-            "comfy build init",
-            "comfy node deps-in-workflow",
-            "comfy node save-snapshot",
-        }
-    ),
     "params_file": frozenset(
-        {
-            "comfy workflow foreach",
-        }
-    ),
-    "path": frozenset(
-        {
-            "comfy agent allow",
-            "comfy build delete",
-            "comfy build init",
-            "comfy build pull",
-            "comfy build push",
-            "comfy build release create",
-            "comfy build release logs",
-            "comfy build release ls",
-            "comfy build release manifest",
-            "comfy build release show",
-            "comfy build show",
-            "comfy build status",
-            "comfy build update",
-            "comfy build validate",
-            "comfy deploy cancel",
-            "comfy deploy delete",
-            "comfy deploy events",
-            "comfy deploy history",
-            "comfy deploy logs",
-            "comfy deploy ls",
-            "comfy deploy rollback",
-            "comfy deploy run",
-            "comfy deploy scale",
-            "comfy deploy show",
-            "comfy deploy start",
-            "comfy deploy status",
-            "comfy deploy stop",
-            "comfy deploy up",
-            "comfy node restore-snapshot",
-            "comfy skill validate",
-            "comfy skills validate",
-        }
-    ),
-    "project_dir": frozenset(
-        {
-            "comfy setup",
-        }
-    ),
-    "recipe_file": frozenset(
         {
             "comfy workflow foreach",
         }

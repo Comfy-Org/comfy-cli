@@ -811,6 +811,8 @@ def test_hf_resolve_url_under_a_repo_named_blob_is_not_rewritten(tmp_path):
         [
             "--url",
             "https://huggingface.co/org/blob/resolve/main/model.safetensors",
+            "--relative-path",
+            ".",
             "--filename",
             "model.safetensors",
         ],

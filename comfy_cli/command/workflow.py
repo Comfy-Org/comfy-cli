@@ -619,8 +619,8 @@ def _str_or_none(value: Any) -> str | None:
 def _extract_notes(workflow: dict) -> list[dict]:
     """Collect Note/MarkdownNote nodes from the top-level graph and subgraph defs.
 
-    Note text is serialized at ``widgets_values[0]`` (the sole widget both note
-    types register — see ComfyUI_frontend ``src/extensions/core/noteNode.ts``).
+    Both note types register one widget, the text; :func:`note_text` reads it
+    from each form a save can hold it in.
 
     Every container is type-checked before it is walked: ``_is_frontend_format``
     only vouches for the top-level ``nodes`` list, so ``definitions.subgraphs``,
@@ -628,6 +628,8 @@ def _extract_notes(workflow: dict) -> list[dict]:
     for a malformed-but-parseable file. A wrong type there must degrade to "no
     notes found", never to an uncaught ``TypeError``.
     """
+    from comfy_cli.workflow_print import note_text
+
     out: list[dict] = []
 
     def _scan(nodes, subgraph):
@@ -641,14 +643,14 @@ def _extract_notes(workflow: dict) -> list[dict]:
             node_type = n.get("type")
             if not isinstance(node_type, str) or node_type not in _NOTE_NODE_TYPES:
                 continue
-            wv = n.get("widgets_values")
-            text = wv[0] if isinstance(wv, list) and wv and isinstance(wv[0], str) else ""
+            text = note_text(n)
             out.append(
                 {
                     "id": n.get("id"),
                     "type": node_type,
                     "title": _str_or_none(n.get("title")),
                     "text": text,
+                    "agent_note": isinstance(n.get("properties"), dict) and n["properties"].get("agent_note") is True,
                     "pos": n.get("pos"),
                     "size": n.get("size"),
                     "subgraph": subgraph,
@@ -862,9 +864,28 @@ _LOCAL_TOO_LARGE_HINTS = {
     "list": "too many saved workflows on the server; prune the ComfyUI `workflows/` userdata directory "
     "(`--limit`/`--name` filter client-side, so they cannot shrink the response)",
     "get": "the saved workflow is unexpectedly large; inspect it directly on the server",
-    "save": "the workflow may still have been saved; confirm with `comfy --json --where local workflow list`",
-    "delete": "the workflow may still have been deleted; confirm with `comfy --json --where local workflow list`",
+    "save": "the workflow may still have been saved; confirm with `comfy --json --where local workflow list{addr}`",
+    "delete": "the workflow may still have been deleted; confirm with `comfy --json --where local workflow list{addr}`",
 }
+
+
+def _local_addr_flags(target=None) -> str:
+    """The ``--host``/``--port`` flags that point ``workflow list`` at ``target``.
+
+    Recovery hints tell the user to confirm an ambiguous write with ``list``; once
+    ``--host``/``--port`` can retarget save and delete, a hint naming the default
+    server would check the wrong machine, so it carries the resolved address.
+    """
+    if target is None or target.host is None:
+        return ""
+    # Unbracketed: `--host` takes a bare IPv6 literal (2+ colons, port via
+    # `--port`), and `[::1]` would need quotes that cmd.exe passes through
+    # literally while an unquoted one is a POSIX shell glob. shlex.quote leaves
+    # plain hosts and IPv6 literals bare and only quotes something unusual.
+    flags = f" --host {shlex.quote(target.host)}"
+    if target.port is not None:
+        flags += f" --port {target.port}"
+    return flags
 
 
 # Map the cloud ``--sort`` fields onto local FileInfo keys (client-side sort;
@@ -872,8 +893,15 @@ _LOCAL_TOO_LARGE_HINTS = {
 _LOCAL_SORT_KEYS = {"create_time": "created", "update_time": "modified", "name": "path"}
 
 
-def _resolve_where_target(where: str | None):
+def _resolve_where_target(
+    where: str | None, host: str | None = None, port: int | None = None, *, command: str = "workflow"
+):
     """Resolve the routing Target for a saved-workflow verb (cloud or local).
+
+    ``host``/``port`` pick the local ComfyUI server (``--host h[:p]``/``--port``),
+    the same flags ``comfy run`` takes. They are parsed and validated only when
+    passed, so a bare ``--where local`` resolves exactly as before. Passing either
+    with a cloud target is a usage error rather than a silently ignored flag.
 
     This is the single point where ``workflow list/get/save/delete`` decide
     local-vs-cloud, so it is also where the routed target gets stamped on the
@@ -884,8 +912,59 @@ def _resolve_where_target(where: str | None):
     """
     from comfy_cli.target import resolve_target
 
-    target = resolve_target(where=where)
-    get_renderer().where = target.kind
+    renderer = get_renderer()
+    if host is None and port is None:
+        target = resolve_target(where=where)
+        renderer.where = target.kind
+        return target
+
+    from comfy_cli import where as where_module
+    from comfy_cli.host_port import parse_host_port_arg, report_usage_error, validate_host, validate_port
+    from comfy_cli.target import local_target
+
+    # Decide the route BEFORE building a Target: resolve_target's cloud branch
+    # refreshes (and on a fatal error clears) the stored session and reads the
+    # project, which a command about to be refused must not do.
+    config_value: str | None = None
+    try:
+        from comfy_cli.config_manager import ConfigManager
+
+        config_value = ConfigManager().get(where_module.CONFIG_KEY_WHERE_DEFAULT)
+    except Exception:  # noqa: BLE001 -- same tolerance as resolve_target
+        pass
+    if where_module.resolve(flag=where, config_value=config_value).target is where_module.WhereTarget.CLOUD:
+        renderer.where = "cloud"
+        renderer.error(
+            command=command,
+            code="invalid_argument",
+            message="--host/--port pick a local ComfyUI server; they do not apply to the cloud store",
+            hint="add `--where local`, or drop `--host`/`--port`",
+        )
+        raise typer.Exit(code=1)
+
+    # `is not None`, not truthiness: `--host ""` must reach the parser and be
+    # rejected, and an explicit `--port` wins over a port embedded in `--host`.
+    # The half that was not passed resolves exactly as a bare `--where local`
+    # does (COMFY_LOCAL_URL, then the default), never from `config.background`,
+    # so `--port` alone cannot land on a different machine than `list` reads.
+    # Stamp the route before validating, so a rejected address still reports
+    # where it was headed.
+    renderer.where = "local"
+    with report_usage_error(renderer, command=command):
+        if host is not None:
+            host, parsed_port = parse_host_port_arg(host)
+            if port is None and parsed_port is not None:
+                port = parsed_port
+            host = validate_host(host)
+            # urllib encodes the Host header as Latin-1; hand it the IDNA form.
+            if not host.isascii():
+                # Re-validate the ASCII form: IDNA maps fullwidth `％` to `%`,
+                # so `a％0d.test` would otherwise smuggle a CR into the URL.
+                host = validate_host(host.encode("idna").decode("ascii"))
+        if port is not None:
+            port = validate_port(port)
+    target = local_target(host, port)
+    renderer.where = target.kind
     return target
 
 
@@ -1001,7 +1080,7 @@ def _userdata_request(
     return status, raw
 
 
-def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | None = None) -> typer.Exit:
+def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | None = None, target=None) -> typer.Exit:
     """Map local ``/userdata`` failures to envelope codes. Returns an Exit to ``raise from``.
 
     A *reachable* server that answers with an HTTP error or an unparseable body
@@ -1016,7 +1095,9 @@ def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | 
             code="workflow_too_large",
             message=f"local ComfyUI /userdata response during {operation} exceeded the "
             f"{_USERDATA_MAX_BYTES // (1024 * 1024)} MiB cap",
-            hint=_LOCAL_TOO_LARGE_HINTS.get(operation, "the local response was unexpectedly large"),
+            hint=_LOCAL_TOO_LARGE_HINTS.get(operation, "the local response was unexpectedly large").format(
+                addr=_local_addr_flags(target)
+            ),
             details={"operation": operation, "limit_bytes": _USERDATA_MAX_BYTES},
         )
     elif isinstance(e, urllib.error.HTTPError) and e.code == 404:
@@ -1025,7 +1106,7 @@ def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | 
             message=f"no saved workflow with id {workflow_id!r}"
             if workflow_id
             else f"workflow not found ({operation})",
-            hint="list available workflows via `comfy --json --where local workflow list`",
+            hint=f"list available workflows via `comfy --json --where local workflow list{_local_addr_flags(target)}`",
             details={"workflow_id": workflow_id, "operation": operation},
         )
     elif isinstance(e, urllib.error.HTTPError) and 500 <= e.code < 600:
@@ -1050,10 +1131,16 @@ def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | 
             details={"operation": operation},
         )
     else:
+        # `comfy launch` starts a server on THIS machine: right for loopback,
+        # wrong for a `--host` or COMFY_LOCAL_URL on another machine.
+        from comfy_cli.local_hints import LAUNCH_HINT, local_unreachable_hint
+
+        base_url = getattr(target, "base_url", None)
+        where = f" at {base_url}" if base_url else ""
         renderer.error(
             code="server_not_running",
-            message=f"could not reach local ComfyUI during {operation}: {e}",
-            hint="run `comfy launch` to start a local server",
+            message=f"could not reach local ComfyUI{where} during {operation}: {e}",
+            hint=local_unreachable_hint(e, base_url) if base_url else LAUNCH_HINT,
         )
     return typer.Exit(code=1)
 
@@ -1202,9 +1289,9 @@ def _local_list(renderer, target, *, name: str | None, limit: int, sort: str, or
         if e.code == 404:
             rows = []  # the workflows/ dir doesn't exist yet → no saved workflows
         else:
-            raise _handle_local_http_error(renderer, e, operation="list") from e
+            raise _handle_local_http_error(renderer, e, operation="list", target=target) from e
     except (urllib.error.URLError, OSError, json.JSONDecodeError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="list") from e
+        raise _handle_local_http_error(renderer, e, operation="list", target=target) from e
 
     rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("path"), str)]
     if name:
@@ -1262,7 +1349,7 @@ def _local_get(renderer, target, workflow_id: str, out: str | None) -> None:
     try:
         _, raw = _userdata_request(url, target)
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="get", workflow_id=workflow_id) from e
+        raise _handle_local_http_error(renderer, e, operation="get", workflow_id=workflow_id, target=target) from e
 
     try:
         # ``json.loads`` decodes bytes itself and raises ``UnicodeDecodeError`` (not a
@@ -1369,7 +1456,7 @@ def _local_save(renderer, target, workflow_file: str, name: str, description: st
             url, target, method="POST", data=text.encode("utf-8"), content_type="application/json"
         )
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="save", workflow_id=key) from e
+        raise _handle_local_http_error(renderer, e, operation="save", workflow_id=key, target=target) from e
 
     info = None
     try:
@@ -1409,7 +1496,7 @@ def _local_delete(renderer, target, workflow_id: str) -> None:
     try:
         _userdata_request(url, target, method="DELETE")
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="delete", workflow_id=workflow_id) from e
+        raise _handle_local_http_error(renderer, e, operation="delete", workflow_id=workflow_id, target=target) from e
 
     payload = {"workflow_id": key, "deleted": True}
     if renderer.is_pretty():
@@ -2263,6 +2350,13 @@ def list_cmd(
         typer.Option("--order", help="Sort direction: asc | desc."),
     ] = "desc",
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
@@ -2288,7 +2382,7 @@ def list_cmd(
         )
         raise typer.Exit(code=1)
 
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow list")
     if not target.is_cloud:
         return _local_list(renderer, target, name=name, limit=limit, offset=offset, sort=sort, order=order_norm)
 
@@ -2426,12 +2520,19 @@ def get_cmd(
         typer.Option("--out", "-o", show_default=False, help="Write JSON to this file instead of stdout."),
     ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow get")
     if not target.is_cloud:
         return _local_get(renderer, target, workflow_id, out)
 
@@ -2551,6 +2652,13 @@ def save_cmd(
         ),
     ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
@@ -2597,7 +2705,7 @@ def save_cmd(
             )
             raise typer.Exit(code=1)
         expected_sha256 = expected_sha256.lower()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow save")
     if not target.is_cloud:
         if replace is not None:
             renderer.error(
@@ -2772,12 +2880,19 @@ def delete_cmd(
         typer.Argument(help="Workflow id to delete: cloud UUID, or local path under workflows/ (e.g. flux.json)."),
     ],
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow delete")
     if not target.is_cloud:
         return _local_delete(renderer, target, workflow_id)
 
@@ -2873,6 +2988,9 @@ def _collapse_unreachable_warnings(warnings: list[dict], api_workflow: dict) -> 
             "you no longer need; a node that reaches no output is skipped entirely"
         ),
     }
+    # The singular class belongs to the representative node_id, even in a mixed group.
+    if "class_type" in unreachable[0]:
+        merged["class_type"] = unreachable[0]["class_type"]
     if api_ids != node_ids:
         merged["api_node_ids"] = api_ids
     template_ids = {str(w.get("node_id")): w["template_node_id"] for w in unreachable if "template_node_id" in w}
@@ -3077,7 +3195,7 @@ def validate_api_workflow(
 
         # The lowering reads each input's own `link` and never a row's slots,
         # so a broken row disappears in it; judge the canvas before it does.
-        link_errors, link_warnings = broken_link_findings(wf_data)
+        link_errors, link_warnings = broken_link_findings(wf_data, catalog=graph.object_info)
         ui_workflow = wf_data
         wf_data = converted
         converted_from_ui = True
@@ -3406,3 +3524,11 @@ app.command(
     "check",
     help="Check whether Comfy Cloud runs a workflow as it is, with model remaps, or only with a build.",
 )(_wcheck.check_cmd)
+
+# `comfy workflow models`: which of a workflow's model files the local ComfyUI lacks, and where each goes.
+from comfy_cli.command import workflow_models as _wmodels  # noqa: E402
+
+app.command(
+    "models",
+    help="List the model files a workflow needs that the local ComfyUI lacks, with each one's folder and download link.",
+)(_wmodels.models_cmd)

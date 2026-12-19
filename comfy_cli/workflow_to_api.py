@@ -40,6 +40,7 @@ from comfy_cli.cql.engine import (
     _validate_dynamic_group_layout,
     _validate_dynamic_group_schema,
     load_3d_advanced_has_legacy_buttons,
+    migrate_default_input,
     saved_sub_order,
 )
 from comfy_cli.cql.engine import saved_widget_order as _saved_widget_order
@@ -143,6 +144,7 @@ def _convert_ui_to_api(workflow: dict, object_info: dict, *, report_widget_disag
         raise WorkflowConversionError("Workflow is missing 'nodes' or 'links' list")
     if not isinstance(object_info, dict):
         raise WorkflowConversionError("object_info must be a JSON object")
+    object_info = migrate_default_input(object_info)
 
     workflow = copy.deepcopy(workflow)
     # Discard any non-dict entries up front so the rest of the pipeline doesn't
@@ -1879,13 +1881,15 @@ def _is_widget_input(input_spec: Any) -> tuple[bool, bool]:
     """Return (is_widget, is_dynamic_combo) for an INPUT_TYPES spec."""
     if not isinstance(input_spec, (list, tuple)) or not input_spec:
         return False, False
-    # ``forceInput: True`` (legacy alias: ``defaultInput``) explicitly demotes
-    # a widget-type input to a connection-only slot; the frontend doesn't
-    # render a widget for it and the saved workflow has no value for it in
-    # widgets_values. Treating it as a widget here would consume a value-slot
-    # that doesn't exist and shift every later widget out of position.
+    # ``forceInput: True`` explicitly demotes a widget-type input to a
+    # connection-only slot; the frontend doesn't render a widget for it and the
+    # saved workflow has no value for it in widgets_values. Treating it as a
+    # widget here would consume a value-slot that doesn't exist and shift every
+    # later widget out of position. The legacy ``defaultInput`` is not read
+    # here: ``migrate_default_input`` turns it into ``forceInput`` on an
+    # optional input and leaves a required one a widget, as the frontend does.
     options = input_spec[1] if len(input_spec) >= 2 and isinstance(input_spec[1], dict) else {}
-    if options.get("forceInput") or options.get("defaultInput"):
+    if options.get("forceInput"):
         return False, False
     input_type = input_spec[0]
     # ``widgetType`` overrides the socket type for widget selection
@@ -2138,6 +2142,8 @@ def _read_schema_widgets(
     # Only the named walk records disagreements, and only an accepted walk emits them.
     disagreements: dict[str, bool] = {}
 
+    last_walk: list[Any] = [[], False]
+
     def walk(
         strict: bool, saved_node: dict | None = node, use_named: dict[str, Any] | None = None
     ) -> tuple[list[tuple[str, Any]], bool, list[tuple[Any, ...]], list[Any] | None, bool]:
@@ -2304,6 +2310,8 @@ def _read_schema_widgets(
                     and markers <= _marker_coverage(read_names | set(linked_widgets))
                     and all(depth == 0 and name not in coverage for name, depth in missing_slots)
                 )
+        # the widgets the array ran out for, read by `_pad_trailing_optionals`
+        last_walk[:] = [missing_slots, vidx == len(widget_values)]
         return pairs, leftover == [], warnings, leftover, catalog_tail_only
 
     # Two stream shapes exist. Current frontends save a companion slot after an
@@ -2315,6 +2323,7 @@ def _read_schema_widgets(
     # take a keyword the next COMBO lists.
     chosen_strict = True
     chosen_saved_node = node
+    padded_tail = False
     pairs, exact, warnings, _leftover, catalog_tail_only = walk(strict=True)
     if not exact:
         chosen_strict = False
@@ -2338,12 +2347,32 @@ def _read_schema_widgets(
         # answered from the walk itself, so an edit and a conversion resolve a
         # partially-marked save the same way instead of disagreeing — the
         # failure this function's saved-order rule exists to prevent.
-        for catalog_strict in (True, False):
-            catalog_pairs, catalog_exact, catalog_warnings, _leftover, _ = walk(strict=catalog_strict, saved_node=None)
-            if catalog_exact:
-                pairs, exact, warnings = catalog_pairs, catalog_exact, catalog_warnings
-                chosen_strict, chosen_saved_node = catalog_strict, None
-                break
+        def catalog_retry():
+            for catalog_strict in (True, False):
+                catalog_pairs, catalog_exact, catalog_warnings, _leftover, _ = walk(
+                    strict=catalog_strict, saved_node=None
+                )
+                if catalog_exact:
+                    return catalog_pairs, catalog_exact, catalog_warnings, catalog_strict, None
+            # Issue #1152: a promoted sub-input leaves a partial saved sub-order,
+            # AND today's catalog appended a trailing optional widget (TextGenerate's
+            # `mtp`). The catalog walk then reads every saved value in order and runs
+            # short only at that new tail. Keeping the saved-order walk instead
+            # shifts every value after the dynamic combo. Accept a walk (saved order
+            # first, then catalog) when its only shortfall is depth-0 optional widgets
+            # the save does not prove absent; their defaults are filled later.
+            return _pad_trailing_optionals(walk, last_walk, node, schema, input_def, dict(ordered))
+
+        retried = catalog_retry()
+        if retried is not None:
+            pairs, exact, warnings, chosen_strict, *rest = retried
+            chosen_saved_node = rest[0] if rest else None
+            # A retried walk that is not exact came from the trailing-optional
+            # padding: it read every saved value and is short only at optional
+            # widgets, so its layout is confirmed even though the walk is not
+            # exact. Without this, a required sub-input of the selected option
+            # that the save has no slot for got no default (cursor-review, #1315).
+            padded_tail = not exact
 
     # Candidate test for ``widgets_values_named``, applied against the layout
     # this walk already chose above (purely from the positional structure,
@@ -2490,7 +2519,7 @@ def _read_schema_widgets(
     # added top-level widgets after the saved ones. It still explains every saved
     # slot. The corroborated catalog walk likewise explains every widget slot,
     # leaving only control markers.
-    return pairs, exact or catalog_tail_only or bool(override_warnings), trusted_named
+    return pairs, exact or catalog_tail_only or padded_tail or bool(override_warnings), trusted_named
 
 
 def _saved_sub_order(node: dict | None, parent: str, subs: list[tuple[str, Any]]) -> list[tuple[str, Any]]:
@@ -2512,6 +2541,22 @@ def _saved_sub_order(node: dict | None, parent: str, subs: list[tuple[str, Any]]
         return subs
     try:
         saved_order = _saved_widget_order(node)
+        if (
+            saved_order is not None
+            and parent not in saved_order
+            and not any(parent.startswith(name + ".") for name in saved_order)
+            and not (isinstance(node, dict) and isinstance(node.get("widgets_values_form"), dict))
+        ):
+            # Markers that name a sub-input but not its selector are a partial
+            # list (a promoted or converted sub-input), not a saved layout: a
+            # frontend that records the layout marks every widget, the selector
+            # included (``engine.saved_widget_order`` refuses the same partial
+            # set when it has a Graph to check against). Ordering by them drops
+            # the unnamed subs' slots and shifts every later value (#1152).
+            # A NESTED selector whose ancestor is marked is the exception: the
+            # outer saved order already retains it through its descendant's
+            # marker, so that marker is its layout, not a promoted sub.
+            saved_order = None
         order = saved_sub_order(saved_order, parent, [name for name, _spec in subs])
         # An explicit order can record a selector with no children.
         if (
@@ -2994,6 +3039,43 @@ def _absorb_dict_widget_values(widget_values: list[Any], out: dict[str, Any], li
             logger.warning("Dict-absorb dropped a scalar widget value: %r", value)
 
 
+def _pad_trailing_optionals(
+    walk: Any, last_walk: list[Any], node: dict, schema: Any, input_def: dict, spec_of: dict[str, Any]
+) -> tuple[list[tuple[str, Any]], bool, list[tuple[Any, ...]], bool, dict | None] | None:
+    """A walk short only at its trailing tail, accepted as the layout (issue #1152).
+
+    ``None`` unless some walk read every saved value and every widget it ran out
+    for is a top-level, non-dynamic optional input. Marker absence does not
+    disqualify a tail widget: one the node gained after the save is always
+    missing from that save's markers, so absence only decides whether
+    ``_collect_default_inputs`` defaults it or omits it. The saved order is tried before catalog order, so a save whose
+    own order already accounts for every value keeps it. Among qualifying walks
+    of one order, the one with the shortest tail wins: it leaves the fewest saved
+    values unclaimed (a strict walk that reads a combo value as a companion would
+    otherwise overwrite it with the default). No pairs are synthesised here;
+    ``_collect_default_inputs`` supplies the tail's defaults, as it does for any
+    widget the walk did not read, and the walk's own exactness is kept, so
+    named-value selection still runs and sees only real pairs.
+    """
+    optional_section = input_def.get("optional")
+    optional_inputs = set(optional_section) if isinstance(optional_section, dict) else set()
+    for saved_node in (node, None):
+        best = None
+        for strict in (True, False):
+            pairs, exact, warnings, _leftover, _ = walk(strict=strict, saved_node=saved_node)
+            tail, read_all = last_walk
+            if not tail or not read_all:
+                continue
+            if all(
+                depth == 0 and name in optional_inputs and not _is_widget_input(spec_of[name])[1]
+                for name, depth in tail
+            ) and (best is None or len(tail) < best[0]):
+                best = (len(tail), (pairs, exact, warnings, strict, saved_node))
+        if best is not None:
+            return best[1]
+    return None
+
+
 def _saved_widget_names(
     node: dict,
     schema: dict | None = None,
@@ -3272,7 +3354,7 @@ def _is_socketless_widget(input_spec: Any) -> bool:
     if not isinstance(input_spec, (list, tuple)) or len(input_spec) < 2 or not isinstance(input_spec[1], dict):
         return False
     options = input_spec[1]
-    return bool(options.get("socketless")) and not (options.get("forceInput") or options.get("defaultInput"))
+    return bool(options.get("socketless")) and not options.get("forceInput")
 
 
 _MISSING = object()
