@@ -393,7 +393,7 @@ def model_candidates(bundle: Bundle, query: str) -> list[str]:
     return sorted(candidates)[:5]
 
 
-def pick(bundle: Bundle, capability: str) -> dict | None:
+def pick(bundle: Bundle, capability: str, *, with_fits: bool = True) -> dict | None:
     """Ranked picks for a capability, keyed exactly, then by spelling, then by wording.
 
     The wording pass is the same :func:`_resolve_tokens` enrichment uses, so a
@@ -412,7 +412,8 @@ def pick(bundle: Bundle, capability: str) -> dict | None:
     # The key resolved through spelling and wording is the answer; a row that
     # omits its own ``id`` must not send the caller back to the raw phrase.
     out["id"] = cap_id
-    out["picks"] = [_with_fits(bundle, p) for p in sorted(picks, key=_rank_key)]
+    ranked = sorted(picks, key=_rank_key)
+    out["picks"] = [_with_fits(bundle, p) for p in ranked] if with_fits else [dict(p) for p in ranked]
     return out
 
 
@@ -1178,7 +1179,7 @@ def discovery_failure_policy(capability: dict) -> str | None:
 
 
 def _pick_entries(bundle: Bundle, capability_id: str, *, catalog_templates: Collection[str] | None) -> list[dict]:
-    cap = pick(bundle, capability_id)
+    cap = pick(bundle, capability_id, with_fits=False)
     if cap is None:
         return []
     out: list[dict] = []

@@ -1296,3 +1296,49 @@ def test_deeply_nested_model_constraints_keep_capability_picks(tmp_path, monkeyp
     assert len(block["picks"]) == 1
     assert block["picks"][0]["model"] == "pick-fragile"
     assert "fits" not in block["picks"][0]
+
+
+@pytest.mark.parametrize(("brief", "expected_fit_copies"), [(False, 1), (True, 0)])
+def test_discovery_skips_discarded_pick_fit_copies(monkeypatch, brief, expected_fit_copies):
+    fits = {"vram_gb": {"fp8": 12}, "source": "measured"}
+    candidate_count = knowledge.MAX_PICKS + 5
+    data = {
+        "models": {
+            "repeated": {
+                "id": "repeated",
+                "aliases": ["Repeated Fits Model"],
+                "fits": fits,
+            }
+        },
+        "capabilities": {
+            "bulk-cap": {
+                "picks": [
+                    {"model": "repeated", "rank": rank, "caveat": f"candidate {rank}"}
+                    for rank in range(candidate_count, 0, -1)
+                ]
+            }
+        },
+    }
+    bundle = knowledge._index(data, None, source="env", stale=False, path="p", mtime=0.0)
+    copied: list[dict] = []
+    copy_fits = knowledge._copy_fits
+
+    def counted_copy(value):
+        copied.append(value)
+        return copy_fits(value)
+
+    monkeypatch.setattr(knowledge, "load_bundle", lambda **_: bundle)
+    monkeypatch.setattr(knowledge, "_copy_fits", counted_copy)
+
+    block = _attach(queries=["Repeated Fits Model", "bulk-cap"], brief=brief)["knowledge"]
+
+    assert [pick["rank"] for pick in block["picks"]] == list(range(1, knowledge.MAX_PICKS + 1))
+    assert all("fits" not in pick for pick in block["picks"])
+    assert len(copied) == expected_fit_copies
+    block["picks"][0]["caveat"] = "caller mutation"
+    original_top = min(bundle.capabilities["bulk-cap"]["picks"], key=lambda pick: pick["rank"])
+    assert original_top["caveat"] == "candidate 1"
+    if brief:
+        assert "fits" not in block["models"][0]
+    else:
+        assert block["models"][0]["fits"] == fits

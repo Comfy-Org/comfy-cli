@@ -713,6 +713,20 @@ class TestIndex:
         assert data == snapshot
         assert "fits" not in b.capabilities["cap"]["picks"][0]
 
+    def test_pick_without_fits_still_detaches_ranked_rows(self):
+        data = {
+            "models": {"a": {"id": "a", "fits": {"vram_gb": {"fp8": 12}}}},
+            "capabilities": {"cap": {"picks": [{"model": "a", "rank": 1}]}},
+        }
+        snapshot = copy.deepcopy(data)
+        b = knowledge._index(data, None, source="env", stale=False, path="p", mtime=0.0)
+
+        top = knowledge.pick(b, "cap", with_fits=False)["picks"][0]
+
+        assert "fits" not in top
+        top["rank"] = 99
+        assert data == snapshot
+
 
 # ---------------------------------------------------------------------------
 # CLI
