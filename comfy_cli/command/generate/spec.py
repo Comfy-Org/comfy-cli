@@ -41,6 +41,8 @@ from typing import Any
 
 import yaml
 
+from comfy_cli.file_utils import atomic_write_text
+
 
 class _YamlLoader(yaml.SafeLoader):
     """SafeLoader that strips YAML 1.1's bool aliases for ``on``/``off``/
@@ -364,19 +366,88 @@ class SpecError(RuntimeError):
 
 def _select_spec_path() -> Path:
     if _USER_CACHE.is_file():
-        age = time.time() - _USER_CACHE.stat().st_mtime
-        if age < CACHE_TTL_SECONDS:
+        try:
+            mtime = _USER_CACHE.stat().st_mtime
+        except OSError:  # quarantined by a concurrent process since is_file()
+            mtime = None
+        if mtime is not None and time.time() - mtime < CACHE_TTL_SECONDS:
             return _USER_CACHE
     if not _BUNDLED_SPEC.is_file():
         raise SpecError(f"openapi.yml not found at {_BUNDLED_SPEC}")
     return _BUNDLED_SPEC
 
 
+def _quarantine(path: Path, observed: os.stat_result | None = None) -> None:
+    """Move a corrupt cache aside, so the vendored spec is what loads.
+
+    ``os.replace`` rather than ``Path.rename``: a rename refuses when the
+    quarantine target already exists (Windows: FileExistsError), which left
+    the SECOND corrupt cache unquarantined and selected by mtime for the
+    rest of the TTL - the very behaviour this recovery ends. A replace is
+    idempotent on both platforms.
+
+    ``observed`` is the stat taken when the cache was READ: a concurrent
+    refresh can publish a VALID cache between that read and this rename, and
+    renaming the pathname then would move the new valid cache aside and
+    leave every later command on the vendored spec. When the file's identity
+    (device, inode, mtime) no longer matches what was read, the pathname
+    belongs to a newer publication and is left alone.
+    """
+    try:
+        if observed is not None:
+            current = path.stat()
+            if (current.st_dev, current.st_ino, current.st_mtime_ns) != (
+                observed.st_dev,
+                observed.st_ino,
+                observed.st_mtime_ns,
+            ):
+                return  # republished since the read: not ours to quarantine
+        os.replace(path, path.with_suffix(path.suffix + ".corrupt"))
+    except OSError:
+        pass
+
+
 @lru_cache(maxsize=1)
 def load_raw_spec() -> dict[str, Any]:
     path = _select_spec_path()
-    with path.open("r", encoding="utf-8") as f:
-        return yaml.load(f, Loader=_YamlLoader)
+    if path == _BUNDLED_SPEC:
+        with path.open("r", encoding="utf-8") as f:
+            return yaml.load(f, Loader=_YamlLoader)
+    # Identity of what we are about to read: the quarantine below moves the
+    # PATHNAME, and only while that pathname still holds these bytes (a
+    # concurrent refresh can republish it in between).
+    try:
+        observed: os.stat_result | None = path.stat()
+    except OSError:
+        observed = None
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            parsed = yaml.load(f, Loader=_YamlLoader)
+    except FileNotFoundError:
+        # A concurrent process quarantined the same corrupt cache between
+        # this one selecting and opening it: the cache is gone, which is the
+        # outcome the recovery wanted anyway - fall back to the vendored
+        # spec rather than dying on the un-caught FileNotFoundError.
+        with _BUNDLED_SPEC.open("r", encoding="utf-8") as f:
+            return yaml.load(f, Loader=_YamlLoader)
+    except (yaml.YAMLError, UnicodeDecodeError, ValueError):
+        # A truncated cache (killed refresh, full disk) used to poison every
+        # generate command until the 7-day TTL expired: _select_spec_path
+        # picks by mtime and nothing validated the body. An empty file parses
+        # to None without raising, a cut inside a UTF-8 sequence raises
+        # UnicodeDecodeError, a structural break raises YAMLError. Quarantine
+        # the cache and fall back to the vendored spec; the next refresh
+        # rewrites it (write_cache clears the caches itself).
+        _quarantine(path, observed)
+        with _BUNDLED_SPEC.open("r", encoding="utf-8") as f:
+            return yaml.load(f, Loader=_YamlLoader)
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("paths"), dict):
+        # syntactically valid but unusable (an interrupted write that happened
+        # to land on a document boundary, or a stranger kind of truncation)
+        _quarantine(path, observed)
+        with _BUNDLED_SPEC.open("r", encoding="utf-8") as f:
+            return yaml.load(f, Loader=_YamlLoader)
+    return parsed
 
 
 def base_url() -> str:
@@ -1379,8 +1450,7 @@ def validate_spec_text(text: str) -> dict[str, Any]:
 
 def write_cache(yaml_text: str) -> Path:
     """Write `yaml_text` to the user cache, ensuring the parent dir exists."""
-    _USER_CACHE.parent.mkdir(parents=True, exist_ok=True)
-    _USER_CACHE.write_text(yaml_text, encoding="utf-8")
+    atomic_write_text(_USER_CACHE, yaml_text)
     # Invalidate in-process cache so the next load picks it up.
     load_raw_spec.cache_clear()
     _registry.cache_clear()
