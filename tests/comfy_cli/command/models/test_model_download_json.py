@@ -336,8 +336,34 @@ def test_direct_url_success_emits_one_ok_envelope(tmp_path):
     assert env["data"]["status"] == "completed"
     assert env["data"]["dest"] == str((tmp_path / "." / "model.bin").absolute())
     assert env["data"]["total_bytes"] == 7
+    assert env["data"]["download_id"], "the foreground claim record id is returned"
     assert "Done in" in _HUMAN.getvalue(), "the human-facing log still goes to stderr"
     assert "Done in" not in _stdout()
+
+
+def test_success_envelope_omits_id_when_terminal_record_did_not_land(tmp_path):
+    """`_persist_record` never raises. If the terminal `completed` write failed, the
+    stored record still says `downloading` and reconciles to `failed` once this
+    process exits, so the envelope must not hand out an id that contradicts it."""
+
+    def fake_download(url, local_filepath, *args, **kwargs):
+        local_filepath.parent.mkdir(parents=True, exist_ok=True)
+        local_filepath.write_bytes(b"y" * 3)
+
+    with (
+        patch("comfy_cli.command.models.models.download_file", side_effect=fake_download),
+        patch("comfy_cli.command.models.models._persist_record", return_value=False),
+    ):
+        result = _invoke(
+            ["--url", "https://example.com/model.bin", "--relative-path", ".", "--filename", "model.bin"],
+            get_workspace={"return_value": tmp_path},
+        )
+
+    assert result.exit_code == 0, result.output
+    env = _envelope()
+    assert env["ok"] is True
+    assert env["data"]["download_id"] is None
+    assert env["data"]["total_bytes"] == 3
 
 
 # --------------------------------------------------------------------------- #
