@@ -420,10 +420,22 @@ def _with_fits(bundle: Bundle, p: dict) -> dict:
     """The pick plus its model row's ``fits`` block, copied so the bundle stays untouched."""
     model = p.get("model")
     row = bundle.models.get(model) if isinstance(model, str) else None
-    fits = row.get("fits") if row is not None else None
-    if not isinstance(fits, dict):
+    fits = _copy_fits(row.get("fits") if row is not None else None)
+    if fits is None:
         return p
-    return {**p, "fits": copy.deepcopy(fits)}
+    return {**p, "fits": fits}
+
+
+def _copy_fits(value: Any) -> dict | None:
+    """A detached, renderable fits table, or ``None`` when optional data is unusable."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        copied = copy.deepcopy(value)
+        json.dumps(copied, ensure_ascii=False).encode()
+    except (RecursionError, UnicodeEncodeError):
+        return None
+    return copied
 
 
 def pick_rank(p: dict) -> int | float | None:
@@ -1235,14 +1247,16 @@ def _add_model_fits(bundle: Bundle, block: dict) -> None:
     availability and deprecation warnings. Try each surviving row in order.
     """
     for entry in block.get("models", []):
-        fits = bundle.models[entry["id"]].get("fits")
-        if not isinstance(fits, dict) or not fits:
+        fits = _copy_fits(bundle.models[entry["id"]].get("fits"))
+        if not fits:
             continue
         entry["fits"] = fits
-        if _block_bytes(block) > MAX_BLOCK_BYTES:
+        try:
+            too_large = _block_bytes(block) > MAX_BLOCK_BYTES
+        except (RecursionError, UnicodeEncodeError):
+            too_large = True
+        if too_large:
             del entry["fits"]
-        else:
-            entry["fits"] = copy.deepcopy(fits)
 
 
 def _fit(block: dict) -> None:
