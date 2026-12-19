@@ -2318,6 +2318,40 @@ def test_pick_respects_conversion_direction(tmp_path, monkeypatch, capsys, query
         assert inverse not in knowledge.capability_candidates(bundle, query)
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "do not add a watermark, convert video to image",
+        "do not add a watermark; convert video to image",
+        "do not add a watermark. convert video to image",
+        "do not add a watermark, then convert video to image",
+    ],
+)
+def test_unrelated_placement_clause_does_not_disable_conversion_direction(tmp_path, monkeypatch, capsys, query):
+    path = _env_bundle(tmp_path, monkeypatch, manifest=None)
+    data = json.loads(path.read_text())
+    data["capabilities"] = {
+        "image-to-video": {
+            "id": "image-to-video",
+            "description": "image-to-video",
+            "picks": [],
+        }
+    }
+    path.write_text(json.dumps(data))
+
+    rc, envelope = _run(["pick", query], capsys)
+    bundle = knowledge.load_bundle()
+    assert bundle is not None
+    assert (
+        rc,
+        envelope["data"]["zero_hit"],
+        envelope["data"].get("capability"),
+        [row["id"] for row in envelope["data"].get("candidates", [])],
+        knowledge._lookup(bundle, [query])[1],
+        knowledge.capability_candidates(bundle, query),
+    ) == (0, True, None, [], [], [])
+
+
 def test_directional_aliases_preserve_direction_and_nondirectional_alternatives(tmp_path, monkeypatch, capsys):
     path = _env_bundle(tmp_path, monkeypatch, manifest=None)
     data = json.loads(path.read_text())
@@ -2392,6 +2426,7 @@ def test_directional_aliases_preserve_direction_and_nondirectional_alternatives(
         "overlay text into an image",
         "place text into an image",
         "attach text to an image",
+        "do not add text to this image",
     ):
         rc, envelope = _run(["pick", query], capsys)
         assert rc == 0

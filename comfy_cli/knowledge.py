@@ -303,7 +303,10 @@ def _ordered_conversion_keys(
             j += 1
         if j >= len(words):
             continue
-        if skip_placement and any(verb in _PLACEMENT_VERBS for verb in words[: i - 1]):
+        # Only bypass a direction that the placement verb directly governs.
+        # An earlier clause such as "do not add a watermark, convert video to
+        # image" must not disable the later conversion guard.
+        if skip_placement and i >= 2 and words[i - 2] in _PLACEMENT_VERBS:
             continue
         src, dst = words[i - 1], words[j]
         if word == "from":
