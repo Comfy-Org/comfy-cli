@@ -24,6 +24,7 @@ from comfy_cli.http import (
     no_redirect_urlopen,
     read_capped,
     request_json,
+    same_origin,
     target_auth_headers,
 )
 from comfy_cli.target import Target
@@ -854,3 +855,30 @@ def test_an_unloadable_PINNED_store_still_fails_closed(tmp_path, monkeypatch):
 
     # When / Then
     assert http_mod.ssl_context().cert_store_stats()["x509_ca"] == 0
+
+
+class TestSameOrigin:
+    HDRS = {"Authorization": "Bearer cloud-token"}
+
+    def test_same_origin_keeps_credentials(self):
+        url = "https://fe-pr-12159.testenvs.comfy.org/api/view?filename=out.png"
+        base = "https://fe-pr-12159.testenvs.comfy.org"
+        assert same_origin(url, base)
+
+    def test_foreign_origin_is_refused(self):
+        assert not same_origin("http://collector.example/x.png", "https://api.comfy.org")
+
+    def test_scheme_downgrade_is_refused(self):
+        assert not same_origin("http://api.comfy.org/x.png", "https://api.comfy.org")
+
+    def test_explicit_default_port_matches_implicit(self):
+        assert same_origin("https://api.comfy.org:443/api/view?filename=out.png", "https://api.comfy.org")
+
+    def test_non_default_port_is_refused(self):
+        assert not same_origin("https://api.comfy.org:8443/api/view?filename=out.png", "https://api.comfy.org")
+
+    def test_malformed_port_is_refused(self):
+        assert not same_origin("https://host:bad/x", "https://host")
+
+    def test_a_url_without_a_host_is_refused(self):
+        assert not same_origin("/relative/path", "https://api.comfy.org")
