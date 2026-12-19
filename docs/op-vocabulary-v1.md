@@ -115,7 +115,9 @@ Spec form:
 `$`-prefixed alias, and `<slot>` is a name or an index. Minted op fields:
 `link_id` (mint_id int), `from_node`, `from_slot` (resolved output index),
 `to_node`, `to_slot` (resolved input index; `null` for autogrow), `link_type`,
-and optionally `grow` (autogrow slot descriptor: `{name, type, widget?, inputcount?}`).
+`to_name` (the target input's stable name, when the resolved slot has one;
+replay resolves its slot from it - amendment v1.19), and optionally `grow`
+(autogrow slot descriptor: `{name, type, widget?, inputcount?}`).
 
 * Idempotency: `op_id` no-op; a link tuple with an already-present `link_id` is
   not appended twice.
@@ -134,8 +136,9 @@ and optionally `grow` (autogrow slot descriptor: `{name, type, widget?, inputcou
 
 Spec form: `{"op": "disconnect", "to": "$sampler.model"}`. The standalone
 command accepts the same `<node>.<input>` target. Minted fields are `link_id`
-(the occupant observed at mint time), `to_node`, and the resolved numeric
-`to_slot`. A dynamic destination additionally carries exactly one identity
+(the occupant observed at mint time), `to_node`, the resolved numeric
+`to_slot`, and `to_name` (the target input's stable name, when the resolved
+slot has one; replay resolves its slot from it - amendment v1.19). A dynamic destination additionally carries exactly one identity
 field:
 
 * `grow` is present for a promoted subgraph input and names the declaration;
@@ -202,17 +205,25 @@ Spec form:
 Minted op fields: `node_id`, `removed_links` (ids of every link incident to the
 node at mint time). An interior address such as `70/22` additionally carries
 the owner-instance `path` (`["70"]`); it is refused when the definition is
-shared by multiple live instances, or when the node is the source of a
-promoted widget (its host value would shift onto the wrong input). Replay
-removes the node, drops incident links (both the recorded ones and any link
-whose endpoint is the node), and scrubs dangling input/output references in
-that same graph scope — for an interior delete, including the definition's
-boundary `inputs[].linkIds` and `outputs[].linkIds`.
+shared by multiple live instances. When the node is the source of a promoted
+widget, the op also carries `demote_promotions`: the demoted input names, the
+surviving widget-backed input names, and (for a legacy promotion) the proxy
+migration's repair ids. Replay then removes the demoted inputs from the
+definition (and their boundary links), removes the host's markers for them
+and the parent-scope links that fed them (re-indexing the surviving links
+onto their shifted slots), realigns the host's remaining values to the
+survivors in declaration order — read live, so a concurrent survivor write
+is preserved rather than overwritten by a creation-time snapshot — and
+finally removes the node. An offline replay (no catalog) of a legacy demote
+refuses before mutating anything, because the surviving widgets only acquire
+declared slots through a migration the applier cannot run offline.
 
 An interior delete reuses the `delete_node` kind, so a consumer that predates
 `path` cannot reject it. comfy-multi-player 0.3.11 and earlier ignore `path`,
 remove the top-level node with the same id, and report the op `applied`. Send
 interior deletes only to a doc host on comfy-multi-player 0.3.12 or later.
+A `demote_promotions` delete additionally requires a doc host that applies
+the field; gating on that version happens at the send site, not here.
 
 * Idempotency: `op_id` no-op; replaying a delete of an already-absent node is a
   no-op.
@@ -1940,3 +1951,76 @@ optional key for the annotation types of §18:
 node property, not an op. `tests/comfy_cli/command/test_add_node_virtual_notes.py`
 pins the mark and its refusals; `tests/comfy_cli/command/test_workflow_notes.py`
 pins the report.
+## 29. Amendment v1.20 — 2026-12-16 (`delete_node` demotes the promoted-widget source)
+
+**The change.** An interior `delete_node` whose target backs a promoted
+widget no longer refuses. The minted op carries `demote_promotions`:
+`{removed, surviving, repair_ids, ancestor_pre_indices}` — stable input
+names (and, per ancestor depth, the pre-demote slot of each widget-backed
+ancestor input), never values. Replay removes the demoted inputs from the
+definition together with every boundary link they own (including links
+feeding a surviving node), scrubs the host's markers and the parent-scope
+links into them (re-indexing surviving link targets onto their shifted
+slots, and the parent boundary's `linkIds` with them), realigns the host's
+`widgets_values` to the surviving promoted widgets in declaration order —
+values re-derived from the live document, so a concurrent survivor write is
+preserved — and realigns every ancestor host whose layout changed
+underneath it the same way. A legacy promotion whose migration needs the
+catalog refuses at mint time and at offline replay, before anything
+mutates, for the same reason the creator refuses: the survivors only
+acquire declared slots through the migration.
+
+**Ancestor realignment reads the live layout, with one planned reading.**
+The survivor SET is live: an earlier op in the same replay may have demoted
+more of an ancestor's inputs than this plan saw, and only the live document
+knows which are left — a planned count matches a misaligned array in the
+two-independent-demotions case (the second demote sees a length equal to
+its plan and skips, leaving a value on the wrong input). Where each
+survivor's value currently SITS follows two readings, in order: the
+planned pre-demote index while the live array still has the creation-time
+widget count (a demotion strictly shrinks it, so a match certifies no
+earlier demotion touched this ancestor), and otherwise the live pre-demotion
+ordinal — the layout concurrent writes resolved their name-to-index
+against. A layout that is stale WITHOUT a demotion (an unrelated op unbound
+a promoted input and never realigned the array, and the live ordinal
+re-indexes survivors onto the head of the stale array) is exactly the case
+the planned reading answers. The value itself is always read live; the
+array is rewritten only when the desired one differs from the current, so
+replay is idempotent and a concurrent ancestor write survives.
+
+**Concrete `connect`/`disconnect` carry `to_name` and replay by it.** A
+demotion compacts a host's input list, so the mint-time numeric `to_slot`
+of an independently minted op afterwards addresses whatever input took the
+removed one's place: a connect to a demoted input rewires the surviving
+sibling, and a disconnect unlinks it. The op therefore carries the target
+input's NAME next to the slot (names are unique per node), and replay
+resolves its live slot from the name; a name that no longer exists is the
+demotion having won — the op is a no-op, the same totality rule a vanished
+destination node gets, in either order. The scalar LWW register stays
+slot-keyed (`("input", to_node, to_slot)`, section 1.2) so the shared
+package's `writeTarget` is unchanged; ops minted before this field existed
+replay by their slot, which the demotion's own link remap keeps aimed at
+the surviving input. Top-level connects into an instance input always mint
+as the promoted (`grow`-keyed) form, whose register is already name-based;
+the concrete path is the interior one and any node whose inputs compact.
+
+**Why.** No command removed a promotion, so a headless agent could not
+delete a node behind one (issue #1316: the turbo LoRA branch of the stock
+`image_anima_base_v1` template was undeletable). The refusal was the safe
+answer only while the host realignment had no owner; the demote now owns it.
+
+**Compatibility.** `demote_promotions` and `to_name` are additive: an op
+without them applies exactly as before, and minting them never changes the
+result for a consumer that does not demote (only the demoted inputs' values
+are dropped, which is the delete the consumer asked for). A doc host that
+ignores the fields diverges — the same send-site gating question as the
+interior `path` (§1.4): consumers that apply interior deletes must be on a
+version that applies the demotion, and the gate is a send-site decision
+tracked with that rollout, not a replay decision.
+
+**No change to §§2-8 besides §1.4 / §8.7 wording.** No op kind was added,
+removed, or re-scoped; `FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are
+untouched. `tests/comfy_cli/command/test_connect_interior.py` pins the
+demote, the realignment, the replay equality and the offline refusal.
+demote, the realignment (including the compounding, the stale-array and the
+identity-replay cases in both orders) and the offline refusal.
