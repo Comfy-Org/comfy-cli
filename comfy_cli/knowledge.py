@@ -1248,7 +1248,7 @@ def _add_model_fits(bundle: Bundle, block: dict) -> None:
     """
     for entry in block.get("models", []):
         fits = _copy_fits(bundle.models[entry["id"]].get("fits"))
-        if not fits:
+        if fits is None:
             continue
         entry["fits"] = fits
         try:
