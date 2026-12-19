@@ -1884,6 +1884,10 @@ def _wait_fetch_snapshot(
         "status": st.status,
         "outputs": list(st.outputs or []),
         "error_message": err_msg,
+        # Match `jobs status`'s state-file fallback: this is the persisted
+        # error envelope, including its already-redacted structured cause when
+        # the watcher recorded one.
+        "error": st.error,
     }
 
 
@@ -2033,6 +2037,16 @@ def wait_cmd(
             row["outputs"] = snap["outputs"]
         if snap.get("error_message"):
             row["error_message"] = snap["error_message"]
+        if status == "error":
+            # Keep each snapshot's published structured-error key: local
+            # /history snapshots call it `error`, while cloud job details call
+            # it `execution_error`.  The row is the complete result of a wait,
+            # so dropping either one forces a second `jobs status` call to find
+            # the failed node and exception.  Redact local `current_inputs`
+            # before this machine-readable error envelope reaches logs.
+            for key in ("error", "execution_error"):
+                if isinstance(snap.get(key), dict):
+                    row[key] = execution_errors.redact_record(snap[key])
         if snap.get("note"):
             # Without this the row is a bare `completed` with no `outputs`, and
             # the caller has to go and ask `jobs status` the same question it

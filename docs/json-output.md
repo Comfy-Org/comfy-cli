@@ -326,6 +326,12 @@ a targeted job. If the cloud has not returned the job's outputs yet, the one
 entry is `output_node_ids_unchecked`:
 run `comfy jobs status <prompt_id> --where cloud` again.
 
+A failed `comfy jobs wait` row also carries the structured node exception that
+the status snapshot returned: local rows use `error`, matching local
+`jobs status`, and cloud rows use `execution_error`, matching cloud
+`jobs status`. Both omit `current_inputs` because node inputs can contain
+credentials.
+
 ## Event reference
 
 | `type`             | When                                                 |

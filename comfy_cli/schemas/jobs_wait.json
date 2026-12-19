@@ -27,7 +27,15 @@
           },
           "ok": {"type": "boolean"},
           "outputs": {"type": "array", "items": {"type": "string"}},
-          "error_message": {"type": "string"}
+          "error_message": {"type": "string"},
+          "error": {
+            "type": "object",
+            "description": "Local failed job only: the structured execution_error record from live /history, or the persisted error envelope from the state-file fallback. current_inputs is redacted."
+          },
+          "execution_error": {
+            "type": "object",
+            "description": "Cloud failed job only: the structured execution_error record from /api/jobs/<id>. current_inputs is redacted."
+          }
         }
       }
     }

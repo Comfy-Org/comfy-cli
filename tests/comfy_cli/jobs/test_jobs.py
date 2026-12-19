@@ -3875,6 +3875,63 @@ def test_wait_cmd_any_error_exits_one(monkeypatch):
     assert r.exit_code == 1, r.output
 
 
+@pytest.mark.parametrize("structured_key", ["error", "execution_error"])
+def test_wait_cmd_error_row_carries_structured_failure(monkeypatch, capsys, structured_key):
+    """The wait result must diagnose the failed node without a status call."""
+    from comfy_cli.output import Renderer, set_renderer
+    from comfy_cli.output.renderer import OutputMode
+
+    failure = {
+        "node_id": "5",
+        "node_type": "KSampler",
+        "exception_type": "RuntimeError",
+        "exception_message": "model input mismatch",
+        "current_inputs": {"api_key": "secret"},
+    }
+    public_failure = {key: value for key, value in failure.items() if key != "current_inputs"}
+    monkeypatch.setattr(
+        jobs_mod,
+        "_wait_fetch_snapshot",
+        lambda pid, **kw: {"prompt_id": pid, "status": "error", "outputs": [], structured_key: failure},
+    )
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: True)
+
+    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs wait"))
+    with pytest.raises(typer.Exit) as exc_info:
+        jobs_mod.wait_cmd(["failed-prompt"], poll_interval=0.01, timeout=5)
+    assert exc_info.value.exit_code == 1
+
+    env = json.loads([ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1])
+    assert env["error"]["details"]["failed"] == 1
+    assert env["error"]["details"]["jobs"][0][structured_key] == public_failure
+
+
+def test_wait_cmd_cached_error_row_carries_recorded_failure(monkeypatch, capsys):
+    """The state-file fallback keeps the same error object as jobs status."""
+    from comfy_cli import jobs_state
+    from comfy_cli.output import Renderer, set_renderer
+    from comfy_cli.output.renderer import OutputMode
+
+    recorded_error = {
+        "code": "execution_error",
+        "message": "ComfyUI reported an execution error.",
+        "details": {"error": {"node_id": "7", "node_type": "VAEDecode", "exception_message": "boom"}},
+    }
+    state = SimpleNamespace(status="error", outputs=[], error=recorded_error)
+    monkeypatch.setattr(jobs_state, "read", lambda pid: state)
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: False)
+
+    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs wait"))
+    with pytest.raises(typer.Exit) as exc_info:
+        jobs_mod.wait_cmd(["cached-failure"], poll_interval=0.01, timeout=5)
+    assert exc_info.value.exit_code == 1
+
+    env = json.loads([ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1])
+    row = env["error"]["details"]["jobs"][0]
+    assert row["error_message"] == recorded_error["message"]
+    assert row["error"] == recorded_error
+
+
 def test_wait_cmd_no_ids_errors():
     from typer.testing import CliRunner
 
@@ -3900,7 +3957,13 @@ def test_wait_summary_validates_against_jobs_wait_schema():
         "elapsed_seconds": 1.5,
         "jobs": [
             {"prompt_id": "a", "status": "completed", "ok": True, "outputs": ["u"]},
-            {"prompt_id": "b", "status": "error", "ok": False, "error_message": "boom"},
+            {
+                "prompt_id": "b",
+                "status": "error",
+                "ok": False,
+                "error_message": "boom",
+                "error": {"node_id": "5", "exception_message": "boom"},
+            },
         ],
     }
     jsonschema.Draft202012Validator(schema).validate(summary)
