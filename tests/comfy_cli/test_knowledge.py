@@ -2446,9 +2446,9 @@ def test_directional_alias_with_descriptive_words_filters_inverse_everywhere(tmp
     data["capabilities"] = {
         "image-to-video": {
             "id": "image-to-video",
-            # The first alias repeats a media word; the second gives the same
-            # capability another conversion pair. Neither may hide the inverse
-            # image/video direction inside a larger alias word multiset.
+            # The aliases include a repeated media word and another conversion
+            # pair. Neither may hide the inverse image/video direction inside a
+            # larger alias word multiset.
             "aliases": ["Convert Image to Video", "Convert Image to Video with Video", "Convert Audio to Video"],
             "description": "convert an image into a video",
             "picks": [{"model": "video-model", "rank": 1}],
