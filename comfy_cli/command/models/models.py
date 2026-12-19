@@ -1322,6 +1322,24 @@ def download(
 
     elapsed = time.monotonic() - start_time
     print(f"Done in {_format_elapsed(elapsed)}")
+    # The terminal success envelope ADR-AUTOMATION-0003 requires. Emitted only
+    # after the `finally` above has persisted the record and released the claim,
+    # so a caller that reads it can immediately start another download into the
+    # same destination. Pretty mode: a no-op (the `Done in` line is the result).
+    size: int | None = None
+    with contextlib.suppress(OSError):
+        size = os.stat(local_filepath).st_size
+    get_renderer().emit(
+        {
+            "download_id": claim.id if claim is not None else None,
+            "dest": str(pathlib.Path(local_filepath).absolute()),
+            "total_bytes": size,
+            "status": "completed",
+            "elapsed_seconds": round(elapsed, 3),
+        },
+        command="model download",
+        changed=True,
+    )
 
 
 # ---------------------------------------------------------------------------
