@@ -420,10 +420,22 @@ def _with_fits(bundle: Bundle, p: dict) -> dict:
     """The pick plus its model row's ``fits`` block, copied so the bundle stays untouched."""
     model = p.get("model")
     row = bundle.models.get(model) if isinstance(model, str) else None
-    fits = row.get("fits") if row is not None else None
-    if not isinstance(fits, dict):
+    fits = _copy_fits(row.get("fits") if row is not None else None)
+    if fits is None:
         return p
-    return {**p, "fits": copy.deepcopy(fits)}
+    return {**p, "fits": fits}
+
+
+def _copy_fits(value: Any) -> dict | None:
+    """A detached, renderable fits table, or ``None`` when optional data is unusable."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        copied = copy.deepcopy(value)
+        json.dumps(copied, ensure_ascii=False).encode()
+    except (RecursionError, UnicodeEncodeError):
+        return None
+    return copied
 
 
 def pick_rank(p: dict) -> int | float | None:
@@ -1228,6 +1240,25 @@ def _hit_ids(block: dict) -> list[str]:
     return [m["id"] for m in block["models"]] + [f"cap:{c}" for c in caps]
 
 
+def _add_model_fits(bundle: Bundle, block: dict) -> None:
+    """Use spare bytes for the same model constraints that knowledge pick exposes.
+
+    Adding these before _fit could evict a whole model, including its
+    availability and deprecation warnings. Try each surviving row in order.
+    """
+    for entry in block.get("models", []):
+        fits = _copy_fits(bundle.models[entry["id"]].get("fits"))
+        if fits is None:
+            continue
+        entry["fits"] = fits
+        try:
+            too_large = _block_bytes(block) > MAX_BLOCK_BYTES
+        except (RecursionError, UnicodeEncodeError):
+            too_large = True
+        if too_large:
+            del entry["fits"]
+
+
 def _fit(block: dict) -> None:
     """Drop whole entries until the block fits MAX_BLOCK_BYTES.
 
@@ -1509,6 +1540,8 @@ def attach(
                 bundle=bundle,
             )
         if attached:
+            if not brief:
+                _add_model_fits(bundle, block)
             payload["knowledge"] = block
     except Exception:  # noqa: BLE001 — knowledge is additive; the payload ships unchanged on any failure
         return

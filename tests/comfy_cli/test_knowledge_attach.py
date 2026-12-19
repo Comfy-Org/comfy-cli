@@ -1191,3 +1191,108 @@ class TestRepeatedWordKeys:
     )
     def test_the_repeated_word_is_not_a_catch_all(self, query, expected):
         assert knowledge._resolve_tokens(_repeated_word_key_bundle(), query) == expected
+
+
+def test_full_search_carries_fit_constraints_only_in_spare_bytes(monkeypatch):
+    bundle = knowledge.load_bundle(cache_only=True)
+    model = bundle.models["testvid"]
+    plain = _attach(queries=["Testvid 3.0"])["knowledge"]
+    fits = {"vram_gb": {"base": 12, "large": 24}, "max_refs": 3, "source": "fixture"}
+    monkeypatch.setitem(model, "fits", fits)
+    block = _attach(queries=["Testvid 3.0"])["knowledge"]
+    assert block["models"][0]["fits"] == fits
+    block["models"][0]["fits"]["vram_gb"]["base"] = 99
+    assert fits["vram_gb"]["base"] == 12
+    assert "fits" not in _attach(queries=["Testvid 3.0"], brief=True)["knowledge"]["models"][0]
+
+    monkeypatch.setattr(knowledge, "MAX_BLOCK_BYTES", knowledge._block_bytes(plain))
+    assert _attach(queries=["Testvid 3.0"])["knowledge"] == plain
+
+
+def test_oversize_model_constraints_leave_room_for_later_rows(monkeypatch):
+    bundle = knowledge.load_bundle(cache_only=True)
+    monkeypatch.setitem(bundle.models["testvid"], "fits", {"source": "x" * knowledge.MAX_BLOCK_BYTES})
+    monkeypatch.setitem(bundle.models["lipco-3"], "fits", {"max_refs": 2})
+    block = _attach(queries=["testvid", "lipco-3"])["knowledge"]
+    first, second = block["models"]
+    assert first["id"] == "testvid" and "fits" not in first
+    assert second["fits"] == {"max_refs": 2}
+    assert block["hit_ids"] == ["testvid", "lipco-3"]
+    assert knowledge._block_bytes(block) <= knowledge.MAX_BLOCK_BYTES
+
+
+def _write_unusable_fits_bundle(tmp_path, monkeypatch, fits_json: str) -> None:
+    data = {
+        "models": {
+            "fragile": {
+                "aliases": ["Fragile"],
+                "status": "deprecated",
+                "tier": "canon",
+                "route": "oss",
+                "resolves": {"nodes": ["FragileNode"]},
+                "warnings": [{"source": "test", "text": "Keep this warning."}],
+                "fits": "__FITS__",
+            },
+            "pick-fragile": {
+                "status": "available",
+                "tier": "canon",
+                "route": "oss",
+                "fits": "__FITS__",
+            },
+        },
+        "capabilities": {
+            "special-cap": {
+                "aliases": ["Special capability"],
+                "picks": [{"model": "pick-fragile", "rank": 1, "route": "oss"}],
+            }
+        },
+        "deprecations": [
+            {
+                "id": "fragile",
+                "deprecated_on": "2031-01-09",
+                "superseded_by": "replacement",
+            }
+        ],
+    }
+    raw = json.dumps(data).replace(json.dumps("__FITS__"), fits_json)
+    path = tmp_path / "unusable-fits.json"
+    path.write_text(raw, encoding="utf-8")
+    monkeypatch.setenv(knowledge.ENV_FILE, str(path))
+    knowledge._reset_for_testing()
+
+
+@pytest.mark.parametrize(
+    "fits_json",
+    [
+        r'{"source":"\ud800"}',
+        '{"next":' * 500 + "{}" + "}" * 500,
+    ],
+    ids=["lone-surrogate", "deeply-nested"],
+)
+def test_unusable_model_constraints_keep_the_discovery_row(tmp_path, monkeypatch, fits_json):
+    _write_unusable_fits_bundle(tmp_path, monkeypatch, fits_json)
+
+    block = _attach(queries=["fragile"], catalog_nodes=[])["knowledge"]
+
+    assert block["hit_ids"] == ["fragile"]
+    assert len(block["models"]) == 1
+    entry = block["models"][0]
+    assert "fits" not in entry
+    assert entry["warnings"] == ["Keep this warning."]
+    assert entry["available_locally"] is False
+    assert entry["unavailable_reason"] == knowledge.UNAVAILABLE_LOCALLY
+    assert entry["status"] == "deprecated"
+    assert entry["deprecated_on"] == "2031-01-09"
+    assert entry["superseded_by"] == "replacement"
+
+
+def test_deeply_nested_model_constraints_keep_capability_picks(tmp_path, monkeypatch):
+    fits_json = '{"next":' * 500 + "{}" + "}" * 500
+    _write_unusable_fits_bundle(tmp_path, monkeypatch, fits_json)
+
+    block = _attach(queries=["special-cap"])["knowledge"]
+
+    assert block["hit_ids"] == ["cap:special-cap"]
+    assert len(block["picks"]) == 1
+    assert block["picks"][0]["model"] == "pick-fragile"
+    assert "fits" not in block["picks"][0]
