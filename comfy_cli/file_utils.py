@@ -1018,12 +1018,16 @@ def download_file(
                 wait = _DOWNLOAD_RETRY_BACKOFF * (attempt + 1)
                 # stderr outside pretty mode: in --json/--ndjson stdout carries only
                 # the envelope, and a retry that then succeeds must not corrupt it.
-                retry_stream = None if _pretty_output() else sys.stderr
-                print(
-                    f"Download error (attempt {attempt + 1}/{_DOWNLOAD_MAX_RETRIES}): {_friendly_network_error(exc)}",
-                    file=retry_stream,
-                )
-                print(f"Retrying in {wait}s...", file=retry_stream)
+                # With no stderr at all the notice is dropped: `print(file=None)`
+                # would fall back to stdout.
+                pretty = _pretty_output()
+                retry_stream = sys.stdout if pretty else sys.stderr
+                if retry_stream is not None:
+                    print(
+                        f"Download error (attempt {attempt + 1}/{_DOWNLOAD_MAX_RETRIES}): {_friendly_network_error(exc)}",
+                        file=retry_stream,
+                    )
+                    print(f"Retrying in {wait}s...", file=retry_stream)
                 time.sleep(wait)
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             # Non-retriable httpx errors (e.g. UnsupportedProtocol, TooManyRedirects,

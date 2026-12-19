@@ -1168,8 +1168,10 @@ def download(
                     # failure now ends in an envelope instead of a traceback.
                     python = resolve_workspace_python(str(get_workspace()))
                     # In --json/--ndjson mode stdout carries only the envelope, so
-                    # pip's progress goes to stderr (fd 2) instead of ahead of it.
-                    pip_stdout = None if get_renderer().is_pretty() else 2
+                    # pip's progress output is dropped there (its errors still go
+                    # to stderr). DEVNULL, not fd 2: a detached caller may have no
+                    # stderr, and that must not fail the install.
+                    pip_stdout = None if get_renderer().is_pretty() else subprocess.DEVNULL
                     subprocess.check_call([python, "-m", "pip", "install", "huggingface_hub"], stdout=pip_stdout)
                     import huggingface_hub
                 except Exception as e:
