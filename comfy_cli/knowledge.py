@@ -149,11 +149,11 @@ class Bundle:
     # exact path decides it; a real id always keeps its own key.
     normalized_aliases: dict[str, str] = field(default_factory=dict)
     normalized_capabilities: dict[str, str] = field(default_factory=dict)
-    # (word multiset, normalized key, capability id) for every capability id and alias,
-    # so an intent phrase reaches the row its own wording names. A multiset, not a set,
-    # so a key that repeats a word is not fully matched by one of it. See
-    # :func:`_resolve_tokens`.
-    capability_tokens: tuple[tuple[tuple[tuple[str, int], ...], str, str], ...] = ()
+    # (word multiset, normalized key, stemmed key, capability id) for every
+    # capability id and alias, so an intent phrase reaches the row its own
+    # wording names. A multiset, not a set, so a key that repeats a word is not
+    # fully matched by one of it. See :func:`_resolve_tokens`.
+    capability_tokens: tuple[tuple[tuple[tuple[str, int], ...], str, str, str], ...] = ()
     capability_context: dict[str, frozenset[str]] = field(default_factory=dict)
     # Raw lookup spellings whose final resolution has the same target and whose
     # spelling is eligible for suggestions. Kept raw because lower() can hide
@@ -271,6 +271,11 @@ def _counts(s: str) -> Counter[str]:
     turns its capability into a catch-all.
     """
     return Counter(w for w in map(_stem, _split(s)) if w not in _FILLER_STEMS)
+
+
+def _stemmed_key(s: str) -> str:
+    """Ordered normalized key with each word stemmed independently."""
+    return "".join(map(_stem, _split(s)))
 
 
 def _short_key(key: str) -> bool:
@@ -834,12 +839,12 @@ def _index(data: dict, manifest: dict | None, *, source: str, stale: bool, path:
                 capability_keys.setdefault(alias, cid)
 
     capability_tokens = tuple(
-        (tuple(sorted(counts.items())), _normalize(key), cid)
+        (tuple(sorted(counts.items())), _normalize(key), _stemmed_key(key), cid)
         for key, cid in capability_keys.items()
         if (counts := _counts(key)) and not _short_key(key)
     )
     key_words: dict[str, set[str]] = defaultdict(set)
-    for count_items, _, cid in capability_tokens:
+    for count_items, _, _, cid in capability_tokens:
         key_words[cid] |= {word for word, _ in count_items}
     capability_context = {
         cid: _tokens(_CONTEXT_END.split(desc, maxsplit=1)[0]) - key_words[cid]
@@ -953,6 +958,7 @@ def _conversion_keys(bundle: Bundle, query: str) -> dict[tuple[tuple[str, int], 
     """
     words = _split(query)
     allowed: dict[tuple[tuple[str, int], ...], set[str]] = defaultdict(set)
+    capability_keys = {stemmed_key for _, _, stemmed_key, _ in bundle.capability_tokens}
     for i, word in enumerate(words):
         if not i or word not in {"to", "into", "from"}:
             continue
@@ -966,8 +972,8 @@ def _conversion_keys(bundle: Bundle, query: str) -> dict[tuple[tuple[str, int], 
             src, dst = dst, src
         if src == dst:
             continue
-        key = _normalize(f"{src} to {dst}")
-        if key in bundle.normalized_capabilities or _normalize(f"{dst} to {src}") in bundle.normalized_capabilities:
+        key = _stemmed_key(f"{src} to {dst}")
+        if key in capability_keys or _stemmed_key(f"{dst} to {src}") in capability_keys:
             allowed[tuple(sorted(_counts(f"{src} {dst}").items()))].add(key)
     return allowed
 
@@ -1004,8 +1010,8 @@ def _score_capabilities(bundle: Bundle, query: str) -> dict[str, tuple[float, in
     literal = _normalize(query)
     conversions = _conversion_keys(bundle, query)
     scored: dict[str, tuple[float, int, int, int]] = {}
-    for count_items, key_norm, cid in bundle.capability_tokens:
-        if count_items in conversions and key_norm not in conversions[count_items]:
+    for count_items, key_norm, stemmed_key, cid in bundle.capability_tokens:
+        if count_items in conversions and stemmed_key not in conversions[count_items]:
             continue
         key_counts = _key_counter(count_items)
         # Normalization intentionally ignores punctuation, but a normalized key

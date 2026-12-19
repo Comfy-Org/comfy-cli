@@ -2269,6 +2269,7 @@ class TestNamedModelDisambiguation:
     ("query", "expected", "inverse"),
     [
         ("convert video to an image", None, "image-to-video"),
+        ("convert videos to an image", None, "image-to-video"),
         ("image from video", None, "image-to-video"),
         ("turn a video into an image", None, "image-to-video"),
         ("audio to video", None, "text-to-audio"),
