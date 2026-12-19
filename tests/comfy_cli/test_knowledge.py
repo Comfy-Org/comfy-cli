@@ -2436,3 +2436,99 @@ def test_directional_aliases_preserve_direction_and_nondirectional_alternatives(
         assert {"text-to-image", "text-in-image", "text-image-pair"} <= candidates
         assert "poster-layout" not in candidates
         assert {row["id"] for row in envelope["data"]["candidates"]} == candidates
+
+
+def test_directional_alias_with_descriptive_words_filters_inverse_everywhere(tmp_path, monkeypatch, capsys):
+    """Direction belongs to the conversion pair, not the alias's full word multiset."""
+    path = _env_bundle(tmp_path, monkeypatch, manifest=None)
+    data = json.loads(path.read_text())
+    data["models"] = {"video-model": {"id": "video-model"}}
+    data["capabilities"] = {
+        "image-to-video": {
+            "id": "image-to-video",
+            # The first alias repeats a media word; the second gives the same
+            # capability another conversion pair. Neither may hide the inverse
+            # image/video direction inside a larger alias word multiset.
+            "aliases": ["Convert Image to Video", "Convert Image to Video with Video", "Convert Audio to Video"],
+            "description": "convert an image into a video",
+            "picks": [{"model": "video-model", "rank": 1}],
+        }
+    }
+    path.write_text(json.dumps(data))
+    query = "convert video to image"
+
+    rc, envelope = _run(["pick", query], capsys)
+    bundle = knowledge.load_bundle()
+    payload: dict = {}
+    knowledge.attach(payload, command="models search", queries=[query], thin=True)
+
+    assert bundle is not None
+    assert (
+        rc,
+        envelope["data"]["zero_hit"],
+        envelope["data"].get("capability"),
+        [row["id"] for row in envelope["data"].get("candidates", [])],
+        knowledge._lookup(bundle, [query])[1],
+        knowledge.capability_candidates(bundle, query),
+        payload["knowledge"]["hit_ids"],
+        payload["knowledge"]["uncurated_queries"],
+    ) == (0, True, None, [], [], [], [], [query])
+
+
+def test_unused_nondirectional_alias_does_not_veto_unrelated_winning_spelling(tmp_path, monkeypatch, capsys):
+    """Only the spelling that earned the winning score can trigger the pair-only veto."""
+    path = _env_bundle(tmp_path, monkeypatch, manifest=None)
+    data = json.loads(path.read_text())
+    data["models"] = {"poster-model": {"id": "poster-model"}}
+    data["capabilities"] = {
+        "text-to-image": {"id": "text-to-image", "description": "text-to-image", "picks": []},
+        "poster-layout": {
+            "id": "poster-layout",
+            "aliases": ["Text Image"],
+            "description": "poster-layout",
+            "picks": [{"model": "poster-model", "rank": 1}],
+        },
+    }
+    path.write_text(json.dumps(data))
+    query = "convert text to image for poster layout"
+
+    rc, envelope = _run(["pick", query], capsys)
+    bundle = knowledge.load_bundle()
+    payload: dict = {}
+    knowledge.attach(payload, command="models search", queries=[query], thin=True)
+
+    assert bundle is not None
+    assert (
+        rc,
+        envelope["data"]["zero_hit"],
+        envelope["data"].get("capability"),
+        [row["id"] for row in envelope["data"].get("candidates", [])],
+        knowledge._lookup(bundle, [query])[1],
+        knowledge.capability_candidates(bundle, query)[0],
+        payload["knowledge"]["hit_ids"],
+        "uncurated_queries" in payload["knowledge"],
+    ) == (0, False, "poster-layout", [], ["poster-layout"], "poster-layout", ["cap:poster-layout"], False)
+
+
+def test_alias_with_multiple_conversion_pairs_rejects_any_reversed_pair():
+    bundle = knowledge._index(
+        {
+            "models": {},
+            "capabilities": {
+                "studio-converter": {
+                    "aliases": ["Convert Image to Video and Audio to Speech"],
+                    "description": "studio converter",
+                    "picks": [],
+                }
+            },
+        },
+        None,
+        source="env",
+        stale=False,
+        path="fixture",
+        mtime=0,
+    )
+    query = "convert video to image and audio to speech"
+
+    assert knowledge._resolve_tokens(bundle, query) is None
+    assert knowledge.capability_candidates(bundle, query) == []
