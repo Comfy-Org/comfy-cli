@@ -167,3 +167,48 @@ class TestEmitOps:
         for c in (s for s in specs if s["op"] == "connect"):
             assert c["from"].partition(".")[0] in aliases
             assert c["to"].partition(".")[0] in aliases
+
+
+def test_direct_route_prefers_existing_media_before_truncation(monkeypatch, capsys):
+    """VIDEO -> AUDIO can extract a soundtrack or generate a replacement."""
+
+    def node(required, *, api=False, optional=None):
+        return {
+            "input": {"required": required, "optional": optional or {}},
+            "output": ["AUDIO"],
+            "output_name": ["audio"],
+            "api_node": api,
+        }
+
+    video = {"video": ["VIDEO"]}
+    graph = Graph.from_object_info(
+        {
+            "A_Generate": node(video, api=True),
+            "B_MixTwo": node({**video, "other": ["VIDEO"]}),
+            "C_Optional": node({}, optional=video),
+            "C_Save": {**node(video), "output_node": True},
+            "C_Replace": node(video, optional={"audio": ["AUDIO"]}),
+            "C_Pass": {**node(video), "output": ["VIDEO", "AUDIO"], "output_name": ["v", "a"]},
+            "D_Extract": node(video),
+            "E_Extract": node(video),
+        }
+    )
+    monkeypatch.setattr(nodes_cmd, "_get_graph", lambda *a, **kw: graph)
+    args = ["path", "VIDEO", "AUDIO", "--emit-ops", "--max-paths", "1"]
+    data = _run(args, capsys)["data"]
+    assert data["truncated_by"] == "max_paths"
+    specs = data["paths"][0]["ops"]
+    wf, _, _ = workflow_ops.apply_specs({"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}, graph, specs)
+    assert [n["type"] for n in wf["nodes"]] == ["D_Extract"]
+    assert _run([*args, "--loose"], capsys)["data"]["paths"][0]["steps"][0]["node"] == "A_Generate"
+    all_paths = _run(["path", "VIDEO", "AUDIO"], capsys)["data"]["paths"]
+    assert [p["steps"][0]["node"] for p in all_paths] == [
+        "D_Extract",
+        "E_Extract",
+        "A_Generate",
+        "B_MixTwo",
+        "C_Optional",
+        "C_Pass",
+        "C_Replace",
+        "C_Save",
+    ]
