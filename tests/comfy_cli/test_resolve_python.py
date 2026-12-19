@@ -115,6 +115,15 @@ class TestResolveWorkspacePython:
             result = resolve_workspace_python(str(tmp_path / "workspace"))
         assert result == str(python)
 
+    @patch("comfy_cli.resolve_python.platform.system", return_value="Windows")
+    def test_conda_prefix_windows_python_at_env_root(self, _mock, tmp_path):
+        conda_dir = tmp_path / "conda"
+        python = _make_fake_python(conda_dir, name="python.exe")
+
+        with _clean_env(CONDA_PREFIX=str(conda_dir)):
+            result = resolve_workspace_python(str(tmp_path / "workspace"))
+        assert result == str(python)
+
     def test_conda_prefix_python_missing_falls_through(self, tmp_path):
         conda_dir = tmp_path / "broken_conda"
         conda_dir.mkdir()
@@ -236,6 +245,17 @@ class TestEnsureWorkspacePython:
             result = ensure_workspace_python(str(workspace))
         assert result == str(python)
         assert not (workspace / ".venv").exists()
+
+    @patch("comfy_cli.resolve_python.platform.system", return_value="Windows")
+    def test_with_conda_on_windows_uses_conda_python(self, _mock, tmp_path):
+        conda_dir = tmp_path / "conda"
+        python = _make_fake_python(conda_dir, name="python.exe")
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+
+        with _clean_env(CONDA_PREFIX=str(conda_dir)):
+            result = ensure_workspace_python(str(workspace))
+        assert result == str(python)
 
     def test_with_both_env_vars_uses_virtual_env(self, tmp_path):
         venv_dir = tmp_path / "venv"
