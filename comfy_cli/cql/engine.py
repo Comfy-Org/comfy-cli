@@ -765,9 +765,10 @@ class Port:
         from memory — adding a directory prefix (``checkpoints/foo.safetensors``
         when the option is bare ``foo.safetensors``), dropping a subfolder, or
         drifting case. The filename is almost always right, so we match by
-        basename (case-insensitive) and, only when EXACTLY ONE option matches,
-        return it. Ambiguous or unmatched values return None so the caller still
-        surfaces ``unknown_enum_value``. Exact values return None (nothing to do).
+        basename (case-insensitive, with either path separator). A unique
+        basename or full path match returns the original option. Ambiguous or
+        unmatched values return None so the caller still surfaces
+        ``unknown_enum_value``. Exact values return None (nothing to do).
 
         Upload-backed ports are exempt for the same reason they are exempt from
         the enum check (see :attr:`is_upload_backed`): the option list is a
@@ -782,13 +783,15 @@ class Port:
         s = str(value)
         if s in opts:
             return None
-        base = s.rsplit("/", 1)[-1].lower()
-        matches = [o for o in opts if o.rsplit("/", 1)[-1].lower() == base]
+        normalized = s.replace("\\", "/").lower()
+        normalized_options = [(option, option.replace("\\", "/").lower()) for option in opts]
+        base = normalized.rsplit("/", 1)[-1]
+        matches = [option for option, name in normalized_options if name.rsplit("/", 1)[-1] == base]
         if len(matches) == 1:
             return matches[0]
-        ci = [o for o in opts if o.lower() == s.lower()]
-        if len(ci) == 1:
-            return ci[0]
+        same_path = [option for option, name in normalized_options if name == normalized]
+        if len(same_path) == 1:
+            return same_path[0]
         return None
 
     def suggest_combo(self, value: Any, *, limit: int = 5) -> list[str]:
@@ -802,14 +805,14 @@ class Port:
         from comfy_cli.model_variants import precision_sibling
 
         opts = [str(e) for e in self.enum_values]
-        base = str(value).rsplit("/", 1)[-1]
-        bases = [o.rsplit("/", 1)[-1] for o in opts]
+        base = str(value).replace("\\", "/").rsplit("/", 1)[-1]
+        bases = [option.replace("\\", "/").rsplit("/", 1)[-1] for option in opts]
         # The same model in another precision outranks any spelling neighbour.
         sibling = precision_sibling(value, opts)
         out: list[str] = [sibling] if sibling is not None else []
         for g in difflib.get_close_matches(base, bases, n=limit, cutoff=0.5):
-            for o in opts:
-                if o.rsplit("/", 1)[-1] == g and o not in out:
+            for o, option_base in zip(opts, bases, strict=True):
+                if option_base == g and o not in out:
                     out.append(o)
                     break
         return out[:limit]

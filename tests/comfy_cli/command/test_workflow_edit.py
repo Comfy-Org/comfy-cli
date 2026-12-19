@@ -3382,6 +3382,31 @@ class TestSetWidgetModelNormalization:
         assert op["value"] == "euler"  # the real option, prefix stripped
         assert any(w.get("code") == "normalized_value" for w in op.get("warnings", []))
 
+    @pytest.mark.parametrize(
+        ("value", "choices", "expected"),
+        [
+            (r"old\checkpoints\b.safetensors", ["a.safetensors", "new/b.safetensors"], "new/b.safetensors"),
+            ("new/b.safetensors", [r"old\b.safetensors", r"new\b.safetensors"], r"new\b.safetensors"),
+        ],
+    )
+    def test_set_widget_normalizes_model_path_separators(self, value, choices, expected, tmp_path, capsys, monkeypatch):
+        info = _object_info()
+        info["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"] = [choices]
+        graph = Graph.from_object_info(info)
+        wf, added = workflow_ops.add_node(_base_workflow(), graph, "CheckpointLoaderSimple")
+        path = _write(tmp_path, wf)
+        monkeypatch.setattr(workflow_edit, "_get_graph", lambda *a, **kw: graph)
+
+        env = _run(["set-widget", str(path), f"{added['node_id']}.ckpt_name", value], capsys)
+
+        assert env["ok"], env
+        op = env["data"]["op"]
+        assert op["value"] == expected
+        assert any(w.get("code") == "normalized_value" for w in op.get("warnings", []))
+        updated = json.loads(path.read_text(encoding="utf-8"))
+        node = next(n for n in updated["nodes"] if n["id"] == added["node_id"])
+        assert node["widgets_values"] == [expected]
+
     def test_exact_value_is_untouched_and_unwarned(self):
         g, wf = _graph(), _base_workflow()
         _, op = workflow_ops.set_widget(wf, g, 3, "sampler_name", "euler")
