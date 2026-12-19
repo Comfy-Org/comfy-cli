@@ -1552,9 +1552,21 @@ def install(
     if resolved_path is not None:
         comfy_path = resolved_path
 
-    if checker.python_version.major < 3 or checker.python_version.minor < 9:
-        rprint("[bold red]Python version 3.9 or higher is required to run ComfyUI.[/bold red]")
-        rprint(f"You are currently using Python version {env_checker.format_python_version(checker.python_version)}.")
+    if (checker.python_version.major, checker.python_version.minor) < (3, 9):
+        # --json callers need a registered envelope, not a red line that dies
+        # outside the error contract; pretty output keeps the message via the
+        # renderer's error panel. The version is spelled plainly here:
+        # format_python_version wraps an old one in rich markup, which would
+        # be a literal "[bold red]" inside the envelope's message.
+        running = checker.python_version
+        get_renderer().error(
+            code="install_python_version_unsupported",
+            message=(
+                "Python version 3.9 or higher is required to run ComfyUI. "
+                f"You are currently using Python version {running.major}.{running.minor}.{running.micro}."
+            ),
+        )
+        raise typer.Exit(code=1)
     platform = utils.get_os()
 
     if pr and (version not in {None, "nightly"} or commit):
