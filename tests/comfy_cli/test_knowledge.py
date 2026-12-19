@@ -2274,9 +2274,14 @@ class TestNamedModelDisambiguation:
         ("turn a video into an image", None, "image-to-video"),
         ("audio to video", None, "text-to-audio"),
         ("image to text", None, "text-to-image"),
-        ("create an image from text", "text-to-image", "text-in-image"),
-        ("text into an image", "text-to-image", "text-in-image"),
+        # text-in-image is a legitimate nondirectional alternative for these
+        # word pairs, so neither generation capability should win outright.
+        ("create an image from text", None, None),
+        ("text into an image", None, None),
         ("put text in image", "text-in-image", None),
+        ("add text to this image", None, None),
+        ("put text into an image", None, None),
+        ("add audio to a video", "text-to-audio", None),
         ("text into speech", "text-to-speech", "speech-to-text"),
         ("text from speech", "speech-to-text", "text-to-speech"),
         ("turn an image into a video", "image-to-video", None),
@@ -2311,3 +2316,88 @@ def test_pick_respects_conversion_direction(tmp_path, monkeypatch, capsys, query
     if inverse:
         assert inverse not in {row["id"] for row in result.get("candidates", [])}
         assert inverse not in knowledge.capability_candidates(bundle, query)
+
+
+def test_directional_aliases_preserve_direction_and_nondirectional_alternatives(tmp_path, monkeypatch, capsys):
+    path = _env_bundle(tmp_path, monkeypatch, manifest=None)
+    data = json.loads(path.read_text())
+    data["capabilities"] = {
+        "illustration": {
+            "id": "illustration",
+            "aliases": ["Image from Text", "Text into Image"],
+            "description": "illustration",
+            "picks": [],
+        },
+        "image-to-text": {"id": "image-to-text", "description": "image-to-text", "picks": []},
+        "text-to-image": {"id": "text-to-image", "description": "text-to-image", "picks": []},
+        "text-in-image": {"id": "text-in-image", "description": "text-in-image", "picks": []},
+        "text-image-pair": {
+            "id": "text-image-pair",
+            "aliases": ["Text Image"],
+            "description": "text-image-pair",
+            "picks": [],
+        },
+        "poster-layout": {
+            "id": "poster-layout",
+            "aliases": ["Image Layout"],
+            "description": "poster-layout",
+            "picks": [],
+        },
+    }
+    path.write_text(json.dumps(data))
+
+    bundle = knowledge.load_bundle()
+    assert bundle is not None
+
+    for query in ("please make image from text", "please turn text into image"):
+        rc, envelope = _run(["pick", query], capsys)
+        assert rc == 0
+        result = envelope["data"]
+        _validate(result)
+        assert result["zero_hit"] is False
+        assert result["capability"] == "illustration"
+        assert knowledge._lookup(bundle, [query])[1] == ["illustration"]
+        candidates = knowledge.capability_candidates(bundle, query)
+        assert candidates[0] == "illustration"
+        assert "image-to-text" not in candidates
+        assert "poster-layout" not in candidates
+
+    exact_alias = " IMAGE---FROM___TEXT "
+    rc, envelope = _run(["pick", exact_alias], capsys)
+    assert rc == 0
+    assert envelope["data"]["capability"] == "illustration"
+    assert knowledge._lookup(bundle, [exact_alias])[1] == ["illustration"]
+
+    inverse_query = "please make text from image"
+    assert knowledge._lookup(bundle, [inverse_query])[1] == []
+    inverse_candidates = knowledge.capability_candidates(bundle, inverse_query)
+    assert "image-to-text" in inverse_candidates
+    assert "illustration" not in inverse_candidates
+
+    query = "text into an image"
+    rc, envelope = _run(["pick", query], capsys)
+    assert rc == 0
+    assert envelope["data"]["zero_hit"] is True
+    assert knowledge._lookup(bundle, [query])[1] == []
+    candidates = set(knowledge.capability_candidates(bundle, query))
+    assert {"text-to-image", "text-in-image", "text-image-pair"} <= candidates
+    assert "image-to-text" not in candidates
+    assert "poster-layout" not in candidates
+    assert {row["id"] for row in envelope["data"]["candidates"]} == candidates
+
+    for query in (
+        "add text to this image",
+        "put text into an image",
+        "insert text into an image",
+        "overlay text into an image",
+        "place text into an image",
+        "attach text to an image",
+    ):
+        rc, envelope = _run(["pick", query], capsys)
+        assert rc == 0
+        assert envelope["data"]["zero_hit"] is True
+        assert knowledge._lookup(bundle, [query])[1] == []
+        candidates = set(knowledge.capability_candidates(bundle, query))
+        assert {"text-to-image", "text-in-image", "text-image-pair"} <= candidates
+        assert "poster-layout" not in candidates
+        assert {row["id"] for row in envelope["data"]["candidates"]} == candidates
