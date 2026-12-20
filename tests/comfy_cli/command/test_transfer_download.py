@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -1230,6 +1231,112 @@ class TestDownloadHelperExtraction:
 # ---------------------------------------------------------------------------
 # _default_out_dir — project/1 root wins over the legacy config key
 # ---------------------------------------------------------------------------
+
+
+class TestKeepNames:
+    """`comfy download --keep-names` (#1340): outputs save under the server-side
+    filename from their view URL, sanitized bare name only; default naming is
+    unchanged without the flag, and collisions get a numeric suffix. Standalone
+    (its own target/stub, not the sign-in harness defined further down)."""
+
+    _BASE = "https://cloud.example.com"
+
+    def _target(self, token: str) -> Target:
+        return Target(kind="cloud", base_url=self._BASE, path_prefix="/api", auth_token=token)
+
+    def _write_urls(self, target, urls):
+        """Write a job state whose outputs are exactly ``urls``."""
+        state = jobs_state.JobState(
+            prompt_id=PROMPT_ID,
+            client_id=None,
+            workflow="/abs/composed.json",
+            where="cloud",
+            base_url=target.base_url,
+            status="completed",
+            outputs=urls,
+        )
+        assert jobs_state.write(state) is not None
+
+    class _StoredSignIn:
+        def __init__(self, base_url: str, first: str) -> None:
+            self.base_url = base_url
+            self.token = first
+
+        def __call__(self, *, refresh=True, force=False, allow_clear=True, rejected_access_token=None):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(access_token=self.token, base_url=self.base_url)
+
+    def _download(self, target, monkeypatch, tmp_path, *, keep_names, urls=None):
+        sent: list[str | None] = []
+
+        def fake_open(req, timeout=None):
+            sent.append(req.get_header("Authorization") or req.get_header("X-api-key"))
+            return _FakeResp()
+
+        stored = self._StoredSignIn(target.base_url, "t0")
+        monkeypatch.setattr("comfy_cli.credentials.get_session", stored)
+        if urls is not None:
+            self._write_urls(target, urls)
+        else:
+            _write_state(target)
+        set_renderer(Renderer(mode=OutputMode.JSON, command="download"))
+        with (
+            patch("comfy_cli.command.transfer.resolve_target", return_value=target),
+            patch.object(transfer._DOWNLOAD_OPENER, "open", side_effect=fake_open),
+        ):
+            saved = transfer.execute_download(PROMPT_ID, out_dir=str(tmp_path / "out"), keep_names=keep_names)
+        return sent, [pathlib.Path(p).name for p in saved]
+
+    def test_keep_names_saves_the_server_filenames(self, monkeypatch, tmp_path):
+        sent, names = self._download(
+            TestSignInTokenPerOutput._target(self, "t0"), monkeypatch, tmp_path, keep_names=True
+        )
+        # the server-side names from the RECORD, not <prompt8>_<idx>
+        assert names == ["ComfyUI_a.png", "ComfyUI_b.png", "ComfyUI_c.png", "stray.png"]
+
+    def test_default_naming_is_unchanged_without_the_flag(self, monkeypatch, tmp_path):
+        sent, names = self._download(
+            TestSignInTokenPerOutput._target(self, "t0"), monkeypatch, tmp_path, keep_names=False
+        )
+        assert names == [f"{PROMPT_ID[:8]}_{i:03d}.png" for i in range(4)]
+
+    def test_a_path_separator_in_the_filename_is_stripped(self, monkeypatch, tmp_path):
+        """The filename comes from an untrusted server: `../evil.png` and
+        `sub/dir/out.png` must never escape the out-dir."""
+        self._write_urls(
+            TestSignInTokenPerOutput._target(self, "t0"),
+            [
+                self._BASE + "/api/view?filename=..%2Fevil.png&subfolder=&type=output",
+                self._BASE + "/api/view?filename=sub%2Fdir%2Fout.png&subfolder=&type=output",
+            ],
+        )
+        sent, names = self._download(
+            TestSignInTokenPerOutput._target(self, "t0"), monkeypatch, tmp_path, keep_names=True
+        )
+        out_dir = tmp_path / "out"
+        for name in names:
+            assert pathlib.Path(name).name == name and ".." not in name.split("/")
+        for p in out_dir.iterdir():
+            assert p.resolve().is_relative_to(out_dir.resolve())
+
+    def test_two_same_named_outputs_get_distinct_collision_suffixes(self, monkeypatch, tmp_path):
+        urls = [
+            self._BASE + "/api/view?filename=same.png&subfolder=&type=output",
+            self._BASE + "/api/view?filename=same.png&subfolder=&type=output",
+        ]
+        sent, names = self._download(
+            TestSignInTokenPerOutput._target(self, "t0"), monkeypatch, tmp_path, keep_names=True, urls=urls
+        )
+        assert len(names) == 2 and len(set(names)) == 2, "no overwrite on a shared filename"
+        assert names[0] == "same.png"
+
+    def test_an_unusable_filename_falls_back_to_the_default(self, monkeypatch, tmp_path):
+        urls = [self._BASE + "/api/view?filename=..&subfolder=&type=output"]
+        sent, names = self._download(
+            TestSignInTokenPerOutput._target(self, "t0"), monkeypatch, tmp_path, keep_names=True, urls=urls
+        )
+        assert names == [f"{PROMPT_ID[:8]}_000.png"]
 
 
 class TestDefaultOutDir:

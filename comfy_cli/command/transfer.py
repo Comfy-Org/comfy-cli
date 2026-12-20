@@ -763,6 +763,34 @@ def _stream_http_one(
                 pass
 
 
+_REMOTE_NAME_MAX = 200  # generous; caps an untrusted name before ENAMETOOLONG
+
+
+def _sanitize_remote_filename(remote_name: str) -> str | None:
+    """A filesystem-safe bare filename from an untrusted ``?filename=`` param.
+
+    For ``--keep-names`` (#1340): the name is user-visible, so it keeps more
+    than the extension whitelist allows — brackets, spaces and unicode are
+    legitimate in model filenames — but path separators, ``..`` components,
+    hidden names, control/ANSI bytes and a too-long name are refused
+    (``None``), falling back to the default ``<prompt8>_<idx>`` naming.
+    """
+    name = Path(remote_name).name.strip()
+    if not name or name in (".", "..") or name.startswith("."):
+        return None
+    if "/" in name or chr(92) in name:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return None
+    if len(name) > _REMOTE_NAME_MAX:
+        stem, dot, ext = name.rpartition(".")
+        trimmed = stem[: max(1, _REMOTE_NAME_MAX - len(dot) - len(ext))]
+        name = (trimmed + dot + ext) if dot else trimmed
+        if not name or name.startswith("."):
+            return None
+    return name
+
+
 def _download_one_url(
     url: str,
     idx: int,
@@ -774,6 +802,7 @@ def _download_one_url(
     is_local_job: bool,
     auth_hdrs: dict[str, str],
     renderer,
+    keep_names: bool = False,
 ) -> dict[str, Any]:
     """Fetch or copy one output URL and return its saved-file entry dict.
 
@@ -797,7 +826,17 @@ def _download_one_url(
         remote_name = qs.get("filename", ["output.png"])[0]
         ext = _sanitize_ext(Path(remote_name).suffix) or ".png"
     node_id, item = annotations[idx]
-    if item is not None:
+    kept_name = None
+    if keep_names:
+        # --keep-names (#1340): the save node's own filename, from the view
+        # URL's query (or the on-disk file for a local job), instead of the
+        # positional `<prompt8>_<idx>` name. Sanitized bare name only; the
+        # collision-safe path below still refuses to overwrite.
+        source_name = local_source.name if local_source is not None else remote_name
+        kept_name = _sanitize_remote_filename(source_name)
+    if kept_name is not None:
+        local_name = kept_name
+    elif item is not None:
         safe_item = _sanitize_item_name(item)
         n = item_counters.get(safe_item, 0)
         item_counters[safe_item] = n + 1
@@ -875,6 +914,7 @@ def execute_download(
     out_dir: str | None = None,
     where: str | None = None,
     url_only: bool = False,
+    keep_names: bool = False,
 ) -> list[str]:
     """Download all outputs from a completed job to a local directory.
 
@@ -1068,6 +1108,7 @@ def execute_download(
             is_local_job=is_local_job,
             auth_hdrs=auth_hdrs if same_origin(url, target.base_url) else {},
             renderer=renderer,
+            keep_names=keep_names,
         )
         saved_files.append(entry)
         saved_paths.append(entry["path"])
