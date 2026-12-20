@@ -18,6 +18,7 @@ Usage:
 """
 
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -38,6 +39,20 @@ REPO_TEST1 = "https://github.com/ltdrdata/nodepack-test1-do-not-install"
 REPO_TEST2 = "https://github.com/ltdrdata/nodepack-test2-do-not-install"
 PACK_TEST1 = "nodepack-test1-do-not-install"
 PACK_TEST2 = "nodepack-test2-do-not-install"
+
+
+# ComfyUI-Manager 4.7 respelled the heading "by node pack" as "by nodepack".
+# Accept both, and look for the pack names inside the attribution block,
+# since both names also appear earlier in the install output.
+_CONFLICT_HEADING = re.compile(r"Conflicting packages \(by node ?pack\):")
+
+
+def _assert_conflict_attribution(combined: str) -> None:
+    match = _CONFLICT_HEADING.search(combined)
+    assert match, f"no conflict attribution heading in output:\n{combined}"
+    block = combined[match.end() :]
+    assert PACK_TEST1 in block
+    assert PACK_TEST2 in block
 
 
 def _e2e_enabled():
@@ -300,9 +315,7 @@ def test_progressive_conflict(comfy_cli):
     # Step 3: Add second conflict test pack — conflict between test packs
     proc = exec(f"{comfy_cli} node install --uv-compile {REPO_TEST2}")
     combined = proc.stdout + proc.stderr
-    assert "Conflicting packages (by node pack):" in combined
-    assert PACK_TEST1 in combined
-    assert PACK_TEST2 in combined
+    _assert_conflict_attribution(combined)
 
 
 # ---------------------------------------------------------------------------
@@ -385,9 +398,7 @@ def test_node_uv_sync_standalone_conflict(comfy_cli):
     proc = exec(f"{comfy_cli} node uv-sync")
     combined = proc.stdout + proc.stderr
 
-    assert "Conflicting packages (by node pack):" in combined
-    assert PACK_TEST1 in combined
-    assert PACK_TEST2 in combined
+    _assert_conflict_attribution(combined)
 
 
 # ---------------------------------------------------------------------------
