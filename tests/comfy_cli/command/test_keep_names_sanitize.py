@@ -15,7 +15,20 @@ def test_overlong_extension_falls_back():
 
 @pytest.mark.parametrize(
     "name",
-    ["foo.png:ads", "a<b.png", 'q".png', "x|y.png", "w?.png", "s*.png", "CON.png", "nul", "com1.txt", "out.png."],
+    [
+        "foo.png:ads",
+        "a<b.png",
+        'q".png',
+        "x|y.png",
+        "w?.png",
+        "s*.png",
+        "CON.png",
+        "nul",
+        "com1.txt",
+        "out.png.",
+        "COM¹.png",
+        "LPT³.mp3",
+    ],
 )
 def test_windows_unsafe_names_fall_back(name):
     assert sanitize(name) is None

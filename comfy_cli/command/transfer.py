@@ -764,8 +764,14 @@ def _stream_http_one(
 
 
 _REMOTE_NAME_MAX = 200  # UTF-8 bytes; caps an untrusted name before ENAMETOOLONG
+# Windows also recognizes the superscript-digit device names (COM¹ opens
+# COM1), so they are reserved alongside their ASCII spellings.
 _WINDOWS_RESERVED = frozenset(
-    {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+    | {f"COM{c}" for c in "¹²³"}
+    | {f"LPT{c}" for c in "¹²³"}
 )
 
 
