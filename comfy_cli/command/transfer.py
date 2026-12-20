@@ -763,7 +763,10 @@ def _stream_http_one(
                 pass
 
 
-_REMOTE_NAME_MAX = 200  # generous; caps an untrusted name before ENAMETOOLONG
+_REMOTE_NAME_MAX = 200  # UTF-8 bytes; caps an untrusted name before ENAMETOOLONG
+_WINDOWS_RESERVED = frozenset(
+    {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+)
 
 
 def _sanitize_remote_filename(remote_name: str) -> str | None:
@@ -782,12 +785,26 @@ def _sanitize_remote_filename(remote_name: str) -> str | None:
         return None
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
         return None
-    if len(name) > _REMOTE_NAME_MAX:
+    # Windows: these characters are invalid (":" opens an NTFS alternate data
+    # stream), a trailing dot/space is silently dropped, and device names are
+    # reserved whatever the extension.
+    if any(ch in '<>:"|?*' for ch in name) or name.endswith((".", " ")):
+        return None
+    if name.split(".", 1)[0].strip().upper() in _WINDOWS_RESERVED:
+        return None
+    # Cap in UTF-8 bytes, not characters: NAME_MAX is 255 bytes, so 120 CJK
+    # characters (360 bytes) would raise ENAMETOOLONG outside the NDJSON contract.
+    if len(name.encode("utf-8")) > _REMOTE_NAME_MAX:
         stem, dot, ext = name.rpartition(".")
-        trimmed = stem[: max(1, _REMOTE_NAME_MAX - len(dot) - len(ext))]
-        name = (trimmed + dot + ext) if dot else trimmed
-        if not name or name.startswith("."):
+        if not dot:
+            stem, ext = name, ""
+        budget = _REMOTE_NAME_MAX - len((dot + ext).encode("utf-8"))
+        if budget < 1:
             return None
+        trimmed = stem.encode("utf-8")[:budget].decode("utf-8", "ignore").rstrip(". ")
+        if not trimmed:
+            return None
+        name = trimmed + dot + ext
     return name
 
 
