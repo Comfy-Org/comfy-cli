@@ -42,17 +42,32 @@ PACK_TEST2 = "nodepack-test2-do-not-install"
 
 
 # ComfyUI-Manager 4.7 respelled the heading "by node pack" as "by nodepack".
-# Accept both, and look for the pack names inside the attribution block,
-# since both names also appear earlier in the install output.
+# Accept both. The attribution section is the run of indented lines after
+# the heading: a package line, then one line per pack that pins it, e.g.
+#   python_slugify:
+#     nodepack-test1-do-not-install  →  python-slugify==8.0.4
+# Both pack names also appear elsewhere in the output, so only entry lines
+# inside that section count.
 _CONFLICT_HEADING = re.compile(r"Conflicting packages \(by node ?pack\):")
 
 
-def _assert_conflict_attribution(combined: str) -> None:
+def _conflict_section(combined: str) -> list[str]:
     match = _CONFLICT_HEADING.search(combined)
     assert match, f"no conflict attribution heading in output:\n{combined}"
-    block = combined[match.end() :]
-    assert PACK_TEST1 in block
-    assert PACK_TEST2 in block
+    section = []
+    for line in combined[match.end() :].splitlines()[1:]:
+        if not line.startswith(" ") or not line.strip():
+            break
+        section.append(line)
+    return section
+
+
+def _assert_conflict_attribution(combined: str) -> None:
+    section = _conflict_section(combined)
+    for pack in (PACK_TEST1, PACK_TEST2):
+        assert any(line.split()[0] == pack for line in section), (
+            f"{pack} not attributed in conflict section:\n" + "\n".join(section)
+        )
 
 
 def _e2e_enabled():
