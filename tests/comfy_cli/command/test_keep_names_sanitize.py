@@ -23,3 +23,22 @@ def test_windows_unsafe_names_fall_back(name):
 
 def test_ordinary_names_kept():
     assert sanitize("ComfyUI_00001_ [v2] 日本.png") == "ComfyUI_00001_ [v2] 日本.png"
+
+
+def test_leading_and_inner_spaces_are_kept():
+    # The name is user-visible: only a TRAILING space (silently dropped by
+    # Windows) falls back, not whitespace the server actually wrote.
+    assert sanitize(" a .png") == " a .png"
+    assert sanitize("out .png") == "out .png"
+    assert sanitize("out.png ") is None
+
+
+def test_a_lone_surrogate_falls_back():
+    # A POSIX name pathlib decoded permissively (b"frame_\xff.png") has no
+    # UTF-8 form; refuse instead of raising out of the error contract.
+    assert sanitize("frame_\udcff.png") is None
+
+
+def test_trimming_does_not_surface_a_reserved_stem():
+    # The byte cap trims "CON" + 200 spaces + "x.png" to "CON.png".
+    assert sanitize("CON" + " " * 200 + "x.png") is None

@@ -778,8 +778,14 @@ def _sanitize_remote_filename(remote_name: str) -> str | None:
     hidden names, control/ANSI bytes and a too-long name are refused
     (``None``), falling back to the default ``<prompt8>_<idx>`` naming.
     """
-    name = Path(remote_name).name.strip()
+    name = Path(remote_name).name
     if not name or name in (".", "..") or name.startswith("."):
+        return None
+    # A lone surrogate (a POSIX name pathlib decoded permissively) has no UTF-8
+    # form; every check below would raise on encode.
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
         return None
     if "/" in name or chr(92) in name:
         return None
@@ -805,6 +811,10 @@ def _sanitize_remote_filename(remote_name: str) -> str | None:
         if not trimmed:
             return None
         name = trimmed + dot + ext
+        # Trimming can surface a reserved stem the full name hid ("CON" +
+        # spaces + "x.png" trims to "CON.png").
+        if name.split(".", 1)[0].strip().upper() in _WINDOWS_RESERVED:
+            return None
     return name
 
 
@@ -835,12 +845,14 @@ def _download_one_url(
     # `?filename=` query param, so read the real suffix off the on-disk
     # file rather than mislabeling everything `.png`; real URLs carry the
     # name in the query param.
+    filename_param = None
     if local_source is not None:
         ext = _sanitize_ext(local_source.suffix) or ".png"
     else:
         parsed = urllib.parse.urlparse(url)
         qs = urllib.parse.parse_qs(parsed.query)
-        remote_name = qs.get("filename", ["output.png"])[0]
+        filename_param = qs.get("filename")
+        remote_name = filename_param[0] if filename_param else "output.png"
         ext = _sanitize_ext(Path(remote_name).suffix) or ".png"
     node_id, item = annotations[idx]
     kept_name = None
@@ -848,9 +860,12 @@ def _download_one_url(
         # --keep-names (#1340): the save node's own filename, from the view
         # URL's query (or the on-disk file for a local job), instead of the
         # positional `<prompt8>_<idx>` name. Sanitized bare name only; the
-        # collision-safe path below still refuses to overwrite.
+        # collision-safe path below still refuses to overwrite. A view URL
+        # without `?filename=` has no server name to keep, so it takes the
+        # positional name like the refusals do.
         source_name = local_source.name if local_source is not None else remote_name
-        kept_name = _sanitize_remote_filename(source_name)
+        if local_source is not None or filename_param:
+            kept_name = _sanitize_remote_filename(source_name)
     if kept_name is not None:
         local_name = kept_name
     elif item is not None:
