@@ -520,7 +520,7 @@ def initialize_project_config():
 
     # Handle dependencies
     if os.path.exists("requirements.txt"):
-        with open("requirements.txt") as req_file:
+        with open("requirements.txt", encoding="utf-8-sig") as req_file:
             dependencies: list[str] = []
             for raw in req_file:
                 # Strip inline/full-line comments, then skip pip-requirements-file
