@@ -76,6 +76,92 @@ def test_auth_set_then_list_shows_redacted(cli_env):
     assert "abcd1234efgh5678abcd1234" not in json.dumps(env)
 
 
+def test_auth_set_without_key_in_json_fails_with_auth_key_required(cli_env):
+    """--json must never prompt: an omitted --key fails with the actionable
+    error envelope instead of hanging on a read."""
+    res = _run(["--json", "auth", "set", "civitai"], cli_env)
+    assert res.returncode != 0, res.stdout
+    env = _last_json(res.stdout)
+    assert env["error"]["code"] == "auth_key_required"
+    assert "abcd" not in json.dumps(env)
+
+
+def test_auth_set_without_key_on_piped_stdin_fails_clearly(cli_env):
+    """A non-interactive pretty run cannot prompt either: it fails with the
+    same registered error instead of waiting forever."""
+    res = _run(["auth", "set", "civitai"], {**cli_env, "COMFY_OUTPUT": "pretty"})
+    assert res.returncode != 0, res.stdout
+    assert "auth_key_required" in (res.stderr + res.stdout)
+
+
+def test_auth_set_explicit_empty_key_still_auth_invalid_key(cli_env):
+    """--key '' is an explicit empty value, not a prompt request."""
+    res = _run(["--json", "auth", "set", "civitai", "--key", ""], cli_env)
+    assert res.returncode != 0
+    env = _last_json(res.stdout)
+    assert env["error"]["code"] == "auth_invalid_key"
+
+
+def test_prompt_hidden_key_asked_only_on_a_tty(monkeypatch):
+    """The hidden prompt runs only on an interactive, non-JSON session."""
+    from comfy_cli.auth import command as auth_command
+
+    asked = []
+
+    def fake_prompt(*a, **k):
+        asked.append(a)
+        return "tok123"
+
+    class FakeRenderer:
+        def __init__(self, is_json):
+            self._is_json = is_json
+
+        def is_json(self):
+            return self._is_json
+
+    monkeypatch.setattr(auth_command.typer, "prompt", fake_prompt)
+    monkeypatch.setattr(
+        auth_command.sys,
+        "stdin",
+        type("S", (), {"isatty": staticmethod(lambda: True), "fileno": staticmethod(lambda: 0)})(),
+    )
+    monkeypatch.setattr(auth_command.os, "get_terminal_size", lambda _fd: os.terminal_size((80, 24)))
+    assert auth_command._prompt_hidden_key(FakeRenderer(False)) == "tok123"
+    assert asked, "interactive tty must be prompted"
+
+    # --json never prompts, even on a tty.
+    assert auth_command._prompt_hidden_key(FakeRenderer(True)) is None
+    # Piped stdin never prompts.
+    monkeypatch.setattr(auth_command.sys, "stdin", type("S", (), {"isatty": staticmethod(lambda: False)})())
+    assert auth_command._prompt_hidden_key(FakeRenderer(False)) is None
+
+
+def test_prompt_hidden_key_nul_stdin_does_not_prompt(monkeypatch):
+    """Windows: stdin from NUL reports isatty() == True but can never answer a
+    prompt — it must not hang the command; the caller fails instead."""
+    from comfy_cli.auth import command as auth_command
+
+    class FakeRenderer:
+        def is_json(self):
+            return False
+
+    class FakeStdin:
+        def isatty(self):
+            return True
+
+        def fileno(self):
+            return 0
+
+    monkeypatch.setattr(auth_command.sys, "stdin", FakeStdin())
+
+    def raise_oserror(_fd):
+        raise OSError(25, "Inappropriate ioctl for device")
+
+    monkeypatch.setattr(auth_command.os, "get_terminal_size", raise_oserror)
+    assert auth_command._stdin_is_interactive() is False
+    assert auth_command._prompt_hidden_key(FakeRenderer()) is None
+
+
 def test_auth_remove_idempotent(cli_env):
     _run(["auth", "set", "civitai", "--key", "abcd1234efgh5678"], cli_env)
     res = _run(["--json", "auth", "remove", "civitai"], cli_env)

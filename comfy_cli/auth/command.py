@@ -9,6 +9,8 @@ Comfy Cloud sign-in lives in a separate namespace — see ``comfy cloud``.
 
 from __future__ import annotations
 
+import os
+import sys
 from typing import Annotated
 
 import typer
@@ -21,6 +23,38 @@ app = typer.Typer(
     no_args_is_help=True,
     help="Manage API tokens for model hosts (Civitai, Hugging Face).",
 )
+
+
+def _stdin_is_interactive() -> bool:
+    """stdin is a console a person can actually type into.
+
+    ``isatty()`` alone lies on Windows: a handle to the NUL device (``... <
+    NUL``, a service's default stdin, a CI runner's step stdin) reports
+    ``isatty() == True`` but can never answer a prompt — the read would hang
+    forever. A real console also answers ``os.get_terminal_size``; NUL and
+    pipes raise ``OSError``.
+    """
+    if sys.stdin is None or not sys.stdin.isatty():
+        return False
+    try:
+        os.get_terminal_size(sys.stdin.fileno())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _prompt_hidden_key(renderer) -> str | None:
+    """Ask for the token with input hidden, or ``None`` when there is no terminal.
+
+    ``None`` means "cannot ask" (piped stdin, or ``--json`` where a prompt would
+    corrupt the envelope), so the caller fails with ``auth_key_required``
+    instead of hanging on a read that will never end.
+    """
+    if renderer.is_json():
+        return None
+    if not _stdin_is_interactive():
+        return None
+    return typer.prompt("API token", hide_input=True)
 
 
 @app.command("list", help="List third-party API-key providers (civitai, huggingface).")
@@ -49,13 +83,17 @@ def set_cmd(
         typer.Argument(help="Provider name — `civitai` or `huggingface`. Comfy Cloud uses `comfy cloud login`."),
     ],
     key: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--key",
             show_default=False,
-            help="The API token. Stored locally; never sent except to the provider.",
+            help=(
+                "The API token. Stored locally; never sent except to the provider. "
+                "Omit it in an interactive terminal to enter the token hidden — "
+                "keeping it out of shell history and process listings."
+            ),
         ),
-    ],
+    ] = None,
 ):
     renderer = get_renderer()
     if provider == "comfy-cloud":
@@ -66,8 +104,23 @@ def set_cmd(
             details={"provider": provider},
         )
         raise typer.Exit(code=1)
+    # An omitted --key prompts hidden on an interactive terminal (#1334): the
+    # token stays out of shell history and process listings. Piped stdin and
+    # --json never prompt — they get the actionable error below instead.
+    if key is None:
+        prompted = _prompt_hidden_key(renderer)
+        if prompted:
+            key = prompted
     if not key:
-        renderer.error(code="auth_invalid_key", message="--key cannot be empty.")
+        if key is not None:
+            renderer.error(code="auth_invalid_key", message="--key cannot be empty.")
+            raise typer.Exit(code=1)
+        renderer.error(
+            code="auth_key_required",
+            message="No --key given and no interactive terminal to enter the token in.",
+            hint="pass --key <KEY>, or run from an interactive terminal to enter the token hidden",
+            details={"provider": provider},
+        )
         raise typer.Exit(code=1)
     try:
         record = store.set(provider, key)
