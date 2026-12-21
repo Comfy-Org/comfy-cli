@@ -1177,8 +1177,9 @@ Hard-won lessons per domain. Not a tutorial — a reference card.
 - For instrumental: set lyrics to empty string `""`
 - Wire both positive AND negative to same TextEncode output when cfg=1.0
 - **Uploaded audio loads on cloud.** `comfy --json upload <file> --where cloud`,
-  then set `LoadAudio`'s `audio` to `data.uploads[0].cloud_name` (the file's
-  sha256 plus its extension). When the audio is generated in the same job,
+  then set `LoadAudio`'s `audio` to `data.uploads[0].cloud_name`. Always read
+  that value from the upload response; the server assigns it, so never derive
+  it from the file. When the audio is generated in the same job,
   still prefer wiring it by connection into the consumer (e.g. KlingAvatar
   `sound_file`) over a download/upload round trip.
 - **Emotional TTS:** `eleven_multilingual_v2` is a flat reader. For real emotion
@@ -1248,8 +1249,9 @@ assembled film; if review fails a scene, fix and re-run the graph (the
 extra assembly cost is small next to the video generations). The
 job-boundary alternative (save clips → download → `assets push` →
 LoadVideo in a second graph) is the fallback for a genuine review gate —
-and it works on cloud: an uploaded video loads in `LoadVideo` by its
-`cloud_name`, the same way an uploaded image loads in `LoadImage`.
+and it works on cloud: an uploaded video loads by setting `LoadVideo`'s `file`
+input to its `cloud_name`, the same way an uploaded image loads via
+`LoadImage`'s `image`.
 
 Some steps don't belong in a Comfy graph at all — final assembly, format
 conversion, timing/structure analysis of generated media. Comfy outputs are
