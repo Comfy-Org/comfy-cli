@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ipaddress
 import re
-import unicodedata
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
@@ -30,6 +29,16 @@ MODEL_RESOLVE_BATCH_SIZE: Final = 32
 _SAFE_SEGMENT: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}")
 _MAX_MODEL_FILENAME_BYTES: Final = 255
 _FILENAME_FORBIDDEN: Final = '/\\:*?"<>|'
+# Go's ``unicode.Cf`` (Unicode 15.0, as the builder's Go ships it), pinned because
+# ``unicodedata`` follows the running Python: 3.10 has Unicode 13 and would pass
+# U+0890 and U+1343F, which the builder refuses.
+_GO_FORMAT_RANGES: Final = (
+    (0x00AD, 0x00AD), (0x0600, 0x0605), (0x061C, 0x061C), (0x06DD, 0x06DD), (0x070F, 0x070F),
+    (0x0890, 0x0891), (0x08E2, 0x08E2), (0x180E, 0x180E), (0x200B, 0x200F), (0x202A, 0x202E),
+    (0x2060, 0x2064), (0x2066, 0x206F), (0xFEFF, 0xFEFF), (0xFFF9, 0xFFFB), (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD), (0x13430, 0x1343F), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+)  # fmt: skip
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
 _MAX_MODEL_DIR: Final = 255
 _RESERVED_MODEL_ROOTS: Final = frozenset({"configs", "custom_nodes"})
@@ -302,7 +311,7 @@ def _filename_problem(value: str) -> str | None:
     if ".." in value:
         return "the name has two dots in a row"
     if forbidden := next((char for char in value if char in _FILENAME_FORBIDDEN), None):
-        return f"the name has {forbidden!r}; a filename can't use any of / \\ : * ? \" < > |"
+        return f"the name has '{forbidden}'; a filename can't use any of / \\ : * ? \" < > |"
     if value[0] in ".- ":
         return {".": "the name starts with a dot", "-": "the name starts with a dash"}.get(
             value[0], "the name starts with a space"
@@ -310,9 +319,20 @@ def _filename_problem(value: str) -> str | None:
     if value.endswith(" "):
         return "the name ends with a space"
     for char in value:
-        if unicodedata.category(char) in ("Cc", "Cf") or (char.isspace() and char != " "):
+        if _go_invisible(char):
             return f"the name has an invisible or control character (U+{ord(char):04X}); only plain spaces are kept"
     return None
+
+
+def _go_invisible(char: str) -> bool:
+    """Go's ``unicode.IsControl``, ``unicode.Cf`` or ``unicode.IsSpace`` other than a
+    plain space, from pinned tables so every Python reads them as the builder does."""
+    point = ord(char)
+    if point < 0x20 or 0x7F <= point <= 0x9F:
+        return True
+    if char != " " and char in _GO_SPACE:
+        return True
+    return any(low <= point <= high for low, high in _GO_FORMAT_RANGES)
 
 
 def _valid_filename(value: str) -> bool:

@@ -848,6 +848,9 @@ BUILDER_REFUSED_FILENAMES = [
     "nbsp\xa0here",
     "ideo\u3000space",
     "lone\udcffsurrogate",
+    "arabic\u0890mark",
+    "hieroglyph\U0001343fformat",
+    "tag\U000e0041char",
 ]
 
 
@@ -866,6 +869,7 @@ def test_filenames_the_builder_refuses_fail(value: str) -> None:
     [
         pytest.param("trail .safetensors ", "ends with a space", id="trailing-space"),
         pytest.param("a:b.safetensors", "':'", id="forbidden-character"),
+        pytest.param("a\\b.safetensors", "has '\\'", id="backslash-shown-once"),
         pytest.param("bidi\u202egnp.safetensors", "U+202E", id="invisible-character"),
         pytest.param(".hidden.safetensors", "starts with a dot", id="leading-dot"),
     ],
