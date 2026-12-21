@@ -176,7 +176,8 @@ def test_prompt_hidden_key_asked_only_on_a_tty(monkeypatch):
     monkeypatch.setitem(
         __import__("sys").modules,
         "termios",
-        types.SimpleNamespace(tcgetattr=lambda _fd: {"iflag": 0, "lflag": 0}),
+        # tcgetattr returns the positional [iflag, oflag, cflag, lflag, ...].
+        types.SimpleNamespace(tcgetattr=lambda _fd: [0, 0, 0, 0, 9600, 9600, b""]),
     )
     assert auth_command._prompt_hidden_key(_FakeRenderer(False)) == "tok123"
     assert asked, "interactive tty must be prompted"

@@ -118,7 +118,10 @@ def _posix_echo_can_be_suppressed() -> bool:
         # ImportError: termios is POSIX-only; the branch above never calls
         # this on Windows.
         return False
-    return "iflag" in attrs and "lflag" in attrs
+    # tcgetattr returns the positional [iflag, oflag, cflag, lflag, ispeed,
+    # ospeed, cc]; getpass suppresses echo through index 3, so a list long
+    # enough to carry it means the probe can drive the terminal.
+    return len(attrs) >= 4
 
 
 @app.command("list", help="List third-party API-key providers (civitai, huggingface).")
