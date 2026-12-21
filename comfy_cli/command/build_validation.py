@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import unicodedata
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
@@ -23,8 +24,12 @@ MODEL_RESOLVE_BATCH_SIZE: Final = 32
 # comfy-builder's own model rules (``definition.validateModels`` and
 # ``common.ValidModelDir``), so a spec its release cut would refuse is refused here,
 # before any upload, with every problem at once. The reasons are the builder's words,
-# so what this prints reads the same as what a save or a cut would say.
+# so what this prints reads the same as what a save or a cut would say; a refused
+# filename also says what is wrong with it. Folders keep ``_SAFE_SEGMENT``; a model's
+# filename follows ``common.ValidModelFilename`` (``_filename_problem``).
 _SAFE_SEGMENT: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}")
+_MAX_MODEL_FILENAME_BYTES: Final = 255
+_FILENAME_FORBIDDEN: Final = '/\\:*?"<>|'
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
 _MAX_MODEL_DIR: Final = 255
 _RESERVED_MODEL_ROOTS: Final = frozenset({"configs", "custom_nodes"})
@@ -280,8 +285,38 @@ def _valid_model_dir(value: str, directories: frozenset[str] | None) -> bool:
     return True
 
 
+def _filename_problem(value: str) -> str | None:
+    """``common.ValidModelFilename``: what keeps *value* from being one file name
+    under a model folder, in plain words, or None when the builder takes it. Spaces,
+    brackets, ``+``, other punctuation and non-English letters are kept, so a name
+    people already use, and the workflows that name it, need no renaming. A trailing
+    dot and a Windows device name stay accepted, as the builder keeps them."""
+    if not value:
+        return "the name is empty"
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        return "the name is not valid UTF-8"
+    if size > _MAX_MODEL_FILENAME_BYTES:
+        return f"the name is {size} bytes; the limit is {_MAX_MODEL_FILENAME_BYTES}"
+    if ".." in value:
+        return "the name has two dots in a row"
+    if forbidden := next((char for char in value if char in _FILENAME_FORBIDDEN), None):
+        return f"the name has {forbidden!r}; a filename can't use any of / \\ : * ? \" < > |"
+    if value[0] in ".- ":
+        return {".": "the name starts with a dot", "-": "the name starts with a dash"}.get(
+            value[0], "the name starts with a space"
+        )
+    if value.endswith(" "):
+        return "the name ends with a space"
+    for char in value:
+        if unicodedata.category(char) in ("Cc", "Cf") or (char.isspace() and char != " "):
+            return f"the name has an invisible or control character (U+{ord(char):04X}); only plain spaces are kept"
+    return None
+
+
 def _valid_filename(value: str) -> bool:
-    return _SAFE_SEGMENT.fullmatch(value) is not None and ".." not in value
+    return _filename_problem(value) is None
 
 
 def _go_url(value: str) -> tuple[str, str, str] | None:
@@ -476,8 +511,8 @@ def model_rule_problems(
         if isinstance(model_type, str) and not _valid_model_dir(model_type, directories):
             refuse(f"{location}.type", _MODEL_DIR_REASON)
         filename = entry.get("filename")
-        if isinstance(filename, str) and _go_trim(filename) and not _valid_filename(filename):
-            refuse(f"{location}.filename", "must be a safe filename")
+        if isinstance(filename, str) and _go_trim(filename) and (problem := _filename_problem(filename)):
+            refuse(f"{location}.filename", f"must be a safe filename: {problem}")
         if local:
             continue
         if link := _link_problem(entry, wire):

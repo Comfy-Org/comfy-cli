@@ -335,7 +335,7 @@ def test_pretty_remote_output_keeps_none_and_lookup_errors_distinct(
 PASTED_MODELS: list[JsonObject] = [
     {"type": "Loras", "sourceUri": "https://h.example/a.safetensors"},
     {"type": "loras", "sourceUri": "https://civitai.com/api/download/models/128713"},
-    {"type": "loras", "filename": "add_detail (v1.1).safetensors", "sourceUri": "https://h.example/b.safetensors"},
+    {"type": "loras", "filename": "add_detail: v1.1.safetensors", "sourceUri": "https://h.example/b.safetensors"},
     {"type": "loras", "sha256": "8A0B5F4C2E", "sourceUri": "https://h.example/c.safetensors"},
 ]
 
@@ -360,7 +360,7 @@ def test_validate_names_every_model_entry_the_builder_would_refuse(workspace: Pa
     assert result.exit_code == 1
     assert _refused(result) == {
         "https://civitai.com/api/download/models/128713": "filename",
-        "add_detail (v1.1).safetensors": "filename",
+        "add_detail: v1.1.safetensors": "filename",
         "https://h.example/c.safetensors": "sha256",
     }
     assert _envelope(result)["error"]["message"].startswith("3 problems the builder would refuse this build for:")
@@ -414,6 +414,14 @@ def test_pretty_validate_prints_each_problem_on_its_own_line(workspace: Path) ->
         ),
         pytest.param(
             {"type": "loras", "filename": "  ", "sourceUri": "https://h.example/x.safetensors"}, id="blank-filename"
+        ),
+        pytest.param(
+            {"type": "loras", "filename": "lcm sdxl.safetensors", "sourceUri": "https://h.example/x.safetensors"},
+            id="a-filename-with-a-space",
+        ),
+        pytest.param(
+            {"type": "loras", "filename": "水墨画 [LoRA] v1+.safetensors", "blobId": "blob-1"},
+            id="a-filename-with-brackets-plus-and-non-english-letters",
         ),
         pytest.param(
             {"type": "loras", "sourceUri": "https://h.example/x.safetensors", "sha256": ""}, id="empty-sha256"
@@ -777,22 +785,108 @@ def test_a_case_variant_passes_without_the_builders_list() -> None:
     assert _valid_model_dir("Loras", DIRECTORIES) is False
 
 
-#: Each row checked against Go ``definition.ValidFilename``, under go1.26.4.
+#: The cases of cloud's ``TestValidModelFilename`` (``common.ValidModelFilename``,
+#: which ``definition.ValidFilename`` calls), so comfy-cli takes exactly the names
+#: the builder takes.
+BUILDER_VALID_FILENAMES = [
+    "model.safetensors",
+    "0name",
+    "My-File_1.2.bin",
+    "a" + "b" * 254,
+    "tile (the good one).safetensors",
+    "epicrealism (1).safetensors",
+    "my model (1).safetensors",
+    "a+.pt",
+    "Anything-V3.2++.safetensors",
+    "Ghibli_style_Flux 9B.safetensors",
+    "lcm sdxl.safetensors",
+    "Abstract Painting - Style [LoRA] - Pony V6 XL.safetensors",
+    "_underscore.safetensors",
+    "[LoRA] first.safetensors",
+    "it's & co, 50% #1 $HOME `x`.safetensors",
+    "画.safetensors",
+    "水墨画 v1.safetensors",
+    "café.safetensors",
+    "CONSOLE.safetensors",
+    "nul2.bin",
+    "aux.safetensors",
+    "CON",
+    "trailing-dot.",
+    "é" * 127 + "a",
+]
+BUILDER_REFUSED_FILENAMES = [
+    "",
+    ".",
+    "..",
+    ".hidden",
+    "-lead",
+    " lead",
+    "trail ",
+    "a/b",
+    "a\\b",
+    "../x",
+    "a..b",
+    "..\\x",
+    "a" + "b" * 255,
+    "é" * 128,
+    "a:b.safetensors",
+    "a*b",
+    "a?b",
+    'a"b',
+    "a<b",
+    "a>b",
+    "a|b",
+    "tab\there",
+    "new\nline",
+    "cr\rhere",
+    "nul\x00here",
+    "esc\x1bhere",
+    "del\x7fhere",
+    "c1\x85here",
+    "bidi\u202egnp.safetensors",
+    "zero\u200bwidth",
+    "nbsp\xa0here",
+    "ideo\u3000space",
+    "lone\udcffsurrogate",
+]
+
+
+@pytest.mark.parametrize("value", BUILDER_VALID_FILENAMES)
+def test_filenames_the_builder_accepts_pass(value: str) -> None:
+    assert _valid_filename(value) is True
+
+
+@pytest.mark.parametrize("value", BUILDER_REFUSED_FILENAMES)
+def test_filenames_the_builder_refuses_fail(value: str) -> None:
+    assert _valid_filename(value) is False
+
+
 @pytest.mark.parametrize(
-    ("value", "valid"),
+    ("filename", "says"),
     [
-        pytest.param("x.safetensors", True, id="plain"),
-        pytest.param("a.b.c", True, id="dots"),
-        pytest.param("..", False, id="dot-dot"),
-        pytest.param("a..b", False, id="dot-dot-inside"),
-        pytest.param(".hidden", False, id="leading-dot"),
-        pytest.param("a/b", False, id="separator"),
-        pytest.param("a b", False, id="space"),
-        pytest.param("a" * 256, False, id="too-long"),
+        pytest.param("trail .safetensors ", "ends with a space", id="trailing-space"),
+        pytest.param("a:b.safetensors", "':'", id="forbidden-character"),
+        pytest.param("bidi\u202egnp.safetensors", "U+202E", id="invisible-character"),
+        pytest.param(".hidden.safetensors", "starts with a dot", id="leading-dot"),
     ],
 )
-def test_filenames_as_the_builder_reads_them(value: str, valid: bool) -> None:
-    assert _valid_filename(value) is valid
+def test_a_refused_filename_says_what_is_wrong_with_it(workspace: Path, filename: str, says: str) -> None:
+    # Given
+    write_spec(
+        workspace,
+        models=[{"type": "loras", "filename": filename, "sourceUri": "https://h.example/x.safetensors"}],
+        nodes=[],
+    )
+
+    # When
+    result = _invoke(workspace)
+
+    # Then
+    assert result.exit_code == 1
+    [issue] = _envelope(result)["error"]["details"]["invalid"]
+    assert issue["field"] == "definition.models[0].filename"
+    assert issue["reason"].startswith("must be a safe filename: ")
+    assert says in issue["reason"]
 
 
 def test_one_problem_is_counted_singular_and_names_its_model(workspace: Path) -> None:
