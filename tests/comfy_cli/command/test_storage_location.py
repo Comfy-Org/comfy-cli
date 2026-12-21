@@ -457,7 +457,9 @@ def test_a_test_no_daemon_answers_in_30_seconds_is_unavailable_never_a_timeout(a
 
     result = _invoke("test", "assets")
 
-    assert time.monotonic() - started >= 31.0
+    # Windows monotonic() ticks in milliseconds, so 31.000 s measured as 270.234 - 239.234
+    # is 30.99999999999997 in floats. Allow one clock tick; the point is "waited ~31 s".
+    assert time.monotonic() - started >= 31.0 - 0.02
     assert result.exit_code == 1
     error = _envelope(result)["error"]
     assert error["code"] == "storage_location_unavailable"
