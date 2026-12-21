@@ -9,6 +9,7 @@ Comfy Cloud sign-in lives in a separate namespace — see ``comfy cloud``.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import sys
 from typing import Annotated
@@ -31,16 +32,50 @@ def _stdin_is_interactive() -> bool:
     ``isatty()`` alone lies on Windows: a handle to the NUL device (``... <
     NUL``, a service's default stdin, a CI runner's step stdin) reports
     ``isatty() == True`` but can never answer a prompt — the read would hang
-    forever. A real console also answers ``os.get_terminal_size``; NUL and
-    pipes raise ``OSError``.
+    forever.
     """
     if sys.stdin is None or not sys.stdin.isatty():
         return False
+    if os.name == "nt":
+        return _windows_stdin_is_console()
+    # POSIX: a console answers TIOCGWINSZ; NUL and pipes raise OSError.
     try:
         os.get_terminal_size(sys.stdin.fileno())
     except (OSError, ValueError):
         return False
     return True
+    # POSIX: a console answers TIOCGWINSZ; NUL and pipes raise OSError.
+    if os.name == "nt":
+        return _windows_stdin_is_console()
+    # POSIX: a console answers TIOCGWINSZ; NUL and pipes raise OSError.
+    try:
+        os.get_terminal_size(sys.stdin.fileno())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _windows_stdin_is_console() -> bool:
+    """``GetConsoleMode`` on the stdin handle: console input answers, NUL and
+    pipes fail.
+
+    ``os.get_terminal_size`` is the wrong probe on Windows: it is implemented
+    with ``GetConsoleScreenBufferInfo``, which needs a console *output*
+    buffer, while stdin is a console *input* handle — a real console fails
+    that check too, so ``auth set`` would never prompt on Windows.
+    """
+    import msvcrt
+
+    try:
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        GetConsoleMode = kernel32.GetConsoleMode
+        GetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        GetConsoleMode.restype = ctypes.c_int
+        mode = ctypes.c_uint32()
+        return bool(GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(mode)))
+    except (OSError, ValueError):
+        return False
 
 
 def _prompt_hidden_key(renderer) -> str | None:
@@ -54,7 +89,12 @@ def _prompt_hidden_key(renderer) -> str | None:
         return None
     if not _stdin_is_interactive():
         return None
-    return typer.prompt("API token", hide_input=True)
+    try:
+        return typer.prompt("API token", hide_input=True)
+    except typer.Abort:
+        # Ctrl-C at a hidden prompt raises Abort, not KeyboardInterrupt; the
+        # tracking contract records a Ctrl-C exit as exit code 130.
+        raise typer.Exit(code=130) from None
 
 
 @app.command("list", help="List third-party API-key providers (civitai, huggingface).")

@@ -35,13 +35,14 @@ def cli_env(tmp_path):
     return env
 
 
-def _run(args, env):
+def _run(args, env, stdin=None):
     return subprocess.run(
         [sys.executable, "-m", "comfy_cli", *args],
         capture_output=True,
         text=True,
         env=env,
         check=False,
+        stdin=stdin,
     )
 
 
@@ -89,7 +90,7 @@ def test_auth_set_without_key_in_json_fails_with_auth_key_required(cli_env):
 def test_auth_set_without_key_on_piped_stdin_fails_clearly(cli_env):
     """A non-interactive pretty run cannot prompt either: it fails with the
     same registered error instead of waiting forever."""
-    res = _run(["auth", "set", "civitai"], {**cli_env, "COMFY_OUTPUT": "pretty"})
+    res = _run(["auth", "set", "civitai"], {**cli_env, "COMFY_OUTPUT": "pretty"}, stdin=subprocess.DEVNULL)
     assert res.returncode != 0, res.stdout
     assert "auth_key_required" in (res.stderr + res.stdout)
 
@@ -102,6 +103,54 @@ def test_auth_set_explicit_empty_key_still_auth_invalid_key(cli_env):
     assert env["error"]["code"] == "auth_invalid_key"
 
 
+class _FakeRenderer:
+    def __init__(self, is_json=False):
+        self._is_json = is_json
+
+    def is_json(self):
+        return self._is_json
+
+
+class _FakeStdin:
+    def __init__(self, tty=True):
+        self._tty = tty
+
+    def isatty(self):
+        return self._tty
+
+    def fileno(self):
+        return 0
+
+
+class _FakeMsvcrt:
+    """Stands in for the Windows-only msvcrt module on any platform."""
+
+    handle = 999
+
+    @classmethod
+    def get_osfhandle(cls, _fd):
+        return cls.handle
+
+
+def _fake_getconsolemode(result):
+    """A kernel32.GetConsoleMode standing in for a real console answer.
+
+    Returns the object ``ctypes.WinDLL(...)`` should produce: something whose
+    ``GetConsoleMode`` answers ``result`` whatever handle it is given."""
+
+    class _Kernel32:
+        pass
+
+    k32 = _Kernel32()
+
+    def _GetConsoleMode(_handle, _mode):
+        return result
+
+    # A plain function so the argtypes/restype assignments in the probe work.
+    k32.GetConsoleMode = _GetConsoleMode
+    return k32
+
+
 def test_prompt_hidden_key_asked_only_on_a_tty(monkeypatch):
     """The hidden prompt runs only on an interactive, non-JSON session."""
     from comfy_cli.auth import command as auth_command
@@ -112,54 +161,50 @@ def test_prompt_hidden_key_asked_only_on_a_tty(monkeypatch):
         asked.append(a)
         return "tok123"
 
-    class FakeRenderer:
-        def __init__(self, is_json):
-            self._is_json = is_json
-
-        def is_json(self):
-            return self._is_json
-
     monkeypatch.setattr(auth_command.typer, "prompt", fake_prompt)
-    monkeypatch.setattr(
-        auth_command.sys,
-        "stdin",
-        type("S", (), {"isatty": staticmethod(lambda: True), "fileno": staticmethod(lambda: 0)})(),
-    )
+    # Force the POSIX probe branch so this test is not platform-dependent.
+    monkeypatch.setattr(auth_command.os, "name", "posix")
+    monkeypatch.setattr(auth_command.sys, "stdin", _FakeStdin(tty=True))
     monkeypatch.setattr(auth_command.os, "get_terminal_size", lambda _fd: os.terminal_size((80, 24)))
-    assert auth_command._prompt_hidden_key(FakeRenderer(False)) == "tok123"
+    assert auth_command._prompt_hidden_key(_FakeRenderer(False)) == "tok123"
     assert asked, "interactive tty must be prompted"
 
     # --json never prompts, even on a tty.
-    assert auth_command._prompt_hidden_key(FakeRenderer(True)) is None
+    assert auth_command._prompt_hidden_key(_FakeRenderer(True)) is None
     # Piped stdin never prompts.
-    monkeypatch.setattr(auth_command.sys, "stdin", type("S", (), {"isatty": staticmethod(lambda: False)})())
-    assert auth_command._prompt_hidden_key(FakeRenderer(False)) is None
+    monkeypatch.setattr(auth_command.sys, "stdin", _FakeStdin(tty=False))
+    assert auth_command._prompt_hidden_key(_FakeRenderer(False)) is None
+
+
+def test_windows_stdin_check_rejects_nul_and_accepts_console(monkeypatch):
+    """Windows: NUL reports isatty() == True but never answers a prompt, so it
+    must fail the check; a real console input handle passes GetConsoleMode."""
+    from comfy_cli.auth import command as auth_command
+
+    monkeypatch.setattr(auth_command.os, "name", "nt")
+    monkeypatch.setattr(auth_command.sys, "stdin", _FakeStdin(tty=True))
+    monkeypatch.setitem(__import__("sys").modules, "msvcrt", _FakeMsvcrt)
+
+    # NUL and pipes fail GetConsoleMode (returns 0) — the gate refuses.
+    monkeypatch.setattr(auth_command.ctypes, "WinDLL", staticmethod(lambda *a, **k: _fake_getconsolemode(0)))
+    assert auth_command._stdin_is_interactive() is False
+
+    # A real console input handle succeeds (nonzero) — the gate prompts.
+    monkeypatch.setattr(auth_command.ctypes, "WinDLL", staticmethod(lambda *a, **k: _fake_getconsolemode(1)))
+    assert auth_command._stdin_is_interactive() is True
 
 
 def test_prompt_hidden_key_nul_stdin_does_not_prompt(monkeypatch):
-    """Windows: stdin from NUL reports isatty() == True but can never answer a
-    prompt — it must not hang the command; the caller fails instead."""
+    """The Windows NUL case end to end: no prompt, the caller fails instead of
+    hanging the command."""
     from comfy_cli.auth import command as auth_command
 
-    class FakeRenderer:
-        def is_json(self):
-            return False
-
-    class FakeStdin:
-        def isatty(self):
-            return True
-
-        def fileno(self):
-            return 0
-
-    monkeypatch.setattr(auth_command.sys, "stdin", FakeStdin())
-
-    def raise_oserror(_fd):
-        raise OSError(25, "Inappropriate ioctl for device")
-
-    monkeypatch.setattr(auth_command.os, "get_terminal_size", raise_oserror)
+    monkeypatch.setattr(auth_command.os, "name", "nt")
+    monkeypatch.setattr(auth_command.sys, "stdin", _FakeStdin(tty=True))
+    monkeypatch.setitem(__import__("sys").modules, "msvcrt", _FakeMsvcrt)
+    monkeypatch.setattr(auth_command.ctypes, "WinDLL", staticmethod(lambda *a, **k: _fake_getconsolemode(0)))
     assert auth_command._stdin_is_interactive() is False
-    assert auth_command._prompt_hidden_key(FakeRenderer()) is None
+    assert auth_command._prompt_hidden_key(_FakeRenderer()) is None
 
 
 def test_auth_remove_idempotent(cli_env):
