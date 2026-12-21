@@ -89,12 +89,36 @@ def _prompt_hidden_key(renderer) -> str | None:
         return None
     if not _stdin_is_interactive():
         return None
+    if os.name != "nt" and not _posix_echo_can_be_suppressed():
+        # getpass falls back to reading with echo on when it cannot drive the
+        # terminal: the token would land in the terminal and its transcript.
+        # Refusing beats half-hiding a credential.
+        return None
     try:
         return typer.prompt("API token", hide_input=True)
     except typer.Abort:
         # Ctrl-C at a hidden prompt raises Abort, not KeyboardInterrupt; the
         # tracking contract records a Ctrl-C exit as exit code 130.
         raise typer.Exit(code=130) from None
+
+
+def _posix_echo_can_be_suppressed() -> bool:
+    """termios can drive this stdin, so a hidden prompt really hides.
+
+    ``getpass.getpass`` (what ``typer.prompt(hide_input=True)`` reaches) turns
+    a termios failure into a "Warning: Password input may be echoed" and reads
+    the secret in plain sight. Probing with the same calls getpass makes turns
+    that fallback into a refusal.
+    """
+    import termios
+
+    try:
+        attrs = termios.tcgetattr(sys.stdin.fileno())
+    except (ImportError, termios.error, OSError, ValueError):
+        # ImportError: termios is POSIX-only; the branch above never calls
+        # this on Windows.
+        return False
+    return "iflag" in attrs and "lflag" in attrs
 
 
 @app.command("list", help="List third-party API-key providers (civitai, huggingface).")

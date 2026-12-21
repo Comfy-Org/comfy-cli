@@ -82,7 +82,7 @@ def test_auth_set_without_key_in_json_fails_with_auth_key_required(cli_env):
     """--json must never prompt: an omitted --key fails with the actionable
     error envelope instead of hanging on a read."""
     res = _run(["--json", "auth", "set", "civitai"], cli_env)
-    assert res.returncode != 0, res.stdout
+    assert res.returncode == 1, res.stdout
     env = _last_json(res.stdout)
     assert env["error"]["code"] == "auth_key_required"
     assert "abcd" not in json.dumps(env)
@@ -92,14 +92,14 @@ def test_auth_set_without_key_on_piped_stdin_fails_clearly(cli_env):
     """A non-interactive pretty run cannot prompt either: it fails with the
     same registered error instead of waiting forever."""
     res = _run(["auth", "set", "civitai"], {**cli_env, "COMFY_OUTPUT": "pretty"}, stdin=subprocess.DEVNULL)
-    assert res.returncode != 0, res.stdout
+    assert res.returncode == 1, res.stdout
     assert "auth_key_required" in (res.stderr + res.stdout)
 
 
 def test_auth_set_explicit_empty_key_still_auth_invalid_key(cli_env):
     """--key '' is an explicit empty value, not a prompt request."""
     res = _run(["--json", "auth", "set", "civitai", "--key", ""], cli_env)
-    assert res.returncode != 0
+    assert res.returncode == 1
     env = _last_json(res.stdout)
     assert env["error"]["code"] == "auth_invalid_key"
 
@@ -158,8 +158,8 @@ def test_prompt_hidden_key_asked_only_on_a_tty(monkeypatch):
 
     asked = []
 
-    def fake_prompt(*a, **k):
-        asked.append(a)
+    def fake_prompt(*args, **kwargs):
+        asked.append((args, kwargs))
         return "tok123"
 
     monkeypatch.setattr(auth_command.typer, "prompt", fake_prompt)
@@ -171,8 +171,18 @@ def test_prompt_hidden_key_asked_only_on_a_tty(monkeypatch):
     fake_posix = types.SimpleNamespace(name="posix", get_terminal_size=lambda _fd: os.terminal_size((80, 24)))
     monkeypatch.setattr(auth_command, "os", fake_posix)
     monkeypatch.setattr(auth_command.sys, "stdin", _FakeStdin(tty=True))
+    # A termios that can drive the terminal: the branch is POSIX-only, so the
+    # test must not depend on a real termios module existing.
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "termios",
+        types.SimpleNamespace(tcgetattr=lambda _fd: {"iflag": 0, "lflag": 0}),
+    )
     assert auth_command._prompt_hidden_key(_FakeRenderer(False)) == "tok123"
     assert asked, "interactive tty must be prompted"
+    # The no-echo property is the point of the feature: assert the flag, not
+    # just that the prompt happened.
+    assert asked[0][1].get("hide_input") is True
 
     # --json never prompts, even on a tty.
     assert auth_command._prompt_hidden_key(_FakeRenderer(True)) is None
@@ -204,6 +214,31 @@ def test_windows_stdin_check_rejects_nul_and_accepts_console(monkeypatch):
         auth_command.ctypes, "WinDLL", staticmethod(lambda *a, **k: _fake_getconsolemode(1)), raising=False
     )
     assert auth_command._stdin_is_interactive() is True
+
+
+def test_prompt_hidden_key_posix_echo_unsuppressible_refuses(monkeypatch):
+    """POSIX: a stdin that passes the tty checks but whose termios cannot be
+    driven (a getpass echo fallback waiting to happen) must be refused, not
+    read with echo on."""
+    from comfy_cli.auth import command as auth_command
+
+    class FakeTermios:
+        class error(Exception):
+            pass
+
+        @staticmethod
+        def tcgetattr(_fd):
+            raise FakeTermios.error("cannot drive this terminal")
+
+    fake_posix = types.SimpleNamespace(name="posix", get_terminal_size=lambda _fd: os.terminal_size((80, 24)))
+    monkeypatch.setattr(auth_command, "os", fake_posix)
+    monkeypatch.setattr(auth_command.sys, "stdin", _FakeStdin(tty=True))
+    monkeypatch.setitem(__import__("sys").modules, "termios", FakeTermios)
+
+    prompted = []
+    monkeypatch.setattr(auth_command.typer, "prompt", lambda *a, **k: prompted.append(1) or "tok")
+    assert auth_command._prompt_hidden_key(_FakeRenderer(False)) is None
+    assert not prompted, "must refuse instead of reading with echo on"
 
 
 def test_prompt_hidden_key_nul_stdin_does_not_prompt(monkeypatch):
