@@ -44,15 +44,6 @@ def _stdin_is_interactive() -> bool:
     except (OSError, ValueError):
         return False
     return True
-    # POSIX: a console answers TIOCGWINSZ; NUL and pipes raise OSError.
-    if os.name == "nt":
-        return _windows_stdin_is_console()
-    # POSIX: a console answers TIOCGWINSZ; NUL and pipes raise OSError.
-    try:
-        os.get_terminal_size(sys.stdin.fileno())
-    except (OSError, ValueError):
-        return False
-    return True
 
 
 def _windows_stdin_is_console() -> bool:
