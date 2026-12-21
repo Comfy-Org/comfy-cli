@@ -330,6 +330,10 @@ def test_is_outdated_incomparable_sha_vs_version_not_flagged():
     # exactly one parses → incomparable, must NOT false-positive
     assert outdated_cmd._is_outdated("abc1234def", "v0.3.41") is False
     assert outdated_cmd._is_outdated("v0.3.41", "abc1234def") is False
+    # a SHA that happens to be valid PEP 440 ("0a12345" = pre-release) is still a SHA
+    assert outdated_cmd._is_outdated("0a12345", "v0.3.41") is False
+    assert outdated_cmd._is_outdated("1234567", "v0.3.41") is False
+    assert outdated_cmd._is_outdated("0a12345", "0b67890") is True
 
 
 def test_shallow_core_checkout_not_falsely_flagged(tmp_path, monkeypatch):

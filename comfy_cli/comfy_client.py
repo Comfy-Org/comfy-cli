@@ -34,6 +34,7 @@ from comfy_cli.http import (
 )
 from comfy_cli.http import assert_safe_url as _assert_safe_url
 from comfy_cli.target import Target
+from comfy_cli.workflow_source import workflow_source_headers
 
 # Transient HTTP failures during polling should back off and retry, not abort.
 # Only idempotent requests are retried in-request, for 429 and transient 5xx
@@ -140,6 +141,18 @@ class HTTPError(Exception):
         self.body = body
         self.retry_after = retry_after
         self.www_authenticate = www_authenticate
+
+
+class CloudProjectRefused(HTTPError):
+    """Cloud refused the project the request named in X-Comfy-Project-ID."""
+
+    def __init__(
+        self, status: int, message: str, body: str = "", *, project_id: str, reason: str, server_message: str, **kwargs
+    ):
+        super().__init__(status, message, body, **kwargs)
+        self.project_id = project_id
+        self.reason = reason
+        self.server_message = server_message
 
 
 class Unauthenticated(Exception):
@@ -362,13 +375,26 @@ class Client:
                     _retried=_retried,
                     _attempt=_attempt + 1,
                 )
-            raise HTTPError(
-                e.code,
-                e.reason or "HTTP error",
-                body_text,
-                retry_after=_parse_retry_after(getattr(e, "headers", None)),
-                www_authenticate=_www_authenticate(getattr(e, "headers", None)),
-            ) from e
+            extra: dict[str, Any] = {
+                "retry_after": _parse_retry_after(getattr(e, "headers", None)),
+                "www_authenticate": _www_authenticate(getattr(e, "headers", None)),
+            }
+            refused = None
+            if self.target.is_cloud and self.target.project_id:
+                from comfy_cli.cloud_project import refusal as project_refusal
+
+                refused = project_refusal(e.code, body_text)
+            if refused is not None:
+                raise CloudProjectRefused(
+                    e.code,
+                    e.reason or "HTTP error",
+                    body_text,
+                    project_id=self.target.project_id,
+                    reason=refused[0],
+                    server_message=refused[1],
+                    **extra,
+                ) from e
+            raise HTTPError(e.code, e.reason or "HTTP error", body_text, **extra) from e
 
     # ----- submit -----
 
@@ -426,7 +452,13 @@ class Client:
                 request_payload["partial_execution_targets"] = list(output_node_ids)
             return request_payload
 
-        resp = self._request("POST", ("prompt",), body_factory=payload, timeout=timeout)
+        resp = self._request(
+            "POST",
+            ("prompt",),
+            body_factory=payload,
+            timeout=timeout,
+            headers=(workflow_source_headers() or None) if self.target.is_cloud else None,
+        )
         if not isinstance(resp, dict) or "prompt_id" not in resp:
             raise HTTPError(200, "missing prompt_id in response", json.dumps(resp) if resp else "")
         return SubmitResult(
@@ -446,7 +478,7 @@ class Client:
         try:
             resp = self._request("GET", (self.target.history_path, prompt_id), timeout=timeout)
         except HTTPError as e:
-            if e.status == 404:
+            if e.status == 404 and not isinstance(e, CloudProjectRefused):
                 return None
             raise
         if not isinstance(resp, dict):
@@ -500,7 +532,7 @@ class Client:
         try:
             return self._request("GET", (self.target.jobs_path, encoded_id), timeout=timeout)
         except HTTPError as e:
-            if e.status == 404:
+            if e.status == 404 and not isinstance(e, CloudProjectRefused):
                 return None
             raise
 
@@ -613,6 +645,9 @@ class Client:
             if progress_probe is not None:
                 try:
                     signal = progress_probe()
+                except CloudProjectRefused:
+                    # A verdict on the request, not a flaky probe: waiting it out ends in a false timeout.
+                    raise
                 except Exception:  # noqa: BLE001 — a flaky probe must not abort the wait
                     signal = last_signal
                 if signal != last_signal:

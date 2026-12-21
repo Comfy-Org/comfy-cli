@@ -70,6 +70,26 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_302 = http_error_303 = http_error_307 = http_error_308 = http_error_301
 
 
+def same_origin(url: str, base_url: str) -> bool:
+    """Whether ``url`` has the scheme, host and port of ``base_url``.
+
+    The credential and the cloud project header go only to the Cloud origin
+    itself; a link or redirect elsewhere is untrusted.
+    """
+    try:
+        a, b = urllib.parse.urlsplit(url), urllib.parse.urlsplit(base_url)
+        default = {"http": 80, "https": 443}
+        return (
+            a.scheme.lower() == b.scheme.lower()
+            and bool(a.hostname)
+            and a.hostname == b.hostname
+            and (default.get(a.scheme.lower()) if a.port is None else a.port)
+            == (default.get(b.scheme.lower()) if b.port is None else b.port)
+        )
+    except ValueError:
+        return False
+
+
 def target_auth_headers(target) -> dict[str, str]:
     """Auth headers for a routing Target — cloud only.
 
@@ -89,6 +109,9 @@ def target_auth_headers(target) -> dict[str, str]:
     given both credentials it would authenticate at the gateway as the API
     key while handing partner-API nodes the OAuth identity, and the resulting
     401 could never refresh.
+
+    The selected cloud project rides here too, so it shares the ``is_cloud``
+    gate and reaches every authed Cloud call a command makes.
     """
     headers: dict[str, str] = {}
     if target.is_cloud:
@@ -96,6 +119,10 @@ def target_auth_headers(target) -> dict[str, str]:
             headers["Authorization"] = f"Bearer {target.auth_token}"
         elif target.api_key:
             headers["X-API-Key"] = target.api_key
+        if getattr(target, "project_id", None):
+            from comfy_cli.cloud_project import HEADER
+
+            headers[HEADER] = target.project_id
     return headers
 
 
@@ -547,5 +574,6 @@ def request_json(
         return status, None
     try:
         return status, json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+    # Any ValueError: json.loads also raises a plain one, e.g. for an integer past the digit limit.
+    except (ValueError, RecursionError):
         return status, None

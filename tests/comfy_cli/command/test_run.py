@@ -1820,6 +1820,39 @@ class TestExecutePartnerNodePreflight:
         MockCred.assert_called_once_with(partner_node_token=partner_node_token)
         assert MockExec.call_args.kwargs["extra_data"] == {"auth_token_comfy_org": "partner-node-token"}
 
+    @pytest.mark.parametrize(("host", "resolves"), [("127.0.0.1", True), ("10.0.0.5", False)])
+    def test_bundled_list_detection_sends_credential_only_to_loopback(self, tmp_path, host, resolves):
+        """With no catalog, a detection comes from the bundled name list alone.
+        It still gates spend, but must not ship the user's credential to a
+        non-loopback host over plain http."""
+        from comfy_cli.command.run.preflight import _static_partner_class_types
+
+        paid = sorted(_static_partner_class_types())[0]
+        path = tmp_path / "bundled.json"
+        path.write_text(json.dumps({"1": {"class_type": paid, "inputs": {}}}))
+        with (
+            patch("comfy_cli.command.run.check_comfy_server_running", return_value=True),
+            patch("comfy_cli.command.run._fetch_object_info", return_value={}),
+            patch(
+                "comfy_cli.command.run._resolve_partner_credential",
+                return_value=("auth_token_comfy_org", "tok"),
+            ) as MockCred,
+            patch("comfy_cli.command.run.ExecutionProgress"),
+            patch("comfy_cli.command.run.WorkflowExecution") as MockExec,
+        ):
+            mock_exec = MagicMock()
+            mock_exec.borrowed_client_id = False
+            MockExec.return_value = mock_exec
+            mock_exec.outputs = []
+            execute(str(path), host=host, port=8188, wait=True, timeout=30, allow_spend=True)
+
+        assert MockCred.called is resolves
+        extra = MockExec.call_args.kwargs.get("extra_data")
+        if resolves:
+            assert extra == {"auth_token_comfy_org": "tok"}
+        else:
+            assert not extra
+
     def test_non_partner_workflow_skips_preflight(self, workflow_file, monkeypatch):
         """The preflight must not gate ordinary workflows. ``_fetch_object_info``
         is allowed to be skipped when no partner nodes are present (or
@@ -2874,6 +2907,25 @@ class TestExecuteCloudSpendGate:
             # The gate fires before cloud auth/submit.
             mock_target.assert_not_called()
             MockClient.assert_not_called()
+
+    def test_cloud_spend_gate_fires_before_the_library_lookup(self, tmp_path, monkeypatch):
+        # Preflight may look a refused model up in the workspace's library, which
+        # resolves a cloud credential; the spend gate must refuse before that.
+        from comfy_cli.command.run import execute_cloud
+
+        monkeypatch.setattr("comfy_cli.command.run.sys.stdin.isatty", lambda: False, raising=False)
+        with (
+            patch("comfy_cli.cql.engine._load_from_target", return_value=self.CLOUD_OI),
+            patch("comfy_cli.command.run._preflight_validate") as preflight,
+            patch("comfy_cli.cloud_own_models.for_cloud") as for_cloud,
+            patch("comfy_cli.target.resolve_target") as mock_target,
+        ):
+            with pytest.raises(typer.Exit) as exc:
+                execute_cloud(self._wf(tmp_path), wait=False)
+            assert exc.value.exit_code == 1
+            preflight.assert_not_called()
+            for_cloud.assert_not_called()
+            mock_target.assert_not_called()
 
     def test_cloud_partner_node_allow_spend_proceeds(self, tmp_path):
         from comfy_cli.comfy_client import SubmitResult

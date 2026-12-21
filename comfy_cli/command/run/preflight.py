@@ -9,7 +9,9 @@ partner-API node detection (used to inject the right credential into
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
 import urllib.error
 
 import typer
@@ -24,6 +26,26 @@ from comfy_cli.output.sanitize import sanitize_markup
 # (e.g. `partner/video/ByteDance`). The category prefix is only the fallback —
 # the authoritative signal is the `api_node: true` flag.
 PARTNER_NODE_CATEGORY_PREFIXES = ("partner/",)
+
+
+@functools.lru_cache(maxsize=1)
+def _static_partner_class_types() -> frozenset[str]:
+    """Bundled partner-node class types, generated from Comfy Cloud's catalog by
+    ``scripts/generate_partner_node_list.py``. Used only when the target's
+    ``object_info`` is empty -- the catalog could not be loaded, or the host is
+    not a loopback so it was never fetched -- so a known paid node still asks
+    for consent instead of failing open."""
+    from importlib import resources
+
+    try:
+        raw = resources.files("comfy_cli.cql.data").joinpath("partner_node_class_types.json").read_text("utf-8")
+        return frozenset(json.loads(raw)["class_types"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:  # a missing data file must not break run
+        logging.getLogger(__name__).warning(
+            "bundled partner-node list unavailable (%s); spend gate cannot use it when the catalog is empty", exc
+        )
+        return frozenset()
+
 
 # Cap on what we'll pull off the wire for /object_info, success or error. A
 # real schema dump is a few MiB at most; the bound is there so a wedged or
@@ -126,8 +148,10 @@ def _preflight_validate(
     if not object_info:
         return
 
+    from comfy_cli.cql import model_assets
     from comfy_cli.cql.engine import Graph
 
+    model_assets.use_where(where)
     graph = Graph.from_object_info(object_info)
     validation = graph.validate_workflow(workflow)
     admitted: list[dict] = []
@@ -137,7 +161,7 @@ def _preflight_validate(
         admitted = admit_refused(graph, workflow, validation.get("errors", []), own_models)
         if admitted:
             validation = graph.validate_workflow(workflow)
-        note_refusals(workflow, validation.get("errors", []), own_models)
+        note_refusals(graph, workflow, validation.get("errors", []), own_models)
     if admitted and renderer.is_pretty():
         for row in admitted:
             pprint(
@@ -155,6 +179,8 @@ def _preflight_validate(
             suggestions = e.get("suggestions") or []
             if suggestions:
                 line += f" (did you mean: {', '.join(suggestions)}?)"
+            if e.get("library"):
+                line += f" — {e['library']}"
             hint_parts.append(line)
         renderer.error(
             code="workflow_unknown_nodes",
@@ -251,7 +277,11 @@ def _detect_partner_nodes(workflow: dict, object_info: dict) -> list[str]:
 
     Detection is primarily the authoritative ``api_node: true`` flag in
     object_info, with a ``partner/...`` category-prefix fallback for servers
-    that don't surface the flag.
+    that don't surface the flag. When the catalog is ``{}`` (unavailable),
+    every class type is checked against the bundled list from
+    ``_static_partner_class_types``. A class type missing from a NON-empty
+    catalog is one the server cannot run, so it is left to preflight
+    validation (``workflow_unknown_nodes``) rather than flagged here.
 
     A partner-API node call requires an ``api_key_comfy_org`` (or the
     OAuth-equivalent ``auth_token_comfy_org``) in ``extra_data`` at
@@ -267,8 +297,13 @@ def _detect_partner_nodes(workflow: dict, object_info: dict) -> list[str]:
             if isinstance(ct, str):
                 used.add(ct)
     out: list[str] = []
+    if not object_info:
+        # No catalog at all: fall back to the bundled list rather than
+        # assuming every node is free.
+        static = _static_partner_class_types()
+        return sorted(ct for ct in used if ct in static)
     for ct in used:
-        info = object_info.get(ct) or {}
+        info = object_info.get(ct)
         if not isinstance(info, dict):
             continue
         if info.get("api_node") is True:

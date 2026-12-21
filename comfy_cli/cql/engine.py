@@ -305,6 +305,7 @@ class PortOptions:
     # ``widgetType`` set is a widget slot even though its own type reads as a
     # link. None when the schema does not set it.
     widget_type: str | None = None
+    tooltip: str | None = None
 
 
 @dataclass
@@ -874,6 +875,24 @@ class Port:
         hits = [str(o) for o in self.enum_values if _leading_token(o) == token]
         return hits[0] if len(hits) == 1 else None
 
+    def is_model_port(self) -> bool:
+        """Whether this COMBO lists model files (a model loader's file widget)."""
+        from comfy_cli.cql.model_assets import MODEL_FILE
+
+        return self.type == "COMBO" and any(isinstance(o, str) and MODEL_FILE.search(o) for o in self.enum_values or [])
+
+    def is_cloud_model_asset(self, value: Any) -> bool:
+        """Whether ``value`` is a model Cloud loads from its asset library
+        although this catalog does not list it (see :mod:`comfy_cli.cql.model_assets`).
+
+        Asked only for a model port, so a filename never satisfies a dropdown of
+        some other kind."""
+        if not self.is_model_port():
+            return False
+        from comfy_cli.cql.model_assets import model_asset_exists
+
+        return model_asset_exists(value)
+
     def _note_precision_sibling(self, warning: dict, value: Any) -> None:
         """Name the option that is ``value`` in another precision, when there
         is exactly one: an unavailable ``*_int8_convrot`` file whose ``*_fp16``
@@ -884,6 +903,38 @@ class Port:
         if sibling is not None:
             warning["precision_sibling"] = sibling
             warning["message"] += f" ({sibling!r} is the same model in another precision: set it)"
+
+    def coerce(self, value: Any) -> Any:
+        """``value`` as an edit should write it: an INT port given a string of
+        ASCII digits (optional leading ``-``, surrounding whitespace ignored)
+        gets the int, so ``"424242"`` is stored as the JSON number ``424242``.
+        Anything else comes back unchanged for :meth:`validate_shape` to judge.
+
+        Narrower than :meth:`server_coercion`: ``int()`` also takes ``"+5"``,
+        ``"4_2"`` and non-ASCII digits, which an edit should not rewrite
+        silently. Python ints are unbounded, so a seed above 2**53 stays exact.
+        """
+        if self.type != "INT" or not isinstance(value, str):
+            return value
+        text = value.strip()
+        digits = text[1:] if text.startswith("-") else text
+        if digits.isascii() and digits.isdigit():
+            return int(text)
+        return value
+
+    def coerce_with_note(self, value: Any, field: str) -> tuple[Any, dict | None]:
+        """:meth:`coerce` plus the ``normalized_value`` warning that records the
+        rewrite (op-vocabulary amendment v1.18), or ``None`` when nothing changed."""
+        coerced = self.coerce(value)
+        if coerced is value:
+            return value, None
+        return coerced, {
+            "code": "normalized_value",
+            "field": field,
+            "message": f"{field} is an INT widget; wrote {value!r} as the number {coerced}",
+            "from": value,
+            "to": coerced,
+        }
 
     def validate_shape(self, value: Any) -> str | None:
         """Hard-reject on JSON-shape mismatch. Returns error message or None."""
@@ -988,7 +1039,11 @@ class Port:
             if isinstance(value, float) and value.is_integer():
                 candidates.add(str(int(value)))
             enum_str = {str(e) for e in self.enum_values}
-            if not (candidates & enum_str) and not self._numeric_combo_member(value):
+            if (
+                not (candidates & enum_str)
+                and not self._numeric_combo_member(value)
+                and not self.is_cloud_model_asset(value)
+            ):
                 suggestions = self.suggest_combo(value, limit=ENUM_SUGGEST_MAX)
                 best = self.best_combo_match(value)
                 if best is not None:
@@ -1446,6 +1501,7 @@ def _is_input_file_listing(values: list[Any]) -> bool:
 
 def _parse_port_options(opts_raw: dict) -> PortOptions:
     template_raw = opts_raw.get("template")
+    tooltip = opts_raw.get("tooltip")
     return PortOptions(
         min=opts_raw.get("min"),
         max=opts_raw.get("max"),
@@ -1456,6 +1512,7 @@ def _parse_port_options(opts_raw: dict) -> PortOptions:
         force_input=bool(opts_raw.get("forceInput", False)),
         socketless=bool(opts_raw.get("socketless", False)),
         template=template_raw if isinstance(template_raw, dict) else None,
+        tooltip=tooltip if isinstance(tooltip, str) and tooltip.strip() else None,
         upload=_upload_marked(opts_raw),
         upload_declared=_upload_declared(opts_raw),
         upload_flags=tuple(
@@ -1700,6 +1757,51 @@ def _apply_annotation(
     m.cloud_disabled = any(label in disable_labels for label in m.labels)
 
 
+def migrate_default_input(object_info: dict[str, Any]) -> dict[str, Any]:
+    """Apply the frontend's ``defaultInput`` migration to an ``/object_info`` payload.
+
+    Mirrors ``ComfyNodeDefImpl._migrateDefaultInput``: on a REQUIRED input
+    ``defaultInput`` has no effect (the input stays a widget); on an OPTIONAL
+    input it becomes ``forceInput`` (a link). The UI-to-API converter reads the
+    migrated payload, so it agrees with the frontend on which inputs own a
+    ``widgets_values`` slot.
+
+    ``Graph.from_object_info`` does not apply it yet: an optional
+    ``defaultInput`` input still counts in ``widget_order`` there, because
+    dropping it changes the widget catalog shape the cloud agent's doc host
+    pins for stored documents (the same hold as the NUMBER change reverted in
+    #1302). Apply it there together with a doc host migration.
+
+    Only classes that use ``defaultInput`` on an optional input are copied; the
+    rest are shared with the input. Idempotent.
+    """
+    migrated: dict[str, Any] | None = None
+    for class_name, schema in object_info.items():
+        input_block = schema.get("input") if isinstance(schema, dict) else None
+        optional = input_block.get("optional") if isinstance(input_block, dict) else None
+        if not isinstance(optional, dict):
+            continue
+        names = [
+            name
+            for name, spec in optional.items()
+            if isinstance(spec, (list, tuple))
+            and len(spec) > 1
+            and isinstance(spec[1], dict)
+            and spec[1].get("defaultInput")
+            and not spec[1].get("forceInput")
+        ]
+        if not names:
+            continue
+        new_optional = dict(optional)
+        for name in names:
+            spec = optional[name]
+            new_optional[name] = [spec[0], {**spec[1], "forceInput": True}, *spec[2:]]
+        if migrated is None:
+            migrated = dict(object_info)
+        migrated[class_name] = {**schema, "input": {**input_block, "optional": new_optional}}
+    return object_info if migrated is None else migrated
+
+
 class _LazyNodes(Mapping[str, Morphism]):
     """Class name -> ``Morphism`` over a raw ``/object_info`` payload, parsing
     each class on first access.
@@ -1766,6 +1868,29 @@ class _LazyNodes(Mapping[str, Morphism]):
         self._annotations.append((node_pack, node_labels, disable_labels))
         for m in self._parsed.values():
             _apply_annotation(m, node_pack, node_labels, disable_labels)
+
+
+def _stamp_finding_class_types(findings: list[dict], workflow: dict[str, Any], catalog: Mapping[str, Any]) -> None:
+    """Add ``class_type`` to every node-scoped finding whose node class is in the catalog.
+
+    A caller grouping findings by node type (the agent's validate metrics) otherwise has
+    to re-derive the class from ``node_id``, which for a converted UI workflow is a
+    lowered ``outer:inner`` id it cannot resolve. Only catalog classes are stamped: an
+    unknown or malformed class_type is model- or user-written text, so it is left out.
+    A finding that already names a class keeps it.
+    """
+    for finding in findings:
+        if not isinstance(finding, dict) or "class_type" in finding:
+            continue
+        node_id = finding.get("node_id")
+        if not isinstance(node_id, str):
+            continue
+        node = workflow.get(node_id)
+        if not isinstance(node, dict):
+            continue
+        class_type = node.get("class_type")
+        if isinstance(class_type, str) and class_type and class_type in catalog:
+            finding["class_type"] = class_type
 
 
 class Graph:
@@ -2983,6 +3108,8 @@ class Graph:
                     }
                 )
 
+        _stamp_finding_class_types(errors, workflow, self._nodes)
+        _stamp_finding_class_types(warnings, workflow, self._nodes)
         return {
             "valid": len(errors) == 0,
             "errors": errors,
@@ -3182,6 +3309,8 @@ def _input_payload(p: Port, depth: int) -> dict[str, Any]:
             "default": p.options.default,
         },
     }
+    if p.options.tooltip is not None:
+        entry["options"]["tooltip"] = p.options.tooltip
     if p.is_dynamic_group:
         entry["dynamic_group"] = {
             "template": p.options.template,
@@ -4420,9 +4549,26 @@ def _load_from_target(*, mode: str = "local", host: str | None = None, port: int
     except urllib.error.HTTPError as e:
         body = ""
         try:
-            body = e.read().decode("utf-8", errors="replace")[:500]
+            body = (e.read(64 * 1024) or b"").decode("utf-8", errors="replace")
         except Exception:
             pass
+        if target.is_cloud and target.project_id:
+            from comfy_cli.cloud_project import refusal
+
+            refused = refusal(e.code, body)
+            if refused is not None:
+                from comfy_cli.comfy_client import CloudProjectRefused
+
+                # Not a LoadError: a cached catalog must not answer for a refused project.
+                raise CloudProjectRefused(
+                    e.code,
+                    e.reason or "HTTP error",
+                    body,
+                    project_id=target.project_id,
+                    reason=refused[0],
+                    server_message=refused[1],
+                ) from e
+        body = body[:500]
         hint = "run `comfy cloud login`" if target.is_cloud else "run `comfy launch` first"
         raise LoadError(
             f"HTTP {e.code} from {url}: {body[:200]}",
@@ -6262,10 +6408,13 @@ def _write_widget(node: dict, input_name: str, value: Any, graph: Graph, *, exte
 
     warnings: list[dict] = []
     if port:
+        value, note = port.coerce_with_note(value, input_name)
         err = port.validate_shape(value)
         if err:
             raise ValueError(err)
         warnings = port.validate_catalog(value)
+        if note:
+            warnings = [note, *warnings]
         if any(p.is_dynamic_group and input_name.startswith(f"{p.name}.") for p in m.inputs):
             fatal = next((finding for finding in warnings if finding.get("severity") == SEVERITY_ERROR), None)
             if fatal:
@@ -6880,10 +7029,13 @@ def _apply_one_slot_impl(workflow: dict, addr: str, value: Any, graph: Graph) ->
         _class, port = promoted_source_port(sg, pi, _subgraph_defs_by_id(workflow), graph)
         warnings: list[dict] = []
         if port is not None:
+            value, note = port.coerce_with_note(value, addr)
             err = port.validate_shape(value)
             if err:
                 raise ValueError(err)
             warnings = [dict(w, field=addr) for w in port.validate_catalog(value)]
+            if note:
+                warnings = [note, *warnings]
         plan = _promoted.plan_proxy_migration(workflow, instance, graph)
         if target.repair is not None or plan:
             # A legacy ``proxyWidgets`` promotion: run the frontend's forward

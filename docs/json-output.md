@@ -254,6 +254,9 @@ the `--print-prompt` and `--no-wait` stream shapes.
 | `cloud_http_error`   | The cloud API returned a non-2xx response on submit or while polling | `status` (int), `body` (str) on submit; `status`, `prompt_id` while polling | 1 |
 | `cloud_rate_limited` | The cloud API throttled the request (HTTP 429) on submit or while polling. Throttling is not a verdict on the workflow, but it does not by itself prove the submit had no effect, and the CLI never repeats a submit on its own. On submit, wait, then check `comfy jobs ls --where cloud` for the job before re-running; while polling, the job was already submitted, so follow it with `comfy jobs watch <prompt_id> --where cloud` instead of re-running (the job record is left non-terminal). Cloud only: a local server's 429 is `client_error` | same as `cloud_http_error`, plus `retry_after` (seconds) when the server sent `Retry-After` | 1 |
 | `cloud_payment_required` | The cloud refused the request because the account's plan does not allow it (HTTP 402, or a legacy HTTP 429 whose body type is a plan refusal: free generations used up, subscription required, a partner node or model that needs a paid plan). Not throttling and not a workflow problem; nothing was queued, so do not retry or edit the workflow. A full queue stays `cloud_rate_limited` | `status` (402 or 429), `body` (str), `reason` (the server's refusal type, when it sent one) | 1 |
+| `cloud_api_key_not_allowed` | The cloud refused an API-key request because the account is on the free tier (HTTP 403 `FREE_TIER_NOT_ALLOWED`). Not a workflow problem: sign in with `comfy cloud login` instead of the key (unset `COMFY_CLOUD_API_KEY` if it is set, since it outranks a sign-in) to use the free allowance, or move to a paid plan. On submit nothing was queued; while polling the job was already submitted and the refusal does not establish its outcome, so check `comfy jobs status <prompt_id> --where cloud` after signing in | `status` (403), `reason` (`FREE_TIER_NOT_ALLOWED`); `body` (str) on submit only (while polling the server message is in `message`); `prompt_id` while polling | 1 |
+| `cloud_project_refused` | Comfy Cloud refused the cloud project the request named (`--cloud-project`, `COMFY_CLOUD_PROJECT_ID` or `comfy cloud project use`): unknown or not visible to you, not allowed for your project role, frozen, malformed, or Projects is off for the workspace (only on routes that require Projects; elsewhere Cloud ignores the selection). A refusal while following a submitted job leaves that job's outcome unknown: restore access to the project, then check the job with `comfy jobs status <prompt_id> --where cloud --cloud-project <id>` instead of submitting again. Fix the id or drop the selection to use the default project | `cloud_project` (the id sent), `reason` (the server's code), `status` | 1 |
+| `cloud_project_management_refused` | Comfy Cloud refused a `comfy cloud project` list, create or member request (preview: available to workspaces with Projects enabled). `reason` is the server's code: `projects_not_available`, `permission_denied`, `project_frozen`, `not_found`, `project_name_taken`, `project_limit_reached`, `not_workspace_member` or `invalid_request`. Nothing changed | `status`, `reason`, `operation`; `permission` for `permission_denied`, `user_ids` for `not_workspace_member` and `fields` for `invalid_request` when the server sends them | 1 |
 | `cloud_timeout`      | The cloud job produced no progress for `--timeout` seconds          | `prompt_id` (str)               | 1 |
 | `cql_no_graph`       | A UI-format workflow needs the cloud `object_info` snapshot to be lowered to API format, and it could not be loaded — run `comfy nodes refresh --where cloud` | — | 1 |
 
@@ -1054,9 +1057,14 @@ with exit code 1. When catalog ids or aliases contain the same family word and
 numeric components, in order, `error.details.candidate_ids` lists up to five
 sorted, distinct canonical ids. Omitted words are allowed for suggestions;
 substituted family words and different versions are not.
-Suggestions conservatively skip queries and catalog aliases containing non-ASCII
-letters or numbers rather than discard or normalize those qualifiers. Declared
-id and alias resolution still uses its existing rules.
+Suggestions conservatively skip queries and catalog aliases containing
+non-ASCII letters, numbers, combining marks, or controls rather than discard or
+normalize those qualifiers. Unicode punctuation, symbols, and separators remain
+valid token boundaries. Exact canonical ids resolve before case-folded aliases.
+If two canonical ids differ only by case, each remains reachable by its exact
+spelling and other casing variants remain ambiguous. The ambiguous folded key
+has no single owner, so it is absent from alias-based `close_matches` and from
+the alias count reported by `comfy knowledge status`.
 
 These are suggestions, even when there is only one. Ask which model is intended,
 then retry `comfy knowledge resolve <exact-id>`. They grant no permission to

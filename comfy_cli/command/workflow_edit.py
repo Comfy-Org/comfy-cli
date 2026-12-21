@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 import stat
 from pathlib import Path
@@ -23,7 +24,7 @@ from typing import Annotated, Any
 
 import typer
 
-from comfy_cli import tracking, workflow_ops
+from comfy_cli import layout_quality, tracking, workflow_ops
 from comfy_cli.command.workflow import (
     _atomic_write_text,
     _get_graph,
@@ -234,7 +235,7 @@ def _admitting_own_models(graph, own, edit):
     Comfy Cloud library holds, admit the value into that input's options and run
     it again. Any other refusal propagates, with what the library said about the
     value added to the finding as ``library``."""
-    from comfy_cli.cloud_own_models import ADMITTABLE_CODES
+    from comfy_cli.cloud_own_models import ADMITTABLE_CODES, admit, note_for
 
     admitted: set[tuple[str, str, str]] = set()
     while True:
@@ -245,8 +246,8 @@ def _admitting_own_models(graph, own, edit):
             key = (str(e.class_type), str(e.input_name), repr(value))
             if own is None or e.finding.get("code") not in ADMITTABLE_CODES or e.class_type is None or key in admitted:
                 raise
-            if not (own.holds(value) and graph.admit_combo_value(e.class_type, e.input_name, value)):
-                note = own.refusal_note(value)
+            if not admit(graph, e.class_type, e.input_name, value, own):
+                note = note_for(graph, e.class_type, e.input_name, value, own)
                 if note:
                     e.finding["library"] = note
                 raise
@@ -1434,6 +1435,21 @@ def apply_cmd(
             "version": base_version + len(ops),
             "wrote": wrote,
         }
+    # Additive and optional, in BOTH ack shapes: present only when the batch added
+    # nodes beside an existing graph with geometry. It is the runtime placement
+    # signal (how far the new nodes landed from what they belong next to, and
+    # whether they cover existing ones). Both shapes carry it because the Cloud
+    # agent requests the full shape in CRDT and local mode and rebuilds the
+    # summary itself, keeping keys it does not know. The workflow is already
+    # written, so a receipt that cannot be scored is dropped, never turned into
+    # a failed apply.
+    try:
+        placement = layout_quality.placement_summary(workflow, [op["node_id"] for op in ops if op["op"] == "add_node"])
+    except Exception:  # noqa: BLE001 — telemetry only; the edit already succeeded
+        logging.debug("placement receipt skipped: scoring raised", exc_info=True)
+        placement = None
+    if placement is not None:
+        payload["placement"] = placement
     if stdout:
         # Additive-only against the pinned summary shape: present only under
         # --stdout, where the envelope is the sole place the document can ride.

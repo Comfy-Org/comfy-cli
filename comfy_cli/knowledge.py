@@ -21,6 +21,7 @@ import math
 import os
 import re
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
@@ -117,6 +118,11 @@ REASON_SIGNED_OUT = (
 )
 REASON_FETCH_FAILED = "fetch from COMFY_KNOWLEDGE_URL failed and no cached bundle exists"
 
+_CountItems = tuple[tuple[str, int], ...]
+_ConversionPairs = tuple[tuple[_CountItems, frozenset[str]], ...]
+_CapabilitySpelling = tuple[_CountItems, _ConversionPairs]
+_CapabilityScore = tuple[float, int, int, int]
+
 
 @dataclass(frozen=True)
 class Bundle:
@@ -143,18 +149,22 @@ class Bundle:
     nodes: dict[str, list[str]]  # node class -> model ids
     model_capabilities: dict[str, list[str]]  # model id -> capability ids that rank it
     custom_node_authoring: tuple[dict[str, Any], ...]
+    playbook_slices: dict[str, tuple[dict[str, str], ...]]
     # _normalize(alias) -> id. A key two ids would share is left out, so only the
     # exact path decides it; a real id always keeps its own key.
     normalized_aliases: dict[str, str] = field(default_factory=dict)
     normalized_capabilities: dict[str, str] = field(default_factory=dict)
-    # (word multiset, normalized key, capability id) for every capability id and alias,
-    # so an intent phrase reaches the row its own wording names. A multiset, not a set,
-    # so a key that repeats a word is not fully matched by one of it. See
-    # :func:`_resolve_tokens`.
-    capability_tokens: tuple[tuple[tuple[tuple[str, int], ...], str, str], ...] = ()
+    # (word multiset, normalized key, conversion pairs, capability id) for
+    # every capability id and alias, so an intent phrase reaches the row its
+    # own wording names. Each conversion pair retains its own word multiset and
+    # directions; an alias can contain extra words or more than one pair. The
+    # outer word multiset is not a set, so a key that repeats a word is not
+    # fully matched by one of it. See :func:`_resolve_tokens`.
+    capability_tokens: tuple[tuple[_CountItems, str, _ConversionPairs, str], ...] = ()
     capability_context: dict[str, frozenset[str]] = field(default_factory=dict)
-    # Lowercase lookup keys whose raw spelling is eligible for suggestions.
-    # Kept separate because lower() can hide non-ASCII alphanumerics (e.g. K).
+    # Raw lookup spellings whose final resolution has the same target and whose
+    # spelling is eligible for suggestions. Kept raw because lower() can hide
+    # non-ASCII characters (e.g. K) and merge case-distinct canonical ids.
     candidate_aliases: dict[str, str] = field(default_factory=dict)
 
 
@@ -270,6 +280,60 @@ def _counts(s: str) -> Counter[str]:
     return Counter(w for w in map(_stem, _split(s)) if w not in _FILLER_STEMS)
 
 
+def _stemmed_key(s: str) -> str:
+    """Ordered normalized key with each word stemmed independently."""
+    return "".join(map(_stem, _split(s)))
+
+
+_PLACEMENT_VERBS = frozenset({"add", "put", "insert", "overlay", "place", "attach"})
+
+
+def _ordered_conversion_keys(
+    text: str, *, skip_placement: bool = False
+) -> list[tuple[tuple[tuple[str, int], ...], str, str]]:
+    """Return ``(word counts, direction, reverse)`` for simple media pairs.
+
+    ``from`` reverses its written endpoints; ``to`` and ``into`` do not.  The
+    same parser is used for bundle keys and queries so an alias such as
+    ``Image from Text`` has the same canonical direction as ``text-to-image``.
+    Query-only placement phrasing is excluded: ``add text to image`` describes
+    where to put text, not necessarily a request to generate an image.
+    """
+    words = _split(text)
+    keys: list[tuple[tuple[tuple[str, int], ...], str, str]] = []
+    for i, word in enumerate(words):
+        if not i or word not in {"to", "into", "from"}:
+            continue
+        j = i + 1
+        if j < len(words) and words[j] in {"a", "an", "the", "this", "my", "your"}:
+            j += 1
+        if j >= len(words):
+            continue
+        # Only bypass a direction that the placement verb directly governs.
+        # An earlier clause such as "do not add a watermark, convert video to
+        # image" must not disable the later conversion guard.
+        if skip_placement and i >= 2 and words[i - 2] in _PLACEMENT_VERBS:
+            continue
+        src, dst = words[i - 1], words[j]
+        if word == "from":
+            src, dst = dst, src
+        if src == dst:
+            continue
+        counts = tuple(sorted(_counts(f"{src} {dst}").items()))
+        key = _stemmed_key(f"{src} to {dst}")
+        reverse = _stemmed_key(f"{dst} to {src}")
+        keys.append((counts, key, reverse))
+    return keys
+
+
+def _conversion_pairs(text: str) -> _ConversionPairs:
+    """Canonical directions grouped by the two-word pair that produced them."""
+    grouped: dict[tuple[tuple[str, int], ...], set[str]] = defaultdict(set)
+    for count_items, direction, _ in _ordered_conversion_keys(text):
+        grouped[count_items].add(direction)
+    return tuple((count_items, frozenset(directions)) for count_items, directions in grouped.items())
+
+
 def _short_key(key: str) -> bool:
     """A one-word key (filler aside) under MIN_SINGLE_TOKEN_CHARS never matches on wording."""
     raw = {w for w in _split(key) if _stem(w) not in _FILLER_STEMS}
@@ -338,7 +402,10 @@ def _normalized_map(keys: dict[str, str], *, ids: Collection[str] = ()) -> dict[
 
 def resolve_id(bundle: Bundle, query: str) -> str | None:
     """Model id for an alias or id; ``None`` unless that id has a row."""
-    q = query.strip().lower()
+    raw = query.strip()
+    if raw in bundle.models:
+        return raw
+    q = raw.lower()
     model_id = bundle.aliases.get(q)
     if model_id is None:
         model_id = bundle.normalized_aliases.get(_normalize(q))
@@ -351,10 +418,13 @@ def resolve(bundle: Bundle, query: str) -> dict | None:
 
 
 def _candidate_tokens(value: str) -> list[str]:
-    # Suggestions support ASCII names only. Never discard a Unicode qualifier
-    # or digit, or normalize it into a different family/version spelling.
-    if any(char.isalnum() and not char.isascii() for char in value):
-        return []
+    # Token text stays ASCII: discarding a Unicode letter, number, mark, or
+    # control could turn a different spelling into a misleading suggestion.
+    # Unicode punctuation, symbols, and separators are safe token boundaries.
+    for char in value:
+        category = unicodedata.category(char)[0]
+        if category == "C" or (not char.isascii() and category not in {"P", "S", "Z"}):
+            return []
     return re.findall(r"[a-z]+|[0-9]+", value.lower())
 
 
@@ -374,10 +444,6 @@ def model_candidates(bundle: Bundle, query: str) -> list[str]:
     candidates: set[str] = set()
     for alias, model_id in bundle.candidate_aliases.items():
         if model_id not in bundle.models:
-            continue
-        # A case-only twin of another id loses the shared lowercase key, so
-        # `resolve <id>` would land on the other model; never suggest it.
-        if resolve_id(bundle, model_id) != model_id:
             continue
         words = _candidate_tokens(alias)
         if not words or words[0] != parts[0] or [word for word in words if word.isdigit()] != numbers:
@@ -693,21 +759,77 @@ def _index_custom_node_authoring(data: dict) -> tuple[dict[str, Any], ...]:
     return tuple(indexed)
 
 
+MAX_PLAYBOOK_SLICES = 256
+
+
+def _index_playbook_slices(data: dict) -> dict[str, tuple[dict[str, str], ...]]:
+    """Index every playbook that declares ``slices``, keyed by playbook name.
+
+    Only ``id`` and ``heading`` are required; routing metadata a slice also
+    carries belongs to its own reader. A malformed, duplicate or oversized
+    slice is skipped, and a playbook with no usable slice is left out. At most
+    ``MAX_PLAYBOOK_SLICES`` entries are read across the bundle.
+    ``custom-node-authoring`` is served only by ``knowledge authoring``.
+    """
+    playbooks = data.get("playbooks")
+    if not isinstance(playbooks, dict):
+        return {}
+    indexed: dict[str, tuple[dict[str, str], ...]] = {}
+    budget = MAX_PLAYBOOK_SLICES
+    for name, playbook in playbooks.items():
+        if (
+            name == "custom-node-authoring"
+            or not isinstance(playbook, dict)
+            or not isinstance(playbook.get("content"), str)
+        ):
+            continue
+        slices = playbook.get("slices")
+        if not isinstance(slices, list):
+            continue
+        rows: dict[str, dict[str, str]] = {}
+        for item in slices[:budget]:
+            budget -= 1
+            if not isinstance(item, dict):
+                continue
+            slice_id, heading = item.get("id"), item.get("heading")
+            if not isinstance(slice_id, str) or not isinstance(heading, str) or not slice_id or slice_id in rows:
+                continue
+            metadata_size = _utf8_size(slice_id + heading)
+            if metadata_size is None or metadata_size > MAX_AUTHORING_METADATA_BYTES:
+                continue
+            content = _heading_section(playbook["content"], heading)
+            content_size = _utf8_size(content) if content is not None else None
+            if (
+                content is None
+                or not content.strip()
+                or content_size is None
+                or content_size > MAX_AUTHORING_SLICE_BYTES
+            ):
+                continue
+            rows[slice_id] = {"id": slice_id, "heading": heading, "content": content}
+        if rows:
+            indexed[name] = tuple(rows.values())
+    return indexed
+
+
 def _index(data: dict, manifest: dict | None, *, source: str, stale: bool, path: str, mtime: float) -> Bundle:
     models = {mid: row for mid, row in data["models"].items() if isinstance(mid, str) and isinstance(row, dict)}
 
     # Exact ids first so no alias can shadow a model's own id; then the compiled
-    # alias map, which wins over row-level aliases.
+    # alias map, which wins over row-level aliases. Case-distinct ids have no
+    # folded owner: exact spelling is the only safe way to choose between them.
     aliases: dict[str, str] = {}
-    candidate_aliases: dict[str, str] = {}
+    candidate_sources: list[tuple[str, str]] = []
+    id_targets: dict[str, set[str]] = defaultdict(set)
+    for mid in models:
+        id_targets[mid.lower()].add(mid)
+    ambiguous_id_keys = {key for key, targets in id_targets.items() if len(targets) > 1}
 
     def index_alias(alias: str, mid: str) -> None:
+        candidate_sources.append((alias, mid))
         key = alias.lower()
-        owner = aliases.setdefault(key, mid)
-        # Check before casing loses information, and retain resolution precedence.
-        # A valid ASCII spelling may still support the same winning target.
-        if owner == mid and _candidate_tokens(alias):
-            candidate_aliases.setdefault(key, mid)
+        if key not in ambiguous_id_keys:
+            aliases.setdefault(key, mid)
 
     for mid in models:
         index_alias(mid, mid)
@@ -727,6 +849,7 @@ def _index(data: dict, manifest: dict | None, *, source: str, stale: bool, path:
         else {}
     )
     custom_node_authoring = _index_custom_node_authoring(data)
+    playbook_slices = _index_playbook_slices(data)
     deps_raw = data.get("deprecations")
     deprecations = (
         {d["id"]: d for d in deps_raw if isinstance(d, dict) and isinstance(d.get("id"), str)}
@@ -772,18 +895,48 @@ def _index(data: dict, manifest: dict | None, *, source: str, stale: bool, path:
                 capability_keys.setdefault(alias, cid)
 
     capability_tokens = tuple(
-        (tuple(sorted(counts.items())), _normalize(key), cid)
+        (
+            tuple(sorted(counts.items())),
+            _normalize(key),
+            _conversion_pairs(key),
+            cid,
+        )
         for key, cid in capability_keys.items()
         if (counts := _counts(key)) and not _short_key(key)
     )
     key_words: dict[str, set[str]] = defaultdict(set)
-    for count_items, _, cid in capability_tokens:
+    for count_items, _, _, cid in capability_tokens:
         key_words[cid] |= {word for word, _ in count_items}
     capability_context = {
         cid: _tokens(_CONTEXT_END.split(desc, maxsplit=1)[0]) - key_words[cid]
         for cid, cap in capabilities.items()
         if isinstance(desc := cap.get("description"), str)
     }
+
+    normalized_aliases = _normalized_map(aliases, ids=models)
+
+    def indexed_target(alias: str) -> str | None:
+        raw = alias.strip()
+        if raw in models:
+            return raw
+        model_id = aliases.get(raw.lower())
+        if model_id is None:
+            model_id = normalized_aliases.get(_normalize(raw))
+        return model_id if model_id in models else None
+
+    candidate_aliases: dict[str, str] = {}
+    for alias, mid in candidate_sources:
+        # Eligibility is checked on the raw spelling before lowercasing, and a
+        # candidate source and the id it offers must both observe the same
+        # precedence as resolve_id. Padded ids remain loaded but are never safe
+        # suggestion targets: trimming can select a different row now or later.
+        if (
+            mid == mid.strip()
+            and _candidate_tokens(alias)
+            and indexed_target(alias) == mid
+            and indexed_target(mid) == mid
+        ):
+            candidate_aliases.setdefault(alias, mid)
 
     version = manifest.get("version") if manifest is not None else None
     compiled_at = manifest.get("compiled_at") if manifest is not None else None
@@ -803,7 +956,8 @@ def _index(data: dict, manifest: dict | None, *, source: str, stale: bool, path:
         nodes=nodes,
         model_capabilities=model_capabilities,
         custom_node_authoring=custom_node_authoring,
-        normalized_aliases=_normalized_map(aliases, ids=models),
+        playbook_slices=playbook_slices,
+        normalized_aliases=normalized_aliases,
         normalized_capabilities=_normalized_map(capability_keys, ids=capabilities),
         capability_tokens=capability_tokens,
         capability_context=capability_context,
@@ -855,7 +1009,30 @@ def _key_counter(count_items: tuple[tuple[str, int], ...]) -> Counter:
     return Counter(dict(count_items))
 
 
-def _score_capabilities(bundle: Bundle, query: str) -> dict[str, tuple[float, int, int, int]]:
+def _conversion_keys(bundle: Bundle, query: str) -> dict[tuple[tuple[str, int], ...], set[str]]:
+    """Keep word order for explicit conversions between two single-word media.
+
+    The word counts for "text to speech" and "speech to text" coincide.
+    Constrain only that pair, and only if the bundle names a conversion
+    in at least one direction. A different key such as "transcribe audio"
+    can still match. If both directions are requested, retain both.
+    """
+    allowed: dict[tuple[tuple[str, int], ...], set[str]] = defaultdict(set)
+    capability_keys = {
+        direction
+        for _, _, conversion_pairs, _ in bundle.capability_tokens
+        for _, directions in conversion_pairs
+        for direction in directions
+    }
+    for count_items, key, reverse in _ordered_conversion_keys(query, skip_placement=True):
+        if key in capability_keys or reverse in capability_keys:
+            allowed[count_items].add(key)
+    return allowed
+
+
+def _score_capabilities(
+    bundle: Bundle, query: str
+) -> tuple[dict[str, _CapabilityScore], dict[str, tuple[_CapabilitySpelling, ...]]]:
     """Every capability ``query`` touches at all, keyed to its match score.
 
     Split out of :func:`_resolve_tokens` so the ranking has exactly one
@@ -882,11 +1059,20 @@ def _score_capabilities(bundle: Bundle, query: str) -> dict[str, tuple[float, in
         # second caller does not have that guard, so a query with no scoring
         # tokens ("generate", "???", non-Latin text) would crash the miss path
         # instead of answering it.
-        return {}
+        return {}, {}
     words = frozenset(counts)
     literal = _normalize(query)
-    scored: dict[str, tuple[float, int, int, int]] = {}
-    for count_items, key_norm, cid in bundle.capability_tokens:
+    conversions = _conversion_keys(bundle, query)
+    scored: dict[str, _CapabilityScore] = {}
+    winning_spellings: dict[str, list[_CapabilitySpelling]] = {}
+    for count_items, key_norm, conversion_pairs, cid in bundle.capability_tokens:
+        relevant_pairs = [
+            (pair_counts, directions) for pair_counts, directions in conversion_pairs if pair_counts in conversions
+        ]
+        if relevant_pairs and any(
+            directions.isdisjoint(conversions[pair_counts]) for pair_counts, directions in relevant_pairs
+        ):
+            continue
         key_counts = _key_counter(count_items)
         # Normalization intentionally ignores punctuation, but a normalized key
         # may also be a prefix of a longer word ("video to videogame").  A
@@ -907,9 +1093,14 @@ def _score_capabilities(bundle: Bundle, query: str) -> dict[str, tuple[float, in
         # Distinct overlap breaks ties: repeating one generic word must not tie a
         # specialist key that matched two different words.
         score = (hit / (hit + missing), len(overlap), len(key_norm) if literal_hit else 0, context)
-        if score > scored.get(cid, (0.0, 0, 0, 0)):
+        previous = scored.get(cid, (0.0, 0, 0, 0))
+        spelling = (count_items, conversion_pairs)
+        if score > previous:
             scored[cid] = score
-    return scored
+            winning_spellings[cid] = [spelling]
+        elif score == previous:
+            winning_spellings.setdefault(cid, []).append(spelling)
+    return scored, {cid: tuple(spellings) for cid, spellings in winning_spellings.items()}
 
 
 def _resolve_tokens(bundle: Bundle, query: str) -> str | None:
@@ -922,12 +1113,27 @@ def _resolve_tokens(bundle: Bundle, query: str) -> str | None:
     Ambiguity resolves to nothing rather than to a guess, matching
     :func:`_normalized_map`: a tie between two capabilities is not an answer.
     """
-    scored = _score_capabilities(bundle, query)
+    scored, winning_spellings = _score_capabilities(bundle, query)
     if not scored:
         return None
     best = max(scored.values())
     winners = [cid for cid, score in scored.items() if score == best]
-    return winners[0] if len(winners) == 1 else None
+    if len(winners) != 1:
+        return None
+
+    winner = winners[0]
+    conversions = _conversion_keys(bundle, query)
+    # Keep nondirectional pair-only spellings available as candidates, but do
+    # not let one become a confident conversion answer when the bundle names
+    # only the opposite direction. The veto applies only when every spelling
+    # that earned this capability's winning score is such a pair-only match;
+    # an unrelated winning id or alias remains eligible.
+    if conversions and all(
+        count_items in conversions and not conversion_pairs
+        for count_items, conversion_pairs in winning_spellings[winner]
+    ):
+        return None
+    return winner
 
 
 def capability_candidates(bundle: Bundle, query: str, limit: int = MAX_CANDIDATES) -> list[str]:
@@ -942,7 +1148,7 @@ def capability_candidates(bundle: Bundle, query: str, limit: int = MAX_CANDIDATE
     Ordering is the full score tuple descending, then id ascending so the list is
     stable for the same bundle and query.
     """
-    scored = _score_capabilities(bundle, query)
+    scored, _ = _score_capabilities(bundle, query)
     ranked = sorted(scored.items(), key=lambda kv: (tuple(-part for part in kv[1]), kv[0]))
     return [cid for cid, _ in ranked[: max(0, limit)]]
 

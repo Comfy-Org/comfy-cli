@@ -21,7 +21,6 @@ Slot addresses follow CQL's format: ``<instance_id>.<input_name>``. Run
 from __future__ import annotations
 
 import json
-import os
 import re
 import shlex
 import unicodedata
@@ -31,6 +30,7 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import tracking
+from comfy_cli.cloud_project import CloudProjectOption
 from comfy_cli.file_utils import atomic_write_text
 
 # Aliased at module scope rather than lazy-imported: a class used in ``except``
@@ -40,6 +40,7 @@ from comfy_cli.file_utils import atomic_write_text
 from comfy_cli.http import ResponseTooLarge as _ResponseTooLarge
 from comfy_cli.output import get_renderer, rprint
 from comfy_cli.output.sanitize import sanitize_markup
+from comfy_cli.workflow_source import RUN_ON_CLOUD_SOURCE, is_run_on_cloud, workflow_source_headers
 
 app = typer.Typer(no_args_is_help=True, help="Slot-based editing of frontend-format ComfyUI workflows.")
 
@@ -99,8 +100,10 @@ def _get_graph(input_path: str | None, host: str | None, port: int | None, on_st
     ``on_stale``, if provided, is fired when a stale-cache fallback occurs:
     ``on_stale(host_key, error_str)``.
     """
+    from comfy_cli.cql import model_assets
     from comfy_cli.cql.engine import Graph, LoadError, load_error_envelope_fields
 
+    model_assets.use_where(where)
     renderer = get_renderer()
     try:
         if input_path is not None:
@@ -616,8 +619,8 @@ def _str_or_none(value: Any) -> str | None:
 def _extract_notes(workflow: dict) -> list[dict]:
     """Collect Note/MarkdownNote nodes from the top-level graph and subgraph defs.
 
-    Note text is serialized at ``widgets_values[0]`` (the sole widget both note
-    types register — see ComfyUI_frontend ``src/extensions/core/noteNode.ts``).
+    Both note types register one widget, the text; :func:`note_text` reads it
+    from each form a save can hold it in.
 
     Every container is type-checked before it is walked: ``_is_frontend_format``
     only vouches for the top-level ``nodes`` list, so ``definitions.subgraphs``,
@@ -625,6 +628,8 @@ def _extract_notes(workflow: dict) -> list[dict]:
     for a malformed-but-parseable file. A wrong type there must degrade to "no
     notes found", never to an uncaught ``TypeError``.
     """
+    from comfy_cli.workflow_print import note_text
+
     out: list[dict] = []
 
     def _scan(nodes, subgraph):
@@ -638,14 +643,14 @@ def _extract_notes(workflow: dict) -> list[dict]:
             node_type = n.get("type")
             if not isinstance(node_type, str) or node_type not in _NOTE_NODE_TYPES:
                 continue
-            wv = n.get("widgets_values")
-            text = wv[0] if isinstance(wv, list) and wv and isinstance(wv[0], str) else ""
+            text = note_text(n)
             out.append(
                 {
                     "id": n.get("id"),
                     "type": node_type,
                     "title": _str_or_none(n.get("title")),
                     "text": text,
+                    "agent_note": isinstance(n.get("properties"), dict) and n["properties"].get("agent_note") is True,
                     "pos": n.get("pos"),
                     "size": n.get("size"),
                     "subgraph": subgraph,
@@ -859,9 +864,28 @@ _LOCAL_TOO_LARGE_HINTS = {
     "list": "too many saved workflows on the server; prune the ComfyUI `workflows/` userdata directory "
     "(`--limit`/`--name` filter client-side, so they cannot shrink the response)",
     "get": "the saved workflow is unexpectedly large; inspect it directly on the server",
-    "save": "the workflow may still have been saved; confirm with `comfy --json --where local workflow list`",
-    "delete": "the workflow may still have been deleted; confirm with `comfy --json --where local workflow list`",
+    "save": "the workflow may still have been saved; confirm with `comfy --json --where local workflow list{addr}`",
+    "delete": "the workflow may still have been deleted; confirm with `comfy --json --where local workflow list{addr}`",
 }
+
+
+def _local_addr_flags(target=None) -> str:
+    """The ``--host``/``--port`` flags that point ``workflow list`` at ``target``.
+
+    Recovery hints tell the user to confirm an ambiguous write with ``list``; once
+    ``--host``/``--port`` can retarget save and delete, a hint naming the default
+    server would check the wrong machine, so it carries the resolved address.
+    """
+    if target is None or target.host is None:
+        return ""
+    # Unbracketed: `--host` takes a bare IPv6 literal (2+ colons, port via
+    # `--port`), and `[::1]` would need quotes that cmd.exe passes through
+    # literally while an unquoted one is a POSIX shell glob. shlex.quote leaves
+    # plain hosts and IPv6 literals bare and only quotes something unusual.
+    flags = f" --host {shlex.quote(target.host)}"
+    if target.port is not None:
+        flags += f" --port {target.port}"
+    return flags
 
 
 # Map the cloud ``--sort`` fields onto local FileInfo keys (client-side sort;
@@ -869,8 +893,15 @@ _LOCAL_TOO_LARGE_HINTS = {
 _LOCAL_SORT_KEYS = {"create_time": "created", "update_time": "modified", "name": "path"}
 
 
-def _resolve_where_target(where: str | None):
+def _resolve_where_target(
+    where: str | None, host: str | None = None, port: int | None = None, *, command: str = "workflow"
+):
     """Resolve the routing Target for a saved-workflow verb (cloud or local).
+
+    ``host``/``port`` pick the local ComfyUI server (``--host h[:p]``/``--port``),
+    the same flags ``comfy run`` takes. They are parsed and validated only when
+    passed, so a bare ``--where local`` resolves exactly as before. Passing either
+    with a cloud target is a usage error rather than a silently ignored flag.
 
     This is the single point where ``workflow list/get/save/delete`` decide
     local-vs-cloud, so it is also where the routed target gets stamped on the
@@ -881,8 +912,59 @@ def _resolve_where_target(where: str | None):
     """
     from comfy_cli.target import resolve_target
 
-    target = resolve_target(where=where)
-    get_renderer().where = target.kind
+    renderer = get_renderer()
+    if host is None and port is None:
+        target = resolve_target(where=where)
+        renderer.where = target.kind
+        return target
+
+    from comfy_cli import where as where_module
+    from comfy_cli.host_port import parse_host_port_arg, report_usage_error, validate_host, validate_port
+    from comfy_cli.target import local_target
+
+    # Decide the route BEFORE building a Target: resolve_target's cloud branch
+    # refreshes (and on a fatal error clears) the stored session and reads the
+    # project, which a command about to be refused must not do.
+    config_value: str | None = None
+    try:
+        from comfy_cli.config_manager import ConfigManager
+
+        config_value = ConfigManager().get(where_module.CONFIG_KEY_WHERE_DEFAULT)
+    except Exception:  # noqa: BLE001 -- same tolerance as resolve_target
+        pass
+    if where_module.resolve(flag=where, config_value=config_value).target is where_module.WhereTarget.CLOUD:
+        renderer.where = "cloud"
+        renderer.error(
+            command=command,
+            code="invalid_argument",
+            message="--host/--port pick a local ComfyUI server; they do not apply to the cloud store",
+            hint="add `--where local`, or drop `--host`/`--port`",
+        )
+        raise typer.Exit(code=1)
+
+    # `is not None`, not truthiness: `--host ""` must reach the parser and be
+    # rejected, and an explicit `--port` wins over a port embedded in `--host`.
+    # The half that was not passed resolves exactly as a bare `--where local`
+    # does (COMFY_LOCAL_URL, then the default), never from `config.background`,
+    # so `--port` alone cannot land on a different machine than `list` reads.
+    # Stamp the route before validating, so a rejected address still reports
+    # where it was headed.
+    renderer.where = "local"
+    with report_usage_error(renderer, command=command):
+        if host is not None:
+            host, parsed_port = parse_host_port_arg(host)
+            if port is None and parsed_port is not None:
+                port = parsed_port
+            host = validate_host(host)
+            # urllib encodes the Host header as Latin-1; hand it the IDNA form.
+            if not host.isascii():
+                # Re-validate the ASCII form: IDNA maps fullwidth `％` to `%`,
+                # so `a％0d.test` would otherwise smuggle a CR into the URL.
+                host = validate_host(host.encode("idna").decode("ascii"))
+        if port is not None:
+            port = validate_port(port)
+    target = local_target(host, port)
+    renderer.where = target.kind
     return target
 
 
@@ -998,7 +1080,7 @@ def _userdata_request(
     return status, raw
 
 
-def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | None = None) -> typer.Exit:
+def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | None = None, target=None) -> typer.Exit:
     """Map local ``/userdata`` failures to envelope codes. Returns an Exit to ``raise from``.
 
     A *reachable* server that answers with an HTTP error or an unparseable body
@@ -1013,7 +1095,9 @@ def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | 
             code="workflow_too_large",
             message=f"local ComfyUI /userdata response during {operation} exceeded the "
             f"{_USERDATA_MAX_BYTES // (1024 * 1024)} MiB cap",
-            hint=_LOCAL_TOO_LARGE_HINTS.get(operation, "the local response was unexpectedly large"),
+            hint=_LOCAL_TOO_LARGE_HINTS.get(operation, "the local response was unexpectedly large").format(
+                addr=_local_addr_flags(target)
+            ),
             details={"operation": operation, "limit_bytes": _USERDATA_MAX_BYTES},
         )
     elif isinstance(e, urllib.error.HTTPError) and e.code == 404:
@@ -1022,7 +1106,7 @@ def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | 
             message=f"no saved workflow with id {workflow_id!r}"
             if workflow_id
             else f"workflow not found ({operation})",
-            hint="list available workflows via `comfy --json --where local workflow list`",
+            hint=f"list available workflows via `comfy --json --where local workflow list{_local_addr_flags(target)}`",
             details={"workflow_id": workflow_id, "operation": operation},
         )
     elif isinstance(e, urllib.error.HTTPError) and 500 <= e.code < 600:
@@ -1047,10 +1131,16 @@ def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | 
             details={"operation": operation},
         )
     else:
+        # `comfy launch` starts a server on THIS machine: right for loopback,
+        # wrong for a `--host` or COMFY_LOCAL_URL on another machine.
+        from comfy_cli.local_hints import LAUNCH_HINT, local_unreachable_hint
+
+        base_url = getattr(target, "base_url", None)
+        where = f" at {base_url}" if base_url else ""
         renderer.error(
             code="server_not_running",
-            message=f"could not reach local ComfyUI during {operation}: {e}",
-            hint="run `comfy launch` to start a local server",
+            message=f"could not reach local ComfyUI{where} during {operation}: {e}",
+            hint=local_unreachable_hint(e, base_url) if base_url else LAUNCH_HINT,
         )
     return typer.Exit(code=1)
 
@@ -1113,7 +1203,9 @@ def _http_request(
         raise _ResponseUnparseable() from e
 
 
-def _handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | None = None) -> typer.Exit:
+def _handle_cloud_http_error(
+    renderer, e, *, operation: str, is_cloud: bool, workflow_id: str | None = None
+) -> typer.Exit:
     """Map HTTP failures to envelope codes. Returns an Exit to ``raise from``.
 
     Thin wrapper over the shared cloud-error mapper that supplies the
@@ -1151,6 +1243,7 @@ def _handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | 
         not_found_hint="list available workflows via `comfy --json workflow list`",
         id_label="workflow_id",
         resource_id=workflow_id,
+        is_cloud=is_cloud,
     )
 
 
@@ -1196,9 +1289,9 @@ def _local_list(renderer, target, *, name: str | None, limit: int, sort: str, or
         if e.code == 404:
             rows = []  # the workflows/ dir doesn't exist yet → no saved workflows
         else:
-            raise _handle_local_http_error(renderer, e, operation="list") from e
+            raise _handle_local_http_error(renderer, e, operation="list", target=target) from e
     except (urllib.error.URLError, OSError, json.JSONDecodeError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="list") from e
+        raise _handle_local_http_error(renderer, e, operation="list", target=target) from e
 
     rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("path"), str)]
     if name:
@@ -1256,7 +1349,7 @@ def _local_get(renderer, target, workflow_id: str, out: str | None) -> None:
     try:
         _, raw = _userdata_request(url, target)
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="get", workflow_id=workflow_id) from e
+        raise _handle_local_http_error(renderer, e, operation="get", workflow_id=workflow_id, target=target) from e
 
     try:
         # ``json.loads`` decodes bytes itself and raises ``UnicodeDecodeError`` (not a
@@ -1363,7 +1456,7 @@ def _local_save(renderer, target, workflow_file: str, name: str, description: st
             url, target, method="POST", data=text.encode("utf-8"), content_type="application/json"
         )
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="save", workflow_id=key) from e
+        raise _handle_local_http_error(renderer, e, operation="save", workflow_id=key, target=target) from e
 
     info = None
     try:
@@ -1403,7 +1496,7 @@ def _local_delete(renderer, target, workflow_id: str) -> None:
     try:
         _userdata_request(url, target, method="DELETE")
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="delete", workflow_id=workflow_id) from e
+        raise _handle_local_http_error(renderer, e, operation="delete", workflow_id=workflow_id, target=target) from e
 
     payload = {"workflow_id": key, "deleted": True}
     if renderer.is_pretty():
@@ -1424,6 +1517,13 @@ def _local_delete(renderer, target, workflow_id: str) -> None:
 # Workflow-id links: docs/adr/SIDEBAR-0013-link-a-cloud-save-to-the-workflow-it-made.md.
 # The file is written with ``overwrite=false``, so nothing that exists is
 # ever replaced: a name already taken moves on to ``<name> (2)``, ``(3)``, ...
+# The one exception is explicit, never automatic: ``--replace <filename>``
+# writes over the sidebar file an earlier save returned as ``data.filename``,
+# and only when a read shows that file exists. ``--expected-sha256`` (the
+# ``data.sha256`` that save returned) refuses the write when the file's bytes
+# changed since, so an edit made in the browser is not overwritten. Cloud's
+# file POST takes no condition, so an edit that lands between that read and
+# the write is still lost; the window is one round trip.
 # Only a frontend-format workflow goes into a folder, since the sidebar opens
 # files as editor graphs. The CLI never deletes a sidebar file: Cloud's file
 # DELETE takes no condition, so it could remove an edit made in the browser
@@ -1451,6 +1551,9 @@ _STANDARD_DEPLOYMENT = "standard"
 
 # Workspace and deployment ids that go into the link as they are.
 _LINK_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+
+# A sha256 hex digest, as ``--expected-sha256`` takes it.
+_SHA256_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
 
 # Pages of ``GET /api/workflows?name=`` read when looking for a record by its
 # exact name. The search is a substring match, so a common name can return
@@ -1509,14 +1612,53 @@ def _cloud_folder_name(name: str) -> str:
     of dots become one, and edge dots and spaces go: ``team/flux.json`` →
     ``team-flux``.
     """
+    stem = _cloud_segment(name, strip_json=True)[:_MAX_FOLDER_NAME].strip(" .")
+    return stem or "workflow"
+
+
+def _cloud_segment(name: str, *, strip_json: bool) -> str:
+    """``name`` made one safe path segment, unclipped; empty when nothing is left.
+
+    The rules ``_cloud_folder_name`` documents, without its length cap or its
+    ``workflow`` fallback, so a caller can clip or refuse on its own terms.
+    """
     stem = name.strip()
-    if stem.lower().endswith(".json"):
+    if strip_json and stem.lower().endswith(".json"):
         stem = stem[: -len(".json")]
     stem = _strip_terminal_controls(stem)
     stem = re.sub(r"\s+", " ", stem)
     stem = re.sub(r"[\\/,]", "-", stem)
     stem = re.sub(r"\.{2,}", ".", stem)
-    stem = stem.strip(" .")[:_MAX_FOLDER_NAME].strip(" .")
+    return stem.strip(" .")
+
+
+def _cloud_shared_folder_name(folder: str) -> str | None:
+    """The ``--folder`` value made one safe segment, or None when it cannot be used as given.
+
+    Unlike ``_cloud_folder_name`` this never invents or clips a name: a value
+    that sanitizes to nothing (``$'\\t'``, ``..``, ``/``) or runs past
+    ``_MAX_FOLDER_NAME`` is refused, so two long names cannot silently share a
+    folder and nothing lands in a ``workflow`` folder the caller never named.
+    A ``.json`` suffix is kept: it is part of the folder's name.
+    """
+    segment = _cloud_segment(folder, strip_json=False)
+    # Separators become ``-``, so ``" / "`` would otherwise name a folder ``-``.
+    if not segment.strip("- ") or len(segment) > _MAX_FOLDER_NAME:
+        return None
+    return segment
+
+
+def _cloud_shared_file_stem(name: str) -> str:
+    """The file name (no ``.json``) for ``name`` in a shared folder.
+
+    Clipped like ``_cloud_folder_name``, but from the middle: a recovery copy is
+    named ``<tab> (before agent edit <timestamp>)``, and clipping the end would
+    drop the timestamp that tells one copy from the next.
+    """
+    stem = _cloud_segment(name, strip_json=True)
+    if len(stem) > _MAX_FOLDER_NAME:
+        keep = (_MAX_FOLDER_NAME - 1) // 2
+        stem = stem[:keep].rstrip(" .") + "\u2026" + stem[-keep:].lstrip(" .")
     return stem or "workflow"
 
 
@@ -1534,7 +1676,12 @@ def _cloud_folder_is_empty(target, folder: str) -> bool:
         _, body = _http_request(target.url("userdata") + "?" + query, target)
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return True
+            from comfy_cli.command._cloud_errors import peek_project_refusal
+
+            refused, readable = peek_project_refusal(e, {}, is_cloud=target.is_cloud)
+            if refused is None:
+                return True
+            raise readable from e
         raise
     return not body
 
@@ -1618,6 +1765,29 @@ def _cloud_saved_record(target, name: str) -> tuple[dict | None, str | None]:
     return rows[0], None
 
 
+def _cloud_link_resolves(target, workflow_id: str, filename: str) -> bool:
+    """Whether Cloud resolves the record ``workflow_id`` to the sidebar file ``filename``.
+
+    Cloud answers a file write 200 even when its copy into the record of the
+    file's name fails. A ``workflowId`` link opens only what
+    ``GET /api/workflows/{id}/sidebar-file`` answers 200 for, and that check
+    compares the file's bytes, so asking it is the one test that matches what
+    the link will do: a parsed-JSON comparison passes a record that differs
+    from the file only in whitespace, key order or escapes, which the resolver
+    refuses with 409 ``WORKFLOW_OUT_OF_SYNC``. Any other answer, a path other
+    than ``filename``, or a failed read answers False.
+    """
+    import urllib.parse
+
+    try:
+        _, body = _http_request(
+            target.url("workflows", urllib.parse.quote(workflow_id, safe=""), "sidebar-file"), target
+        )
+    except (*_request_errors(), RecursionError):
+        return False
+    return isinstance(body, dict) and body.get("path") == filename
+
+
 def _cloud_link_id(value: Any) -> str | None:
     return value if isinstance(value, str) and _LINK_ID_PATTERN.fullmatch(value) else None
 
@@ -1655,6 +1825,9 @@ def _cloud_save_link(
         query[_WORKFLOWS_DIR] = folder
     if workspace_id:
         query["deployment"] = deployment
+    if is_run_on_cloud():
+        query["utm_source"] = "comfy_local"
+        query["utm_medium"] = RUN_ON_CLOUD_SOURCE
     encoded = urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
     return urllib.parse.urlunsplit((origin.scheme, origin.netloc, "/", encoded, ""))
 
@@ -1670,6 +1843,7 @@ def _cloud_folder_save(
     deployment: str | None,
     workflow_links: bool,
     headers: dict[str, str] | None,
+    shared_folder: str | None = None,
 ) -> None:
     """Write the workflow as ``workflows/<new folder>/<name>.json`` and print its link.
 
@@ -1678,11 +1852,30 @@ def _cloud_folder_save(
     (``<folder>/<name>``): Cloud adds a version to a record of that name, so
     writing there would change a workflow that already exists.
     ``workflow_links``: docs/adr/SIDEBAR-0013-link-a-cloud-save-to-the-workflow-it-made.md.
+
+    With ``shared_folder`` (``--folder``) the file goes into that one folder,
+    which may already exist and hold other files; a name already taken there
+    moves on to ``<name> (2).json`` and so on instead of a new folder.
     """
+    if shared_folder is not None:
+        return _cloud_shared_folder_save(
+            renderer,
+            target,
+            path=path,
+            text=text,
+            name=name,
+            folder=shared_folder,
+            description=description,
+            deployment=deployment,
+            workflow_links=workflow_links,
+            headers=headers,
+        )
+
     import urllib.error
 
     base = _cloud_folder_name(name)
     file_name = f"{base}.json"
+    data = text.encode("utf-8")
     saved = None
     for attempt in range(1, _MAX_FOLDER_TRIES + 1):
         folder = base if attempt == 1 else f"{base} ({attempt})"
@@ -1696,16 +1889,16 @@ def _cloud_folder_save(
                 _userdata_file_url(target, key, query={"overwrite": "false"}),
                 target,
                 method="POST",
-                data=text.encode("utf-8"),
+                data=data,
                 content_type="application/json",
                 headers=headers,
             )
         except urllib.error.HTTPError as e:
             if e.code == 409:
                 continue
-            raise _handle_cloud_http_error(renderer, e, operation="save") from e
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
         except _request_errors() as e:
-            raise _handle_cloud_http_error(renderer, e, operation="save") from e
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
         saved = (folder, key, raw)
         break
     if saved is None:
@@ -1719,6 +1912,275 @@ def _cloud_folder_save(
         raise typer.Exit(code=1)
 
     folder, key, raw = saved
+    _emit_cloud_sidebar_save(
+        renderer,
+        target,
+        path=path,
+        folder=folder,
+        key=key,
+        raw=raw,
+        data=data,
+        replaced=False,
+        description=description,
+        deployment=deployment,
+        workflow_links=workflow_links,
+    )
+
+
+def _cloud_shared_folder_save(
+    renderer,
+    target,
+    *,
+    path: Path,
+    text: str,
+    name: str,
+    folder: str,
+    description: str | None,
+    deployment: str | None,
+    workflow_links: bool,
+    headers: dict[str, str] | None,
+) -> None:
+    """Write the workflow as ``workflows/<folder>/<name>.json`` into one shared folder.
+
+    The folder may already exist and hold other files; that is what
+    ``--folder`` is for (one folder of agent backups, not one folder per
+    backup). Nothing is ever replaced: the write is
+    ``overwrite=false`` and a name is used only when no live record is named
+    ``<folder>/<name>``, so a taken name moves on to ``<name> (2)``, up to
+    ``_MAX_FOLDER_TRIES``.
+    """
+    import urllib.error
+
+    base = _cloud_shared_file_stem(name)
+    data = text.encode("utf-8")
+    saved = None
+    inconclusive = 0
+    for attempt in range(1, _MAX_FOLDER_TRIES + 1):
+        stem = base if attempt == 1 else f"{base} ({attempt})"
+        key = f"{folder}/{stem}.json"
+        try:
+            records = _cloud_records_named(target, f"{folder}/{stem}")
+            if records is None:
+                # Cloud's search gave no answer; skipping is the safe choice.
+                inconclusive += 1
+                continue
+            if records:
+                continue
+            _, raw = _userdata_request(
+                _userdata_file_url(target, key, query={"overwrite": "false"}),
+                target,
+                method="POST",
+                data=data,
+                content_type="application/json",
+                headers=headers,
+            )
+        except urllib.error.HTTPError as e:
+            if e.code == 409:
+                continue
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
+        except _request_errors() as e:
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
+        saved = (key, raw)
+        break
+    if saved is None:
+        details = {"folder": folder, "name": base, "tries": _MAX_FOLDER_TRIES}
+        if inconclusive:
+            details["inconclusive_lookups"] = inconclusive
+            renderer.error(
+                code="workflow_name_unavailable",
+                message=f"Cloud's workflow search gave no answer for {inconclusive} of the {_MAX_FOLDER_TRIES} "
+                f"names tried for {base!r} in the Cloud Workflows-sidebar folder {folder!r}, and the rest were "
+                "taken; nothing was saved",
+                hint="retry later: a different `--name` meets the same search",
+                details=details,
+            )
+            raise typer.Exit(code=1)
+        renderer.error(
+            code="workflow_name_unavailable",
+            message=f"the Cloud Workflows-sidebar folder {folder!r} already has files or workflows named {base!r} "
+            f"and every {base!r} (n) up to ({_MAX_FOLDER_TRIES}); nothing was saved",
+            hint="pass a different `--name`",
+            details=details,
+        )
+        raise typer.Exit(code=1)
+
+    key, raw = saved
+    _emit_cloud_sidebar_save(
+        renderer,
+        target,
+        path=path,
+        folder=folder,
+        key=key,
+        raw=raw,
+        data=data,
+        replaced=False,
+        description=description,
+        deployment=deployment,
+        workflow_links=workflow_links,
+    )
+
+
+def _cloud_replace_key(renderer, filename: str) -> str:
+    """The key under ``workflows/`` that ``--replace`` names: ``<folder>/<name>.json``.
+
+    Takes the ``data.filename`` an earlier sidebar save returned, with or
+    without its leading ``workflows/``. Refused as
+    ``_reject_unsafe_workflow_key`` refuses a local id (traversal, absolute or
+    home paths, backslashes, empty or dot-only segments), and also unless it
+    is one folder deep and ends in ``.json``: the shape a sidebar save writes.
+    """
+    stripped = filename.strip()
+    # Only `workflows/<folder>/<name>.json` carries the optional prefix; a
+    # two-part value is already the key, even when its folder is `workflows`.
+    prefixed = stripped.count("/") == 2 and stripped.startswith(f"{_WORKFLOWS_DIR}/")
+    key = stripped[len(_WORKFLOWS_DIR) + 1 :] if prefixed else stripped
+    parts = key.split("/")
+    if (
+        not key
+        or key.startswith("/")
+        or key.startswith("~")
+        or "\\" in key
+        # Catches "" (leading/trailing/double slash), ".", "..", "...", ".. ", etc.
+        or any(p.rstrip(" .") in ("", "..") for p in parts)
+        or len(parts) != 2
+        or not key.endswith(".json")
+        or parts[1] == ".json"
+    ):
+        renderer.error(
+            code="invalid_argument",
+            message=f"--replace {filename!r} is not a Cloud Workflows-sidebar file a save returned",
+            hint="pass the `data.filename` an earlier `comfy workflow save --where cloud` returned: "
+            "`workflows/<folder>/<name>.json` (no `..`, no leading `/`)",
+            details={"filename": filename},
+        )
+        raise typer.Exit(code=1)
+    return key
+
+
+def _cloud_replace_save(
+    renderer,
+    target,
+    *,
+    path: Path,
+    text: str,
+    key: str,
+    expected_sha256: str | None,
+    name_ignored: bool,
+    description: str | None,
+    deployment: str | None,
+    workflow_links: bool,
+    headers: dict[str, str] | None = None,
+) -> None:
+    """Write the workflow over the sidebar file ``workflows/<key>`` that ``--replace`` names.
+
+    Only a file that exists is written: a 404 on the read stops the save
+    before the ``overwrite=true`` write could make a new file. With
+    ``expected_sha256`` the file's current bytes must hash to it, so an edit
+    made in the browser since the caller's save is not overwritten. Cloud's
+    file POST takes no condition, so an edit that lands between the read and
+    the write is still lost. Cloud adds a version to the record of the file's
+    name, so its ``workflow_id`` normally stays the same.
+    """
+    import hashlib
+    import urllib.error
+
+    filename = f"{_WORKFLOWS_DIR}/{key}"
+    try:
+        _, current = _userdata_request(_userdata_file_url(target, key), target)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            from comfy_cli.command._cloud_errors import peek_project_refusal
+
+            refused, e = peek_project_refusal(e, {"status": 404, "operation": "save"}, is_cloud=target.is_cloud)
+            if refused is not None:
+                renderer.error(**refused)
+                raise typer.Exit(code=1) from e
+        if e.code == 404:
+            renderer.error(
+                code="workflow_replace_missing",
+                message=f"the Cloud Workflows sidebar has no file {filename!r} to replace; nothing was saved",
+                hint="save without `--replace` to make a new sidebar folder; nothing was written",
+                details={"filename": filename},
+            )
+            raise typer.Exit(code=1) from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
+    except _request_errors() as e:
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
+
+    current_sha256 = hashlib.sha256(current).hexdigest()
+    if expected_sha256 is not None and current_sha256 != expected_sha256:
+        renderer.error(
+            code="workflow_replace_changed",
+            message=f"the Cloud Workflows sidebar file {filename!r} is not the one --expected-sha256 names: it "
+            "was edited on Cloud since it was saved; nothing was saved",
+            hint="the file was edited on Cloud since it was saved: ask the person, then retry without "
+            "`--expected-sha256` to replace it anyway, or save a new copy without `--replace`",
+            details={"filename": filename, "current_sha256": current_sha256, "expected_sha256": expected_sha256},
+        )
+        raise typer.Exit(code=1)
+
+    data = text.encode("utf-8")
+    try:
+        _, raw = _userdata_request(
+            _userdata_file_url(target, key, query={"overwrite": "true"}),
+            target,
+            method="POST",
+            data=data,
+            content_type="application/json",
+            headers=headers,
+        )
+    except _request_errors() as e:
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
+
+    warnings: list[dict[str, str]] = []
+    if name_ignored:
+        warnings.append(
+            {
+                "code": "name_ignored",
+                "message": f"--name is ignored with --replace: the file keeps its folder and name ({filename})",
+            }
+        )
+    _emit_cloud_sidebar_save(
+        renderer,
+        target,
+        path=path,
+        folder=key.split("/", 1)[0],
+        key=key,
+        raw=raw,
+        data=data,
+        replaced=True,
+        description=description,
+        deployment=deployment,
+        workflow_links=workflow_links,
+        warnings=warnings,
+    )
+
+
+def _emit_cloud_sidebar_save(
+    renderer,
+    target,
+    *,
+    path: Path,
+    folder: str,
+    key: str,
+    raw: bytes,
+    data: bytes,
+    replaced: bool,
+    description: str | None,
+    deployment: str | None,
+    workflow_links: bool,
+    warnings: list[dict[str, str]] | None = None,
+) -> None:
+    """Report a sidebar file a save just wrote: find its record, build its link, emit the envelope.
+
+    Shared by the new-folder save and ``--replace``. ``key`` is the file's
+    path under ``workflows/``, ``raw`` Cloud's reply to the write and ``data``
+    the bytes written; their sha256 goes out as ``data.sha256`` so a later
+    ``--replace --expected-sha256`` can name them. ``warnings`` lead the
+    envelope's own.
+    """
+    import hashlib
+
     info = None
     try:
         info = json.loads(raw)
@@ -1730,6 +2192,13 @@ def _cloud_folder_save(
     latest_version = record.get("latest_version") if record else None
     workspace_id = _cloud_workspace_id(target)
     link_workflow_id = workflow_id if workflow_links else None
+    # A replace adds a version to a record that already exists, and Cloud's copy
+    # into it can fail behind a 200: link the record only once Cloud's own link
+    # resolver answers it with this file.
+    filename = f"{_WORKFLOWS_DIR}/{key}"
+    record_stale = bool(replaced and link_workflow_id and not _cloud_link_resolves(target, link_workflow_id, filename))
+    if record_stale:
+        link_workflow_id = None
     url = _cloud_save_link(
         target,
         workspace_id=workspace_id,
@@ -1740,7 +2209,10 @@ def _cloud_folder_save(
     url_opens = None if url is None else ("workflow" if link_workflow_id else "folder")
     folder_link_reason = None
     if url_opens == "folder":
-        folder_link_reason = record_unknown if workflow_links else "workflow_links_off"
+        if record_stale:
+            folder_link_reason = "record_stale"
+        else:
+            folder_link_reason = record_unknown if workflow_links else "workflow_links_off"
     # ``workflow_id``, ``name``, ``latest_version`` and ``source`` keep their
     # record-save meaning: the id is the record Cloud mirrored the file into,
     # which `workflow get` and `workflow delete` take.
@@ -1748,8 +2220,10 @@ def _cloud_folder_save(
         "workflow_id": workflow_id,
         "name": record_name,
         "latest_version": latest_version,
-        "filename": f"{_WORKFLOWS_DIR}/{key}",
+        "filename": filename,
         "folder": folder,
+        "replaced": replaced,
+        "sha256": hashlib.sha256(data).hexdigest(),
         "url": url,
         "url_opens": url_opens,
         "folder_link_reason": folder_link_reason,
@@ -1759,7 +2233,7 @@ def _cloud_folder_save(
         "size": info.get("size") if isinstance(info, dict) else None,
         "modified": info.get("modified") if isinstance(info, dict) else None,
     }
-    warnings: list[dict[str, str]] = []
+    warnings = list(warnings or [])
     if description:
         warnings.append(
             {
@@ -1776,6 +2250,14 @@ def _cloud_folder_save(
                 "in the browser's current workspace",
             }
         )
+    if record_stale:
+        warnings.append(
+            {
+                "code": "workflow_record_stale",
+                "message": "the file is replaced, but Cloud does not resolve the workflow record of its name to "
+                "this file, so the link opens the folder",
+            }
+        )
     if workflow_id is None:
         why = _RECORD_UNKNOWN_CLAUSES[record_unknown]
         warnings.append(
@@ -1790,8 +2272,12 @@ def _cloud_folder_save(
         payload["warnings"] = warnings
     if renderer.is_pretty():
         rprint(
-            f"[green]✓[/green] saved to the Cloud Workflows sidebar as "
-            f"[bold]{sanitize_markup(payload['filename'])}[/bold]"
+            (
+                "[green]✓[/green] replaced in the Cloud Workflows sidebar: "
+                if replaced
+                else "[green]✓[/green] saved to the Cloud Workflows sidebar as "
+            )
+            + f"[bold]{sanitize_markup(payload['filename'])}[/bold]"
             + (f" → [dim]{sanitize_markup(workflow_id)}[/dim]" if workflow_id else "")
         )
         if url is not None:
@@ -1864,6 +2350,14 @@ def list_cmd(
         typer.Option("--order", help="Sort direction: asc | desc."),
     ] = "desc",
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
     import urllib.parse
@@ -1888,7 +2382,7 @@ def list_cmd(
         )
         raise typer.Exit(code=1)
 
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow list")
     if not target.is_cloud:
         return _local_list(renderer, target, name=name, limit=limit, offset=offset, sort=sort, order=order_norm)
 
@@ -1908,7 +2402,7 @@ def list_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="list") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="list") from e
 
     # A non-empty body decodes here only if it was valid JSON; guard the shape the
     # way ``get``/``save`` do. An empty body is a legitimate ``None`` (→ no rows), but
@@ -2026,11 +2520,19 @@ def get_cmd(
         typer.Option("--out", "-o", show_default=False, help="Write JSON to this file instead of stdout."),
     ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow get")
     if not target.is_cloud:
         return _local_get(renderer, target, workflow_id, out)
 
@@ -2049,7 +2551,9 @@ def get_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="get", workflow_id=workflow_id) from e
+        raise _handle_cloud_http_error(
+            renderer, e, is_cloud=target.is_cloud, operation="get", workflow_id=workflow_id
+        ) from e
 
     if not isinstance(body, dict) or "workflow_json" not in body:
         renderer.error(
@@ -2090,17 +2594,40 @@ def get_cmd(
     "save",
     help="Save a workflow JSON to the saved-workflow store (cloud, or local ComfyUI /userdata with --where local). "
     "On a cloud workspace with `cli_cloud_save_enabled` on, it goes into a new Workflows-sidebar folder and the "
-    "command prints a link that opens it.",
+    "command prints a link that opens it; `--replace <data.filename>` updates the file an earlier save made "
+    "instead (`--expected-sha256 <data.sha256>` refuses if it was edited on Cloud since).",
 )
 @tracking.track_command("workflow")
 def save_cmd(
     workflow_file: Annotated[str, typer.Argument(help="Path to a workflow JSON file.")],
     name: Annotated[
-        str,
+        str | None,
         typer.Option(
-            "--name", help="Cloud: display name. Local: filename under workflows/ ('.json' appended if absent)."
+            "--name",
+            show_default=False,
+            help="Cloud: display name. Local: filename under workflows/ ('.json' appended if absent). "
+            "Required unless --replace is given.",
         ),
-    ],
+    ] = None,
+    replace: Annotated[
+        str | None,
+        typer.Option(
+            "--replace",
+            show_default=False,
+            help="Cloud sidebar save only: overwrite the existing Workflows-sidebar file an earlier save returned "
+            "as `data.filename` (`workflows/<folder>/<name>.json`; the `workflows/` prefix is optional) instead of "
+            "making a new folder. The file keeps its folder and name. Nothing is written if it does not exist.",
+        ),
+    ] = None,
+    expected_sha256: Annotated[
+        str | None,
+        typer.Option(
+            "--expected-sha256",
+            show_default=False,
+            help="With --replace: the `data.sha256` the earlier save returned. If the file's bytes on Cloud hash "
+            "differently (it was edited there since), nothing is written.",
+        ),
+    ] = None,
     description: Annotated[
         str | None,
         typer.Option("--description", show_default=False, help="Optional description (cloud only; ignored on local)."),
@@ -2114,13 +2641,87 @@ def save_cmd(
             "workflow or folder on. Default `standard`, Comfy Cloud itself.",
         ),
     ] = None,
+    sidebar_folder: Annotated[
+        str | None,
+        typer.Option(
+            "--folder",
+            show_default=False,
+            help="Cloud sidebar save only: write the file into this Workflows-sidebar folder, which may already "
+            "exist and hold other files, instead of making a new folder per save. A name already taken there "
+            "becomes `<name> (2)` and so on; nothing is replaced.",
+        ),
+    ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
-    target = _resolve_where_target(where)
+    if sidebar_folder is not None and replace is not None:
+        renderer.error(
+            code="invalid_argument",
+            message="--folder and --replace cannot be used together",
+            hint="drop `--folder`: `--replace` keeps the file's own folder",
+        )
+        raise typer.Exit(code=1)
+    safe_folder = None
+    if sidebar_folder is not None:
+        safe_folder = _cloud_shared_folder_name(sidebar_folder)
+        if safe_folder is None:
+            renderer.error(
+                code="invalid_argument",
+                message=f"--folder {sidebar_folder!r} names no usable folder: it is empty once made one safe "
+                f"path segment, or longer than {_MAX_FOLDER_NAME} characters",
+                hint='pass a folder name such as `--folder "Agent backups"`',
+            )
+            raise typer.Exit(code=1)
+    if name is None and replace is None:
+        renderer.error(
+            code="invalid_argument",
+            message="--name is required, unless --replace names a Cloud Workflows-sidebar file to update",
+            hint="pass `--name <name>`, or on Cloud `--replace <data.filename>` from an earlier sidebar save",
+        )
+        raise typer.Exit(code=1)
+    if expected_sha256 is not None:
+        if replace is None:
+            renderer.error(
+                code="invalid_argument",
+                message="--expected-sha256 works only with --replace",
+                hint="pass `--replace <data.filename>` too, or drop `--expected-sha256`",
+            )
+            raise typer.Exit(code=1)
+        if not _SHA256_PATTERN.fullmatch(expected_sha256):
+            renderer.error(
+                code="invalid_argument",
+                message=f"--expected-sha256 {expected_sha256!r} is not a sha256 hex digest",
+                hint="pass the 64-character `data.sha256` an earlier sidebar save returned",
+            )
+            raise typer.Exit(code=1)
+        expected_sha256 = expected_sha256.lower()
+    target = _resolve_where_target(where, host, port, command="workflow save")
     if not target.is_cloud:
+        if replace is not None:
+            renderer.error(
+                code="invalid_argument",
+                message="--replace works only with --where cloud",
+                hint="drop `--replace`: a local save with the same `--name` already overwrites that file",
+            )
+            raise typer.Exit(code=1)
+        if sidebar_folder is not None:
+            renderer.error(
+                code="invalid_argument",
+                message="--folder works only with --where cloud",
+                hint="drop `--folder`: a local save writes `workflows/<--name>.json`",
+            )
+            raise typer.Exit(code=1)
+        assert name is not None  # neither --name nor --replace was refused above
         return _local_save(renderer, target, workflow_file, name, description)
     if deployment is not None and _cloud_link_id(deployment) is None:
         renderer.error(
@@ -2129,6 +2730,7 @@ def save_cmd(
             hint="pass the deployment's id (letters, digits, `-` and `_`), or `standard` for Comfy Cloud itself",
         )
         raise typer.Exit(code=1)
+    replace_key = _cloud_replace_key(renderer, replace) if replace is not None else None
 
     path = Path(workflow_file).expanduser()
     if not path.is_file():
@@ -2156,16 +2758,54 @@ def save_cmd(
         )
         raise typer.Exit(code=1)
 
-    headers = (
-        {"Comfy-Workflow-Source": "run_on_cloud"} if os.environ.get("COMFY_WORKFLOW_SOURCE") == "run_on_cloud" else None
-    )
+    headers = workflow_source_headers() or None
     # The sidebar opens a file as an editor graph, which builds nodes only from
     # ``nodes[]``; an API-format file there would open empty. So only a
     # frontend-format workflow goes into a folder, and an API-format one keeps
     # the record-only save with a warning that says why it has no link.
     features = _cloud_save_features(target)
     sidebar = features.get(_CLI_CLOUD_SAVE_FLAG) is True
-    if sidebar and _is_frontend_format(workflow_json):
+    frontend = _is_frontend_format(workflow_json)
+    workflow_links = features.get(_WORKFLOW_LINKS_FLAG) is True
+    if replace_key is not None:
+        # ``--replace`` writes a sidebar file, so it needs the sidebar save and
+        # an editor-format workflow; it never falls back to a record save.
+        filename = f"{_WORKFLOWS_DIR}/{replace_key}"
+        if not sidebar:
+            renderer.error(
+                code="workflow_replace_unsupported",
+                message="--replace updates a Cloud Workflows-sidebar file, but this workspace saves workflow "
+                "records instead (Cloud's `cli_cloud_save_enabled` is not on, or `/api/features` could not be "
+                "read); nothing was saved",
+                hint="save without `--replace` to make a new workflow record",
+                details={"filename": filename, "reason": "sidebar_save_off"},
+            )
+            raise typer.Exit(code=1)
+        if not frontend:
+            renderer.error(
+                code="workflow_replace_unsupported",
+                message=f"--replace writes a Cloud Workflows-sidebar file, which must be an editor-format workflow, "
+                f"and {path} is API format; nothing was saved",
+                hint="save the editor format (ComfyUI `File > Save`) and replace with that, or save without "
+                "`--replace`",
+                details={"filename": filename, "reason": "api_format"},
+            )
+            raise typer.Exit(code=1)
+        return _cloud_replace_save(
+            renderer,
+            target,
+            path=path,
+            text=text,
+            key=replace_key,
+            expected_sha256=expected_sha256,
+            name_ignored=name is not None,
+            description=description,
+            deployment=deployment,
+            workflow_links=workflow_links,
+            headers=headers,
+        )
+    assert name is not None  # neither --name nor --replace was refused above
+    if sidebar and frontend:
         return _cloud_folder_save(
             renderer,
             target,
@@ -2174,8 +2814,9 @@ def save_cmd(
             name=name,
             description=description,
             deployment=deployment,
-            workflow_links=features.get(_WORKFLOW_LINKS_FLAG) is True,
+            workflow_links=workflow_links,
             headers=headers,
+            shared_folder=safe_folder,
         )
 
     body: dict[str, Any] = {"name": name, "workflow_json": workflow_json}
@@ -2191,7 +2832,7 @@ def save_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
 
     workflow_id = (resp or {}).get("id") if isinstance(resp, dict) else None
     payload = {
@@ -2200,15 +2841,26 @@ def save_cmd(
         "latest_version": (resp or {}).get("latest_version") if isinstance(resp, dict) else None,
         "source": str(path),
     }
+    warnings: list[dict[str, str]] = []
     if sidebar:
-        payload["warnings"] = [
+        warnings.append(
             {
                 "code": "api_format_saved_as_record",
                 "message": "this is an API-format workflow, which the Cloud Workflows sidebar cannot open, so it "
                 "was saved as a workflow record with no sidebar folder or link; save the editor format "
                 "(`File > Save` in ComfyUI) to get one",
             }
-        ]
+        )
+    if sidebar_folder is not None:
+        warnings.append(
+            {
+                "code": "folder_ignored",
+                "message": f"--folder {sidebar_folder!r} is ignored: this save made a workflow record, which has no "
+                "Workflows-sidebar folder",
+            }
+        )
+    if warnings:
+        payload["warnings"] = warnings
     if renderer.is_pretty():
         rprint(f"[green]✓[/green] saved {name!r} → [dim]{workflow_id}[/dim]")
         for w in payload.get("warnings", []):
@@ -2228,11 +2880,19 @@ def delete_cmd(
         typer.Argument(help="Workflow id to delete: cloud UUID, or local path under workflows/ (e.g. flux.json)."),
     ],
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow delete")
     if not target.is_cloud:
         return _local_delete(renderer, target, workflow_id)
 
@@ -2252,7 +2912,9 @@ def delete_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="delete", workflow_id=workflow_id) from e
+        raise _handle_cloud_http_error(
+            renderer, e, is_cloud=target.is_cloud, operation="delete", workflow_id=workflow_id
+        ) from e
 
     payload: dict[str, Any] = {"workflow_id": workflow_id, "deleted": True}
     if kept is not None:
@@ -2326,6 +2988,9 @@ def _collapse_unreachable_warnings(warnings: list[dict], api_workflow: dict) -> 
             "you no longer need; a node that reaches no output is skipped entirely"
         ),
     }
+    # The singular class belongs to the representative node_id, even in a mixed group.
+    if "class_type" in unreachable[0]:
+        merged["class_type"] = unreachable[0]["class_type"]
     if api_ids != node_ids:
         merged["api_node_ids"] = api_ids
     template_ids = {str(w.get("node_id")): w["template_node_id"] for w in unreachable if "template_node_id" in w}
@@ -2426,6 +3091,10 @@ def validate_api_workflow(
         # A bad env/project/config value with no explicit flag never breaks the
         # command — drop to the local default, as before.
     mode = target.value
+    # The catalog check's Cloud asset lookup follows the same resolved route.
+    from comfy_cli.cql import model_assets
+
+    model_assets.use_where(mode)
     # Routing resolved — stamp it so the envelopes below (the object_info load
     # failure and the UI-conversion errors) name the target this validate ran
     # against. The file-read errors above stay `where: null`: they precede the
@@ -2526,7 +3195,7 @@ def validate_api_workflow(
 
         # The lowering reads each input's own `link` and never a row's slots,
         # so a broken row disappears in it; judge the canvas before it does.
-        link_errors, link_warnings = broken_link_findings(wf_data)
+        link_errors, link_warnings = broken_link_findings(wf_data, catalog=graph.object_info)
         ui_workflow = wf_data
         wf_data = converted
         converted_from_ui = True
@@ -2547,7 +3216,7 @@ def validate_api_workflow(
             library_models = cloud_own_models.admit_refused(graph, wf_data, result["errors"], own_models)
             if library_models:
                 result = graph.validate_workflow(wf_data)
-            cloud_own_models.note_refusals(wf_data, result["errors"], own_models)
+            cloud_own_models.note_refusals(graph, wf_data, result["errors"], own_models)
 
     # When the caller handed us a CANVAS graph, they have never seen the
     # flattened ids the lowering mints for subgraph interiors (`57:3`) — their
@@ -2878,3 +3547,11 @@ app.command(
     "check",
     help="Check whether Comfy Cloud runs a workflow as it is, with model remaps, or only with a build.",
 )(_wcheck.check_cmd)
+
+# `comfy workflow models`: which of a workflow's model files the local ComfyUI lacks, and where each goes.
+from comfy_cli.command import workflow_models as _wmodels  # noqa: E402
+
+app.command(
+    "models",
+    help="List the model files a workflow needs that the local ComfyUI lacks, with each one's folder and download link.",
+)(_wmodels.models_cmd)

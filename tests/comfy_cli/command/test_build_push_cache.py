@@ -104,12 +104,14 @@ def test_push_changes_only_local_cache_fields_and_derives_the_wire(
     # Then
     assert result.exit_code == 0, result.stderr
     after = _definition(reloaded(workspace))
+    origin = after.pop("uiOrigin")
     assert _without_local_cache(before, after)[0] == _without_local_cache(before, after)[1]
     assert _entries(after, "models")[1] == _entries(before, "models")[1]
     assert _entries(after, "customNodes")[1] == _entries(before, "customNodes")[1]
     create = next(call for call in client.calls if call["method"] == "create_build")
     wire = create["definition"]
     assert isinstance(wire, dict)
+    assert wire["uiOrigin"] == origin
     local_wire_model = _entries(wire, "models")[0]
     local_wire_node = _entries(wire, "customNodes")[0]
     assert not {"source", "localPath", "localDigest", "localSizeBytes"} & local_wire_model.keys()

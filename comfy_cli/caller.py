@@ -29,6 +29,7 @@ Tested in ``tests/comfy_cli/output/test_caller.py``.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -122,6 +123,39 @@ def detect_caller(
 
     # 5. Human at a terminal.
     return Caller(kind="user", agentic=False, source_env=None)
+
+
+def detect_mcp_client(env: Mapping[str, str] | None = None) -> str | None:
+    """Name of the assistant behind an MCP server that drives this CLI, or None.
+
+    ``COMFY_USER_AGENT`` says *what* is driving the CLI (``comfy-mcp``); it
+    cannot also say *who* is driving that server. An MCP server learns that from
+    the client's ``initialize`` handshake (``clientInfo.name``: ``claude-ai``,
+    ``cursor-vscode``, ...) and forwards it here, so local usage can be split by
+    assistant the way hosted usage already is.
+
+    A name, not a flag: lowercased, and every run of characters outside
+    ``[a-z0-9._/-]`` collapsed to ``-`` (real names are slugs like these).
+    Unset, empty, or a bare boolean token (``1``, ``true``, ``no``...) means
+    unknown and the property is omitted, so a harness that sets it the way it
+    sets ``AI_AGENT=1`` does not record ``"1"`` as an assistant. A value holding
+    any of ``@ : ? #`` is URL-shaped and may carry a credential or a token; no
+    scrub can be trusted to cut it out (each split order leaves a different
+    piece behind), so it is omitted whole.
+    """
+    e = env if env is not None else os.environ
+    value = (e.get("COMFY_MCP_CLIENT") or "").strip().lower()
+    if not _MCP_CLIENT_URL_MARKS.isdisjoint(value):
+        return None
+    value = _MCP_CLIENT_DISALLOWED.sub("-", value).strip("-")
+    if not value or value in _BOOLEAN_TOKENS:
+        return None
+    return value
+
+
+_MCP_CLIENT_DISALLOWED = re.compile(r"[^a-z0-9._/-]+")
+_MCP_CLIENT_URL_MARKS = frozenset("@:?#")
+_BOOLEAN_TOKENS = frozenset({"0", "1", "true", "false", "yes", "no", "on", "off"})
 
 
 # A custom COMFY_USER_AGENT is arbitrary user-supplied text, and the value

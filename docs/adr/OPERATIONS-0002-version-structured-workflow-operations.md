@@ -39,6 +39,12 @@ changes WHEN the deterministic legacy-proxy repair runs relative to the LWW
 gate for a promoted `set_widget` host write, and the `promoted.repair`
 payload's conditions. It does not add, remove, or re-scope an operation kind.
 
+Amendment v1.18 extends the `set_widget` mint-time rewrites (§1.3): a string of
+ASCII digits on an INT widget is minted and replayed as the integer, with a
+`normalized_value` warning. It only turns a refusal into a write, so every op
+that applied before still applies the same way, and every other string on an
+INT widget is still rejected.
+
 ## Alternatives considered
 
 - Treat Python functions as the contract. Rejected because remote producers

@@ -15,6 +15,7 @@ from typing import Annotated, Any
 import typer
 
 from comfy_cli import tracking
+from comfy_cli.cloud_project import CloudProjectOption
 from comfy_cli.output import get_renderer
 
 _ASSET_PAGE = 200
@@ -87,7 +88,8 @@ def _fetch_model_assets(target, name: str, *, include_public: bool) -> list[dict
     ``name_contains`` is a substring match, so the exact file can sit past the
     first page; an answer from part of the list could call a model missing.
     Raises on any failure, a list that never ends included; callers decide what
-    it means.
+    it means. A redirect is refused rather than followed with the credential on
+    it: ``run`` and ``set-widget`` make this lookup on their own, unasked.
     """
     import urllib.parse
 
@@ -105,7 +107,7 @@ def _fetch_model_assets(target, name: str, *, include_public: bool) -> list[dict
                 "offset": offset,
             }
         )
-        _, body = http_request(target.url("assets") + "?" + query, target, strict_json=True)
+        _, body = http_request(target.url("assets") + "?" + query, target, strict_json=True, follow_redirects=False)
         rows = body.get("assets") if isinstance(body, dict) else None
         if not isinstance(rows, list):
             raise ValueError("unexpected response shape from /api/assets (expected an object with assets[])")
@@ -138,6 +140,7 @@ def _own_models(renderer, target):
                 not_found_hint="check the Cloud base URL with `comfy cloud status`",
                 id_label="model",
                 resource_id=name,
+                is_cloud=target.is_cloud,
             ) from e
         except (ResponseUnparseable, ValueError) as e:
             renderer.error(
@@ -162,6 +165,19 @@ def _cloud_file(target, cloud_value: str, warnings: list[dict]) -> tuple[int | N
     name = cloud_value.replace("\\", "/").rsplit("/", 1)[-1]
     try:
         rows = _fetch_model_assets(target, name, include_public=True)
+    except urllib.error.HTTPError as e:
+        from comfy_cli.command._cloud_errors import peek_project_refusal
+
+        refused, e = peek_project_refusal(
+            e, {"status": e.code, "operation": "model lookup", "model": cloud_value}, is_cloud=target.is_cloud
+        )
+        if refused is not None:
+            get_renderer().error(**refused)
+            raise typer.Exit(code=1) from None
+        warnings.append(
+            {"code": "cloud_model_lookup_failed", "message": f"could not read Cloud's file {cloud_value!r}: {e}"}
+        )
+        return None, None
     except (
         urllib.error.URLError,
         OSError,
@@ -243,9 +259,12 @@ def check_cmd(
         str | None,
         typer.Option("--out", show_default=False, help="Where --apply-remaps writes the remapped copy."),
     ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     """Report whether Comfy Cloud runs a workflow as it is, with model remaps, or only with a build."""
     from comfy_cli import workflow_coverage as cov
+    from comfy_cli.comfy_client import CloudProjectRefused
+    from comfy_cli.command._cloud_errors import cloud_project_refused_error
     from comfy_cli.command.cloud_http import cloud_target_or_local_error
     from comfy_cli.cql.engine import LoadError
     from comfy_cli.cql.loader import resilient_load_object_info
@@ -287,6 +306,13 @@ def check_cmd(
         object_info = resilient_load_object_info(
             mode="cloud", on_stale=lambda source, reason: stale.update(source=source, reason=reason)
         )
+    except CloudProjectRefused as e:
+        renderer.error(
+            **cloud_project_refused_error(
+                e.project_id, e.reason, e.server_message, {"status": e.status, "operation": "object_info"}
+            )
+        )
+        raise typer.Exit(code=1) from e
     except LoadError as e:
         renderer.error(
             code="cql_no_graph",

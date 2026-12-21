@@ -9,6 +9,7 @@ patch surface stays stable.
 
 import json
 import logging
+import shlex
 import sys
 import time
 import uuid
@@ -362,8 +363,8 @@ def execute(
     # Spend gate: partner-API nodes spend Comfy credits. Require
     # explicit consent before resolving a credential or submitting. Fires
     # BEFORE _resolve_partner_credential() below so a refusal never triggers a
-    # network OAuth refresh. Detection stays fail-open (object_info == {} → no
-    # partner_nodes → no gate), same posture as run-template.
+    # network OAuth refresh. With object_info == {} detection uses the bundled
+    # partner-node list, so a known paid node still asks first.
     consent_nodes = _consent_partner_nodes(workflow, object_info, partner_nodes, output_node_ids)
     _spend_gate(
         renderer,
@@ -374,19 +375,21 @@ def execute(
     extra_data: dict | None = None
     if api_key:
         extra_data = {"api_key_comfy_org": api_key}
-    if partner_nodes:
+    from comfy_cli.cql._net import is_loopback_host
+
+    loopback = is_loopback_host(host.strip("[]"))
+    # With no catalog, detections come only from the bundled list of names an
+    # untrusted workflow can spell. Gate spend on them (above), but never use
+    # them to send the user's stored credential to a non-loopback host over
+    # plain http -- that host never got one before the bundled fallback existed.
+    credential_nodes = partner_nodes if (object_info or loopback) else []
+    if credential_nodes:
         # Only resolve an injected credential when an explicit --api-key hasn't
         # already satisfied the partner node: the resolver may perform a network
         # OAuth refresh, so skipping it here keeps an explicit-key run network-free.
         # Resolved once — the result feeds both the telemetry prop below and the
         # credential gate that follows.
-        from comfy_cli.cql._net import is_loopback_host
-
-        cred = (
-            _resolve_partner_credential(partner_node_token=is_loopback_host(host.strip("[]")))
-            if not extra_data
-            else None
-        )
+        cred = _resolve_partner_credential(partner_node_token=loopback) if not extra_data else None
         # Fired BEFORE the reject-for-missing-credential branch so runs that are
         # turned away are still counted: that funnel is exactly what the metric
         # is for, and `credential_present: False` marks them. class_types are
@@ -1296,6 +1299,20 @@ def _cloud_ended_record(job_status: dict) -> dict | None:
     return None
 
 
+def _refuse_catalog(renderer, e, *, preview: bool = False) -> None:
+    """End the run with ``cloud_project_refused`` for a refused ``/object_info`` fetch; a preview carries on."""
+    from comfy_cli.command._cloud_errors import cloud_project_refused_error
+
+    if preview:
+        return
+    renderer.error(
+        **cloud_project_refused_error(
+            e.project_id, e.reason, e.server_message, {"status": e.status, "operation": "object_info"}
+        )
+    )
+    raise typer.Exit(code=1) from e
+
+
 def execute_cloud(
     workflow: str,
     *,
@@ -1317,8 +1334,13 @@ def execute_cloud(
     ``preloaded`` short-circuits file loading with an in-memory API-format graph
     (the ``comfy run --prompt`` injected default), mirroring :func:`execute`.
     """
-    from comfy_cli.comfy_client import Client, HTTPError, Unauthenticated, _group_outputs
-    from comfy_cli.command._cloud_errors import emit_status_error, insufficient_scope_error
+    from comfy_cli.comfy_client import Client, CloudProjectRefused, HTTPError, Unauthenticated, _group_outputs
+    from comfy_cli.command._cloud_errors import (
+        cloud_project_refused_error,
+        emit_status_error,
+        free_tier_refusal,
+        insufficient_scope_error,
+    )
     from comfy_cli.target import resolve_target
 
     renderer = get_renderer()
@@ -1349,6 +1371,8 @@ def execute_cloud(
             pprint("[yellow]Detected UI-format workflow, converting to API format…[/yellow]")
         try:
             object_info = cloud_object_info = resilient_load_object_info(mode="cloud")
+        except CloudProjectRefused as e:
+            _refuse_catalog(renderer, e)
         except Exception as e:  # noqa: BLE001
             renderer.error(
                 code="cql_no_graph",
@@ -1410,6 +1434,10 @@ def execute_cloud(
             from comfy_cli.cql.engine import _load_from_target
 
             cloud_object_info = _load_from_target(mode="cloud")
+        except CloudProjectRefused as e:
+            # The preview submits nothing, so it degrades like any other catalog failure.
+            _refuse_catalog(renderer, e, preview=print_prompt)
+            cloud_object_info = {}
         except Exception:  # noqa: BLE001
             cloud_object_info = {}
 
@@ -1441,9 +1469,25 @@ def execute_cloud(
     # Only the targets' subgraph runs on a targeted submit (see `execute`).
     run_graph = target_subgraph(parsed_workflow, output_node_ids) if output_node_ids else parsed_workflow
 
+    # Spend gate: the cloud also bills partner-API nodes, so apply the
+    # same consent interlock as the local path before authenticating/submitting.
+    # Fail-open on detection (empty cloud object_info → no gate), and fire before
+    # preflight's library lookup and Client(), so a refusal never resolves a
+    # cloud credential.
+    partner_nodes = _consent_partner_nodes(
+        parsed_workflow, cloud_object_info, _detect_partner_nodes(run_graph, cloud_object_info), output_node_ids
+    )
+    _spend_gate(
+        renderer,
+        partner_nodes,
+        allow_spend,
+        details={"partner_nodes": partner_nodes, "where": "cloud"},
+    )
+
     # Pre-submit validation via pure-Python CQL engine. Cloud's object_info never
     # lists the workspace's uploaded models, so a model value it refuses is first
-    # looked up in the workspace's library; credentials are resolved only then.
+    # looked up in the workspace's library; credentials are resolved only then,
+    # after the spend gate above.
     from comfy_cli import cloud_own_models
 
     _preflight_validate(
@@ -1454,20 +1498,6 @@ def execute_cloud(
         where="cloud",
         submitted_workflow=parsed_workflow,
         own_models=cloud_own_models.for_cloud(),
-    )
-
-    # Spend gate: the cloud also bills partner-API nodes, so apply the
-    # same consent interlock as the local path before authenticating/submitting.
-    # Fail-open on detection (empty cloud object_info → no gate), and fire before
-    # Client() so a refusal never triggers cloud auth.
-    partner_nodes = _consent_partner_nodes(
-        parsed_workflow, cloud_object_info, _detect_partner_nodes(run_graph, cloud_object_info), output_node_ids
-    )
-    _spend_gate(
-        renderer,
-        partner_nodes,
-        allow_spend,
-        details={"partner_nodes": partner_nodes, "where": "cloud"},
     )
 
     target = resolve_target(where="cloud")
@@ -1524,6 +1554,7 @@ def execute_cloud(
             # Detection reads the whole body; only the rendered detail is capped.
             scope_body=e.body,
             www_authenticate=getattr(e, "www_authenticate", None),
+            is_cloud=target.is_cloud,
             # A 429 alone does not prove the submit had no effect, and the
             # client never repeats a submit on its own. Look for the job before
             # re-running so one that did get through is not queued twice.
@@ -1591,6 +1622,11 @@ def execute_cloud(
             base_url=target.base_url,
         )
 
+    # The CLI's own follow-up commands must ask the project the job went to.
+    watch_command = f"comfy jobs watch {submit.prompt_id} --where cloud" + (
+        f" --cloud-project {shlex.quote(target.project_id)}" if target.project_id else ""
+    )
+
     if not wait:
         _, state_file = _init_queued_state(
             submit.prompt_id,
@@ -1611,10 +1647,11 @@ def execute_cloud(
         # watcher inherits COMFY_CLOUD_AUTH_TOKEN / COMFY_CLOUD_API_KEY and
         # outlives us, so launching one that can read no record is a
         # credential-holding orphan for nothing.
-        watcher_spawned = state_file is not None and _spawn_watcher(submit.prompt_id, where="cloud", notify=notify)
+        watcher_spawned = state_file is not None and _spawn_watcher(
+            submit.prompt_id, where="cloud", notify=notify, project_id=target.project_id
+        )
         # Durable record + watcher exist: safe to announce.
         _emit_queued_cloud()
-        watch_command = f"comfy jobs watch {submit.prompt_id} --where cloud"
         _announce_async_queued(
             submit.prompt_id,
             client_id,
@@ -1714,7 +1751,7 @@ def execute_cloud(
             renderer.error(
                 code="cloud_timeout",
                 message=str(e),
-                hint=f"the cloud job went silent for {timeout}s; raise --timeout or watch via `comfy jobs watch {submit.prompt_id} --where cloud`",
+                hint=f"the cloud job went silent for {timeout}s; raise --timeout or watch via `{watch_command}`",
                 details={"prompt_id": submit.prompt_id},
             )
             raise typer.Exit(code=1) from e
@@ -1726,10 +1763,20 @@ def execute_cloud(
             raise typer.Exit(code=1) from e
         except HTTPError as e:
             follow_up = (
-                f"follow the job already submitted with `comfy jobs watch {submit.prompt_id} --where cloud`;"
+                f"follow the job already submitted with `{watch_command}`;"
                 " do not re-run, that would submit a second job"
             )
-            if e.status == 429:
+            if isinstance(e, CloudProjectRefused):
+                # Like a 429 below: the job was accepted and its outcome is
+                # unknown, so the record stays non-terminal for a later poll.
+                state.error = cloud_project_refused_error(
+                    e.project_id,
+                    e.reason,
+                    e.server_message,
+                    {"status": e.status, "prompt_id": submit.prompt_id},
+                    submitted_prompt_id=submit.prompt_id,
+                )
+            elif e.status == 429:
                 # Throttled polling says nothing about the job, which was
                 # accepted and may still be running. Leave the record
                 # non-terminal, like the detached watcher does, so the next
@@ -1743,15 +1790,23 @@ def execute_cloud(
                 )
             else:
                 state.status = "error"
-                # Record the same re-login verdict ``emit_status_error`` renders
-                # below, so a later `comfy jobs status` keeps the reason.
-                state.error = insufficient_scope_error(
-                    e.status,
-                    e.body,
-                    getattr(e, "www_authenticate", None),
-                    details={"status": e.status, "prompt_id": submit.prompt_id},
-                ) or {"code": "cloud_http_error", "message": str(e)}
+                # Record the same verdict ``emit_status_error`` renders below
+                # (re-login, or the free-tier API-key refusal), so a later
+                # `comfy jobs status` / `comfy jobs ls` keeps the reason.
+                state.error = (
+                    insufficient_scope_error(
+                        e.status,
+                        e.body,
+                        getattr(e, "www_authenticate", None),
+                        details={"status": e.status, "prompt_id": submit.prompt_id},
+                    )
+                    or free_tier_refusal("poll", e.status, e.body, {"status": e.status, "prompt_id": submit.prompt_id})
+                    or {"code": "cloud_http_error", "message": str(e)}
+                )
             jobs_state.write(state)
+            if isinstance(e, CloudProjectRefused):
+                renderer.error(**state.error)
+                raise typer.Exit(code=1) from e
             emit_status_error(
                 renderer,
                 status=e.status,
@@ -1763,6 +1818,7 @@ def execute_cloud(
                 rate_limited_next_step=follow_up,
                 scope_body=e.body,
                 www_authenticate=getattr(e, "www_authenticate", None),
+                is_cloud=target.is_cloud,
             )
             raise typer.Exit(code=1) from e
         except KeyboardInterrupt:

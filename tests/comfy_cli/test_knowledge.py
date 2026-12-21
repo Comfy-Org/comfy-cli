@@ -809,6 +809,38 @@ class TestCli:
         }
         _validate(data)
 
+    @pytest.mark.parametrize(
+        ("args", "rc", "expected"),
+        [
+            (["run-errors"], 0, {"slices": [{"id": "oom", "heading": "Out of memory"}]}),
+            (["run-errors", "--slice", "oom"], 0, {"slice_id": "oom", "content": "## Out of memory\n\nOOM TEXT\n"}),
+            (["run-errors", "--slice", "nope"], 1, {"code": "knowledge_unknown_slice"}),
+            (["unsliced"], 1, {"code": "knowledge_unknown_playbook"}),
+            ([" run-errors ", "--slice", "oom "], 0, {"slice_id": "oom"}),
+        ],
+        ids=["list", "slice", "unknown-slice", "unknown-playbook", "padded-args"],
+    )
+    def test_playbook_serves_any_sliced_playbook(self, tmp_path, monkeypatch, capsys, args, rc, expected):
+        path = _env_bundle(tmp_path, monkeypatch, manifest=None)
+        data = json.loads(path.read_text())
+        data["playbooks"] = {
+            "run-errors": {
+                "content": "# Guide\n\n## Out of memory\n\nOOM TEXT\n\n## Billing\n\nOTHER\n",
+                "slices": [{"id": "oom", "heading": "Out of memory"}, {"id": "gone", "heading": "No such heading"}],
+            },
+            "unsliced": {"content": "# Guide\n"},
+        }
+        path.write_text(json.dumps(data))
+        knowledge._reset_for_testing()
+
+        code, env = _run(["playbook", *args], capsys)
+
+        assert code == rc
+        payload = env["data"] if rc == 0 else env["error"]
+        assert {key: payload[key] for key in expected} == expected
+        if rc == 0:
+            _validate(payload)
+
     def test_authoring_uses_only_requested_canonical_slice(self, tmp_path, monkeypatch, capsys):
         path = _env_bundle(tmp_path, monkeypatch, manifest=None)
         data = json.loads(path.read_text())
@@ -1918,6 +1950,8 @@ class TestNamedModelDisambiguation:
             "Qwen 2.1２",
             "Qwen 2.1K",
             "Qwen 2.1İ",
+            "Qwen\u0301 2.1",
+            "Qw\u200den 2.1",
             "Qwеn 2.1",  # Cyrillic e
         ],
     )
@@ -1937,6 +1971,8 @@ class TestNamedModelDisambiguation:
             "Qwen Image 2.1²",
             "Qwen Image 2.1K",
             "Qwen Image 2.1İ",
+            "Qwen\u0301 Image 2.1",
+            "Qw\u200den Image 2.1",
             "Qwеn Image 2.1",
         ],
     )
@@ -2007,11 +2043,61 @@ class TestNamedModelDisambiguation:
         assert knowledge.resolve_id(b, "Qwen Text 2.1") == "qwen-image-2-1"
         assert knowledge.model_candidates(b, "Qwen 2.1") == ["qwen-image-2-1"]
 
+    def test_case_distinct_canonical_candidates_resolve_to_their_own_rows(self, monkeypatch, capsys):
+        """A suggestion is actionable only when its exact id returns that id's row."""
+        ids = ["QWEN-IMAGE-2-1", "qwen-image-2-1"]
+        b = knowledge._index(
+            {
+                "models": {
+                    ids[0]: {"owner": "upper"},
+                    ids[1]: {"owner": "lower", "aliases": ["Qwen Photo 2.1"]},
+                }
+            },
+            None,
+            source="env",
+            stale=False,
+            path="fixture",
+            mtime=0,
+        )
+        monkeypatch.setattr(knowledge, "load_bundle", lambda **kw: b)
+
+        rc, env = _run(["resolve", "Qwen 2.1"], capsys)
+        assert rc == 1
+        assert env["error"]["code"] == "knowledge_unknown_model"
+        assert env["error"]["details"]["candidate_ids"] == sorted(ids)
+        for model_id in env["error"]["details"]["candidate_ids"]:
+            assert knowledge.resolve_id(b, model_id) == model_id
+            rc, resolved = _run(["resolve", model_id], capsys)
+            assert rc == 0
+            assert resolved["data"]["id"] == model_id
+            assert resolved["data"]["model"]["owner"] == ("upper" if model_id == ids[0] else "lower")
+
+        # Case folding cannot choose between distinct canonical ids. This is
+        # still an unknown-model error, not a fuzzy or single-candidate resolve.
+        ambiguous = "QwEn-ImAgE-2-1"
+        assert ambiguous not in b.models
+        assert knowledge.resolve_id(b, ambiguous) is None
+        rc, env = _run(["resolve", ambiguous], capsys)
+        assert rc == 1
+        assert env["error"]["code"] == "knowledge_unknown_model"
+
     def test_raw_unicode_model_id_cannot_offer_ascii_candidates(self):
         mid = "Qwen Image 2.1K"
         b = knowledge._index({"models": {mid: {}}}, None, source="env", stale=False, path="fixture", mtime=0)
         assert knowledge.resolve_id(b, mid) == mid
         assert knowledge.model_candidates(b, "Qwen 2.1") == []
+
+    @pytest.mark.parametrize("separator", ["\u00a0", "–", "—", "“", "™", "®"])
+    def test_unicode_separators_and_symbols_remain_suggestible(self, separator):
+        b = knowledge._index(
+            {"models": {"qwen-image-2-1": {"aliases": [f"Qwen Image 2.1 {separator} Master"]}}},
+            None,
+            source="env",
+            stale=False,
+            path="fixture",
+            mtime=0,
+        )
+        assert knowledge.model_candidates(b, f"Qwen{separator} 2.1") == ["qwen-image-2-1"]
 
     def test_future_image_vl_and_text_models_remain_an_explicit_choice(self, monkeypatch, capsys):
         # Synthetic future catalog: no preference for Image, VL, or text.
@@ -2032,15 +2118,12 @@ class TestNamedModelDisambiguation:
         assert knowledge.resolve_id(b, "Qwen 2.1") is None
         assert knowledge.model_candidates(b, "Qwen VL 2.1") == ["qwen-vl-2-1"]
 
-    def test_candidates_exclude_ids_that_do_not_resolve_to_themselves(self):
-        # Ids that differ only by case share one lowercase lookup key, so the
-        # second id is unreachable by `resolve <id>`; suggesting it would send
-        # the caller to retry an id that resolves to a different model.
+    def test_candidate_aliases_follow_trimmed_final_resolution(self):
         b = knowledge._index(
             {
                 "models": {
-                    "Acme-2-1": {"id": "Acme-2-1"},
-                    "acme-2-1": {"id": "acme-2-1", "aliases": ["Acme Turbo 2.1"]},
+                    "acme-pro-2-1": {},
+                    "acme-lite-2-1": {"aliases": [" acme-pro-2-1"]},
                 }
             },
             None,
@@ -2049,8 +2132,100 @@ class TestNamedModelDisambiguation:
             path="fixture",
             mtime=0.0,
         )
-        assert knowledge.resolve_id(b, "acme-2-1") == "Acme-2-1"
-        assert knowledge.model_candidates(b, "Acme 2.1") == ["Acme-2-1"]
+        assert knowledge.resolve_id(b, " acme-pro-2-1") == "acme-pro-2-1"
+        assert knowledge.model_candidates(b, "Acme Pro 2.1") == ["acme-pro-2-1"]
+
+    @pytest.mark.parametrize("padded_id", [" acme-pro-2-1", "acme-pro-2-1 "])
+    @pytest.mark.parametrize("with_trimmed_twin", [False, True])
+    def test_loaded_candidates_resolve_back_to_their_own_rows(
+        self, tmp_path, monkeypatch, capsys, padded_id, with_trimmed_twin
+    ):
+        canonical_id = "acme-pro-2-1"
+        case_ids = ["ACME-CASE-2-1", "acme-case-2-1"]
+        models = {
+            padded_id: {"owner": "padded", "aliases": ["Acme Special 2.1"]},
+            case_ids[0]: {"owner": "upper"},
+            case_ids[1]: {"owner": "lower", "aliases": ["Acme Normal 2.1", "Acme—Symbol 2.1"]},
+        }
+        if with_trimmed_twin:
+            models[canonical_id] = {"owner": "canonical"}
+        data = {
+            "models": models,
+            "aliases": {
+                "Acme Featured 2.1": padded_id,
+                "Acme Missing 2.1": "missing-row",
+                "CJK 文本 9.9": canonical_id,
+            },
+        }
+        path = tmp_path / "candidate-knowledge.json"
+        path.write_text(json.dumps(data))
+        monkeypatch.setenv(knowledge.ENV_FILE, str(path))
+
+        bundle = knowledge.load_bundle()
+        assert bundle is not None
+        expected_ids = {padded_id, *case_ids}
+        expected_candidates = sorted(case_ids)
+        if with_trimmed_twin:
+            expected_ids.add(canonical_id)
+            expected_candidates.append(canonical_id)
+            expected_candidates.sort()
+        assert set(bundle.models) == expected_ids
+        resolved_padded_id = canonical_id if with_trimmed_twin else padded_id
+        assert knowledge.resolve_id(bundle, padded_id) == resolved_padded_id
+        assert knowledge.resolve(bundle, padded_id) is bundle.models[resolved_padded_id]
+        assert knowledge.resolve_id(bundle, "  Acme Normal 2.1 ") == case_ids[1]
+        assert knowledge.resolve_id(bundle, "Acme Missing 2.1") is None
+        assert knowledge.resolve_id(bundle, "AcMe-CaSe-2-1") is None
+        assert knowledge.model_candidates(bundle, "CJK 文本 9.9") == []
+
+        candidates = knowledge.model_candidates(bundle, "Acme 2.1")
+        assert knowledge.model_candidates(bundle, "Acme—2.1") == candidates
+        assert candidates == expected_candidates
+
+        rc, unknown = _run(["resolve", "Acme 2.1"], capsys)
+        assert rc == 1
+        assert unknown["error"]["details"]["candidate_ids"] == expected_candidates
+        for model_id in candidates:
+            assert knowledge.resolve_id(bundle, model_id) == model_id
+            assert knowledge.resolve(bundle, model_id) is bundle.models[model_id]
+            rc, resolved = _run(["resolve", model_id], capsys)
+            assert rc == 0
+            assert resolved["data"]["id"] == model_id
+
+    @pytest.mark.parametrize("control", ["\x00", "\t", "\n", "\x7f"])
+    def test_ascii_controls_cannot_influence_query_or_alias_suggestions(self, tmp_path, monkeypatch, capsys, control):
+        safe_id = "acme-safe-2-1"
+        control_id = "opaque-control-target"
+        control_alias = f"Acme{control}Control 2.1"
+        path = tmp_path / "control-candidate-knowledge.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "models": {
+                        safe_id: {"aliases": ["Acme Safe 2.1"]},
+                        control_id: {"aliases": [control_alias]},
+                    }
+                }
+            )
+        )
+        monkeypatch.setenv(knowledge.ENV_FILE, str(path))
+
+        bundle = knowledge.load_bundle()
+        assert bundle is not None
+        assert set(bundle.models) == {safe_id, control_id}
+        assert knowledge.resolve_id(bundle, control_alias) == control_id
+        assert knowledge.model_candidates(bundle, "Acme 2.1") == [safe_id]
+        assert knowledge.model_candidates(bundle, f"Acme{control} 2.1") == []
+
+        rc, unknown = _run(["resolve", "Acme 2.1"], capsys)
+        assert rc == 1
+        assert unknown["error"]["details"]["candidate_ids"] == [safe_id]
+        rc, control_unknown = _run(["resolve", f"Acme{control} 2.1"], capsys)
+        assert rc == 1
+        assert control_unknown["error"]["details"].get("candidate_ids", []) == []
+        rc, resolved = _run(["resolve", control_alias], capsys)
+        assert rc == 0
+        assert resolved["data"]["id"] == control_id
 
     def test_candidates_skip_aliases_that_target_a_missing_row(self):
         b = knowledge._index(
@@ -2068,10 +2243,11 @@ class TestNamedModelDisambiguation:
 
     def test_candidates_are_general_sorted_bounded_and_deduplicated(self):
         ids = [f"acme-variant{letter}-2-1" for letter in "hgfedcba"]
+        missing_id = "aaa-missing-row"
         b = knowledge._index(
             {
                 "models": {mid: {"id": mid, "aliases": [mid.upper(), mid.replace("-", " ") + " turbo"]} for mid in ids},
-                "aliases": {"Acme Missing 2.1": "missing-row"},
+                "aliases": {"Acme Missing 2.1": missing_id},
             },
             None,
             source="env",
@@ -2079,8 +2255,280 @@ class TestNamedModelDisambiguation:
             path="fixture",
             mtime=0.0,
         )
+        # If the missing-row guard regresses, this id sorts into (not beyond)
+        # the returned window, making the equality below fail decisively.
+        assert missing_id < sorted(ids)[4]
         assert knowledge.model_candidates(b, "Acme 2.1") == sorted(ids)[:5]
         boundary_query = "Acme 2.1".ljust(knowledge.MAX_QUERY_CHARS)
         assert len(boundary_query) == 200
         assert knowledge.model_candidates(b, boundary_query) == sorted(ids)[:5]
         assert knowledge.model_candidates(b, boundary_query + " ") == []
+
+
+@pytest.mark.parametrize(
+    ("query", "expected", "inverse"),
+    [
+        ("convert video to an image", None, "image-to-video"),
+        ("convert videos to an image", None, "image-to-video"),
+        ("image from video", None, "image-to-video"),
+        ("turn a video into an image", None, "image-to-video"),
+        ("audio to video", None, "text-to-audio"),
+        ("image to text", None, "text-to-image"),
+        # text-in-image is a legitimate nondirectional alternative for these
+        # word pairs, so neither generation capability should win outright.
+        ("create an image from text", None, None),
+        ("text into an image", None, None),
+        ("put text in image", "text-in-image", None),
+        ("add text to this image", None, None),
+        ("put text into an image", None, None),
+        ("add audio to a video", "text-to-audio", None),
+        ("text into speech", "text-to-speech", "speech-to-text"),
+        ("text from speech", "speech-to-text", "text-to-speech"),
+        ("turn an image into a video", "image-to-video", None),
+        ("make a video from this image", "image-to-video", None),
+        ("video to audio", "text-to-audio", None),
+    ],
+)
+def test_pick_respects_conversion_direction(tmp_path, monkeypatch, capsys, query, expected, inverse):
+    path = _env_bundle(tmp_path, monkeypatch, manifest=None)
+    data = json.loads(path.read_text())
+    data["capabilities"] = {
+        cid: {"id": cid, "description": cid, "picks": []}
+        for cid in (
+            "image-to-video",
+            "text-to-speech",
+            "speech-to-text",
+            "text-to-audio",
+            "text-to-image",
+            "text-in-image",
+        )
+    }
+    data["capabilities"]["text-to-audio"]["aliases"] = ["Video to Audio"]
+    path.write_text(json.dumps(data))
+    rc, envelope = _run(["pick", query], capsys)
+    assert rc == 0
+    result = envelope["data"]
+    _validate(result)
+    assert result["zero_hit"] is (expected is None)
+    assert result.get("capability") == expected
+    bundle = knowledge.load_bundle()
+    assert knowledge._lookup(bundle, [query])[1] == ([expected] if expected else [])
+    if inverse:
+        assert inverse not in {row["id"] for row in result.get("candidates", [])}
+        assert inverse not in knowledge.capability_candidates(bundle, query)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "do not add a watermark, convert video to image",
+        "do not add a watermark; convert video to image",
+        "do not add a watermark. convert video to image",
+        "do not add a watermark, then convert video to image",
+    ],
+)
+def test_unrelated_placement_clause_does_not_disable_conversion_direction(tmp_path, monkeypatch, capsys, query):
+    path = _env_bundle(tmp_path, monkeypatch, manifest=None)
+    data = json.loads(path.read_text())
+    data["capabilities"] = {
+        "image-to-video": {
+            "id": "image-to-video",
+            "description": "image-to-video",
+            "picks": [],
+        }
+    }
+    path.write_text(json.dumps(data))
+
+    rc, envelope = _run(["pick", query], capsys)
+    bundle = knowledge.load_bundle()
+    assert bundle is not None
+    assert (
+        rc,
+        envelope["data"]["zero_hit"],
+        envelope["data"].get("capability"),
+        [row["id"] for row in envelope["data"].get("candidates", [])],
+        knowledge._lookup(bundle, [query])[1],
+        knowledge.capability_candidates(bundle, query),
+    ) == (0, True, None, [], [], [])
+
+
+def test_directional_aliases_preserve_direction_and_nondirectional_alternatives(tmp_path, monkeypatch, capsys):
+    path = _env_bundle(tmp_path, monkeypatch, manifest=None)
+    data = json.loads(path.read_text())
+    data["capabilities"] = {
+        "illustration": {
+            "id": "illustration",
+            "aliases": ["Image from Text", "Text into Image"],
+            "description": "illustration",
+            "picks": [],
+        },
+        "image-to-text": {"id": "image-to-text", "description": "image-to-text", "picks": []},
+        "text-to-image": {"id": "text-to-image", "description": "text-to-image", "picks": []},
+        "text-in-image": {"id": "text-in-image", "description": "text-in-image", "picks": []},
+        "text-image-pair": {
+            "id": "text-image-pair",
+            "aliases": ["Text Image"],
+            "description": "text-image-pair",
+            "picks": [],
+        },
+        "poster-layout": {
+            "id": "poster-layout",
+            "aliases": ["Image Layout"],
+            "description": "poster-layout",
+            "picks": [],
+        },
+    }
+    path.write_text(json.dumps(data))
+
+    bundle = knowledge.load_bundle()
+    assert bundle is not None
+
+    for query in ("please make image from text", "please turn text into image"):
+        rc, envelope = _run(["pick", query], capsys)
+        assert rc == 0
+        result = envelope["data"]
+        _validate(result)
+        assert result["zero_hit"] is False
+        assert result["capability"] == "illustration"
+        assert knowledge._lookup(bundle, [query])[1] == ["illustration"]
+        candidates = knowledge.capability_candidates(bundle, query)
+        assert candidates[0] == "illustration"
+        assert "image-to-text" not in candidates
+        assert "poster-layout" not in candidates
+
+    exact_alias = " IMAGE---FROM___TEXT "
+    rc, envelope = _run(["pick", exact_alias], capsys)
+    assert rc == 0
+    assert envelope["data"]["capability"] == "illustration"
+    assert knowledge._lookup(bundle, [exact_alias])[1] == ["illustration"]
+
+    inverse_query = "please make text from image"
+    assert knowledge._lookup(bundle, [inverse_query])[1] == []
+    inverse_candidates = knowledge.capability_candidates(bundle, inverse_query)
+    assert "image-to-text" in inverse_candidates
+    assert "illustration" not in inverse_candidates
+
+    query = "text into an image"
+    rc, envelope = _run(["pick", query], capsys)
+    assert rc == 0
+    assert envelope["data"]["zero_hit"] is True
+    assert knowledge._lookup(bundle, [query])[1] == []
+    candidates = set(knowledge.capability_candidates(bundle, query))
+    assert {"text-to-image", "text-in-image", "text-image-pair"} <= candidates
+    assert "image-to-text" not in candidates
+    assert "poster-layout" not in candidates
+    assert {row["id"] for row in envelope["data"]["candidates"]} == candidates
+
+    for query in (
+        "add text to this image",
+        "put text into an image",
+        "insert text into an image",
+        "overlay text into an image",
+        "place text into an image",
+        "attach text to an image",
+        "do not add text to this image",
+    ):
+        rc, envelope = _run(["pick", query], capsys)
+        assert rc == 0
+        assert envelope["data"]["zero_hit"] is True
+        assert knowledge._lookup(bundle, [query])[1] == []
+        candidates = set(knowledge.capability_candidates(bundle, query))
+        assert {"text-to-image", "text-in-image", "text-image-pair"} <= candidates
+        assert "poster-layout" not in candidates
+        assert {row["id"] for row in envelope["data"]["candidates"]} == candidates
+
+
+def test_directional_alias_with_descriptive_words_filters_inverse_everywhere(tmp_path, monkeypatch, capsys):
+    """Direction belongs to the conversion pair, not the alias's full word multiset."""
+    path = _env_bundle(tmp_path, monkeypatch, manifest=None)
+    data = json.loads(path.read_text())
+    data["models"] = {"video-model": {"id": "video-model"}}
+    data["capabilities"] = {
+        "image-to-video": {
+            "id": "image-to-video",
+            # The aliases include a repeated media word and another conversion
+            # pair. Neither may hide the inverse image/video direction inside a
+            # larger alias word multiset.
+            "aliases": ["Convert Image to Video", "Convert Image to Video with Video", "Convert Audio to Video"],
+            "description": "convert an image into a video",
+            "picks": [{"model": "video-model", "rank": 1}],
+        }
+    }
+    path.write_text(json.dumps(data))
+    query = "convert video to image"
+
+    rc, envelope = _run(["pick", query], capsys)
+    bundle = knowledge.load_bundle()
+    payload: dict = {}
+    knowledge.attach(payload, command="models search", queries=[query], thin=True)
+
+    assert bundle is not None
+    assert (
+        rc,
+        envelope["data"]["zero_hit"],
+        envelope["data"].get("capability"),
+        [row["id"] for row in envelope["data"].get("candidates", [])],
+        knowledge._lookup(bundle, [query])[1],
+        knowledge.capability_candidates(bundle, query),
+        payload["knowledge"]["hit_ids"],
+        payload["knowledge"]["uncurated_queries"],
+    ) == (0, True, None, [], [], [], [], [query])
+
+
+def test_unused_nondirectional_alias_does_not_veto_unrelated_winning_spelling(tmp_path, monkeypatch, capsys):
+    """Only the spelling that earned the winning score can trigger the pair-only veto."""
+    path = _env_bundle(tmp_path, monkeypatch, manifest=None)
+    data = json.loads(path.read_text())
+    data["models"] = {"poster-model": {"id": "poster-model"}}
+    data["capabilities"] = {
+        "text-to-image": {"id": "text-to-image", "description": "text-to-image", "picks": []},
+        "poster-layout": {
+            "id": "poster-layout",
+            "aliases": ["Text Image"],
+            "description": "poster-layout",
+            "picks": [{"model": "poster-model", "rank": 1}],
+        },
+    }
+    path.write_text(json.dumps(data))
+    query = "convert text to image for poster layout"
+
+    rc, envelope = _run(["pick", query], capsys)
+    bundle = knowledge.load_bundle()
+    payload: dict = {}
+    knowledge.attach(payload, command="models search", queries=[query], thin=True)
+
+    assert bundle is not None
+    assert (
+        rc,
+        envelope["data"]["zero_hit"],
+        envelope["data"].get("capability"),
+        [row["id"] for row in envelope["data"].get("candidates", [])],
+        knowledge._lookup(bundle, [query])[1],
+        knowledge.capability_candidates(bundle, query)[0],
+        payload["knowledge"]["hit_ids"],
+        "uncurated_queries" in payload["knowledge"],
+    ) == (0, False, "poster-layout", [], ["poster-layout"], "poster-layout", ["cap:poster-layout"], False)
+
+
+def test_alias_with_multiple_conversion_pairs_rejects_any_reversed_pair():
+    bundle = knowledge._index(
+        {
+            "models": {},
+            "capabilities": {
+                "studio-converter": {
+                    "aliases": ["Convert Image to Video and Audio to Speech"],
+                    "description": "studio converter",
+                    "picks": [],
+                }
+            },
+        },
+        None,
+        source="env",
+        stale=False,
+        path="fixture",
+        mtime=0,
+    )
+    query = "convert video to image and audio to speech"
+
+    assert knowledge._resolve_tokens(bundle, query) is None
+    assert knowledge.capability_candidates(bundle, query) == []

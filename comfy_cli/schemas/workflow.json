@@ -44,7 +44,7 @@
               "properties": { "node": { "type": "string" }, "output": { "type": "string" }, "slot": {} }
             }
           },
-          "promoted": { "type": "object", "description": "print: interior widget -> {instance, widget}: the subgraph input (IN.<name>) that sets it; the value is the instance's" },
+          "promoted": { "type": "object", "description": "print: interior widget -> {instance, widget, label?}: the subgraph input (IN.<name>) that sets it; the value is the instance's. label is the input's user-facing name (e.g. Width), present only when it differs from widget; widget stays the address" },
           "subgraph": { "type": "string", "description": "print: the definition id, on a subgraph instance" },
           "definition": { "type": "string", "description": "print: the definition id, on an interior node" },
           "definition_missing": { "type": "boolean" },
@@ -93,6 +93,7 @@
           "type": { "type": "string", "enum": ["Note", "MarkdownNote"] },
           "title": { "type": ["string", "null"], "description": "author-set node title; null when the node uses its default title" },
           "text": { "type": "string", "description": "the note body (widgets_values[0]); empty string when the node carries no usable text" },
+          "agent_note": { "type": "boolean", "description": "true when an agent added the note (properties.agent_note), false for a note a person wrote" },
           "pos": { "description": "canvas position, passed through verbatim — litegraph has serialized this as both [x, y] and {\"0\": x, \"1\": y}; null when absent" },
           "size": { "description": "canvas size, passed through verbatim (same shape caveat as pos); null when absent" },
           "subgraph": {

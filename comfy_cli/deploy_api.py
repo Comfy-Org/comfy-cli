@@ -18,6 +18,7 @@ from comfy_cli.deploy_api_errors import (
 )
 from comfy_cli.http import request_json
 from comfy_cli.target import Target
+from comfy_cli.workflow_source import workflow_source_headers
 
 DEFAULT_DEPLOY_URL: Final = "https://platformapi.comfy.org/deploy"
 _MAX_JSON: Final = 5 * 1024 * 1024
@@ -151,13 +152,17 @@ class DeployClient:
         return parsed if isinstance(parsed, dict) else {}
 
     def _send(self, url: str, request: _Request) -> tuple[int, dict | list | None]:
+        headers = request.headers
+        if request.operation in {"create", "move", "start"}:
+            headers = {**workflow_source_headers(), **(headers or {})} or None
+
         def send() -> tuple[int, dict | list | None]:
             return request_json(
                 url,
                 self.target,
                 method=request.method,
                 body=request.body,
-                headers=request.headers,
+                headers=headers,
                 max_bytes=request.max_bytes,
             )
 

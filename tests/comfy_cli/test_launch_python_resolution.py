@@ -39,10 +39,12 @@ class TestLaunchComfyui:
 
 
 class TestLaunchResolvesWorkspacePython:
-    def test_resolves_and_passes_python(self):
+    def test_resolves_and_passes_python(self, tmp_path):
+        (tmp_path / "main.py").touch()
+        workspace = str(tmp_path)
         with (
             patch("comfy_cli.command.launch.resolve_workspace_python", return_value="/resolved/python") as mock_resolve,
-            patch.object(launch.workspace_manager, "workspace_path", "/fake/workspace"),
+            patch.object(launch.workspace_manager, "workspace_path", workspace),
             patch.object(launch.workspace_manager, "workspace_type", launch.WorkspaceType.DEFAULT),
             patch.object(launch.workspace_manager, "config_manager", MagicMock()),
             patch.object(launch.workspace_manager, "set_recent_workspace"),
@@ -51,6 +53,6 @@ class TestLaunchResolvesWorkspacePython:
         ):
             launch.launch(background=False)
 
-        mock_resolve.assert_called_once_with("/fake/workspace")
+        mock_resolve.assert_called_once_with(workspace)
         mock_launch_comfyui.assert_called_once()
         assert mock_launch_comfyui.call_args[1]["python"] == "/resolved/python"
