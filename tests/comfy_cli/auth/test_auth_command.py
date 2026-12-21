@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import jsonschema
@@ -163,9 +164,13 @@ def test_prompt_hidden_key_asked_only_on_a_tty(monkeypatch):
 
     monkeypatch.setattr(auth_command.typer, "prompt", fake_prompt)
     # Force the POSIX probe branch so this test is not platform-dependent.
-    monkeypatch.setattr(auth_command.os, "name", "posix")
+    # The fake replaces the module reference in auth_command's namespace only:
+    # patching os.name on the real module would leak into pathlib.Path, whose
+    # __new__ reads os.name per call, and pytest would die formatting any
+    # later failure with "cannot instantiate 'WindowsPath' on your system".
+    fake_posix = types.SimpleNamespace(name="posix", get_terminal_size=lambda _fd: os.terminal_size((80, 24)))
+    monkeypatch.setattr(auth_command, "os", fake_posix)
     monkeypatch.setattr(auth_command.sys, "stdin", _FakeStdin(tty=True))
-    monkeypatch.setattr(auth_command.os, "get_terminal_size", lambda _fd: os.terminal_size((80, 24)))
     assert auth_command._prompt_hidden_key(_FakeRenderer(False)) == "tok123"
     assert asked, "interactive tty must be prompted"
 
@@ -181,16 +186,23 @@ def test_windows_stdin_check_rejects_nul_and_accepts_console(monkeypatch):
     must fail the check; a real console input handle passes GetConsoleMode."""
     from comfy_cli.auth import command as auth_command
 
-    monkeypatch.setattr(auth_command.os, "name", "nt")
+    fake_nt = types.SimpleNamespace(name="nt")
+    monkeypatch.setattr(auth_command, "os", fake_nt)
     monkeypatch.setattr(auth_command.sys, "stdin", _FakeStdin(tty=True))
     monkeypatch.setitem(__import__("sys").modules, "msvcrt", _FakeMsvcrt)
 
     # NUL and pipes fail GetConsoleMode (returns 0) — the gate refuses.
-    monkeypatch.setattr(auth_command.ctypes, "WinDLL", staticmethod(lambda *a, **k: _fake_getconsolemode(0)))
+    # raising=False: ctypes.WinDLL only exists on Windows, and these tests
+    # must exercise the Windows branch on every platform.
+    monkeypatch.setattr(
+        auth_command.ctypes, "WinDLL", staticmethod(lambda *a, **k: _fake_getconsolemode(0)), raising=False
+    )
     assert auth_command._stdin_is_interactive() is False
 
     # A real console input handle succeeds (nonzero) — the gate prompts.
-    monkeypatch.setattr(auth_command.ctypes, "WinDLL", staticmethod(lambda *a, **k: _fake_getconsolemode(1)))
+    monkeypatch.setattr(
+        auth_command.ctypes, "WinDLL", staticmethod(lambda *a, **k: _fake_getconsolemode(1)), raising=False
+    )
     assert auth_command._stdin_is_interactive() is True
 
 
@@ -199,10 +211,14 @@ def test_prompt_hidden_key_nul_stdin_does_not_prompt(monkeypatch):
     hanging the command."""
     from comfy_cli.auth import command as auth_command
 
-    monkeypatch.setattr(auth_command.os, "name", "nt")
+    monkeypatch.setattr(auth_command, "os", types.SimpleNamespace(name="nt"))
     monkeypatch.setattr(auth_command.sys, "stdin", _FakeStdin(tty=True))
     monkeypatch.setitem(__import__("sys").modules, "msvcrt", _FakeMsvcrt)
-    monkeypatch.setattr(auth_command.ctypes, "WinDLL", staticmethod(lambda *a, **k: _fake_getconsolemode(0)))
+    # raising=False: ctypes.WinDLL only exists on Windows, and these tests
+    # must exercise the Windows branch on every platform.
+    monkeypatch.setattr(
+        auth_command.ctypes, "WinDLL", staticmethod(lambda *a, **k: _fake_getconsolemode(0)), raising=False
+    )
     assert auth_command._stdin_is_interactive() is False
     assert auth_command._prompt_hidden_key(_FakeRenderer()) is None
 
