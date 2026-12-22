@@ -1,0 +1,1 @@
+- `comfy --json model download` run at a terminal draws its progress bar on stderr, so stdout holds only the JSON envelope. It used to draw the bar on stdout ahead of the envelope; piped callers (scripts, comfy-mcp) were never affected, since Rich draws no bar into a pipe. Pretty mode is unchanged.

@@ -363,6 +363,8 @@ def _poll_aria2_download(download, progress_callback: ProgressCallback | None = 
         TransferSpeedColumn,
     )
 
+    from comfy_cli.output.renderer import get_renderer
+
     with Progress(
         "[progress.description]{task.description}",
         BarColumn(),
@@ -370,6 +372,8 @@ def _poll_aria2_download(download, progress_callback: ProgressCallback | None = 
         TransferSpeedColumn(),
         TimeRemainingColumn(),
         transient=True,
+        # stdout in pretty mode, stderr under --json (keeps the envelope clean)
+        console=get_renderer().console(),
     ) as progress:
         task = progress.add_task("Downloading...", total=None)
 
