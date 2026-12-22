@@ -297,3 +297,76 @@ def test_cloud_apply_refuses_an_unheld_upload_instead_of_rewriting_it_to_an_admi
     assert env["ok"] is False
     assert env["error"]["code"] == "unknown_enum_value"
     assert path.read_text() == before
+
+
+def test_cloud_set_widget_keeps_a_held_upload_sharing_a_catalog_basename(tmp_path, capsys, monkeypatch, library):
+    library.rows = [{"name": "a/sub/sd_xl_base_1.0.safetensors", "tags": ["models", "checkpoints"]}]
+    path, node_id = _checkpoint_workflow(tmp_path, monkeypatch)
+    env = _run(
+        ["set-widget", str(path), f"{node_id}.ckpt_name", "a/sub/sd_xl_base_1.0.safetensors", "--where", "cloud"],
+        capsys,
+    )
+    assert env["ok"] is True, env
+    assert _widgets(path) == ["a/sub/sd_xl_base_1.0.safetensors"]
+    assert not [w for w in env["data"].get("warnings") or [] if w.get("code") == "normalized_value"]
+    assert library.asked == ["sd_xl_base_1.0.safetensors"]
+
+
+def test_cloud_apply_keeps_a_held_upload_sharing_a_catalog_basename_and_still_normalizes_unheld(
+    tmp_path, capsys, monkeypatch, library
+):
+    _checkpoint_graph(monkeypatch)
+    library.rows = [{"name": "a/sub/sd_xl_base_1.0.safetensors", "tags": ["models", "checkpoints"]}]
+    env, path, _ = _apply_two(
+        tmp_path, capsys, "a/sub/sd_xl_base_1.0.safetensors", "wrong/dir/sd_xl_base_1.0.safetensors"
+    )
+    assert env["ok"] is True, env
+    nodes = json.loads(path.read_text())["nodes"]
+    assert [n["widgets_values"] for n in nodes] == [
+        ["a/sub/sd_xl_base_1.0.safetensors"],
+        ["sd_xl_base_1.0.safetensors"],
+    ]
+
+
+def test_cloud_apply_admitted_upload_does_not_become_default_for_empty_enum_loader(
+    tmp_path, capsys, monkeypatch, library
+):
+    info = {
+        "UNETLoader": {
+            "input": {"required": {"unet_name": [[], {}], "weight_dtype": [["default", "fp8_e4m3fn"], {}]}},
+            "input_order": {"required": ["unet_name", "weight_dtype"]},
+            "output": ["MODEL"],
+            "output_name": ["MODEL"],
+            "category": "loaders",
+            "display_name": "Load Diffusion Model",
+            "description": "",
+            "output_node": False,
+            "python_module": "nodes",
+        }
+    }
+    graph = Graph.from_object_info(info)
+    monkeypatch.setattr(workflow_edit, "_get_graph", lambda *a, **kw: graph)
+    library.rows = [{"name": "private_unet.safetensors", "tags": ["models", "diffusion_models"]}]
+    path = tmp_path / "wf.json"
+    path.write_text(json.dumps({"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0, "version": 0.4}))
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(
+        json.dumps(
+            {
+                "recipe": "empty-enum",
+                "params": {},
+                "ops": [
+                    {"op": "add_node", "class_type": "UNETLoader", "as": "a"},
+                    {"op": "set_widget", "node": "a", "widget": "unet_name", "value": "private_unet.safetensors"},
+                    {"op": "add_node", "class_type": "UNETLoader", "as": "b"},
+                ],
+            }
+        )
+    )
+    env = _run(["apply", str(path), "--ops", str(recipe), "--where", "cloud"], capsys)
+    assert env["ok"] is True, env
+    nodes = json.loads(path.read_text())["nodes"]
+    assert [n["widgets_values"] for n in nodes] == [
+        ["private_unet.safetensors", "default"],
+        [None, "default"],
+    ]

@@ -22,7 +22,9 @@ only Cloud's own models makes no extra request.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from comfy_cli.workflow_coverage import _basename, _pick_upload, is_model_value
@@ -30,6 +32,22 @@ from comfy_cli.workflow_coverage import _basename, _pick_upload, is_model_value
 #: Catalog refusals a held upload answers: a value missing from the options, and an
 #: input whose folder Cloud ships no models for at all.
 ADMITTABLE_CODES = frozenset({"unknown_enum_value", "no_options_available"})
+
+_ACTIVE_OWN_MODELS: ContextVar[OwnModels | None] = ContextVar("comfy_active_own_models", default=None)
+
+
+@contextmanager
+def use_own_models(own: OwnModels | None) -> Iterator[None]:
+    """Expose ``own`` to edit-time combo normalization within this block."""
+    token = _ACTIVE_OWN_MODELS.set(own)
+    try:
+        yield
+    finally:
+        _ACTIVE_OWN_MODELS.reset(token)
+
+
+def current_own_models() -> OwnModels | None:
+    return _ACTIVE_OWN_MODELS.get()
 
 
 def loads_a_model(graph, class_type: str, input_name: str) -> bool:

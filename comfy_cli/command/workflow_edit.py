@@ -236,23 +236,29 @@ def _admitting_own_models(graph, own, edit):
     Comfy Cloud library holds, admit the value into that input's options and run
     it again. Any other refusal propagates, with what the library said about the
     value added to the finding as ``library``."""
-    from comfy_cli.cloud_own_models import ADMITTABLE_CODES, admit, note_for
+    from comfy_cli.cloud_own_models import ADMITTABLE_CODES, admit, note_for, use_own_models
 
     admitted: set[tuple[str, str, str]] = set()
-    while True:
-        try:
-            return edit()
-        except workflow_ops.FatalFindingError as e:
-            value = e.finding.get("value")
-            key = (str(e.class_type), str(e.input_name), repr(value))
-            if own is None or e.finding.get("code") not in ADMITTABLE_CODES or e.class_type is None or key in admitted:
-                raise
-            if not admit(graph, e.class_type, e.input_name, value, own):
-                note = note_for(graph, e.class_type, e.input_name, value, own)
-                if note:
-                    e.finding["library"] = note
-                raise
-            admitted.add(key)
+    with use_own_models(own):
+        while True:
+            try:
+                return edit()
+            except workflow_ops.FatalFindingError as e:
+                value = e.finding.get("value")
+                key = (str(e.class_type), str(e.input_name), repr(value))
+                if (
+                    own is None
+                    or e.finding.get("code") not in ADMITTABLE_CODES
+                    or e.class_type is None
+                    or key in admitted
+                ):
+                    raise
+                if not admit(graph, e.class_type, e.input_name, value, own):
+                    note = note_for(graph, e.class_type, e.input_name, value, own)
+                    if note:
+                        e.finding["library"] = note
+                    raise
+                admitted.add(key)
 
 
 # ---------------------------------------------------------------------------

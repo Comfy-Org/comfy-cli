@@ -192,3 +192,69 @@ def test_pretty_cloud_validate_prints_the_library_guidance_and_escapes_markup(tm
 
     assert result.exit_code == 1
     assert "is named '[red]nobody[/red].safetensors' either: upload it with `comfy model upload`" in out, out
+
+
+def test_cloud_validate_reports_upload_accepted_by_model_asset_lookup(tmp_path, capsys, library, cloud_catalog):
+    from comfy_cli.cql import model_assets
+
+    calls: list[str] = []
+
+    def lookup(name: str) -> bool:
+        calls.append(name)
+        return name == "legacy_upload.safetensors"
+
+    model_assets.set_lookup(lookup)
+    code, env = _validate(_checkpoint(tmp_path, "legacy_upload.safetensors"), capsys, "--where", "cloud")
+    assert code == 0
+    assert env["data"]["valid"] is True
+    assert env["data"]["library_models"] == [
+        {
+            "node_id": "1",
+            "class_type": "CheckpointLoaderSimple",
+            "field": "ckpt_name",
+            "value": "legacy_upload.safetensors",
+        }
+    ]
+    assert calls == ["legacy_upload.safetensors"]
+    assert library.asked == []
+
+
+def test_cloud_validate_merges_asset_lookup_and_own_model_receipts_without_duplicates(
+    tmp_path, capsys, library, cloud_catalog
+):
+    from comfy_cli.cql import model_assets
+
+    calls: list[str] = []
+
+    def lookup(name: str) -> bool:
+        calls.append(name)
+        return name == "legacy_upload.safetensors"
+
+    model_assets.set_lookup(lookup)
+    wf = tmp_path / "wf.json"
+    wf.write_text(
+        json.dumps(
+            {
+                "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "legacy_upload.safetensors"}},
+                "2": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": UPLOAD}},
+            }
+        )
+    )
+    code, env = _validate(str(wf), capsys, "--where", "cloud")
+    assert code == 0
+    assert env["data"]["valid"] is True
+    assert sorted(env["data"]["library_models"], key=lambda r: r["node_id"]) == [
+        {
+            "node_id": "1",
+            "class_type": "CheckpointLoaderSimple",
+            "field": "ckpt_name",
+            "value": "legacy_upload.safetensors",
+        },
+        {
+            "node_id": "2",
+            "class_type": "CheckpointLoaderSimple",
+            "field": "ckpt_name",
+            "value": UPLOAD,
+        },
+    ]
+    assert calls == ["legacy_upload.safetensors", UPLOAD]

@@ -3201,7 +3201,7 @@ def validate_api_workflow(
         converted_from_ui = True
 
     from comfy_cli import cloud_own_models
-    from comfy_cli.cql.engine import full_enum_options
+    from comfy_cli.cql.engine import full_enum_options, record_cloud_model_assets
 
     # Cloud's dropdowns never list the models a workspace uploaded, yet Cloud runs
     # them: ask the library about each model value the catalog refuses, as `run`
@@ -3213,12 +3213,22 @@ def validate_api_workflow(
     )
     library_models: list[dict] = []
     with full_enum_options(full_options):
-        result = graph.validate_workflow(wf_data)
-        if own_models is not None and not result["valid"]:
-            library_models = cloud_own_models.admit_refused(graph, wf_data, result["errors"], own_models)
-            if library_models:
+        if own_models is not None:
+            with record_cloud_model_assets() as asset_models:
                 result = graph.validate_workflow(wf_data)
-            cloud_own_models.note_refusals(graph, wf_data, result["errors"], own_models)
+                if not result["valid"]:
+                    library_models = cloud_own_models.admit_refused(graph, wf_data, result["errors"], own_models)
+                    if library_models:
+                        asset_models.clear()
+                        result = graph.validate_workflow(wf_data)
+                    cloud_own_models.note_refusals(graph, wf_data, result["errors"], own_models)
+            seen = {(row["node_id"], row["field"]) for row in library_models}
+            for row in asset_models:
+                if (row["node_id"], row["field"]) not in seen:
+                    library_models.append(row)
+                    seen.add((row["node_id"], row["field"]))
+        else:
+            result = graph.validate_workflow(wf_data)
 
     # When the caller handed us a CANVAS graph, they have never seen the
     # flattened ids the lowering mints for subgraph interiors (`57:3`) — their
