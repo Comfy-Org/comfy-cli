@@ -1706,6 +1706,12 @@ def _normalize_combo(
     what = "option"
     if canon is None:
         canon = port.canonical_combo(value)
+        if canon is not None:
+            from comfy_cli.cloud_own_models import admit, current_own_models
+
+            own = current_own_models()
+            if own is not None and admit(graph, class_type, port.name, value, own):
+                canon = None
         what = "model"
     if canon is None:
         # '16:9 (Landscape)' / '16:9' → the only option with ratio 16:9.

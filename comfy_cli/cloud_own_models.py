@@ -21,7 +21,10 @@ only Cloud's own models makes no extra request.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from comfy_cli.workflow_coverage import _basename, _pick_upload, is_model_value
@@ -29,6 +32,22 @@ from comfy_cli.workflow_coverage import _basename, _pick_upload, is_model_value
 #: Catalog refusals a held upload answers: a value missing from the options, and an
 #: input whose folder Cloud ships no models for at all.
 ADMITTABLE_CODES = frozenset({"unknown_enum_value", "no_options_available"})
+
+_ACTIVE_OWN_MODELS: ContextVar[OwnModels | None] = ContextVar("comfy_active_own_models", default=None)
+
+
+@contextmanager
+def use_own_models(own: OwnModels | None) -> Iterator[None]:
+    """Expose ``own`` to edit-time combo normalization within this block."""
+    token = _ACTIVE_OWN_MODELS.set(own)
+    try:
+        yield
+    finally:
+        _ACTIVE_OWN_MODELS.reset(token)
+
+
+def current_own_models() -> OwnModels | None:
+    return _ACTIVE_OWN_MODELS.get()
 
 
 def loads_a_model(graph, class_type: str, input_name: str) -> bool:
@@ -104,6 +123,13 @@ class OwnModels:
                 f"could not check your Comfy Cloud model library: {self.errors.get(_basename(value), 'lookup failed')}"
             )
         return None
+
+
+def offline_catalog(input_path: str | None) -> bool:
+    """Whether the catalog comes from a file rather than Cloud: an explicit
+    ``--input`` dump, or a nonempty ``COMFY_OBJECT_INFO_FILE``, which the
+    object_info loader reads exactly like ``--input`` (no fetch, no credential)."""
+    return input_path is not None or bool(os.environ.get("COMFY_OBJECT_INFO_FILE"))
 
 
 def for_cloud() -> OwnModels:
