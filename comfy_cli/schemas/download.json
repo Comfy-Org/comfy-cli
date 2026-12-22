@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://comfy.org/schemas/download.json",
   "title": "comfy model download --json data payload",
-  "description": "`comfy model download --background` returns a submit receipt; `comfy model download --where cloud` returns the model it imported into the Comfy Cloud model library. A local foreground download emits no data payload.",
+  "description": "`comfy model download --background` returns a submit receipt; `comfy model download --where cloud` returns the model it imported into the Comfy Cloud model library. A local foreground download (no `--background`, no `--where cloud`) ends with a completion record: where the file landed, its size and the elapsed time.",
   "oneOf": [
     {
       "title": "background submit receipt",
@@ -32,6 +32,23 @@
           "enum": ["starting", "downloading", "completed", "failed", "cancelled"],
           "description": "Lifecycle status. Always 'starting' in a submit receipt."
         }
+      }
+    },
+    {
+      "title": "foreground completion",
+      "description": "Terminal record of a foreground local download that finished. Emitted once, after the download record is persisted and the destination claim released, so the caller can start another download into the same path.",
+      "type": "object",
+      "required": ["download_id", "dest", "total_bytes", "status", "elapsed_seconds"],
+      "additionalProperties": true,
+      "properties": {
+        "download_id": {
+          "type": ["string", "null"],
+          "description": "Id of the persisted download record, usable with download-status. Null when the terminal record could not be written, since an id pointing at a record that reconciles to 'failed' would contradict 'completed'."
+        },
+        "dest": { "type": "string", "description": "Absolute path the model was written to." },
+        "total_bytes": { "type": ["integer", "null"], "description": "Size of the downloaded file in bytes." },
+        "status": { "type": "string", "enum": ["completed"], "description": "Always 'completed'; failures are error envelopes." },
+        "elapsed_seconds": { "type": "number", "description": "Wall-clock seconds the download took." }
       }
     },
     {

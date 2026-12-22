@@ -17,13 +17,16 @@ import io
 import json
 import shutil
 import sys
+from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
+import jsonschema
 import pytest
 import typer.testing
 
 from comfy_cli import constants
+from comfy_cli.command.models import models
 from comfy_cli.command.models.models import app
 from comfy_cli.file_utils import DownloadException
 from comfy_cli.output.renderer import (
@@ -337,6 +340,9 @@ def test_direct_url_success_emits_one_ok_envelope(tmp_path):
     assert env["data"]["dest"] == str((tmp_path / "." / "model.bin").absolute())
     assert env["data"]["total_bytes"] == 7
     assert env["data"]["download_id"], "the foreground claim record id is returned"
+    # The published schema must accept exactly this payload (and only the foreground variant).
+    schema_path = Path(models.__file__).resolve().parents[2] / "schemas" / "download.json"
+    jsonschema.validate(env["data"], json.loads(schema_path.read_text()))
     assert "Done in" in _HUMAN.getvalue(), "the human-facing log still goes to stderr"
     assert "Done in" not in _stdout()
 
