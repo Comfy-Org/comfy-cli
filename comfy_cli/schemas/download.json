@@ -3,7 +3,7 @@
   "$id": "https://comfy.org/schemas/download.json",
   "title": "comfy model download --json data payload",
   "description": "`comfy model download --background` returns a submit receipt; `comfy model download --where cloud` returns the model it imported into the Comfy Cloud model library. A local foreground download (no `--background`, no `--where cloud`) ends with a completion record: where the file landed, its size and the elapsed time.",
-  "oneOf": [
+  "anyOf": [
     {
       "title": "background submit receipt",
       "description": "Submit receipt for a backgrounded model download. Resolution (metadata, tokens, filename, destination-exists) already succeeded synchronously; only the byte transfer is detached. Poll with `comfy model download-status <download_id>`.",
