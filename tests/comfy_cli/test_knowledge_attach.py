@@ -1296,3 +1296,16 @@ def test_deeply_nested_model_constraints_keep_capability_picks(tmp_path, monkeyp
     assert len(block["picks"]) == 1
     assert block["picks"][0]["model"] == "pick-fragile"
     assert "fits" not in block["picks"][0]
+
+
+def test_discovery_picks_never_copy_the_fits_they_would_drop(tmp_path, monkeypatch):
+    _write_unusable_fits_bundle(tmp_path, monkeypatch, '{"max_refs": 2}')
+    copied = []
+    copy_fits = knowledge._copy_fits
+    monkeypatch.setattr(knowledge, "_copy_fits", lambda value: copied.append(value) or copy_fits(value))
+
+    block = _attach(queries=["special-cap"], brief=True)["knowledge"]
+
+    assert block["picks"][0]["model"] == "pick-fragile"
+    assert copied == []
+    assert knowledge.pick(knowledge.load_bundle(cache_only=True), "special-cap")["picks"][0]["fits"] == {"max_refs": 2}
