@@ -40,6 +40,7 @@ def findings(result):
         ("LTXVImgToVideo", 8, 9, "120", 113),
         ("WanImageToVideo", 4, 1, 120, 117),
         ("WanFirstLastFrameToVideo", 4, 1, 80, 77),
+        ("WanFirstLastFrameToVideo", 4, 1, 80.0, 77),
         ("WanFunControlToVideo", 4, 1, 80, 77),
         ("Wan22FunControlToVideo", 4, 1, 80, 77),
     ],
@@ -65,6 +66,9 @@ def test_video_length_preflight(node, step, minimum, requested, effective):
         (96, {"minimum": 2}),
         (["3", 0], {}),
         (0, {}),
+        (True, {}),
+        (96.5, {}),
+        (97.0, {}),
         (99999, {}),
     ],
 )
