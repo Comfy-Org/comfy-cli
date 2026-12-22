@@ -21,7 +21,15 @@ class _Tty(io.StringIO):
         return True
 
 
-def _run_both_bars(monkeypatch, mode: OutputMode) -> tuple[str, str]:
+def _httpx_bar() -> None:
+    assert list(ui.show_progress([b"ab", b"c"], total=3)) == [b"ab", b"c"]
+
+
+def _aria2_bar() -> None:
+    file_utils._poll_aria2_download(Mock(total_length=3, completed_length=3, is_complete=True))
+
+
+def _capture(monkeypatch, mode: OutputMode, draw) -> tuple[str, str]:
     # Patched in the test body: pytest re-installs its own capture streams
     # between fixture setup and the call, which would undo a fixture's patch.
     # Rich draws no transient frames on TERM=dumb, whatever isatty() says.
@@ -30,23 +38,25 @@ def _run_both_bars(monkeypatch, mode: OutputMode) -> tuple[str, str]:
     monkeypatch.setattr(sys, "stdout", out)
     monkeypatch.setattr(sys, "stderr", err)
     set_renderer(Renderer(mode=mode, command="model download"))
-
-    assert list(ui.show_progress([b"ab", b"c"], total=3)) == [b"ab", b"c"]
-    file_utils._poll_aria2_download(Mock(total_length=3, completed_length=3, is_complete=True))
-
+    draw()
     return out.getvalue(), err.getvalue()
 
 
+BARS = pytest.mark.parametrize("draw", [_httpx_bar, _aria2_bar], ids=["httpx", "aria2"])
+
+
+@BARS
 @pytest.mark.parametrize("mode", [OutputMode.JSON, OutputMode.NDJSON])
-def test_json_mode_draws_the_bar_on_stderr(monkeypatch, mode):
-    out, err = _run_both_bars(monkeypatch, mode)
+def test_json_mode_draws_the_bar_on_stderr(monkeypatch, mode, draw):
+    out, err = _capture(monkeypatch, mode, draw)
 
     assert out == ""
-    assert err.count("Downloading") >= 2
+    assert "Downloading" in err
 
 
-def test_pretty_mode_keeps_the_bar_on_stdout(monkeypatch):
-    out, err = _run_both_bars(monkeypatch, OutputMode.PRETTY)
+@BARS
+def test_pretty_mode_keeps_the_bar_on_stdout(monkeypatch, draw):
+    out, err = _capture(monkeypatch, OutputMode.PRETTY, draw)
 
-    assert out.count("Downloading") >= 2
+    assert "Downloading" in out
     assert err == ""
