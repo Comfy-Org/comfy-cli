@@ -1,1 +1,0 @@
-- Warn during validation when a literal LTX or Wan video length silently rounds down in the temporal latent. Show aligned frame counts without changing or blocking the workflow.

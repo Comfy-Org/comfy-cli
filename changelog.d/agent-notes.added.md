@@ -1,1 +1,0 @@
-- `workflow apply` takes `agent_note: true` on an `add_node` of a `Note` or `MarkdownNote`, stored as `properties.agent_note`; `comfy workflow notes` reports `agent_note` for each note, so an agent can tell its own notes from a person's.

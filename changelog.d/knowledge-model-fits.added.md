@@ -1,1 +1,0 @@
-- Full search results now include curated model requirements such as per-variant VRAM and reference limits when space permits. Existing results keep their place under the same response size limit.
