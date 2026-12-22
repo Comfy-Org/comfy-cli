@@ -1,1 +1,0 @@
-- Keep both copies usable after editing a node inside a shared subgraph. Workflow print and UI-to-API conversion now expand the CLI's private copy and preserve its promoted inputs and downstream connections.
