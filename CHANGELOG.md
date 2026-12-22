@@ -32,7 +32,7 @@ history.
 ### Changed
 
 - **Breaking:** `comfy nodes path --exact` (the default) can return routes in a different order for distinct source and target types. The planner now prioritizes direct non-API converters with one required link before applying the result limit. Save nodes, optional entry points and possible passthroughs keep their original relative order. For example, `VIDEO AUDIO` can offer soundtrack extraction ahead of audio generation. Check the operation before applying a route.
-- `comfy nodes search` no longer comes back empty when no node has every word of the query: it lists up to 10 nodes nearest to it (at least half of the words, or a rare one in the name), best first, with `partial_match: true` and each row's `matched_words`.
+- When no node has every word of the query, `comfy nodes search` lists up to 10 nodes that match at least half of the words, or a rare one in the name, best first, with `partial_match: true` and each row's `matched_words`. A misspelt class name returns close-name rows with `close_match: true` instead. A query with no qualifying match can still return no rows.
 - **Breaking:** `knowledge pick` and search enrichment now exclude the opposite conversion for explicit directions such as “video to image”. A reversed match can now yield a zero hit or a different capability.
 
 ### Fixed
