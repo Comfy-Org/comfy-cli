@@ -1542,20 +1542,21 @@ class _Tracers:
             )
 
             # Pick the input we'll forward the output through. We mix the frontend's
-            # strict matcher (ExecutableNodeDTO._getBypassSlotIndex) with the
-            # reference converter's permissive fallback, in order of preference:
+            # strict matcher (ExecutableNodeDTO._getBypassSlotIndex), in order of
+            # preference:
             #   1. Same-slot input if its type connects to the output type
             #   2. First input whose type matches the output type exactly
             #   3. First input whose type is connection-compatible (handles ``*``
             #      and ``,``-separated alternatives via LiteGraph.isValidConnection)
-            #   4. First linked input regardless of type — preserves user intent
-            #      when types disagree, matching SethRobinson's reference. The
-            #      executor will surface a type mismatch loudly if it matters.
+            # No type-compatible input means no source: the caller drops the
+            # input, as the frontend does when ``bypassInputIndex`` returns -1.
+            # Forwarding an incompatible input instead (SethRobinson's fallback)
+            # hands e.g. a LATENT to an IMAGE consumer, which an ``*``-typed
+            # switch passes on unchecked (comfy-cli#1350).
             inputs = node.get("inputs") or []
             chosen_link: int | None = None
             exact_link: int | None = None
             compat_link: int | None = None
-            fallback_link: int | None = None
 
             same_slot_inp = (
                 inputs[slot_idx] if 0 <= slot_idx < len(inputs) and isinstance(inputs[slot_idx], dict) else None
@@ -1577,15 +1578,11 @@ class _Tracers:
                     if lid is None or lid not in self.link_map:
                         continue
                     inp_type = inp.get("type")
-                    if fallback_link is None:
-                        fallback_link = lid
                     if output_type and inp_type == output_type and exact_link is None:
                         exact_link = lid
                     if compat_link is None and _is_valid_connection(inp_type, output_type):
                         compat_link = lid
                 chosen_link = exact_link if exact_link is not None else compat_link
-                if chosen_link is None:
-                    chosen_link = fallback_link
 
             if chosen_link is None:
                 return src_id, src_slot

@@ -35,7 +35,11 @@ def show_progress(iterable, total, description="Downloading..."):
     Yields:
         bytes: Chunks of data as they are processed.
     """
-    with Progress(transient=True) as progress:
+    # The renderer's console is stdout in pretty mode and stderr under --json,
+    # so a bar drawn on a terminal never lands in the envelope's stream.
+    from comfy_cli.output.renderer import get_renderer
+
+    with Progress(transient=True, console=get_renderer().console()) as progress:
         task = progress.add_task(description, total=total)
         for chunk in iterable:
             yield chunk
