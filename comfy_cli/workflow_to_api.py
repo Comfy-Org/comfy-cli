@@ -116,6 +116,20 @@ def is_subgraph_uuid(node_type: Any) -> bool:
     return tuple(len(p) for p in parts) == (8, 4, 4, 4, 12)
 
 
+def is_subgraph_instance_type(node_type: Any, definitions: dict[str, dict]) -> bool:
+    """Recognize native subgraphs and the CLI's deterministic private copies.
+
+    A UUID without a definition still needs the missing-definition diagnostic.
+    The CLI's CQL engine uses sg- plus 32 lowercase hex digits for forks.
+    Only treat that form as an instance when this workflow defines it.
+    """
+    return is_subgraph_uuid(node_type) or (
+        isinstance(node_type, str)
+        and node_type in definitions
+        and re.fullmatch(r"sg-[0-9a-f]{32}", node_type) is not None
+    )
+
+
 def convert_ui_to_api(workflow: dict, object_info: dict, *, report_widget_disagreements: bool = True) -> dict:
     """Convert a UI-format workflow to API format.
 
@@ -274,7 +288,9 @@ def _overlay_promoted_host_values(api_prompt: dict, workflow: dict, subgraph_def
         visit_budget[0] -= visit_cost
         for inner in inner_nodes:
             inner_type = inner.get("type")
-            inner_def = subgraph_defs.get(str(inner_type)) if is_subgraph_uuid(inner_type) else None
+            inner_def = (
+                subgraph_defs.get(str(inner_type)) if is_subgraph_instance_type(inner_type, subgraph_defs) else None
+            )
             if inner_def is not None:
                 visit(inner, inner_def, sg, f"{prefix}:{inner.get('id')}", depth + 1)
         promoted_widgets = [pi for pi in _promoted.promoted_inputs(sg, subgraph_defs) if pi.is_widget]
@@ -323,7 +339,7 @@ def _overlay_promoted_host_values(api_prompt: dict, workflow: dict, subgraph_def
         if not isinstance(node, dict):
             continue
         node_type = node.get("type")
-        sg = subgraph_defs.get(str(node_type)) if is_subgraph_uuid(node_type) else None
+        sg = subgraph_defs.get(str(node_type)) if is_subgraph_instance_type(node_type, subgraph_defs) else None
         if sg is not None:
             visit(node, sg, workflow, str(node.get("id")), 0)
 
@@ -411,7 +427,7 @@ def _collect_subgraph_defs(workflow: dict) -> dict[str, dict]:
             continue
         sg_id = sg.get("id")
         # sg_id has to be a string both because we use it as a dict key and
-        # because is_subgraph_uuid (used to match instances) only accepts str.
+        # because instance matching only accepts str.
         if isinstance(sg_id, str) and sg_id:
             defs[sg_id] = sg
     return defs
@@ -465,7 +481,7 @@ def _expand_subgraphs(
         iteration_live_keys = _promoted._live_link_keys(iteration_scope)
         for node in nodes:
             node_type = node.get("type")
-            if is_subgraph_uuid(node_type) and node_type in subgraph_defs:
+            if is_subgraph_instance_type(node_type, subgraph_defs) and node_type in subgraph_defs:
                 # Frontend semantics (executionUtil.ts): if the subgraph
                 # instance node itself is muted (mode 2) or bypassed (mode 4),
                 # do NOT pull its inner nodes into the prompt. The instance
@@ -523,7 +539,7 @@ def _expand_subgraphs(
     if any(
         node.get("mode") not in (_MODE_MUTED, _MODE_BYPASS)
         and isinstance(node.get("type"), str)
-        and is_subgraph_uuid(node.get("type"))
+        and is_subgraph_instance_type(node.get("type"), subgraph_defs)
         and node.get("type") in subgraph_defs
         for node in nodes
     ):
@@ -1526,20 +1542,21 @@ class _Tracers:
             )
 
             # Pick the input we'll forward the output through. We mix the frontend's
-            # strict matcher (ExecutableNodeDTO._getBypassSlotIndex) with the
-            # reference converter's permissive fallback, in order of preference:
+            # strict matcher (ExecutableNodeDTO._getBypassSlotIndex), in order of
+            # preference:
             #   1. Same-slot input if its type connects to the output type
             #   2. First input whose type matches the output type exactly
             #   3. First input whose type is connection-compatible (handles ``*``
             #      and ``,``-separated alternatives via LiteGraph.isValidConnection)
-            #   4. First linked input regardless of type — preserves user intent
-            #      when types disagree, matching SethRobinson's reference. The
-            #      executor will surface a type mismatch loudly if it matters.
+            # No type-compatible input means no source: the caller drops the
+            # input, as the frontend does when ``bypassInputIndex`` returns -1.
+            # Forwarding an incompatible input instead (SethRobinson's fallback)
+            # hands e.g. a LATENT to an IMAGE consumer, which an ``*``-typed
+            # switch passes on unchecked (comfy-cli#1350).
             inputs = node.get("inputs") or []
             chosen_link: int | None = None
             exact_link: int | None = None
             compat_link: int | None = None
-            fallback_link: int | None = None
 
             same_slot_inp = (
                 inputs[slot_idx] if 0 <= slot_idx < len(inputs) and isinstance(inputs[slot_idx], dict) else None
@@ -1561,15 +1578,11 @@ class _Tracers:
                     if lid is None or lid not in self.link_map:
                         continue
                     inp_type = inp.get("type")
-                    if fallback_link is None:
-                        fallback_link = lid
                     if output_type and inp_type == output_type and exact_link is None:
                         exact_link = lid
                     if compat_link is None and _is_valid_connection(inp_type, output_type):
                         compat_link = lid
                 chosen_link = exact_link if exact_link is not None else compat_link
-                if chosen_link is None:
-                    chosen_link = fallback_link
 
             if chosen_link is None:
                 return src_id, src_slot
