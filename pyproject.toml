@@ -62,7 +62,7 @@ dependencies = [
   "requests",
   "rich",
   "ruff",
-  "semver~=3.0.2",
+  "semver>=3.0.2,<3.2.0",
   "tomlkit>=0.13,<0.16",
   "typer>=0.12.5,<0.29",
   "typing-extensions>=4.7",

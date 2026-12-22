@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import typer
 
 from comfy_cli import constants, logging, ui
-from comfy_cli.caller import detect_caller, stream_is_tty
+from comfy_cli.caller import detect_caller, detect_mcp_client, stream_is_tty
 from comfy_cli.config_manager import ConfigManager
 from comfy_cli.workspace_manager import WorkspaceManager
 
@@ -173,6 +173,17 @@ _SENSITIVE_EXACT = frozenset(
         # `credential_id` names one of Comfy's storage daemon credentials.
         "secret_file",
         "credential_id",
+        # `storage location`: `location_id` names one of Comfy's storage
+        # locations, which can name a bucket or a customer.
+        "location_id",
+        # `storage grant`: `grant_id` names a grant, and `--scope`, kept as
+        # `grant_scope` so `skills --scope` stays measurable, names the
+        # workspace or person it is to.
+        "grant_id",
+        "grant_scope",
+        # `storage location register --bucket` names a bucket, which can name a
+        # customer, like `location_id`.
+        "bucket",
     }
 )
 
@@ -287,6 +298,19 @@ _caller_kind = _sanitize_caller_kind(_caller.kind)
 # string "user" while being exactly the self-attributed case, so a set-membership
 # test would let an agentic caller pass itself off as a human.
 _caller_kind_is_custom = _caller.source_env == "COMFY_USER_AGENT"
+# The assistant behind an MCP server driving this CLI (``COMFY_MCP_CLIENT``),
+# sanitized like a custom caller label, or None when no server named one. Sent
+# as ``mcp_client`` on consent-gated events only; see ``_dispatch``. Only for an
+# agentic caller: a stale value inherited by a human at a TTY would otherwise
+# credit their usage to an assistant beside ``caller_kind="user"``.
+
+
+def _resolve_mcp_client(caller, env=None) -> str | None:
+    raw = detect_mcp_client(env) if caller.agentic else None
+    return _sanitize_caller_kind(raw) if raw else None
+
+
+_mcp_client = _resolve_mcp_client(_caller)
 
 
 def _intrinsic_caller_kind() -> str:
@@ -902,6 +926,7 @@ def _dispatch(
     distinct_id: str | None,
     mixpanel_name: str | None = None,
     caller_kind: str | None = None,
+    include_mcp_client: bool = False,
 ):
     """Fan an event out to every provider. Enriches with cli_version/tracing_id/caller_kind.
 
@@ -913,6 +938,11 @@ def _dispatch(
     across the whole stream. Purely additive, so no existing dashboard breaks.
     Defaults to the full label; a caller that ships on a weaker consent basis
     passes the narrowed one (see ``_intrinsic_caller_kind``).
+
+    ``mcp_client`` is added only when an MCP server named its client, and only
+    when the caller opts in with ``include_mcp_client``. Like a custom
+    ``COMFY_USER_AGENT`` label it is free text from the environment, so it is
+    off by default and only the consent-gated paths turn it on.
     """
     properties = {
         **properties,
@@ -920,6 +950,8 @@ def _dispatch(
         "tracing_id": tracing_id,
         "caller_kind": caller_kind if caller_kind is not None else _caller_kind,
     }
+    if include_mcp_client and _mcp_client:
+        properties["mcp_client"] = _mcp_client
     for provider in _get_providers():
         provider_event_name = (
             mixpanel_name if (mixpanel_name is not None and isinstance(provider, MixpanelProvider)) else event_name
@@ -945,7 +977,7 @@ def track_event(event_name: str, properties: Any = None, *, mixpanel_name: str |
     if not enable_tracking and not _session_only_tracking:
         return
 
-    _dispatch(event_name, properties, distinct_id=user_id, mixpanel_name=mixpanel_name)
+    _dispatch(event_name, properties, distinct_id=user_id, mixpanel_name=mixpanel_name, include_mcp_client=True)
 
 
 def _ensure_user_id(*, persist: bool = True) -> str:
@@ -992,7 +1024,7 @@ def submit_feedback(message: str = "", *, scores: dict[str, str | None] | None =
     consented = config_manager.get_bool(constants.CONFIG_KEY_ENABLE_TRACKING)
     # Narrowed caller_kind: this is the one path that sends without passive
     # consent, so it carries the closed set of intrinsic kinds rather than a
-    # free-text COMFY_USER_AGENT label.
+    # free-text COMFY_USER_AGENT label, and no free-text MCP client name.
     _dispatch(
         "feedback_submitted",
         properties,
@@ -1019,7 +1051,7 @@ def submit_agent_review(summary: str = "", *, properties: dict[str, Any] | None 
         payload.update({k: v for k, v in properties.items() if v is not None})
     if not payload:
         return False
-    _dispatch("agent_review_submitted", payload, distinct_id=user_id)
+    _dispatch("agent_review_submitted", payload, distinct_id=user_id, include_mcp_client=True)
     return True
 
 

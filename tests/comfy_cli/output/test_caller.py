@@ -10,7 +10,7 @@ import sys
 import pytest
 
 from comfy_cli import caller
-from comfy_cli.caller import detect_caller, usage_source_for
+from comfy_cli.caller import detect_caller, detect_mcp_client, usage_source_for
 
 
 def test_tty_no_env_is_user():
@@ -250,3 +250,43 @@ class TestUsageSource:
             assert calls == [1]
         finally:
             caller.usage_source.cache_clear()
+
+
+# `_AT` keeps a scheme, userinfo and host out of one literal for secret scanners.
+_AT = "@"
+
+
+class TestDetectMcpClient:
+    def test_unset_is_none(self):
+        assert detect_mcp_client(env={}) is None
+
+    @pytest.mark.parametrize("value", ["", "  ", "0", "false", "off", "1", "TRUE", "yes", " -- "])
+    def test_empty_or_boolean_token_is_none(self, value):
+        assert detect_mcp_client(env={"COMFY_MCP_CLIENT": value}) is None
+
+    def test_disallowed_characters_collapse(self):
+        assert detect_mcp_client(env={"COMFY_MCP_CLIENT": "Visual Studio Code"}) == "visual-studio-code"
+        assert detect_mcp_client(env={"COMFY_MCP_CLIENT": "a\nb<script>"}) == "a-b-script"
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "https://client.example/?token=s3cret#private",
+            "https://client.example/#private?token=s3cret",
+            f"https://u:s3cret{_AT}client.example/?token=s3cret",
+            f"https://svc:s3cr?et{_AT}host/agent",
+            f"svc{_AT}client",
+            "client?private=s3cret",
+            "client#private",
+            "host:8080",
+        ],
+    )
+    def test_url_shaped_value_is_omitted(self, value):
+        assert detect_mcp_client(env={"COMFY_MCP_CLIENT": value}) is None
+
+    def test_name_is_stripped_and_lowercased(self):
+        assert detect_mcp_client(env={"COMFY_MCP_CLIENT": " Cursor-VSCode "}) == "cursor-vscode"
+
+    def test_does_not_change_caller_kind(self):
+        env = {"COMFY_USER_AGENT": "comfy-mcp", "COMFY_MCP_CLIENT": "claude-ai"}
+        assert detect_caller(env=env, is_tty=True).kind == "comfy-mcp"

@@ -218,8 +218,12 @@ definition:
   `sourceUri` or `blobId`; setting both, or neither, is refused. `type` is a
   folder under models/: one `comfy build refs model-dirs` lists, spelled as it
   lists it (`loras`, never `Loras`), or a relative path of safe segments. `sourceUri` must
-  be an `https` URL. `filename` is optional but becomes a path segment, so it must
-  be a single safe segment — and a public model with no `filename` whose URL
+  be an `https` URL. `filename` is optional but becomes the file's name under its
+  folder, kept exactly as written so a workflow that names it still finds it.
+  Spaces, brackets, `+`, other punctuation and non-English letters are fine. It
+  is refused for any of `/ \ : * ? " < > |`, two dots in a row, a control or
+  invisible character, whitespace other than a plain space, a leading dot, dash
+  or space, a trailing space, or more than 255 bytes — and a public model with no `filename` whose URL
   basename has no extension is refused, because it would build and then fail to
   load. `sha256` is a 64-character digest. Without a source, `push` reads the
   entry as an upload and demands a real file on disk.
