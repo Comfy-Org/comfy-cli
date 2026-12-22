@@ -1920,8 +1920,15 @@ def _reconciled(state: download_state.DownloadState) -> tuple[download_state.Dow
         # now-dead pid says `failed`. Writing it would erase a finished download's
         # record. If the file moved on since we loaded it, its newer record is
         # the one to report, and the correction is not ours to persist.
-        current = download_state.read(workspace, state.id)
-        if current is not None and current.to_dict() != state.to_dict():
+        # A record that is gone or unreadable now is not rewritten either: that
+        # would resurrect a record something else removed.
+        try:
+            current = download_state.read(workspace, state.id)
+        except (OSError, ValueError):
+            current = None
+        if current is None:
+            return fresh, changed
+        if current.to_dict() != state.to_dict():
             fresh = download_state.reconcile(current)
             return fresh, fresh.status != state.status
         with contextlib.suppress(OSError, ValueError):

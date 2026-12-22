@@ -56,3 +56,30 @@ def test_an_unchanged_record_still_gets_its_correction(workspace):
 
     assert (fresh.status, changed) == ("failed", True)
     assert download_state.read(workspace, stale.id).status == "failed"
+
+
+def test_a_record_removed_after_the_read_is_not_recreated(workspace):
+    stale = _downloading(workspace)
+    download_state.state_path(workspace, stale.id).unlink()
+
+    with patch("comfy_cli.utils.is_running", return_value=False):
+        fresh, _ = models._reconciled(stale)
+
+    assert fresh.status == "failed"
+    assert download_state.read(workspace, stale.id) is None
+
+
+def test_an_unreadable_state_dir_on_the_reread_reports_without_writing(workspace, monkeypatch):
+    stale = _downloading(workspace)
+    writes = []
+    monkeypatch.setattr(download_state, "write", lambda *a, **k: writes.append(a))
+
+    def boom(*_a, **_k):
+        raise PermissionError("state dir")
+
+    monkeypatch.setattr(download_state, "read", boom)
+    with patch("comfy_cli.utils.is_running", return_value=False):
+        fresh, _ = models._reconciled(stale)
+
+    assert fresh.status == "failed"
+    assert writes == []
