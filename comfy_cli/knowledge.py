@@ -454,12 +454,13 @@ def model_candidates(bundle: Bundle, query: str) -> list[str]:
     return sorted(candidates)[:5]
 
 
-def pick(bundle: Bundle, capability: str) -> dict | None:
+def pick(bundle: Bundle, capability: str, *, with_fits: bool = True) -> dict | None:
     """Ranked picks for a capability, keyed exactly, then by spelling, then by wording.
 
     The wording pass is the same :func:`_resolve_tokens` enrichment uses, so a
     phrased request ("upscale this video") resolves here as well as it does when
-    it rides along on a block.
+    it rides along on a block. ``with_fits=False`` skips copying each pick's fits
+    table, for callers that drop it.
     """
     cap_id = capability.strip().lower()
     if cap_id not in bundle.capabilities:
@@ -473,7 +474,8 @@ def pick(bundle: Bundle, capability: str) -> dict | None:
     # The key resolved through spelling and wording is the answer; a row that
     # omits its own ``id`` must not send the caller back to the raw phrase.
     out["id"] = cap_id
-    out["picks"] = [_with_fits(bundle, p) for p in sorted(picks, key=_rank_key)]
+    ranked = sorted(picks, key=_rank_key)
+    out["picks"] = [_with_fits(bundle, p) for p in ranked] if with_fits else ranked
     return out
 
 
@@ -481,10 +483,22 @@ def _with_fits(bundle: Bundle, p: dict) -> dict:
     """The pick plus its model row's ``fits`` block, copied so the bundle stays untouched."""
     model = p.get("model")
     row = bundle.models.get(model) if isinstance(model, str) else None
-    fits = row.get("fits") if row is not None else None
-    if not isinstance(fits, dict):
+    fits = _copy_fits(row.get("fits") if row is not None else None)
+    if fits is None:
         return p
-    return {**p, "fits": copy.deepcopy(fits)}
+    return {**p, "fits": fits}
+
+
+def _copy_fits(value: Any) -> dict | None:
+    """A detached, renderable fits table, or ``None`` when optional data is unusable."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        copied = copy.deepcopy(value)
+        json.dumps(copied, ensure_ascii=False).encode()
+    except (RecursionError, UnicodeEncodeError):
+        return None
+    return copied
 
 
 def pick_rank(p: dict) -> int | float | None:
@@ -1009,6 +1023,19 @@ def _key_counter(count_items: tuple[tuple[str, int], ...]) -> Counter:
     return Counter(dict(count_items))
 
 
+# An unordered alias for "start and end frames" would also match
+# "start frame and no end frame". Treat the pair as one phrase instead.
+_FRAME_PAIR = re.compile(
+    r"\bstart(?:ing)?(?:[ -]+frame)?[\s/&,+–-]+(?:and\s+)?(?:(?:an|the)\s+)?end(?:ing)?[ -]+frames?\b",
+    re.IGNORECASE,
+)
+_FRAME_EXCLUSION = re.compile(
+    r"\b(?:without|no|not|don['’]t|extract(?:ing)?|trim(?:ming)?|remove)\s+"
+    r"(?:(?:use|using|between)\s+)?(?:the\s+)?$",
+    re.IGNORECASE,
+)
+
+
 def _conversion_keys(bundle: Bundle, query: str) -> dict[tuple[tuple[str, int], ...], set[str]]:
     """Keep word order for explicit conversions between two single-word media.
 
@@ -1052,6 +1079,11 @@ def _score_capabilities(
     query. Otherwise each query word contributes at most once, so a phrase that
     happens to repeat a generic noun cannot satisfy a repeated-word alias.
     """
+    if "first-last-frame" in bundle.capabilities:
+        for pair in _FRAME_PAIR.finditer(query):
+            if not _FRAME_EXCLUSION.search(query[: pair.start()]):
+                query = query[: pair.start()] + "first last frame" + query[pair.end() :]
+                break
     counts = _query_counts(query)
     if not counts:
         # Empty mapping, never None: this used to be `_resolve_tokens`'s own
@@ -1284,7 +1316,7 @@ def discovery_failure_policy(capability: dict) -> str | None:
 
 
 def _pick_entries(bundle: Bundle, capability_id: str, *, catalog_templates: Collection[str] | None) -> list[dict]:
-    cap = pick(bundle, capability_id)
+    cap = pick(bundle, capability_id, with_fits=False)
     if cap is None:
         return []
     out: list[dict] = []
@@ -1365,6 +1397,25 @@ def _trim_row(entry: dict) -> bool:
     items.pop()
     entry["trimmed"] = True
     return True
+
+
+def _add_model_fits(bundle: Bundle, block: dict) -> None:
+    """Use spare bytes for the same model constraints that knowledge pick exposes.
+
+    Adding these before _fit could evict a whole model, including its
+    availability and deprecation warnings. Try each surviving row in order.
+    """
+    for entry in block.get("models", []):
+        fits = _copy_fits(bundle.models[entry["id"]].get("fits"))
+        if fits is None:
+            continue
+        entry["fits"] = fits
+        try:
+            too_large = _block_bytes(block) > MAX_BLOCK_BYTES
+        except (RecursionError, UnicodeEncodeError):
+            too_large = True
+        if too_large:
+            del entry["fits"]
 
 
 def _fit(block: dict, *, keep_row: bool = False) -> None:
@@ -1670,6 +1721,8 @@ def attach(
                 bundle=bundle,
             )
         if attached:
+            if not brief:
+                _add_model_fits(bundle, block)
             payload["knowledge"] = block
     except Exception:  # noqa: BLE001 — knowledge is additive; the payload ships unchanged on any failure
         return

@@ -2085,6 +2085,19 @@ class Graph:
             self._free_types = frozenset(free)
         return self._free_types
 
+    @staticmethod
+    def _is_direct_converter(node: Morphism, source: str, target: str) -> bool:
+        """Prefer a converter fed by one required link over a generator or sink.
+
+        A target input or source output can indicate passthrough. Count
+        sockets individually because a two-video mixer needs a second link.
+        """
+        if node.is_api_node or node.is_output_node or not node.has_output(target):
+            return False
+        if node.has_input(target) or node.has_output(source):
+            return False
+        return [p.type for p in node.inputs if p.is_link and p.required] == [source]
+
     def search_paths(
         self,
         from_type: str,
@@ -2169,6 +2182,10 @@ class Graph:
                     if consumers:
                         result["depth_limited"] = True
                     continue
+                if exact and not steps and from_type != to_type and to_type != "*":
+                    # Rank before max_paths can discard a direct conversion.
+                    # Keep ID order on ties and leave the shared index intact.
+                    consumers = sorted(consumers, key=lambda m: not self._is_direct_converter(m, from_type, to_type))
                 available = free | produced | {from_type}
                 for consumer in consumers:
                     if exact and not consumer.can_apply(available):
@@ -3447,6 +3464,49 @@ def _closest_options(value: Any, options: list) -> list:
     return [by_str[m] for m in difflib.get_close_matches(str(value), list(by_str), n=ENUM_SUGGEST_MAX, cutoff=0.5)]
 
 
+# Core nodes_lt.py and nodes_wan.py allocate (length - 1) // stride + 1
+# temporal slots. Most widget steps are UI increments only. Never infer a
+# restriction from step alone, or change a workflow the server will accept.
+_VIDEO_LENGTH_STRIDES = {
+    "EmptyLTXVLatentVideo": 8,
+    "LTXVImgToVideo": 8,
+    "WanImageToVideo": 4,
+    "WanFirstLastFrameToVideo": 4,
+    "WanFunControlToVideo": 4,
+    "Wan22FunControlToVideo": 4,
+}
+
+
+def _video_length_warning(node_id: str, class_type: str, port: Port, value: Any) -> dict | None:
+    stride = _VIDEO_LENGTH_STRIDES.get(class_type)
+    if stride is None or port.type != "INT":
+        return None
+    # Validation accepts 80.0 as an INT, so it needs the same advice as 80.
+    if type(value) is float and value.is_integer():
+        value = int(value)
+    if type(value) is not int:
+        return None
+    opts = port.options
+    if opts.step != stride or opts.min is None or opts.min < 1 or (opts.min - 1) % stride:
+        return None
+    lower = value - (value - 1) % stride
+    if lower == value:
+        return None
+    upper = lower + stride
+    hint = f"Use {lower} frames"
+    if opts.max is None or upper <= opts.max:
+        hint += f" or generate {upper} and trim to {value}"
+    return {
+        "node_id": node_id,
+        "field": f"{node_id}.{class_type}.length",
+        "code": "video_length_alignment",
+        "severity": SEVERITY_WARNING,
+        "value": value,
+        "message": f"length={value} produces the same temporal latent size as {lower} frames ({stride}n+1).",
+        "hint": hint + ". Check the output FPS and duration.",
+    }
+
+
 def _validate_catalog_value(
     node_id: str, class_type: str, input_name: str, port: Port, value: Any, *, range_is_error: bool = True
 ) -> tuple[list[dict], list[dict]]:
@@ -3533,6 +3593,10 @@ def _validate_catalog_value(
         else:
             w["field"] = f"{node_id}.{class_type}.{w['field']}"
             warnings.append(w)
+    if input_name == "length" and range_is_error and not errors:
+        alignment = _video_length_warning(node_id, class_type, port, value)
+        if alignment:
+            warnings.append(alignment)
     return errors, warnings
 
 

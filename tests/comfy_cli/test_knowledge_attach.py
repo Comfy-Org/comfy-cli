@@ -338,6 +338,47 @@ class TestPhrasedQueries:
         for cid in b.capabilities:
             assert knowledge.pick(b, cid)["id"] == cid
 
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "start and end frames",
+            "start frame and an end frame",
+            "use the start and the end frame",
+            "no zoom, use start and end frames",
+            "image to video with a start frame and end frame",
+            "Seedance 2.5 starting frame and ending frame",
+            "start frame end frame to video",
+            "start/end frame image to video",
+            "extract start and end frames, then image to video with start and end frames",
+        ],
+    )
+    def test_paired_frames_reach_the_same_pick_and_enrichment(self, query):
+        data = {"models": {}, "capabilities": {"first-last-frame": {}, "image-to-video": {}}}
+        b = knowledge._index(data, None, source="env", stale=False, path="x", mtime=0.0)
+        assert knowledge.pick(b, query)["id"] == "first-last-frame"
+        assert knowledge._lookup(b, [query])[1] == ["first-last-frame"]
+        assert knowledge.capability_candidates(b, query)[0] == "first-last-frame"
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "image to video with a start frame",
+            "image to video with a start frame and no end frame",
+            "image to video without start and end frames",
+            "image to video with a reference image",
+            "trim start and end frames",
+            "extract start and end frames",
+            "trim the start and end frames",
+            "trim between start and end frames",
+            "do not use start and end frames",
+            "without using the start and end frames",
+        ],
+    )
+    def test_start_and_end_are_not_independent_keywords(self, query):
+        data = {"models": {}, "capabilities": {"first-last-frame": {}, "image-to-video": {}}}
+        b = knowledge._index(data, None, source="env", stale=False, path="x", mtime=0.0)
+        assert (knowledge.pick(b, query) or {}).get("id") == ("image-to-video" if query.startswith("image") else None)
+
     def test_a_partial_match_needs_its_description_to_out_vote_the_missing_words(self):
         data = {"models": {}, "capabilities": {"cap": {"aliases": ["alpha beta"], "description": "gamma delta"}}}
         b = knowledge._index(data, None, source="env", stale=False, path="x", mtime=0.0)
@@ -1236,3 +1277,121 @@ class TestRepeatedWordKeys:
     )
     def test_the_repeated_word_is_not_a_catch_all(self, query, expected):
         assert knowledge._resolve_tokens(_repeated_word_key_bundle(), query) == expected
+
+
+def test_full_search_carries_fit_constraints_only_in_spare_bytes(monkeypatch):
+    bundle = knowledge.load_bundle(cache_only=True)
+    model = bundle.models["testvid"]
+    plain = _attach(queries=["Testvid 3.0"])["knowledge"]
+    fits = {"vram_gb": {"base": 12, "large": 24}, "max_refs": 3, "source": "fixture"}
+    monkeypatch.setitem(model, "fits", fits)
+    block = _attach(queries=["Testvid 3.0"])["knowledge"]
+    assert block["models"][0]["fits"] == fits
+    block["models"][0]["fits"]["vram_gb"]["base"] = 99
+    assert fits["vram_gb"]["base"] == 12
+    assert "fits" not in _attach(queries=["Testvid 3.0"], brief=True)["knowledge"]["models"][0]
+
+    monkeypatch.setattr(knowledge, "MAX_BLOCK_BYTES", knowledge._block_bytes(plain))
+    assert _attach(queries=["Testvid 3.0"])["knowledge"] == plain
+
+
+def test_oversize_model_constraints_leave_room_for_later_rows(monkeypatch):
+    bundle = knowledge.load_bundle(cache_only=True)
+    monkeypatch.setitem(bundle.models["testvid"], "fits", {"source": "x" * knowledge.MAX_BLOCK_BYTES})
+    monkeypatch.setitem(bundle.models["lipco-3"], "fits", {"max_refs": 2})
+    block = _attach(queries=["testvid", "lipco-3"])["knowledge"]
+    first, second = block["models"]
+    assert first["id"] == "testvid" and "fits" not in first
+    assert second["fits"] == {"max_refs": 2}
+    assert block["hit_ids"] == ["testvid", "lipco-3"]
+    assert knowledge._block_bytes(block) <= knowledge.MAX_BLOCK_BYTES
+
+
+def _write_unusable_fits_bundle(tmp_path, monkeypatch, fits_json: str) -> None:
+    data = {
+        "models": {
+            "fragile": {
+                "aliases": ["Fragile"],
+                "status": "deprecated",
+                "tier": "canon",
+                "route": "oss",
+                "resolves": {"nodes": ["FragileNode"]},
+                "warnings": [{"source": "test", "text": "Keep this warning."}],
+                "fits": "__FITS__",
+            },
+            "pick-fragile": {
+                "status": "available",
+                "tier": "canon",
+                "route": "oss",
+                "fits": "__FITS__",
+            },
+        },
+        "capabilities": {
+            "special-cap": {
+                "aliases": ["Special capability"],
+                "picks": [{"model": "pick-fragile", "rank": 1, "route": "oss"}],
+            }
+        },
+        "deprecations": [
+            {
+                "id": "fragile",
+                "deprecated_on": "2031-01-09",
+                "superseded_by": "replacement",
+            }
+        ],
+    }
+    raw = json.dumps(data).replace(json.dumps("__FITS__"), fits_json)
+    path = tmp_path / "unusable-fits.json"
+    path.write_text(raw, encoding="utf-8")
+    monkeypatch.setenv(knowledge.ENV_FILE, str(path))
+    knowledge._reset_for_testing()
+
+
+@pytest.mark.parametrize(
+    "fits_json",
+    [
+        r'{"source":"\ud800"}',
+        '{"next":' * 500 + "{}" + "}" * 500,
+    ],
+    ids=["lone-surrogate", "deeply-nested"],
+)
+def test_unusable_model_constraints_keep_the_discovery_row(tmp_path, monkeypatch, fits_json):
+    _write_unusable_fits_bundle(tmp_path, monkeypatch, fits_json)
+
+    block = _attach(queries=["fragile"], catalog_nodes=[])["knowledge"]
+
+    assert block["hit_ids"] == ["fragile"]
+    assert len(block["models"]) == 1
+    entry = block["models"][0]
+    assert "fits" not in entry
+    assert entry["warnings"] == ["Keep this warning."]
+    assert entry["available_locally"] is False
+    assert entry["unavailable_reason"] == knowledge.UNAVAILABLE_LOCALLY
+    assert entry["status"] == "deprecated"
+    assert entry["deprecated_on"] == "2031-01-09"
+    assert entry["superseded_by"] == "replacement"
+
+
+def test_deeply_nested_model_constraints_keep_capability_picks(tmp_path, monkeypatch):
+    fits_json = '{"next":' * 500 + "{}" + "}" * 500
+    _write_unusable_fits_bundle(tmp_path, monkeypatch, fits_json)
+
+    block = _attach(queries=["special-cap"])["knowledge"]
+
+    assert block["hit_ids"] == ["cap:special-cap"]
+    assert len(block["picks"]) == 1
+    assert block["picks"][0]["model"] == "pick-fragile"
+    assert "fits" not in block["picks"][0]
+
+
+def test_discovery_picks_never_copy_the_fits_they_would_drop(tmp_path, monkeypatch):
+    _write_unusable_fits_bundle(tmp_path, monkeypatch, '{"max_refs": 2}')
+    copied = []
+    copy_fits = knowledge._copy_fits
+    monkeypatch.setattr(knowledge, "_copy_fits", lambda value: copied.append(value) or copy_fits(value))
+
+    block = _attach(queries=["special-cap"], brief=True)["knowledge"]
+
+    assert block["picks"][0]["model"] == "pick-fragile"
+    assert copied == []
+    assert knowledge.pick(knowledge.load_bundle(cache_only=True), "special-cap")["picks"][0]["fits"] == {"max_refs": 2}
