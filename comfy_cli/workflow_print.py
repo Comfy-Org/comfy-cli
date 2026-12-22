@@ -63,7 +63,7 @@ from comfy_cli.cql.engine import (
     _widgets_as_positional,
     saved_widget_order,
 )
-from comfy_cli.workflow_to_api import is_subgraph_uuid
+from comfy_cli.workflow_to_api import is_subgraph_instance_type
 
 if TYPE_CHECKING:
     from comfy_cli.cql.engine import Graph
@@ -1803,7 +1803,7 @@ def _render_one(
     record: dict,
 ) -> str:
     """One node's printed line; ``record`` is its structured record."""
-    if is_subgraph_uuid(t):
+    if is_subgraph_instance_type(t, defs_by_id):
         record["subgraph"] = t
         sg_def = defs_by_id.get(t)
         addr = ctx.qualify(nid)
@@ -1836,7 +1836,7 @@ def _build_bindings(order: list[dict], defs_by_id: dict[str, dict]) -> dict[str,
     for n in order:
         nid = str(n.get("id"))
         t = n.get("type", "")
-        if is_subgraph_uuid(t):
+        if is_subgraph_instance_type(t, defs_by_id):
             name_str = _subgraph_instance_name(n, defs_by_id.get(t), t)
             name = binding_name(name_str, used)
         else:
