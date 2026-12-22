@@ -3852,6 +3852,11 @@ def apply_specs(
             # wrap it so the batch/recipe caller learns WHICH spec and op are malformed.
             try:
                 if kind == "add_node":
+                    if "path" in spec:
+                        raise ValueError(
+                            f"spec #{i} (add_node): `path` is unsupported. The CLI can only add nodes at the top level. "
+                            "To add a node inside a subgraph, use the ComfyUI editor."
+                        )
                     # `add_node(text=None)` means "omitted" (empty note). A recipe that
                     # spells out `"text": null` is malformed, not shorthand for "" — the
                     # documented rule is that non-string text raises. Catch it here
