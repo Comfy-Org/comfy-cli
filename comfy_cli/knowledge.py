@@ -1023,6 +1023,19 @@ def _key_counter(count_items: tuple[tuple[str, int], ...]) -> Counter:
     return Counter(dict(count_items))
 
 
+# An unordered alias for "start and end frames" would also match
+# "start frame and no end frame". Treat the pair as one phrase instead.
+_FRAME_PAIR = re.compile(
+    r"\bstart(?:ing)?(?:[ -]+frame)?[\s/&,+–-]+(?:and\s+)?(?:(?:an|the)\s+)?end(?:ing)?[ -]+frames?\b",
+    re.IGNORECASE,
+)
+_FRAME_EXCLUSION = re.compile(
+    r"\b(?:without|no|not|don['’]t|extract(?:ing)?|trim(?:ming)?|remove)\s+"
+    r"(?:(?:use|using|between)\s+)?(?:the\s+)?$",
+    re.IGNORECASE,
+)
+
+
 def _conversion_keys(bundle: Bundle, query: str) -> dict[tuple[tuple[str, int], ...], set[str]]:
     """Keep word order for explicit conversions between two single-word media.
 
@@ -1066,6 +1079,11 @@ def _score_capabilities(
     query. Otherwise each query word contributes at most once, so a phrase that
     happens to repeat a generic noun cannot satisfy a repeated-word alias.
     """
+    if "first-last-frame" in bundle.capabilities:
+        for pair in _FRAME_PAIR.finditer(query):
+            if not _FRAME_EXCLUSION.search(query[: pair.start()]):
+                query = query[: pair.start()] + "first last frame" + query[pair.end() :]
+                break
     counts = _query_counts(query)
     if not counts:
         # Empty mapping, never None: this used to be `_resolve_tokens`'s own

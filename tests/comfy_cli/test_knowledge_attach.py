@@ -338,6 +338,47 @@ class TestPhrasedQueries:
         for cid in b.capabilities:
             assert knowledge.pick(b, cid)["id"] == cid
 
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "start and end frames",
+            "start frame and an end frame",
+            "use the start and the end frame",
+            "no zoom, use start and end frames",
+            "image to video with a start frame and end frame",
+            "Seedance 2.5 starting frame and ending frame",
+            "start frame end frame to video",
+            "start/end frame image to video",
+            "extract start and end frames, then image to video with start and end frames",
+        ],
+    )
+    def test_paired_frames_reach_the_same_pick_and_enrichment(self, query):
+        data = {"models": {}, "capabilities": {"first-last-frame": {}, "image-to-video": {}}}
+        b = knowledge._index(data, None, source="env", stale=False, path="x", mtime=0.0)
+        assert knowledge.pick(b, query)["id"] == "first-last-frame"
+        assert knowledge._lookup(b, [query])[1] == ["first-last-frame"]
+        assert knowledge.capability_candidates(b, query)[0] == "first-last-frame"
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "image to video with a start frame",
+            "image to video with a start frame and no end frame",
+            "image to video without start and end frames",
+            "image to video with a reference image",
+            "trim start and end frames",
+            "extract start and end frames",
+            "trim the start and end frames",
+            "trim between start and end frames",
+            "do not use start and end frames",
+            "without using the start and end frames",
+        ],
+    )
+    def test_start_and_end_are_not_independent_keywords(self, query):
+        data = {"models": {}, "capabilities": {"first-last-frame": {}, "image-to-video": {}}}
+        b = knowledge._index(data, None, source="env", stale=False, path="x", mtime=0.0)
+        assert (knowledge.pick(b, query) or {}).get("id") == ("image-to-video" if query.startswith("image") else None)
+
     def test_a_partial_match_needs_its_description_to_out_vote_the_missing_words(self):
         data = {"models": {}, "capabilities": {"cap": {"aliases": ["alpha beta"], "description": "gamma delta"}}}
         b = knowledge._index(data, None, source="env", stale=False, path="x", mtime=0.0)
