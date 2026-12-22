@@ -2316,7 +2316,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "storage_not_permitted",
         "Asset Manager answered HTTP 403 `not_permitted`: the token's person is not on the environment's list of "
         "Comfy's admins, is not signed in to Comfy's workspace, or the token is not from `comfy cloud login` "
-        "(another client's token is refused). Nothing changed.",
+        "(another client's token is refused). On a grant route only the last applies. Nothing changed.",
         "if COMFY_CLOUD_AUTH_TOKEN is set, replace or unset it, since it is sent first; otherwise sign in with "
         "`comfy cloud login` as one of Comfy's admins, in Comfy's workspace",
     ),
@@ -2327,7 +2327,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ),
     ErrorCode(
         "storage_endpoint_not_found",
-        "The URL answered HTTP 404 naming no credential, so Asset Manager's admin API is not served there. "
+        "The URL answered HTTP 404 naming no credential, storage location or grant, so Asset Manager's admin API is "
+        "not served there. "
         "Production's platform API, the default, does not serve it yet.",
         "for dev, set COMFY_ASSET_MANAGER_URL=https://testplatformapi.comfy.org/asset-manager",
     ),
@@ -2340,7 +2341,10 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ErrorCode(
         "storage_unavailable",
         "Asset Manager answered HTTP 503 `unavailable`: it could not check the token yet and nothing changed, or, "
-        "for a revoke, the credential is revoked but claims begun before it were still running 10 seconds later.",
+        "for a revoke, the credential is revoked but claims begun before it were still running 10 seconds later; "
+        "or, for a location test, the replica already waited on 8 tests and queued nothing, or it stopped while "
+        "the test ran; or, for a registration, no principal could be made, so the location stays pending with no "
+        "principal until the same registration succeeds.",
         "run the same command again",
     ),
     ErrorCode(
@@ -2381,6 +2385,102 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "`comfy storage daemon-credential revoke` needs confirmation, and nothing could answer the prompt. "
         "Nothing was revoked.",
         "pass --yes to revoke without prompting",
+    ),
+    # --- storage locations (`comfy storage location`) -----------------------
+    ErrorCode(
+        "storage_location_not_found",
+        "Asset Manager answered HTTP 404 `missing`: Comfy holds no storage location with that id. Nothing was queued.",
+        "check the id with `comfy storage location ls`",
+    ),
+    ErrorCode(
+        "storage_location_removed",
+        "Asset Manager answered HTTP 404 `storage_location_removed` to a test: the location is removed, which is "
+        "final, so it takes no test. Nothing was queued.",
+        "test a location `comfy storage location ls` shows in another state",
+    ),
+    ErrorCode(
+        "storage_location_unavailable",
+        "Asset Manager answered HTTP 503 `storage_location_unavailable` to a test: no storage daemon's result came "
+        "within 30 seconds of queueing it, so the outcome is unknown and the location's state is unchanged. A test "
+        "no daemon took within 30 seconds expires; a result reported later is still recorded.",
+        "check that Comfy's storage daemons are polling (`comfy storage daemon-credential ls` shows each "
+        "credential's last poll), then run the test again",
+    ),
+    ErrorCode(
+        "storage_location_test_failed",
+        "A storage location's test ran and its outcome was not `succeeded`. `details.result` holds Asset Manager's "
+        "whole answer: the outcome, the failed step (write, read or delete) where one failed, the error the "
+        "storage answered, any warnings and the location's state after it.",
+        "fix what `details.result.error` names: at `details.result.failed_step` where one is named, most often the "
+        "IAM binding the bucket's owner adds for the location's principal; where none is, the test ran no step, as "
+        "for a location with no principal; where neither is, check `comfy storage location show`. Then run "
+        "`comfy storage location test` again",
+    ),
+    # --- storage location grants (`comfy storage grant`) --------------------
+    ErrorCode(
+        "storage_grant_not_found",
+        "Asset Manager answered HTTP 404 `missing` on a grant route: no grant has that id, or you administer neither "
+        "side of it, which Asset Manager answers the same way. Comfy's admins administer Comfy's side and the "
+        "person a grant is to the other; only that person may accept it. Nothing changed.",
+        "check the id `comfy storage grant offer` printed, and that you signed in as one of Comfy's admins or as the "
+        "person the grant is to, in the workspace its scope names; a person administering neither side of this "
+        "grant gets this answer for it",
+    ),
+    ErrorCode(
+        "storage_invalid_scope",
+        "Asset Manager answered HTTP 400 `invalid_scope` to an offer: the scope is neither workspace:<id> nor "
+        "user:<id>@workspace:<id>. Nothing was offered.",
+        "pass --scope workspace:<id> or --scope user:<id>@workspace:<id>",
+    ),
+    ErrorCode(
+        "storage_implicit_grant",
+        "Asset Manager answered HTTP 409 `implicit_grant` to an offer: the location is Comfy's own bucket, which a "
+        "workspace holding no grant of it already uploads to, and an offer would end that use until the workspace "
+        "accepted it. Nothing was offered.",
+        "the workspace needs no grant to upload to Comfy's bucket; to offer it to one person there, pass "
+        "--scope user:<id>@workspace:<id>",
+    ),
+    ErrorCode(
+        "storage_grant_revoked",
+        "Asset Manager answered HTTP 409 `revoked` to an accept: the grant is revoked, and only a new offer restores "
+        "it. Nothing changed.",
+        "ask one of Comfy's admins to offer the location to the scope again, then accept the grant that offer prints",
+    ),
+    ErrorCode(
+        "storage_grant_revoke_needs_confirm",
+        "`comfy storage grant revoke` needs confirmation, and nothing could answer the prompt. The grant was read "
+        "but not revoked.",
+        "pass --yes to revoke without prompting",
+    ),
+    # --- registering and removing storage locations -------------------------
+    ErrorCode(
+        "storage_invalid_location",
+        "Asset Manager answered HTTP 400 `invalid_request` to a registration: the id or the bucket is not one it "
+        "registers, as its message says. Nothing changed.",
+        "fix the id or bucket the message names, then register again",
+    ),
+    ErrorCode(
+        "storage_location_id_taken",
+        "Asset Manager answered HTTP 409 `id_taken` to a registration: another location holds the id or held it and "
+        "was removed, the location at the id names another bucket, or the id is one of Comfy's own stores. An id "
+        "is never given again. Nothing changed.",
+        "register under a new id; `comfy storage location show <id>` reads a location that holds the id",
+    ),
+    ErrorCode(
+        "storage_location_in_use",
+        "Asset Manager answered HTTP 409 `in_use` to a removal: something still uses the location. Details hold the "
+        "counts of its asset rows, deleted ones included, its waiting or leased upload commands, the workspaces "
+        "whose default it is and its accepted grants, each stopping at 1000, and whether it is Comfy's bucket's "
+        "location. Nothing changed.",
+        "no comfy-cli command lowers the assets or defaults count, and Comfy's bucket's location, comfy_bucket "
+        "true, is never removed, so revoke nothing for those; where only grants or commands are counted, revoke its "
+        "accepted grants with `comfy storage grant revoke`, wait for its upload commands to end, then run the remove "
+        "again",
+    ),
+    ErrorCode(
+        "storage_remove_needs_confirm",
+        "`comfy storage location remove` needs confirmation, and nothing could answer the prompt. Nothing was sent.",
+        "pass --yes to remove without prompting",
     ),
 )
 

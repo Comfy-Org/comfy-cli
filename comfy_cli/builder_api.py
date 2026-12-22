@@ -493,7 +493,15 @@ class BuilderClient:
         failures: list[BaseException] = []
         failures_lock = threading.Lock()
 
-        def work() -> None:
+        finished = [threading.Event() for _ in range(min(_PARTS_AT_ONCE, len(parts)))]
+
+        def work(done: threading.Event) -> None:
+            try:
+                drain()
+            finally:
+                done.set()
+
+        def drain() -> None:
             while not stop.is_set():
                 try:
                     number = pending.get_nowait()
@@ -508,16 +516,19 @@ class BuilderClient:
                     return
 
         threads = [
-            threading.Thread(target=work, daemon=True, name=f"comfy-upload-part-{index}")
-            for index in range(min(_PARTS_AT_ONCE, len(parts)))
+            threading.Thread(target=work, args=(done,), daemon=True, name=f"comfy-upload-part-{index}")
+            for index, done in enumerate(finished)
         ]
 
         def settle() -> None:
             stop.set()
             deadline = time.monotonic() + _CANCEL_GRACE_SECONDS
-            for thread in threads:
-                if thread.is_alive():
-                    thread.join(max(0.0, deadline - time.monotonic()))
+            # Wait on our own flags, not is_alive(): before Python 3.13 a join()
+            # that Ctrl-C interrupts marks the still-running thread as stopped
+            # (the bpo-45274 branch of threading.py), skipping a piece still reading.
+            for thread, done in zip(threads, finished):
+                if thread.ident is not None:
+                    done.wait(max(0.0, deadline - time.monotonic()))
 
         try:
             for thread in threads:

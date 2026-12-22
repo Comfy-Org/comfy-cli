@@ -349,6 +349,7 @@ class TestPhrasedQueries:
             "Seedance 2.5 starting frame and ending frame",
             "start frame end frame to video",
             "start/end frame image to video",
+            "extract start and end frames, then image to video with start and end frames",
         ],
     )
     def test_paired_frames_reach_the_same_pick_and_enrichment(self, query):
