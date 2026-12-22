@@ -24,6 +24,8 @@ class _Tty(io.StringIO):
 def _run_both_bars(monkeypatch, mode: OutputMode) -> tuple[str, str]:
     # Patched in the test body: pytest re-installs its own capture streams
     # between fixture setup and the call, which would undo a fixture's patch.
+    # Rich draws no transient frames on TERM=dumb, whatever isatty() says.
+    monkeypatch.setenv("TERM", "xterm-256color")
     out, err = _Tty(), _Tty()
     monkeypatch.setattr(sys, "stdout", out)
     monkeypatch.setattr(sys, "stderr", err)
