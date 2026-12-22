@@ -1023,11 +1023,15 @@ def download_file(
                 pretty = _pretty_output()
                 retry_stream = sys.stdout if pretty else sys.stderr
                 if retry_stream is not None:
-                    print(
-                        f"Download error (attempt {attempt + 1}/{_DOWNLOAD_MAX_RETRIES}): {_friendly_network_error(exc)}",
-                        file=retry_stream,
-                    )
-                    print(f"Retrying in {wait}s...", file=retry_stream)
+                    try:
+                        print(
+                            f"Download error (attempt {attempt + 1}/{_DOWNLOAD_MAX_RETRIES}): {_friendly_network_error(exc)}",
+                            file=retry_stream,
+                        )
+                        print(f"Retrying in {wait}s...", file=retry_stream)
+                    except (OSError, ValueError):
+                        # A closed diagnostic stream must not cancel the next attempt.
+                        pass
                 time.sleep(wait)
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             # Non-retriable httpx errors (e.g. UnsupportedProtocol, TooManyRedirects,
