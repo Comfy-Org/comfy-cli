@@ -1294,7 +1294,28 @@ def _add_model_fits(bundle: Bundle, block: dict) -> None:
             entry["fits"] = copy.deepcopy(fits)
 
 
-def _fit(block: dict) -> None:
+# Lists of a model row that `_fit` may shorten to keep the row itself, longest
+# first. `best_for` stays whole: it is the one line that says what the row is.
+_TRIMMABLE_LISTS = ("routing", "pitfalls", "not_for", "never_confuse_with", "warnings", "corrections")
+
+
+def _trim_row(entry: dict) -> bool:
+    """Drop the last item of the row's longest list; False when nothing is left to drop.
+
+    Lists are authored most important first, so the tail goes. Each list keeps
+    one item, and the row says it was shortened so a reader does not take a
+    partial list for the whole one.
+    """
+    longest = max(_TRIMMABLE_LISTS, key=lambda k: len(entry.get(k) or ()))
+    items = entry.get(longest)
+    if not isinstance(items, list) or len(items) <= 1:
+        return False
+    items.pop()
+    entry["trimmed"] = True
+    return True
+
+
+def _fit(block: dict, *, keep_row: bool = False) -> None:
     """Drop whole entries until the block fits MAX_BLOCK_BYTES.
 
     Read alongside :func:`_hit_ids`, which names what survives each pass.
@@ -1302,11 +1323,29 @@ def _fit(block: dict) -> None:
     Models first, then picks, and ``capabilities_available`` last: it is the
     only thing that tells an agent which search terms reach a ranked table, so
     it outlives the answers to the current query.
+
+    ``keep_row`` is for a call that named a template and asked for nothing
+    else. Its first model row is the whole answer, and the search
+    vocabulary answers a question that call did not ask. So the other rows go,
+    then the vocabulary, then picks, then the tails of the row's own lists, and
+    the row itself only when even that does not fit.
     """
     while True:
         block["hit_ids"] = _hit_ids(block)
         if _block_bytes(block) <= MAX_BLOCK_BYTES:
             return
+        if keep_row and block["models"]:
+            if len(block["models"]) > 1:
+                block["models"].pop()
+                continue
+            if "capabilities_available" in block:
+                del block["capabilities_available"]
+                continue
+            if block["picks"]:
+                block["picks"].pop()
+                continue
+            if _trim_row(block["models"][0]):
+                continue
         if block["models"]:
             block["models"].pop()
         elif block["picks"]:
@@ -1465,11 +1504,13 @@ def attach(
                 model_hits.append((mid, matched_on))
         cap_hits.extend(cid for cid in listed_caps if cid not in cap_hits)
         reverse_answers: set[str] = set()
+        template_answered = False
         for ids, index in ((templates, bundle.templates), (nodes, bundle.nodes)):
             for ident in ids:
                 mids = index.get(ident, ())
                 if mids:
                     reverse_answers.add(_normalize(ident))
+                    template_answered = template_answered or index is bundle.templates
                 for mid in mids:
                     if mid not in seen:
                         seen.add(mid)
@@ -1528,7 +1569,9 @@ def attach(
             # has to agree with sheds nothing.
             block["uncurated_queries"] = uncurated
         matched_ids = _hit_ids(block)
-        _fit(block)
+        # A call that named a template and typed no query asked about that one
+        # template, so its row is kept ahead of the search vocabulary.
+        _fit(block, keep_row=template_answered and not query_list)
         if _block_bytes(block) > MAX_BLOCK_BYTES:
             # Terms long enough to overrun on their own, after _fit shed all it
             # can. The record is the last thing left to give up.

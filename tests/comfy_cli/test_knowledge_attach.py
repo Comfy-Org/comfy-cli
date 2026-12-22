@@ -570,6 +570,51 @@ class TestCaps:
         assert k["hit_ids"] == ["cap:lipsync"]
         json.loads(json.dumps(k))
 
+    def test_a_named_template_keeps_its_row_ahead_of_the_vocabulary(self, monkeypatch):
+        """A call that named one template asked about that template. Its row is
+        the answer and the search vocabulary is not, so the vocabulary goes
+        first when the two do not fit together."""
+        full = _attach(templates=[_REVERSE_TEMPLATE])["knowledge"]
+        assert full["models"] and "capabilities_available" in full
+        without_vocabulary = dict(full)
+        del without_vocabulary["capabilities_available"]
+        monkeypatch.setattr(knowledge, "MAX_BLOCK_BYTES", knowledge._block_bytes(without_vocabulary))
+        k = _attach(templates=[_REVERSE_TEMPLATE])["knowledge"]
+        assert [m["id"] for m in k["models"]] == [m["id"] for m in full["models"]]
+        assert "capabilities_available" not in k
+        assert "trimmed" not in k["models"][0]
+
+    def test_a_named_template_row_too_long_is_shortened_not_dropped(self, monkeypatch):
+        """A row over the ceiling by itself used to leave the block empty, so the
+        models with the most written about them were the ones that came back with
+        nothing. The tails of its lists go instead, and the row says so."""
+        full = _attach(templates=[_REVERSE_TEMPLATE])["knowledge"]
+        row = full["models"][0]
+        longest = max(len(row.get(key) or ()) for key in knowledge._TRIMMABLE_LISTS)
+        assert longest > 1, "fixture row needs a list with more than one item"
+        without_vocabulary = dict(full)
+        del without_vocabulary["capabilities_available"]
+        monkeypatch.setattr(knowledge, "MAX_BLOCK_BYTES", knowledge._block_bytes(without_vocabulary) - 1)
+        k = _attach(templates=[_REVERSE_TEMPLATE])["knowledge"]
+        assert knowledge._block_bytes(k) <= knowledge.MAX_BLOCK_BYTES
+        assert k["hit_ids"] == full["hit_ids"]
+        kept = k["models"][0]
+        assert kept["trimmed"] is True
+        assert kept["best_for"] == row["best_for"]
+        assert sum(len(kept.get(key) or ()) for key in knowledge._TRIMMABLE_LISTS) == (
+            sum(len(row.get(key) or ()) for key in knowledge._TRIMMABLE_LISTS) - 1
+        )
+        assert all(len(kept[key]) >= 1 for key in knowledge._TRIMMABLE_LISTS if row.get(key))
+
+    def test_a_typed_query_still_sheds_rows_before_the_vocabulary(self, monkeypatch):
+        """Keeping the row is for a call that named a template and nothing else.
+        A typed query is a search, and a search keeps the vocabulary that says
+        which terms reach a ranked table."""
+        monkeypatch.setattr(knowledge, "MAX_BLOCK_BYTES", 600)
+        k = _attach(queries=["testvid", "Lip Sync"], templates=[_REVERSE_TEMPLATE])["knowledge"]
+        assert k["models"] == []
+        assert "capabilities_available" in k
+
     def test_byte_ceiling_can_empty_the_block(self, monkeypatch):
         monkeypatch.setattr(knowledge, "MAX_BLOCK_BYTES", 10)
         assert "knowledge" not in _attach(queries=["testvid"])
