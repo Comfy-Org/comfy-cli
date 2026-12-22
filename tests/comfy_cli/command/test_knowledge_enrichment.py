@@ -292,6 +292,27 @@ class TestTemplates:
         assert env["error"]["code"] == "template_not_found"
         assert "knowledge" not in json.dumps(env)
 
+    def test_fetch_by_name_is_enriched_like_get(self, bundle, gallery_file, monkeypatch, capsys, tmp_path):
+        """A caller that already knows the template name fetches it directly and
+        never passes through `ls`, `show` or `get`. The row for the model behind
+        the template has to ride on this envelope or that caller never reads it."""
+        body = json.dumps({"nodes": [{"id": 1, "type": "LoadImage"}], "links": []}).encode()
+        monkeypatch.setattr(templates_cmd, "_fetch_template_workflow", lambda name, timeout=15.0: body)
+        out = tmp_path / "workflow.json"
+        env = _invoke(
+            templates_cmd.app, ["fetch", "--gallery", gallery_file, "video_acme_h3_i2v", "-o", str(out)], capsys
+        )
+        assert env["ok"] is True
+        data = env["data"]
+        assert data["name"] == "video_acme_h3_i2v"
+        assert data["knowledge"]["models"][0]["id"] == "acme-h3"
+        assert data["knowledge"]["models"][0]["matched_on"] == "video_acme_h3_i2v"
+
+    def test_fetch_unknown_template_error_is_not_enriched(self, bundle, gallery_file, capsys):
+        env = _invoke(templates_cmd.app, ["fetch", "--gallery", gallery_file, "video_acme_h3_t2v"], capsys)
+        assert env["ok"] is False
+        assert "knowledge" not in json.dumps(env)
+
     def test_get_success_envelope_is_enriched(self, bundle, gallery_file, monkeypatch, capsys):
         body = json.dumps({"9": {"class_type": "KSampler", "inputs": {}}}).encode()
         monkeypatch.setattr(templates_cmd, "_fetch_template_workflow", lambda name, timeout=15.0: body)

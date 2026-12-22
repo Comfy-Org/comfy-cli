@@ -40,6 +40,10 @@
           "warnings": { "type": "array", "items": { "type": "string" } },
           "as_of": { "type": "string" },
           "available_locally": { "type": "boolean", "description": "Present and false when the ids this row resolves to are absent from the catalog the command loaded. The row is still curated and still correct; this install cannot run it as-is. Rows sort after available ones within their tier." },
+          "trimmed": {
+            "type": "boolean",
+            "description": "Present and true when the byte ceiling cut the tail of one or more of this row's lists (routing, pitfalls, not_for, never_confuse_with, warnings, corrections). The row is still correct; it is not complete."
+          },
           "unavailable_reason": { "type": "string", "description": "Why available_locally is false." }
         }
       }

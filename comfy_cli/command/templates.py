@@ -1229,6 +1229,10 @@ def fetch_cmd(
             payload["ops_skipped"] = str(e)
     if renderer.is_pretty() and out:
         rprint(f"[green]✓[/green] wrote {len(body):,} bytes ({payload['node_count']} nodes) to {target_repr}")
+    # The caller chose this template by name, so what is curated about the model
+    # behind it is the one thing it has not read yet. `get` and `show` attach it
+    # the same way.
+    knowledge.attach(payload, command="templates fetch", templates=[name], catalog_templates={r["name"] for r in rows})
     renderer.emit(payload, command="templates fetch")
 
 
