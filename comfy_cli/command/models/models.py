@@ -1133,6 +1133,8 @@ def download(
     # submitter and worker reads, and a SIGKILL drops it with us.
     claim = _claim_foreground(url=url, dest=local_filepath, downloader=resolved_downloader)
     claim_lock: download_state.ClaimLock | None = None
+    completed_size: int | None = None
+    record_persisted = False
     if claim is not None:
         # Withdraws our record and raises the refusal if we lost — before the
         # `try` below, so its `finally` never stamps a terminal status onto a
@@ -1165,7 +1167,12 @@ def download(
                     # change and is tracked separately; what's new here is that the
                     # failure now ends in an envelope instead of a traceback.
                     python = resolve_workspace_python(str(get_workspace()))
-                    subprocess.check_call([python, "-m", "pip", "install", "huggingface_hub"])
+                    # In --json/--ndjson mode stdout carries only the envelope, so
+                    # pip's progress output is dropped there (its errors still go
+                    # to stderr). DEVNULL, not fd 2: a detached caller may have no
+                    # stderr, and that must not fail the install.
+                    pip_stdout = None if get_renderer().is_pretty() else subprocess.DEVNULL
+                    subprocess.check_call([python, "-m", "pip", "install", "huggingface_hub"], stdout=pip_stdout)
                     import huggingface_hub
                 except Exception as e:
                     raise _download_failure(
@@ -1296,6 +1303,10 @@ def download(
             claim.error = getattr(e, "comfy_error_message", None) or str(e) or type(e).__name__
         raise
     else:
+        # Stat the final file here, while this run still holds the destination
+        # claim: after the release below, another run may write the same path.
+        with contextlib.suppress(OSError):
+            completed_size = os.stat(local_filepath).st_size
         if claim is not None:
             claim.status = "completed"
             # Best-effort, and only on the success path where the file is final:
@@ -1309,7 +1320,7 @@ def download(
         # `download_state.reconcile` already handles: a record whose pid and
         # pid_create_time no longer match a live process demotes to `failed`, so a
         # hard-killed foreground run self-clears just like a dead worker.
-        _persist_record(claim)
+        record_persisted = _persist_record(claim)
         # Released *after* the terminal status lands, never before: a competitor
         # that takes the lock the instant we drop it reads our id from the
         # payload, and a still-`downloading` record younger than the startup
@@ -1322,6 +1333,25 @@ def download(
 
     elapsed = time.monotonic() - start_time
     print(f"Done in {_format_elapsed(elapsed)}")
+    # The terminal success envelope ADR-AUTOMATION-0003 requires. Emitted only
+    # after the `finally` above has persisted the record and released the claim,
+    # so a caller that reads it can immediately start another download into the
+    # same destination. Pretty mode: a no-op (the `Done in` line is the result).
+    #
+    # `download_id` is offered only when the terminal record actually landed: a
+    # record left at `downloading` reconciles to `failed` once this process
+    # exits, so an id pointing at it would contradict the `completed` here.
+    get_renderer().emit(
+        {
+            "download_id": claim.id if claim is not None and record_persisted else None,
+            "dest": str(pathlib.Path(local_filepath).absolute()),
+            "total_bytes": completed_size,
+            "status": "completed",
+            "elapsed_seconds": round(elapsed, 3),
+        },
+        command="model download",
+        changed=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2665,8 +2695,8 @@ def _claim_foreground(url: str, dest: pathlib.Path, downloader: str) -> download
     return state
 
 
-def _persist_record(state: download_state.DownloadState | None) -> None:
-    """Write a download record to disk. Never raises.
+def _persist_record(state: download_state.DownloadState | None) -> bool:
+    """Write a download record to disk. Never raises; returns whether it landed.
 
     Kind-agnostic, and named that way because it is: the foreground path uses it
     for both the progress writes and the terminal one, and the background
@@ -2675,9 +2705,12 @@ def _persist_record(state: download_state.DownloadState | None) -> None:
     because a record could not be updated.
     """
     if state is None:
-        return
-    with contextlib.suppress(OSError, ValueError):
+        return False
+    try:
         download_state.write(get_workspace(), state)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _foreground_progress(state: download_state.DownloadState) -> Callable[[int, int | None], None]:

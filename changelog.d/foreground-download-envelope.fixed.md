@@ -1,0 +1,1 @@
+- `comfy --json model download` without `--background` now ends a successful download with one `ok: true` envelope on stdout (`download_id`, `dest`, `total_bytes`, `status: "completed"`, `elapsed_seconds`), as every other `--json` command does. It used to print only the `Done in …` line to stderr and leave stdout empty.
