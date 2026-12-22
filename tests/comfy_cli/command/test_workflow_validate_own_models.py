@@ -19,11 +19,14 @@ from test_workflow_validate import (  # type: ignore[import-not-found]
     _write,
     reset_singleton,  # noqa: F401  (autouse fixture)
 )
+from typer.testing import CliRunner
 
 from comfy_cli import cloud_own_models
+from comfy_cli.caller import Caller
 from comfy_cli.cloud_own_models import OwnModels
 from comfy_cli.command import workflow as workflow_cmd
 from comfy_cli.cql import loader
+from comfy_cli.output.renderer import OutputMode, Renderer, reset_renderer_for_testing, set_renderer
 
 _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 
@@ -161,3 +164,31 @@ def test_cloud_validate_admits_uploads_inside_a_subgraph_by_their_canvas_address
     }
     # The catalog payload itself is not widened: only this command's graph is.
     assert json.dumps(catalog, sort_keys=True) == pristine
+
+
+def test_cloud_validate_with_offline_catalog_env_never_reaches_the_library(
+    tmp_path, capsys, monkeypatch, library, cloud_catalog
+):
+    def forbidden():
+        raise AssertionError("the library must not be consulted for an offline catalog")
+
+    monkeypatch.setattr(cloud_own_models, "for_cloud", forbidden)
+    monkeypatch.setenv("COMFY_OBJECT_INFO_FILE", _write(tmp_path, "object_info.json", OBJECT_INFO))
+    code, env = _validate(_checkpoint(tmp_path, UPLOAD), capsys, "--where", "cloud")
+    assert code == 1
+    assert env["data"]["errors"][0]["code"] == "unknown_enum_value"
+    assert library.asked == []
+
+
+def test_pretty_cloud_validate_prints_the_library_guidance_and_escapes_markup(tmp_path, capsys, library, cloud_catalog):
+    wf = _checkpoint(tmp_path, "[red]nobody[/red].safetensors")
+    reset_renderer_for_testing()
+    r = Renderer.resolve(is_stdout_tty=True, env={}, caller=Caller(kind="user", agentic=False, source_env=None))
+    r.mode = OutputMode.PRETTY
+    set_renderer(r)
+
+    result = CliRunner().invoke(workflow_cmd.app, ["validate", "--workflow", wf, "--where", "cloud"])
+    out = " ".join((result.stdout or "").split())
+
+    assert result.exit_code == 1
+    assert "is named '[red]nobody[/red].safetensors' either: upload it with `comfy model upload`" in out, out

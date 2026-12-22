@@ -218,15 +218,16 @@ def _cloud_own_models(input_path: str | None, where: str | None):
     """The workspace's Comfy Cloud model library when the edit validates against
     Cloud's live catalog, else ``None``. Cloud's ``object_info`` never lists a
     workspace's uploads, yet Cloud runs them (see :mod:`comfy_cli.cloud_own_models`).
-    An offline ``--input`` dump has no workspace to ask."""
-    if input_path is not None:
+    An offline catalog (``--input`` or ``COMFY_OBJECT_INFO_FILE``) has no
+    workspace to ask."""
+    from comfy_cli import cloud_own_models
+
+    if cloud_own_models.offline_catalog(input_path):
         return None
     from comfy_cli import where as where_module
 
     if where_module.resolve_default_or_exit(where).target is not where_module.WhereTarget.CLOUD:
         return None
-    from comfy_cli import cloud_own_models
-
     return cloud_own_models.for_cloud()
 
 

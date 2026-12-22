@@ -332,6 +332,11 @@ class Port:
     # in the spec's ``options`` blocks and is NOT recoverable from the parsed
     # fields above. Output ports carry ``None``.
     raw_spec: Any = None
+    # Values admitted into this input by :meth:`Graph.admit_combo_value`: models the
+    # workspace's Comfy Cloud library holds, which the catalog does not list. They
+    # are options here only because a value naming one was admitted, so basename
+    # normalization never rewrites another value to one of them.
+    admitted_values: list[Any] = field(default_factory=list, compare=False)
 
     @property
     def is_socketless(self) -> bool:
@@ -784,11 +789,12 @@ class Port:
             return None
         base = s.rsplit("/", 1)[-1].lower()
         matches = [o for o in opts if o.rsplit("/", 1)[-1].lower() == base]
+        admitted = {str(v) for v in self.admitted_values}
         if len(matches) == 1:
-            return matches[0]
+            return None if matches[0] in admitted else matches[0]
         ci = [o for o in opts if o.lower() == s.lower()]
         if len(ci) == 1:
-            return ci[0]
+            return None if ci[0] in admitted else ci[0]
         return None
 
     def suggest_combo(self, value: Any, *, limit: int = 5) -> list[str]:
@@ -2012,6 +2018,7 @@ class Graph:
         if value not in port.enum_values:
             # A new list: the old one can be the catalog payload's own.
             port.enum_values = [*port.enum_values, value]
+            port.admitted_values = [*port.admitted_values, value]
         return True
 
     def all_nodes(self) -> list[Morphism]:

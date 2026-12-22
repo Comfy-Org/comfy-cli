@@ -21,6 +21,7 @@ only Cloud's own models makes no extra request.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -104,6 +105,13 @@ class OwnModels:
                 f"could not check your Comfy Cloud model library: {self.errors.get(_basename(value), 'lookup failed')}"
             )
         return None
+
+
+def offline_catalog(input_path: str | None) -> bool:
+    """Whether the catalog comes from a file rather than Cloud: an explicit
+    ``--input`` dump, or a nonempty ``COMFY_OBJECT_INFO_FILE``, which the
+    object_info loader reads exactly like ``--input`` (no fetch, no credential)."""
+    return input_path is not None or bool(os.environ.get("COMFY_OBJECT_INFO_FILE"))
 
 
 def for_cloud() -> OwnModels:

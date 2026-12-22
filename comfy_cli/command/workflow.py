@@ -3205,9 +3205,11 @@ def validate_api_workflow(
 
     # Cloud's dropdowns never list the models a workspace uploaded, yet Cloud runs
     # them: ask the library about each model value the catalog refuses, as `run`
-    # does. An offline `--input` catalog asks nothing.
+    # does. An offline catalog (`--input` or `COMFY_OBJECT_INFO_FILE`) asks nothing.
     own_models = (
-        cloud_own_models.for_cloud() if input_path is None and target is where_module.WhereTarget.CLOUD else None
+        cloud_own_models.for_cloud()
+        if not cloud_own_models.offline_catalog(input_path) and target is where_module.WhereTarget.CLOUD
+        else None
     )
     library_models: list[dict] = []
     with full_enum_options(full_options):
@@ -3348,6 +3350,8 @@ def validate_api_workflow(
                 if suggestions:
                     msg += f" (did you mean: {', '.join(str(s) for s in suggestions[:3])}?)"
                 rprint(f"  [red]•[/red] node {escape(str(e.get('node_id', '?')))}: {escape(msg)}")
+                if e.get("library"):
+                    rprint(f"    [dim]{escape(str(e['library']))}[/dim]")
             for w in result["warnings"]:
                 rprint(f"  [yellow]⚠[/yellow] {escape(str(w.get('message', '')))}")
         if partner_nodes:

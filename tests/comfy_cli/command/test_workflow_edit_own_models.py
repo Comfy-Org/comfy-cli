@@ -57,6 +57,10 @@ def library(monkeypatch) -> Library:
     return lib
 
 
+def _forbidden_library():
+    raise AssertionError("the library must not be consulted for an offline catalog")
+
+
 def _checkpoint_workflow(tmp_path, monkeypatch) -> tuple[Path, int]:
     graph = Graph.from_object_info({"CheckpointLoaderSimple": CHECKPOINT_LOADER})
     monkeypatch.setattr(workflow_edit, "_get_graph", lambda *a, **kw: graph)
@@ -213,3 +217,83 @@ def test_cloud_foreach_refuses_a_model_nobody_holds(tmp_path, capsys, monkeypatc
     assert env["ok"] is False
     assert env["error"]["code"] == "workflow_edit_invalid"
     assert "no model in your Comfy Cloud model library is named 'nobody.safetensors'" in env["error"]["hint"]
+
+
+def test_cloud_set_widget_with_offline_catalog_env_reads_no_library(tmp_path, capsys, monkeypatch, library):
+    monkeypatch.setenv("COMFY_OBJECT_INFO_FILE", str(tmp_path / "object_info.json"))
+    monkeypatch.setattr(cloud_own_models, "for_cloud", _forbidden_library)
+    path, node_id = _checkpoint_workflow(tmp_path, monkeypatch)
+    before = path.read_text()
+    env = _run(["set-widget", str(path), f"{node_id}.ckpt_name", UPLOAD["name"], "--where", "cloud"], capsys)
+    assert env["error"]["code"] == "unknown_enum_value"
+    assert path.read_text() == before
+    assert library.asked == []
+
+
+def test_cloud_apply_with_offline_catalog_env_reads_no_library(tmp_path, capsys, monkeypatch, library):
+    monkeypatch.setenv("COMFY_OBJECT_INFO_FILE", str(tmp_path / "object_info.json"))
+    monkeypatch.setattr(cloud_own_models, "for_cloud", _forbidden_library)
+    _checkpoint_graph(monkeypatch)
+    env, path, before = _apply(tmp_path, capsys, UPLOAD["name"], "--where", "cloud")
+    assert env["error"]["code"] == "unknown_enum_value"
+    assert path.read_text() == before
+    assert library.asked == []
+
+
+def test_cloud_foreach_with_offline_catalog_env_reads_no_library(tmp_path, capsys, monkeypatch, library):
+    monkeypatch.setenv("COMFY_OBJECT_INFO_FILE", str(tmp_path / "object_info.json"))
+    monkeypatch.setattr(cloud_own_models, "for_cloud", _forbidden_library)
+    _checkpoint_graph(monkeypatch)
+    env, _out = _foreach(tmp_path, capsys, UPLOAD["name"])
+    assert env["ok"] is False
+    assert env["error"]["code"] == "workflow_edit_invalid"
+    assert library.asked == []
+
+
+# --- one upload is never rewritten to another ----------------------------------
+
+
+TWO_LOADERS = {
+    "recipe": "two",
+    "params": {"first": {"type": "string"}, "second": {"type": "string"}},
+    "ops": [
+        {"op": "add_node", "class_type": "CheckpointLoaderSimple", "as": "a"},
+        {"op": "add_node", "class_type": "CheckpointLoaderSimple", "as": "b"},
+        {"op": "set_widget", "node": "a", "widget": "ckpt_name", "value": "${first}"},
+        {"op": "set_widget", "node": "b", "widget": "ckpt_name", "value": "${second}"},
+    ],
+}
+
+
+def _apply_two(tmp_path, capsys, first: str, second: str) -> tuple[dict, Path, str]:
+    path = tmp_path / "wf.json"
+    path.write_text(json.dumps({"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0, "version": 0.4}))
+    before = path.read_text()
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(json.dumps(TWO_LOADERS))
+    env = _run(
+        ["apply", str(path), "--ops", str(recipe), "--param", f"first={first}", "--param", f"second={second}"]
+        + ["--where", "cloud"],
+        capsys,
+    )
+    return env, path, before
+
+
+def test_cloud_apply_keeps_each_held_upload_that_shares_a_basename(tmp_path, capsys, monkeypatch, library):
+    _checkpoint_graph(monkeypatch)
+    library.rows = [{"name": "team-a/custom.safetensors"}, {"name": "team-b/custom.safetensors"}]
+    env, path, _ = _apply_two(tmp_path, capsys, "team-a/custom.safetensors", "team-b/custom.safetensors")
+    assert env["ok"] is True, env
+    nodes = json.loads(path.read_text())["nodes"]
+    assert [n["widgets_values"] for n in nodes] == [["team-a/custom.safetensors"], ["team-b/custom.safetensors"]]
+
+
+def test_cloud_apply_refuses_an_unheld_upload_instead_of_rewriting_it_to_an_admitted_one(
+    tmp_path, capsys, monkeypatch, library
+):
+    _checkpoint_graph(monkeypatch)
+    library.rows = [{"name": "team-a/custom.safetensors"}]
+    env, path, before = _apply_two(tmp_path, capsys, "team-a/custom.safetensors", "team-c/custom.safetensors")
+    assert env["ok"] is False
+    assert env["error"]["code"] == "unknown_enum_value"
+    assert path.read_text() == before
