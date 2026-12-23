@@ -200,7 +200,7 @@ Spec form:
 ```
 
 Minted op fields: `node_id`, `removed_links` (ids of every link incident to the
-node at mint time). An interior address such as `70/22` additionally carries
+node at mint time). An interior address such as `70:22` additionally carries
 the owner-instance `path` (`["70"]`); it is refused when the definition is
 shared by multiple live instances, or when the node is the source of a
 promoted widget (its host value would shift onto the wrong input). Replay
@@ -487,11 +487,14 @@ specs in the same batch reference the minted node by alias.
   structured-edit path maintains `last_node_id` / `last_link_id` as advisory
   high-water marks but never allocates from them; legacy frontend code may still
   allocate from the marks.
-* Subgraph-scoped ids: an interior node is addressed as `57:3` (the flattened
-  form the UI→API lowering mints and `validate` / server errors print) or
-  `57/3` (the edit-path form); both resolve to the same interior target. **Ops
-  must carry fully-scoped ids** — a bare interior id is meaningless at the top
-  level and is rejected, not guessed.
+* Subgraph-scoped ids: an interior node is addressed as `57:3` — the execution
+  ID, the one identity the UI→API lowering mints, `validate` and server errors
+  print, and every edit command takes (the pre-execution-ID `57/3` spelling is
+  still accepted on input, resolving to the same interior target). **Ops must
+  carry fully-scoped ids** — a bare interior id is meaningless at the top level
+  and is rejected, not guessed. The spelling is resolved against the document,
+  never by splitting on the separator: a raw id may itself contain one, and a
+  text two nodes share is refused rather than guessed (ADR-ADDRESSING-0025).
 * The frontend stable-ID reconciliation sets bit 41 for Agent-bound frontend
   ids and clears bit 40. Clearing bit 40 is what keeps them disjoint from
   `mint_id()` ids; bit 41 is not reserved from Agent random draws.
@@ -610,8 +613,9 @@ Current contract, pinned:
 * **`set_widget`, `connect`, and `disconnect` have subgraph-scoped forms.** For
   `set_widget`, three address forms are accepted and normalize to ONE write
   target: flat promoted (`57.text`, routed through the instance's
-  `proxyWidgets`), nested interior (`57/3.steps`), and the flattened UI→API
-  alias (`57:3.cfg`). The minted op carries the **resolved** `path` (e.g.
+  `proxyWidgets`), nested interior by execution ID (`57:3.steps`), and the
+  legacy slash spelling of the same (`57/3.cfg`). The minted op carries the
+  **resolved** `path` (e.g.
   `["57", "27"]`) plus `inner_widget`, so replay needs no proxyWidgets logic,
   and the LWW target is `("widget", ("57", "27"), "text")` — a flat-form and
   a nested-form concurrent write to the same interior widget converge under
@@ -998,7 +1002,7 @@ repair** — only the written index is under the register, so two concurrent
 writes carrying different tails settle the tail by apply order (an accepted
 limitation: a truncated replica is no longer left truncated). The register is
 the ordinary `("widget", node_id, widget)` (§11.2 string identity), so the flat
-address and the interior address that backs it (`57/13.width`, which the
+address and the interior address that backs it (`57:13.width`, which the
 minting side redirects to the host — `redirected_from` records the given
 address, informational) share one register. The host-write register and an
 interior `path` register for the interior widget behind the same promotion

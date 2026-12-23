@@ -24,7 +24,7 @@ from typing import Annotated, Any
 
 import typer
 
-from comfy_cli import layout_quality, tracking, workflow_ops
+from comfy_cli import layout_quality, node_address, tracking, workflow_ops
 from comfy_cli.command.workflow import (
     _atomic_write_text,
     _get_graph,
@@ -93,6 +93,20 @@ def _emit_edit_error(
     and ``did_you_mean`` as DETAILS rather than burying them in prose a caller
     has to regex. Any other ValueError keeps the previous shape.
     """
+    if isinstance(e, node_address.AmbiguousNodeAddress):
+        # Not a value problem: the TARGET is undecidable, so the remediation is
+        # about the address, not about `print`/`slots` output.
+        details = dict(e.details)
+        if extra_details:
+            details.update(_json_safe_evidence(extra_details))
+        renderer.error(
+            code=e.code,
+            message=f"{message_prefix}{e}",
+            hint="rename one of the two nodes in the ComfyUI editor, or address the interior node from a host "
+            "whose id does not collide — `comfy workflow ls-nodes <file>` lists both",
+            details=details,
+        )
+        return
     if isinstance(e, workflow_ops.FatalFindingError):
         f = e.finding
         code = str(f.get("code") or "workflow_edit_invalid")
@@ -479,7 +493,7 @@ def set_widget_cmd(
     node_id, widget = _split_addr(addr, renderer)
     # Subgraph addresses — a promoted input on a subgraph instance (flat
     # ``57.text``, exactly what `slots` advertises) or an interior node (nested
-    # ``57/27.text``) — are resolved inside ``workflow_ops.set_widget`` against
+    # ``57:27.text``) — are resolved inside ``workflow_ops.set_widget`` against
     # the same CQL resolver `slots` uses, and emit a replayable op that writes
     # back into the subgraph definition.
     own_models = _cloud_own_models(input_path, where)
@@ -651,7 +665,7 @@ def disconnect_cmd(
 @tracking.track_command("workflow")
 def delete_cmd(
     file: Annotated[str, typer.Argument(help="Frontend-format workflow JSON.")],
-    node: Annotated[str, typer.Argument(help="Node id or interior path to delete (for example 70/22).")],
+    node: Annotated[str, typer.Argument(help="Node id or interior execution ID to delete (for example 70:22).")],
     actor: ActorOpt = "cli",
     base_version: BaseVersionOpt = 0,
     stdout: StdoutOpt = False,
@@ -688,7 +702,7 @@ def delete_cmd(
 @tracking.track_command("workflow")
 def delete_nodes_cmd(
     file: Annotated[str, typer.Argument(help="Frontend-format workflow JSON.")],
-    nodes: Annotated[list[str], typer.Argument(help="Node ids or interior paths to delete (one or more).")],
+    nodes: Annotated[list[str], typer.Argument(help="Node ids or interior execution IDs to delete (one or more).")],
     actor: ActorOpt = "cli",
     base_version: BaseVersionOpt = 0,
     stdout: StdoutOpt = False,
@@ -719,6 +733,9 @@ def delete_nodes_cmd(
             node_id: Any = int(raw) if raw.lstrip("-").isdigit() else raw
             workflow, op = workflow_ops.delete_node(workflow, graph, node_id, actor=actor, base_version=base_version)
             ops.append(op)
+    except node_address.AmbiguousNodeAddress as e:
+        _emit_edit_error(renderer, e, hint="", message_prefix="batch failed: ")
+        raise typer.Exit(code=1) from e
     except ValueError as e:
         renderer.error(
             code="workflow_edit_invalid",
@@ -940,8 +957,8 @@ def _subgraph_interior_rows(workflow: dict) -> tuple[list[dict], bool]:
     are muted/bypassed — so without this a reader sees a graph that silently
     runs without a node, with nothing in ``ls-nodes`` to explain it.
 
-    Addresses match ``comfy workflow slots`` exactly (``<instance>/<interior>``,
-    nesting with ``/``), so a path from here is directly usable as a slot
+    Addresses match ``comfy workflow slots`` exactly (``<instance>:<interior>``,
+    nesting with ``:``), so a path from here is directly usable as a slot
     address prefix. Emitted under the sibling ``subgraph_nodes`` key, never
     appended to ``nodes`` — consumers render ``nodes[]`` verbatim and pin it.
 
@@ -1360,6 +1377,15 @@ def apply_cmd(
             details={"requested": e.class_type, "replacement": e.replacement},
         )
         raise typer.Exit(code=1) from e
+    except node_address.AmbiguousNodeAddress as e:
+        details = None
+        if ack == "summary":
+            details = {
+                "failed": {"index": e.spec_index, "op": e.spec_op, "code": e.code},
+                "applied_count": e.applied_count,
+            }
+        _emit_edit_error(renderer, e, hint="", message_prefix="batch failed: ", extra_details=details)
+        raise typer.Exit(code=1) from e
     except workflow_ops.FatalFindingError as e:
         # ``apply_specs`` preserves typed catalog refusals while re-hinting
         # them against the pre-batch graph. Emit the same operand evidence as
@@ -1618,6 +1644,15 @@ def foreach_cmd(
                 else ""
             ),
             details={"requested": e.class_type, "replacement": e.replacement, "written": written},
+        )
+        raise typer.Exit(code=1) from e
+    except node_address.AmbiguousNodeAddress as e:
+        _emit_edit_error(
+            renderer,
+            e,
+            hint="",
+            message_prefix="foreach failed: ",
+            extra_details={"written": written} if written else None,
         )
         raise typer.Exit(code=1) from e
     except (workflow_ops.RecipeError, ValueError, KeyError) as e:
