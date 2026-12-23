@@ -29,8 +29,8 @@ now those surfaces disagreed about how to spell an interior node:
 So one node carried two spellings, each consumer had to know which surface
 wanted which, and the bridge had to be maintained in `validate` alone. The
 ComfyUI frontend already renders one of them — `57:3`, the execution ID — on the
-node chip, and the cloud integration needs the CLI to speak that identity
-(Comfy-Org/cloud#18070).
+node chip, and a downstream consumer of this CLI needs it to speak that same
+identity.
 
 Both spellings have the same hazard, and it is not cosmetic: a node id can
 itself contain the separator. The doc host mints inserted nodes as
@@ -160,5 +160,7 @@ refusals — so the frontend and the Go doc host replay the same cases.
 
 ## Notes
 
-- Linear BE-28831. Cloud consumer: Comfy-Org/cloud#18070 (cloud owns its own CLI
-  pin and rollout). Frontend counterpart: Comfy-Org/ComfyUI_frontend#17533.
+- The downstream consumer that needs this identity owns its own CLI pin and
+  rollout; this record covers only what comfy-cli emits and accepts. The
+  ComfyUI frontend's node chip already renders the same execution ID.
+- The shared corpus lives at `tests/data/execution_id_conformance.json`.
