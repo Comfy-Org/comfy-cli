@@ -121,7 +121,12 @@ def _emit_edit_error(
             details=details,
         )
         return
-    renderer.error(code="workflow_edit_invalid", message=str(e), hint=hint)
+    cause = getattr(e, "cause", None)
+    # A refusal with a known cause names it as a per-error record; the
+    # umbrella code stays workflow_edit_invalid so repeat detection keyed on
+    # it is unchanged.
+    details = {"errors": [{"code": cause}]} if isinstance(cause, str) and cause else None
+    renderer.error(code="workflow_edit_invalid", message=str(e), hint=hint, details=details)
 
 
 def _split_addr(addr: str, renderer) -> tuple[Any, str]:

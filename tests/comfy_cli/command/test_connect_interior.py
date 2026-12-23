@@ -443,6 +443,8 @@ def test_interior_connect_type_mismatch_is_refused(tmp_path, capsys):
     env = _run(["connect", str(path), "70/2012.MODEL", "70/2011.clip"], capsys)
     assert env["ok"] is False
     assert "type mismatch" in env["error"]["message"]
+    assert env["error"]["code"] == "workflow_edit_invalid"
+    assert env["error"]["details"]["errors"] == [{"code": "edge_type_mismatch"}]
 
 
 def test_crossing_the_boundary_is_still_refused(tmp_path, capsys):
