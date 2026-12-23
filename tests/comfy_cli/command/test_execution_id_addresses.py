@@ -269,3 +269,78 @@ def test_every_node_targeting_verb_refuses_a_colliding_spelling(args, tmp_path, 
     assert env["error"]["code"] == "workflow_node_address_ambiguous"
     assert env["error"]["details"]["paths"] == [["70", "1"], ["70:1"]]
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "verb,operand",
+    [
+        ("delete-node", "70:clip_text_encode"),
+        ("disconnect", "70:clip_text_encode.text"),
+        ("set-widget", "70:clip_text_encode.text"),
+        ("delete-node", "70/clip_text_encode"),
+    ],
+)
+def test_binding_collision(verb, operand, tmp_path, capsys):
+    path = _write(tmp_path, _colliding_workflow())
+    before = path.read_bytes()
+    env = _run([verb, str(path), operand, *(["changed"] if verb == "set-widget" else [])], capsys)
+    assert path.read_bytes() == before
+    assert env["error"]["code"] == "workflow_node_address_ambiguous"
+    assert env["error"]["details"]["paths"] == [["70", "1"], ["70:1"]]
+
+
+def test_budget_collision(tmp_path, capsys):
+    # Longest-first finds the literal first. Empty hosts consume the budget
+    # before the shortest prefix can expose the second reading.
+    suffix = ":".join(["a"] * 320)
+    target = "70:" + suffix
+    wf = _workflow([_encode(target, "root"), _instance(70)], [_encode(suffix, "inside")])
+    empty = dict(wf["definitions"]["subgraphs"][0], id=SG[:-1] + "b", nodes=[])
+    wf["definitions"]["subgraphs"].append(empty)
+    wf["nodes"].extend(dict(_instance("70" + ":a" * i), type=empty["id"]) for i in range(1, 320))
+    path = _write(tmp_path, wf)
+    before = path.read_bytes()
+    env = _run(["delete-node", str(path), target], capsys)
+    assert path.read_bytes() == before
+    assert env["error"]["code"] == "workflow_node_address_ambiguous"
+
+
+def test_slot_enrichment_collision(tmp_path, capsys):
+    wf = _workflow([_instance(70), _encode("70:not found", "root")], [_encode("not found", "inside")])
+    path = _write(tmp_path, wf)
+    before = path.read_bytes()
+    env = _run(["set-slot", str(path), "70:not found.text=x"], capsys)
+    assert path.read_bytes() == before
+    assert env["error"]["code"] == "workflow_node_address_ambiguous"
+
+
+def test_slot_backtracking(tmp_path, capsys):
+    wf = _workflow([_instance(70), _encode("70:1", "root")], [_encode("1:5", "inside")])
+    env = _run(["slots", str(_write(tmp_path, wf)), "--node", "70"], capsys)
+    assert "70:1:5" in [s["instance_id"] for s in env["data"]["slots"]]
+
+
+@pytest.mark.parametrize("verb", ["delete-node", "set-widget"])
+def test_template_collision(verb, tmp_path, capsys):
+    wf = _workflow(
+        [_instance("insert:op"), _encode("insert:op:root:node:27", "root")], [_encode("root:node:27", "inside")]
+    )
+    path = _write(tmp_path, wf)
+    before = path.read_bytes()
+    env = _run([verb, str(path), *(["27.text", "changed"] if verb == "set-widget" else ["27"])], capsys)
+    assert path.read_bytes() == before
+    assert env["error"]["code"] == "workflow_node_address_ambiguous"
+
+
+def test_legacy_binding_write(tmp_path, capsys):
+    path = _write(tmp_path, _workflow([_instance(70)], [_encode(1, "inside")]))
+    env = _run(["set-widget", str(path), "70/clip_text_encode.text", "changed"], capsys)
+    assert env["ok"], env
+    assert _interior(json.loads(path.read_bytes()), 1)["widgets_values"] == ["changed"]
+
+
+def test_host_slots_warn_on_shared_address(tmp_path, capsys):
+    path = _write(tmp_path, _colliding_workflow())
+    env = _run(["slots", str(path), "--node", "70"], capsys)
+    assert "70:1.text" in [s["address"] for s in env["data"]["slots"]]
+    assert env["data"]["warnings"][0]["code"] == "workflow_node_address_ambiguous"

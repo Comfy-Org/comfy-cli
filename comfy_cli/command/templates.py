@@ -33,7 +33,7 @@ from typing import Annotated, Any
 
 import typer
 
-from comfy_cli import knowledge, tracking, workflow_ops
+from comfy_cli import knowledge, node_address, tracking, workflow_ops
 from comfy_cli.caller import stream_is_tty
 from comfy_cli.detach import popen_detached
 from comfy_cli.file_utils import atomic_write_bytes, cache_dir
@@ -2380,6 +2380,7 @@ def _resolve_param_addresses(
     renderer,
     overrides: dict[str, Any],
     slots: list[dict],
+    workflow: dict,
 ) -> dict[str, Any]:
     """Map ``--param KEY=VALUE`` keys onto slot addresses.
 
@@ -2401,6 +2402,13 @@ def _resolve_param_addresses(
         if key in addresses:
             resolved[key] = value
             continue
+        target, dot, widget = key.partition(".")
+        if dot and "/" in target:
+            segments = node_address.split_node_address(workflow, target)
+            canonical = f"{node_address.format_execution_id(segments)}.{widget}"
+            if canonical in addresses:
+                resolved[canonical] = value
+                continue
         candidates = by_name.get(key.lower(), [])
         if len(candidates) == 1:
             resolved[candidates[0]] = value
@@ -2649,9 +2657,12 @@ def run_template_cmd(
         except (ValueError, KeyError) as e:
             renderer.error(code="workflow_slot_invalid", message=f"Could not extract slots: {e}")
             raise typer.Exit(code=1) from e
-        resolved = _resolve_param_addresses(renderer, overrides, schema.get("slots") or [])
         try:
+            resolved = _resolve_param_addresses(renderer, overrides, schema.get("slots") or [], workflow)
             workflow, warnings = graph.apply_slots(workflow, resolved)
+        except node_address.AmbiguousNodeAddress as e:
+            renderer.error(code=e.code, message=str(e), details=e.details)
+            raise typer.Exit(code=1) from e
         except ValueError as e:
             renderer.error(
                 code="workflow_slot_invalid",

@@ -1375,26 +1375,28 @@ def set_widget(
     _refuse_ambiguous(workflow, node_id)
     try:
         return _set_widget_impl(workflow, graph, node_id, widget, value, actor=actor, base_version=base_version)
-    except NoteTextNotWritable:
+    except (NoteTextNotWritable, node_address.AmbiguousNodeAddress):
         raise
     except ValueError as e:
         bound = _binding_address(workflow, graph, node_id)
         if bound is not None:
+            _refuse_ambiguous(workflow, bound)
             try:
                 return _set_widget_impl(workflow, graph, bound, widget, value, actor=actor, base_version=base_version)
-            except NoteTextNotWritable:
+            except (NoteTextNotWritable, node_address.AmbiguousNodeAddress):
                 raise
             except ValueError:
                 pass
         inserted = _inserted_node_id(workflow, node_id)
         if inserted is not None:
+            _refuse_ambiguous(workflow, inserted)
             # Unambiguous, so a failure past resolution (bad value, unknown
             # widget) is the error to report, not "node 57 not found".
             try:
                 return _set_widget_impl(
                     workflow, graph, inserted, widget, value, actor=actor, base_version=base_version
                 )
-            except NoteTextNotWritable:
+            except (NoteTextNotWritable, node_address.AmbiguousNodeAddress):
                 raise
             except ValueError as e2:
                 raise _enrich_resolution_error(e2, workflow, graph, widget=widget) from e2
@@ -1588,7 +1590,13 @@ def template_node_id(workflow: dict, node_id: Any) -> str | None:
     ``None`` when a literal node ``94`` exists or a second insert carries it.
     """
     m = _INSERTED_TOP_ID_RE.fullmatch(str(node_id))
-    if m is None or _template_id(workflow, m.group(1)) != node_id:
+    if m is None:
+        return None
+    try:
+        resolved = _template_id(workflow, m.group(1))
+    except node_address.AmbiguousNodeAddress:
+        return None  # Do not advertise an unusable template alias.
+    if resolved != node_id:
         return None
     return m.group(1)
 
@@ -1627,6 +1635,8 @@ def _template_ids(workflow: dict, graph, *node_ids: Any) -> tuple:
             s = node_id.strip()
             if s and not _NUMERIC_ADDRESS_RE.fullmatch(s) and not s.startswith("insert:"):
                 resolved = _binding_address(workflow, graph, node_id)
+        if resolved is not None:
+            _refuse_ambiguous(workflow, resolved)
         out.append(node_id if resolved is None else resolved)
     return tuple(out)
 
@@ -1651,6 +1661,10 @@ def _binding_address(workflow: dict, graph, node_id: Any) -> Any:
     except Exception:  # noqa: BLE001 — a render failure just means "no alias"
         return None
     bound = bindings.get(str(node_id))
+    if bound is None and "/" in str(node_id):
+        host, _, name = str(node_id).rpartition("/")
+        segments = node_address.split_node_address(workflow, host)
+        bound = bindings.get(node_address.format_execution_id([*segments, name]))
     if bound is None or bound == str(node_id):
         return None
     return int(bound) if bound.lstrip("-").isdigit() else bound

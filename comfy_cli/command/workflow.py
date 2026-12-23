@@ -373,15 +373,21 @@ def _node_slots_or_exit(renderer, workflow: dict, graph, slots: list, node: str)
         resolution_error = e
     else:
         # Compared by path segment: an interior id can itself contain a separator.
-        paths: dict[str, list[str]] = {}
+        paths: dict[str, list[list[str]]] = {}
         rows = []
         for s in slots:
             iid = s.get("instance_id") if isinstance(s, dict) else None
             if not isinstance(iid, str):
                 continue
             if iid not in paths:
-                paths[iid] = node_address.fallback_segments(workflow, iid)
-            if paths[iid][: len(want)] == want:
+                try:
+                    paths[iid] = node_address.node_address_interpretations(workflow, iid) or [
+                        node_address.fallback_segments(workflow, iid)
+                    ]
+                except node_address.AmbiguousNodeAddress as e:
+                    renderer.error(code=e.code, message=str(e), details=e.details)
+                    raise typer.Exit(code=1) from e
+            if any(path[: len(want)] == want for path in paths[iid]):
                 rows.append(s)
         return rows
     candidates = workflow_ops.inserted_candidates(workflow, node_ref)

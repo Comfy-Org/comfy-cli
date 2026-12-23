@@ -55,8 +55,8 @@ def _assert_boundary_error(env: dict) -> dict:
 
 class TestConnectInteriorAddress:
     def test_slash_interior_target_names_the_boundary(self, patched_graph, tmp_path, capsys):
-        """`57:27.text` — the same shape as ``129:93.text`` above."""
-        env = _connect(tmp_path, capsys, "9.LATENT", "57:27.text")
+        """`57/27.text` — the same shape as ``129:93.text`` above."""
+        env = _connect(tmp_path, capsys, "9.LATENT", "57/27.text")
         err = _assert_boundary_error(env)
         msg = err["message"]
         assert "inside subgraph 57" in msg, msg
