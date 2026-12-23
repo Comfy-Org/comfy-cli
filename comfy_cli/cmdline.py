@@ -2161,6 +2161,24 @@ def run(
                 )
                 raise typer.Exit(code=1)
 
+        # --host/--port address a local ComfyUI. On the cloud target they are
+        # ignored, so a run the user aimed at a local server would be submitted
+        # (and billed) on Comfy Cloud instead -- most often because a cloud
+        # credential auto-selected cloud with no --where at all. Reject the
+        # combination, as `upload` and `models search` already do (BE-5785).
+        if decision.target is where_module.WhereTarget.CLOUD and (host is not None or port is not None):
+            source = _WHERE_SOURCE_PHRASES.get(decision.source, f"resolved to cloud by {decision.source}")
+            renderer.error(
+                code="host_flag_cloud",
+                message=f"--host/--port target a local ComfyUI server, but this run is {source}",
+                hint=(
+                    "pass --where local to aim at a local server; to reach a different cloud address "
+                    "set COMFY_CLOUD_BASE_URL or run `comfy cloud set-base-url`"
+                ),
+                details={"host": host, "port": port, "where": "cloud", "where_source": decision.source},
+            )
+            raise typer.Exit(code=1)
+
         # Default for --notify: on when a human is at the terminal, off for
         # agents (they shouldn't get surprise side-channel processes they didn't
         # ask for). The user can override either way with --notify/--no-notify.
