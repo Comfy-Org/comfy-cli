@@ -149,6 +149,14 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     where_module.set_global_flag(None)
 
 
+class _FakeOpener:
+    def __init__(self, handler: Any) -> None:
+        self._handler = handler
+
+    def open(self, req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+        return self._handler(req, timeout=timeout)
+
+
 def _install_mock_services(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -165,7 +173,7 @@ def _install_mock_services(
     }
     calls: list[str] = []
 
-    def _fake_open(self_opener: Any, req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+    def _fake_open(req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
         url = req.full_url
         calls.append(url)
         if "/v1/deployments/" in url:
@@ -181,7 +189,14 @@ def _install_mock_services(
             )
         raise AssertionError(f"unexpected network call: {url}")
 
-    monkeypatch.setattr(urllib.request.OpenerDirector, "open", _fake_open)
+    monkeypatch.setattr("comfy_cli.http._AUTHED_OPENER", _FakeOpener(_fake_open))
+    monkeypatch.setattr("comfy_cli.http._PLAIN_OPENER", _FakeOpener(_fake_open))
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_open)
+    monkeypatch.setattr(
+        urllib.request.OpenerDirector,
+        "open",
+        lambda self_opener, req, timeout=30.0: _fake_open(req, timeout=timeout),
+    )
     return calls
 
 
@@ -415,6 +430,7 @@ class TestDeploymentWorkflowValidationAndCheck:
         assert env["data"]["valid"] is True
         assert env["data"]["errors"] == []
         assert env["data"]["catalog"]["coverage"] == expected_coverage
+        assert any(w["code"] == "catalog_incomplete" for w in env["data"]["warnings"])
 
     def test_validate_admits_ready_added_models_on_deployment_without_cloud_assets_call(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

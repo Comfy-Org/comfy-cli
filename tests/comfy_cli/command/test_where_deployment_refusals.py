@@ -23,6 +23,12 @@ def _no_network_and_clean_where(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     def _forbidden(*args: Any, **kwargs: Any):
         pytest.fail(f"unexpected network request during refusal/ignore test: args={args!r}")
 
+    class _ForbiddenOpener:
+        def open(self, *args: Any, **kwargs: Any) -> Any:
+            _forbidden(*args, **kwargs)
+
+    monkeypatch.setattr("comfy_cli.http._AUTHED_OPENER", _ForbiddenOpener())
+    monkeypatch.setattr("comfy_cli.http._PLAIN_OPENER", _ForbiddenOpener())
     monkeypatch.setattr(urllib.request, "urlopen", _forbidden)
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", _forbidden)
     where_module.set_global_flag(None)

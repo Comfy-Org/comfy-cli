@@ -63,6 +63,25 @@ class _FakeHTTPResponse:
         return None
 
 
+class _FakeOpener:
+    def __init__(self, handler: Any) -> None:
+        self._handler = handler
+
+    def open(self, req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+        return self._handler(req, timeout=timeout)
+
+
+def _patch_openers(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:
+    monkeypatch.setattr("comfy_cli.http._AUTHED_OPENER", _FakeOpener(handler))
+    monkeypatch.setattr("comfy_cli.http._PLAIN_OPENER", _FakeOpener(handler))
+    monkeypatch.setattr(urllib.request, "urlopen", handler)
+    monkeypatch.setattr(
+        urllib.request.OpenerDirector,
+        "open",
+        lambda self_opener, req, timeout=30.0: handler(req, timeout=timeout),
+    )
+
+
 def _http_error(url: str, code: int, body: bytes = b'{"error":"err","message":"failed"}') -> urllib.error.HTTPError:
     return urllib.error.HTTPError(url, code, f"HTTP {code}", Message(), io.BytesIO(body))
 
@@ -83,11 +102,11 @@ class TestBuilderGetReleaseCatalog:
     def test_preserves_raw_bytes_key_order_and_u64_max(self, monkeypatch: pytest.MonkeyPatch) -> None:
         seen: list[urllib.request.Request] = []
 
-        def _fake_open(self_opener: Any, req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+        def _fake_open(req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
             seen.append(req)
             return _FakeHTTPResponse(_RAW_CATALOG_BYTES, headers={"X-Catalog-Complete": "true"})
 
-        monkeypatch.setattr(urllib.request.OpenerDirector, "open", _fake_open)
+        _patch_openers(monkeypatch, _fake_open)
         client = BuilderClient("https://platformapi.comfy.org/builder", "jwt-token")
         resp = client.get_release_catalog("rel-12")
 
@@ -102,12 +121,9 @@ class TestBuilderGetReleaseCatalog:
         assert parsed["KSampler"]["input"]["required"]["seed"][1]["max"] == 18446744073709551615
 
     def test_parses_partial_header_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(
-            urllib.request.OpenerDirector,
-            "open",
-            lambda self_opener, req, timeout=30.0: _FakeHTTPResponse(
-                _RAW_CATALOG_BYTES, headers={"x-catalog-complete": "false"}
-            ),
+        _patch_openers(
+            monkeypatch,
+            lambda req, timeout=30.0: _FakeHTTPResponse(_RAW_CATALOG_BYTES, headers={"x-catalog-complete": "false"}),
         )
         client = BuilderClient("https://platformapi.comfy.org/builder", "jwt-token")
         resp = client.get_release_catalog("rel-partial")
@@ -122,14 +138,14 @@ class TestBuilderGetReleaseCatalog:
     def test_refreshes_session_token_once_on_401(self, monkeypatch: pytest.MonkeyPatch) -> None:
         tokens_seen: list[str | None] = []
 
-        def _fake_open(self_opener: Any, req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+        def _fake_open(req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
             auth = req.get_header("Authorization")
             tokens_seen.append(auth)
             if len(tokens_seen) == 1:
                 raise _http_error(req.full_url, 401)
             return _FakeHTTPResponse(_RAW_CATALOG_BYTES, headers={"X-Catalog-Complete": "true"})
 
-        monkeypatch.setattr(urllib.request.OpenerDirector, "open", _fake_open)
+        _patch_openers(monkeypatch, _fake_open)
         monkeypatch.setattr("comfy_cli.credentials.refreshed_access_token", lambda old: "fresh-jwt")
 
         client = BuilderClient("https://platformapi.comfy.org/builder", "expired-jwt")
@@ -139,10 +155,9 @@ class TestBuilderGetReleaseCatalog:
         assert tokens_seen == ["Bearer expired-jwt", "Bearer fresh-jwt"]
 
     def test_raises_credential_refused_on_unrefreshable_401(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(
-            urllib.request.OpenerDirector,
-            "open",
-            lambda self_opener, req, timeout=30.0: (_ for _ in ()).throw(_http_error(req.full_url, 401)),
+        _patch_openers(
+            monkeypatch,
+            lambda req, timeout=30.0: (_ for _ in ()).throw(_http_error(req.full_url, 401)),
         )
         client = BuilderClient("https://platformapi.comfy.org/builder", "static-jwt")
         with pytest.raises(BuilderCredentialRefused):
@@ -159,7 +174,7 @@ class TestLoadDeploymentCatalog:
     ) -> list[str]:
         calls: list[str] = []
 
-        def _fake_open(self_opener: Any, req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+        def _fake_open(req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
             url = req.full_url
             calls.append(url)
             for dep_id, record in deployments.items():
@@ -176,7 +191,7 @@ class TestLoadDeploymentCatalog:
                     return _FakeHTTPResponse(body, status=status, headers=headers)
             raise AssertionError(f"unexpected HTTP URL: {url}")
 
-        monkeypatch.setattr(urllib.request.OpenerDirector, "open", _fake_open)
+        _patch_openers(monkeypatch, _fake_open)
         return calls
 
     def test_complete_coverage_and_release_id_only_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:

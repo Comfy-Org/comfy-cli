@@ -3177,6 +3177,16 @@ def _apply_deployment_coverage_filter(graph: Any, wf_data: dict, result: dict[st
         kept.append(err)
     result["errors"] = kept
     result["valid"] = len(kept) == 0
+    result["warnings"].append(
+        {
+            "code": "catalog_incomplete",
+            "message": (
+                f"Release catalogue coverage is {dep_catalog.coverage}; "
+                "missing nodes cannot be proven from preflight evidence."
+            ),
+            "details": dep_catalog.catalog_evidence,
+        }
+    )
 
 
 def _validate_object_info_source(
