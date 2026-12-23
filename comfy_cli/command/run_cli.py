@@ -146,12 +146,24 @@ def _classify(inv: Invocation) -> str:
     return "human"
 
 
+def _child_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    from comfy_cli import where as where_module
+
+    env = {**os.environ, "COMFY_OUTPUT": "pretty"}
+    global_where = where_module.get_global_flag()
+    if global_where is not None:
+        env[where_module.ENV_DEFAULT] = global_where
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
 def _run_invocation(inv: Invocation, *, pause_seconds: float, show_header: bool = True) -> int:
     if show_header:
         _print_subhead(inv.label, _classify(inv))
     _print_command(inv.argv)
 
-    env = {**os.environ, "COMFY_OUTPUT": "pretty", **inv.extra_env}
+    env = _child_env(inv.extra_env)
 
     if inv.capture:
         try:
@@ -227,7 +239,7 @@ def _run_step(step: Step, state: _DemoState, *, pause_seconds: float, show_agent
 
 def _submit_one_async(argv: list[str], idx: int) -> tuple[int, str | None, float]:
     """Submit one workflow with --async, return (idx, prompt_id, elapsed)."""
-    env = {**os.environ, "COMFY_OUTPUT": "pretty"}
+    env = _child_env()
     t0 = time.time()
     try:
         result = subprocess.run(argv, env=env, check=False, capture_output=True, text=True, timeout=60)
@@ -320,7 +332,7 @@ def _fleet_step(state: _DemoState, pause_seconds: float, show_agent: bool) -> in
     def _check_one(pid: str) -> tuple[str, str]:
         r = subprocess.run(
             [*comfy, "--json", "jobs", "status", pid],
-            env={**os.environ, "COMFY_OUTPUT": "pretty"},
+            env=_child_env(),
             check=False,
             capture_output=True,
             text=True,

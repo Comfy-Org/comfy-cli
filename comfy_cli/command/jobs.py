@@ -721,7 +721,7 @@ def ls_cmd(
     # env (how the top-level `comfy --where` arrives) > config default. Both
     # the server query and the state-file scope key off this single decision,
     # and it is stamped on the renderer so error envelopes carry it too.
-    target_where = _stamp_where(renderer, where)
+    target_where = _stamp_where(renderer, where, command="jobs ls", host=host, port=port)
 
     # --orphaned only makes sense for state files (the server doesn't know
     # whether a watcher crashed), so skip the server query in that mode.
@@ -1514,7 +1514,7 @@ def status_cmd(
     cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
-    if _stamp_where(renderer, where) == "cloud":
+    if _stamp_where(renderer, where, command="jobs status", host=host, port=port) == "cloud":
         return _cloud_status(prompt_id)
 
     with report_usage_error(renderer, command="jobs status"):
@@ -1983,7 +1983,7 @@ def wait_cmd(
     cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
-    where_label = _stamp_where(renderer, where)
+    where_label = _stamp_where(renderer, where, command="jobs wait", host=host, port=port)
     cloud = where_label == "cloud"
 
     ids = list(prompt_ids or [])
@@ -2108,7 +2108,7 @@ def cancel_cmd(
     cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
-    if _stamp_where(renderer, where) == "cloud":
+    if _stamp_where(renderer, where, command="jobs cancel", host=host, port=port) == "cloud":
         return _cloud_cancel(prompt_id)
     with report_usage_error(renderer, command="jobs cancel"):
         h, p = _resolve_host_port(host, port)
@@ -2923,7 +2923,7 @@ def watch_cmd(
         raise typer.Exit(code=1)
     client_id = client_id.strip() if client_id is not None else None
 
-    if _stamp_where(renderer, where) == "cloud":
+    if _stamp_where(renderer, where, command="jobs watch", host=host, port=port) == "cloud":
         return _cloud_watch(prompt_id, poll_interval=poll_interval, max_wait=max_wait)
 
     with report_usage_error(renderer, command="jobs watch"):
@@ -3164,53 +3164,52 @@ def watch_cmd(
 # ---------------------------------------------------------------------------
 
 
-def _is_cloud(where: str | None) -> bool:
-    """Resolve the routing target using the same precedence as the rest of
-    the CLI: per-command ``--where`` flag > ``COMFY_WHERE`` env var >
-    persisted ``where_default`` config > default ``local``.
-
-    Honoring the env var matters because the top-level ``comfy --where
-    cloud`` flag is sugar for ``COMFY_WHERE=cloud``: ``cmdline.py`` sets
-    the env so every subcommand inherits the routing decision without
-    repeating the flag. A previous implementation looked only at the
-    per-command parameter, which silently dropped the top-level flag
-    for ``jobs ls/status/watch``.
-    """
+def _resolve_jobs_decision(where: str | None, *, command: str = "jobs"):
     from comfy_cli import where as where_module
 
     try:
-        decision = where_module.resolve_default(flag=where)
+        return where_module.resolve_default(flag=where)
+    except where_module.WhereUnsupportedError as exc:
+        raise where_module.where_error_exit(exc, command=command, supported=("local", "cloud")) from exc
     except ValueError:
-        # An invalid persisted ``where_default`` shouldn't be fatal; fall back to
-        # the flag (if valid) or auto-detect with the bad config value dropped.
         try:
-            decision = where_module.resolve(flag=where, config_value=None)
+            return where_module.resolve(flag=where, config_value=None)
         except ValueError as exc:
-            # The flag/env/project value itself is bad, so dropping the config
-            # changed nothing and no further fallback can make it valid. Emit the
-            # shared ``where_invalid`` envelope and exit, exactly as ``nodes``
-            # does — this used to `return False`, on the assumption that
-            # ``cmdline.py``'s top-level ``--where`` had already validated the
-            # value, but that only covers ``comfy --where X jobs ls``. A
-            # per-command ``comfy jobs ls --where bogus`` (or an exported
-            # ``COMFY_WHERE=bogus``) reaches no such validator, so it silently
-            # routed to local and exited 0 with ``ok: true``: a machine consumer
-            # got a successful *local* answer to a question about a target it
-            # never named.
-            raise where_module.where_invalid_exit(exc) from exc
+            raise where_module.where_error_exit(exc, command=command, supported=("local", "cloud")) from exc
+
+
+def _is_cloud(where: str | None) -> bool:
+    """Resolve the effective backend for ``jobs`` commands: per-command
+    ``--where`` flag > global ``--where`` > ``COMFY_WHERE`` env var > project >
+    persisted ``where_default`` config > default ``local``.
+    """
+    from comfy_cli import where as where_module
+
+    decision = _resolve_jobs_decision(where, command="jobs")
+    where_module.refuse_deployment_target(decision, command="jobs", supported=("local", "cloud"))
     return decision.target is where_module.WhereTarget.CLOUD
 
 
-def _stamp_where(renderer, where: str | None) -> str:
-    """Resolve this invocation's routing target and stamp it on the renderer.
+def _stamp_where(
+    renderer,
+    where: str | None,
+    *,
+    command: str = "jobs",
+    host: str | None = None,
+    port: int | None = None,
+) -> str:
+    """Resolve this invocation's routing target and stamp it on the renderer."""
+    from comfy_cli import where as where_module
 
-    Every ``jobs`` verb calls this at entry, right where it decides
-    local-vs-cloud, so the error envelopes raised downstream carry ``where``
-    instead of ``null``. Returns the label so callers that also need it (the
-    ``ls``/``wait`` payloads) don't resolve twice. Explicit
-    ``emit(..., where=...)`` arguments still take precedence over the stamp.
-    """
-    label = "cloud" if _is_cloud(where) else "local"
+    decision = _resolve_jobs_decision(where, command=command)
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command=command, supported=("local", "cloud")
+    )
+    # Deployment-targeted `jobs status` and `jobs wait` land in the third PR of
+    # the deployment-targets wave; `jobs ls`, `jobs watch`, and `jobs cancel`
+    # are deferred to the remaining Support-commands slice.
+    where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
+    label = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     renderer.where = label
     return label
 

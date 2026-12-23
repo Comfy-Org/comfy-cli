@@ -117,11 +117,20 @@ def init_cmd(
 
     try:
         # project_value=None: a project can't govern its own init; resolve from
-        # flag → env → config → auto-detect, same chain every routed command uses.
+        # flag → global_flag → env → auto-detect.
         decision = where_module.resolve(flag=where, project_value=None)
+    except where_module.WhereUnsupportedError as e:
+        raise where_module.where_error_exit(e, command="project init", supported=("local", "cloud")) from e
+    except where_module.WhereInvalidError as e:
+        if "targets" in e.details or e.deployment_like:
+            raise where_module.where_error_exit(e, command="project init", supported=("local", "cloud")) from e
+        renderer.error(code="invalid_argument", message=str(e))
+        raise typer.Exit(code=1) from e
     except ValueError as e:
         renderer.error(code="invalid_argument", message=str(e))
         raise typer.Exit(code=1) from e
+    # Saving a deployment default in `project init` is deferred to the saved-defaults slice.
+    where_module.refuse_deployment_target(decision, command="project init", supported=("local", "cloud"))
     default_where = decision.target.value
 
     existing = find_project(cwd)
@@ -208,7 +217,23 @@ def assets_push_cmd(
     server-returned name; a file whose lock entry matches (same sha256 AND
     same target) is skipped unless ``--force``.
     """
+    from comfy_cli import where as where_module
+
     renderer = get_renderer()
+    try:
+        early_decision = where_module.resolve_default(flag=where)
+    except where_module.WhereUnsupportedError as e:
+        raise where_module.where_error_exit(e, command="assets push", supported=("local", "cloud")) from e
+    except where_module.WhereInvalidError as e:
+        if "targets" in e.details or e.deployment_like:
+            raise where_module.where_error_exit(e, command="assets push", supported=("local", "cloud")) from e
+        early_decision = None
+    except ValueError:
+        early_decision = None
+    if early_decision is not None and early_decision.is_deployment:
+        # Deployment-targeted `assets push` is deferred to the remaining Support-commands slice.
+        where_module.refuse_deployment_target(early_decision, command="assets push", supported=("local", "cloud"))
+
     project = find_project()
     if project is None:
         renderer.error(

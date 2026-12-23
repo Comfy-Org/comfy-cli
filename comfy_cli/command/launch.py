@@ -988,6 +988,8 @@ def logs(tail: int = 200, where: str | None = None, port: int | None = None):
     # cloud creds configured shouldn't force a --where local on every invocation.
     try:
         resolution = where_mod.resolve_default(flag=where)
+    except where_mod.WhereUnsupportedError as e:
+        raise where_mod.where_error_exit(e, command="logs", supported=("local",)) from e
     except ValueError as e:
         renderer.error(
             code="where_invalid",
@@ -996,6 +998,10 @@ def logs(tail: int = 200, where: str | None = None, port: int | None = None):
             command="logs",
         )
         raise typer.Exit(code=1)
+    if resolution.is_deployment:
+        where_mod.refuse_host_port_for_deployment(resolution, port=port, command="logs", supported=("local",))
+        # Deployment-targeted `logs` is deferred to the remaining Support-commands slice.
+        where_mod.refuse_deployment_target(resolution, command="logs", supported=("local",))
     if resolution.target is not where_mod.WhereTarget.LOCAL and resolution.source != "auto":
         renderer.error(
             code="where_invalid",

@@ -110,7 +110,10 @@ def _effective_route(where: str | None) -> str:
     try:
         from comfy_cli import where as where_module
 
-        return where_module.resolve_default(where).target.value
+        return where_module.resolve_default(
+            where,
+            global_flag=None if where is not None else where_module._UNSET,
+        ).target.value
     except Exception:  # noqa: BLE001 — bad routing never enables a lookup
         return "local"
 

@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 import sys
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
@@ -242,6 +242,18 @@ def register_with(parent: typer.Typer) -> None:
         if target is None or target in {"-h", "--help"}:
             _print_top_help()
             raise typer.Exit(code=0)
+        from comfy_cli import where as where_module
+
+        renderer = get_renderer()
+        prev_mode = renderer.mode
+        if _tail_requests_json(ctx.args):
+            renderer.force_json()
+        try:
+            # Deployment-targeted `generate` is deferred to the remaining Support-commands slice.
+            where_module.refuse_ambient_deployment_target(command="generate", supported=("cloud",))
+        finally:
+            if not renderer._envelope_emitted:
+                renderer.mode = prev_mode
         if target.startswith("-"):
             # `ignore_unknown_options` lets a flag token slide into the model-alias
             # positional, so `comfy generate --prompt=x` used to die deep inside
@@ -281,6 +293,17 @@ def register_with(parent: typer.Typer) -> None:
             tracking.track_event("generate:consent", {"action": consent_action})
             return _consent(extra)
         _generate(target, extra)
+
+
+def _tail_requests_json(extra_args: Sequence[str]) -> bool:
+    result = False
+    for tok in extra_args:
+        if tok == "--json":
+            result = True
+        elif tok.startswith("--json="):
+            val = tok.split("=", 1)[1].strip().lower()
+            result = val not in {"false", "0", "no"}
+    return result
 
 
 def _separate_meta_flags(extra_args: list[str]) -> tuple[list[str], dict[str, str | bool]]:
