@@ -362,7 +362,7 @@ def test_interior_promoted_widgets_point_at_the_host_not_at_a_value(promoted_gra
     for name in ("text", "width", "height", "seed", "steps", "unet_name", "clip_name", "vae_name"):
         assert f"IN.{name}" in promoted_line
     assert "57.<name>" in promoted_line
-    assert "57/<id>.<name>" in promoted_line
+    assert "57:<id>.<name>" in promoted_line
 
 
 def test_socket_only_subgraph_inputs_are_not_listed_as_promoted_widgets(promoted_graph):
