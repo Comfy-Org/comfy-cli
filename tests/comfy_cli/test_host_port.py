@@ -547,7 +547,7 @@ def test_validate_host_accepts_url_parseable_hosts(host):
 
 
 # ---------------------------------------------------------------------------
-# `comfy run` on cloud refuses local-only --host/--port (BE-5785)
+# `comfy run` on cloud refuses local-only --host/--port
 # ---------------------------------------------------------------------------
 
 

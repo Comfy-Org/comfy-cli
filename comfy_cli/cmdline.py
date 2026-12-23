@@ -2165,7 +2165,7 @@ def run(
         # ignored, so a run the user aimed at a local server would be submitted
         # (and billed) on Comfy Cloud instead -- most often because a cloud
         # credential auto-selected cloud with no --where at all. Reject the
-        # combination, as `upload` and `models search` already do (BE-5785).
+        # combination, as `upload` and `models search` already do.
         if decision.target is where_module.WhereTarget.CLOUD and (host is not None or port is not None):
             source = _WHERE_SOURCE_PHRASES.get(decision.source, f"resolved to cloud by {decision.source}")
             renderer.error(
