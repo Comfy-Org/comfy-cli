@@ -2383,7 +2383,7 @@ def _resolve_param_addresses(
 ) -> dict[str, Any]:
     """Map ``--param KEY=VALUE`` keys onto slot addresses.
 
-    KEY may be a full slot address (``6.text``, ``62/34.text``) or a bare slot
+    KEY may be a full slot address (``6.text``, ``62:34.text``) or a bare slot
     name (``prompt``) when exactly one slot carries that name. Ambiguous or
     unknown keys error with the candidate list so agents can self-correct.
     """

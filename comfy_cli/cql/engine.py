@@ -5907,7 +5907,7 @@ def _extract_frontend_slots(workflow: dict, graph: Graph, warnings: list[dict] |
     a node is a *subgraph instance* (its ``type`` is a UUID matching a def under
     ``definitions.subgraphs``) we additionally recurse INTO the definition and
     surface every interior node's widget inputs under a nested, instance-scoped
-    address (``<instanceId>/<interiorId>.<input>``, recursing for deeper
+    address (``<instanceId>:<interiorId>.<input>``, recursing for deeper
     subgraphs). This is what lets an agent slot-edit a fetched gallery template
     whose editable prompt/seed/image live inside an opaque UUID subgraph.
 
