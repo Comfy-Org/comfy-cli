@@ -595,7 +595,15 @@ def test_run_host_with_explicit_cloud_is_rejected(tmp_path):
     mock_cloud.assert_not_called()
 
 
-def test_run_host_flag_cloud_redacts_userinfo(tmp_path):
+@pytest.mark.parametrize(
+    ("host", "secret", "shown"),
+    [
+        ("user:s3cret@10.0.0.5", "s3cret", "***@10.0.0.5"),
+        ("user:dum'my@server", "dum'my", "***@server"),
+        ('http://us"er:p w@server:8188', "p w", "http://***@server:8188"),
+    ],
+)
+def test_run_host_flag_cloud_redacts_userinfo(tmp_path, host, secret, shown):
     import json
 
     from typer.testing import CliRunner
@@ -605,12 +613,12 @@ def test_run_host_flag_cloud_redacts_userinfo(tmp_path):
     with patch("comfy_cli.command.run.execute_cloud") as mock_cloud:
         result = CliRunner().invoke(
             app,
-            ["--json", "run", "--workflow", _write_workflow(tmp_path), "--host", "user:s3cret@10.0.0.5"],
+            ["--json", "run", "--workflow", _write_workflow(tmp_path), "--host", host],
             env={"COMFY_WHERE": "cloud"},
         )
     assert result.exit_code == 1, result.output
-    assert "s3cret" not in result.output
+    assert secret not in result.output
     env = json.loads(result.output.strip().splitlines()[-1])
     assert env["error"]["code"] == "host_flag_cloud"
-    assert env["error"]["details"]["host"] == "***@10.0.0.5"
+    assert env["error"]["details"]["host"] == shown
     mock_cloud.assert_not_called()

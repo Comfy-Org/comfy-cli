@@ -186,6 +186,25 @@ def _redact_userinfo(text: str) -> str:
     return _USERINFO_RE.sub(lambda m: f"{m.group(1) or ''}***@", text)
 
 
+_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
+
+
+def _redact_host_value(host: str) -> str:
+    """Mask the userinfo of one whole ``--host`` value.
+
+    ``_redact_userinfo`` scans free text, so it stops at quotes and whitespace
+    and leaves ``user:pa'ss@server`` untouched. A lone flag value has no
+    surrounding text, so everything before its last ``@`` is userinfo and is
+    masked whatever characters it holds.
+    """
+    m = _SCHEME_RE.match(host)
+    scheme = m.group(0) if m else ""
+    rest = host[len(scheme) :]
+    if "@" not in rest:
+        return host
+    return f"{scheme}***@{rest.rpartition('@')[2]}"
+
+
 def resolve_local_host_port(
     host: str | None,
     port: int | None,
