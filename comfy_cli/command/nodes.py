@@ -24,6 +24,7 @@ import json
 import math
 import re
 import shlex
+from contextvars import ContextVar
 from typing import Annotated, Any
 
 import typer
@@ -50,6 +51,10 @@ IncludeDeprecatedOpt = Annotated[
 # ---------------------------------------------------------------------------
 
 
+_NODES_SUPPORTED = ("local", "cloud", "deployment")
+_ACTIVE_NODES_DECISION: ContextVar[Any] = ContextVar("comfy_active_nodes_decision", default=None)
+
+
 def _nodes_command_name() -> str:
     from comfy_cli import where as where_module
 
@@ -65,22 +70,46 @@ def _resolve_nodes_decision(where: str | None, *, command: str = "nodes"):
     try:
         return where_module.resolve_default(flag=where)
     except where_module.WhereUnsupportedError as exc:
-        raise where_module.where_error_exit(exc, command=command, supported=("local", "cloud")) from exc
+        raise where_module.where_error_exit(exc, command=command, supported=_NODES_SUPPORTED) from exc
     except ValueError:
         try:
             return where_module.resolve(flag=where, config_value=None)
         except ValueError as exc:
-            raise where_module.where_error_exit(exc, command=command, supported=("local", "cloud")) from exc
+            raise where_module.where_error_exit(exc, command=command, supported=_NODES_SUPPORTED) from exc
 
 
 def _resolved_where(where: str | None) -> str:
     """Apply the full precedence chain: per-command flag > global flag > env > project > config > default."""
-    from comfy_cli import where as where_module
-
     cmd = _nodes_command_name()
     decision = _resolve_nodes_decision(where, command=cmd)
-    where_module.refuse_deployment_target(decision, command=cmd, supported=("local", "cloud"))
-    return decision.target.value  # "local" | "cloud"
+    return decision.target.value  # "local" | "cloud" | "deployment"
+
+
+def _attach_nodes_target_fields(payload: dict[str, Any]) -> None:
+    from comfy_cli import where as where_module
+    from comfy_cli.cql.loader import last_deployment_catalog
+
+    decision = _ACTIVE_NODES_DECISION.get()
+    if decision is not None and decision.is_deployment:
+        where_module.attach_deployment_target_fields(
+            payload,
+            decision=decision,
+            catalog_result=last_deployment_catalog(),
+        )
+
+
+def _nodes_error_details(base: dict[str, Any], *, decision: Any = None) -> dict[str, Any]:
+    from comfy_cli import where as where_module
+    from comfy_cli.cql.loader import last_deployment_catalog
+
+    active = decision if decision is not None else _ACTIVE_NODES_DECISION.get()
+    if active is not None and active.is_deployment:
+        return where_module.deployment_preflight_details(
+            active,
+            catalog_result=last_deployment_catalog(),
+            extra=base,
+        )
+    return base
 
 
 def _get_graph(
@@ -98,18 +127,53 @@ def _get_graph(
     """
     from comfy_cli import where as where_module
     from comfy_cli.cql import model_assets
+    from comfy_cli.cql.loader import clear_last_deployment_catalog, last_deployment_catalog, resilient_load_object_info
+    from comfy_cli.deploy_api_errors import DeployAPIError
 
+    _ACTIVE_NODES_DECISION.set(None)
+    clear_last_deployment_catalog()
     model_assets.use_where(where)
     cmd = _nodes_command_name()
     decision = _resolve_nodes_decision(where, command=cmd)
+    _ACTIVE_NODES_DECISION.set(decision)
     where_module.refuse_host_port_for_deployment(
-        decision, host=host, port=port, command=cmd, supported=("local", "cloud")
+        decision, host=host, port=port, command=cmd, supported=_NODES_SUPPORTED
     )
-    # Deployment-targeted `nodes` readers land in the second PR of the
-    # deployment-targets wave alongside the Release catalogue source.
-    where_module.refuse_deployment_target(decision, command=cmd, supported=("local", "cloud"))
     mode = decision.target.value
-    get_renderer().where = mode
+    get_renderer().where = decision.envelope_where
+    if decision.is_deployment:
+        try:
+            raw = resilient_load_object_info(
+                mode=decision.raw,
+                host=host,
+                port=port,
+                input_path=input_path,
+                on_stale=on_stale,
+            )
+            graph = Graph.from_object_info(raw)
+            graph._try_default_annotations()
+            return graph
+        except DeployAPIError as e:
+            where_module.emit_deployment_preflight_error(
+                get_renderer(),
+                e,
+                decision=decision,
+                command=cmd,
+                catalog_result=last_deployment_catalog(),
+            )
+            raise typer.Exit(code=1) from e
+        except LoadError as e:
+            renderer = get_renderer()
+            hint, details = load_error_envelope_fields(
+                e, "pass --input <path>, or check the deployment Release catalogue"
+            )
+            renderer.error(
+                code="cql_no_graph",
+                message=str(e),
+                hint=hint,
+                details=_nodes_error_details(dict(details or {}), decision=decision),
+            )
+            raise typer.Exit(code=1) from e
     # Resolve the local server the same way `comfy run` / `comfy jobs` do —
     # flag > COMFY_LOCAL_URL > config.background > 127.0.0.1:8188. `resolve_target`
     # deliberately skips the `config.background` step (other callers must not
@@ -138,8 +202,6 @@ def _get_graph(
         # Live fetch goes through the resilient loader: auto-cache on success,
         # refresh-and-retry once, then fall back to the last cached dump (with
         # a stderr warning) when the server/session is briefly unreachable.
-        from comfy_cli.cql.loader import resilient_load_object_info
-
         raw = resilient_load_object_info(
             mode=mode,
             host=host,
@@ -404,6 +466,7 @@ def ls_cmd(
         catalog_nodes={m.id for m in graph.all_nodes()},
         qualified=any(payload["filter"].values()),
     )
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes ls")
 
 
@@ -486,7 +549,7 @@ def show_cmd(
                     "pick a real node class from `comfy nodes search <text>`; a UI-only node on an existing "
                     "canvas is only read (print/ls-nodes), never added"
                 ),
-                details={"requested": name, "ui_only": True},
+                details=_nodes_error_details({"requested": name, "ui_only": True}),
             )
             raise typer.Exit(code=1)
         if _UUID_RE.match(name.strip()):
@@ -500,21 +563,37 @@ def show_cmd(
                     "inspect the instance's editable inputs with `comfy workflow slots <file>` / `ls-nodes`; "
                     "interior nodes are addressed `<instance>/<interior>` and written with `set-widget`."
                 ),
-                details={"requested": name, "subgraph_id": True},
+                details=_nodes_error_details({"requested": name, "subgraph_id": True}),
             )
             raise typer.Exit(code=1)
         # Surface near-matches so the agent can self-correct from the error.
+        from comfy_cli.cql.loader import last_deployment_catalog
+
         all_names = [n.id for n in graph.all_nodes()]
         close = difflib.get_close_matches(name, all_names, n=5, cutoff=0.6)
+        dep_cat = last_deployment_catalog()
+        active_decision = _ACTIVE_NODES_DECISION.get()
+        if (
+            active_decision is not None
+            and active_decision.is_deployment
+            and dep_cat is not None
+            and dep_cat.coverage != "complete"
+        ):
+            miss_msg = (
+                f"Node class {name!r} has no schema in the Release catalogue "
+                f"(coverage: {dep_cat.coverage}); the deployment may still serve it."
+            )
+        else:
+            miss_msg = f"Node class {name!r} not found in the loaded environment."
         renderer.error(
             code="node_not_found",
-            message=f"Node class {name!r} not found in the loaded environment.",
+            message=miss_msg,
             hint=(
                 f"did you mean: {', '.join(close)}?"
                 if close
                 else "run `comfy nodes ls` or `comfy nodes search <text>` to find available classes."
             ),
-            details={"requested": name, "close_matches": close},
+            details=_nodes_error_details({"requested": name, "close_matches": close}),
         )
         raise typer.Exit(code=1)
 
@@ -528,6 +607,7 @@ def show_cmd(
                 "message": f"served from cache ({_stale['source']}): {_stale['reason']}",
             }
         ]
+    _attach_nodes_target_fields(payload)
 
     if select is not None:
         from comfy_cli.selector import emit_selected
@@ -969,6 +1049,7 @@ def search_cmd(
         catalog_nodes={m.id for m in graph.all_nodes()},
         thin=(total_matched == 0),
     )
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes search")
 
 
@@ -1042,6 +1123,7 @@ def upstream_cmd(
             renderer.console().print(tbl)
             tail = f" of {total_upstream}" if total_upstream != len(rows) else ""
             rprint(f"[dim]{len(rows)} upstream node(s){tail}[/dim]")
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes upstream")
 
 
@@ -1100,6 +1182,7 @@ def downstream_cmd(
             renderer.console().print(tbl)
             tail = f" of {total_downstream}" if total_downstream != len(rows) else ""
             rprint(f"[dim]{len(rows)} downstream node(s){tail}[/dim]")
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes downstream")
 
 
@@ -1244,11 +1327,23 @@ def path_cmd(
     # no route exists. That proof would come from the typo, not from a walk, so
     # refuse the bound instead of emitting it.
     if max_depth < 1 or max_paths < 1:
+        from comfy_cli import where as where_module
+        from comfy_cli.cql.loader import clear_last_deployment_catalog
+
+        clear_last_deployment_catalog()
+        early_decision = _resolve_nodes_decision(where, command="nodes path")
+        where_module.refuse_host_port_for_deployment(
+            early_decision, host=host, port=port, command="nodes path", supported=_NODES_SUPPORTED
+        )
+        renderer.where = early_decision.envelope_where
         renderer.error(
             code="path_bounds_invalid",
             message="--max-depth and --max-paths must be at least 1.",
             hint="retry with `--max-depth 6 --max-paths 10`",
-            details={"max_depth": max_depth, "max_paths": max_paths},
+            details=_nodes_error_details(
+                {"max_depth": max_depth, "max_paths": max_paths},
+                decision=early_decision,
+            ),
         )
         raise typer.Exit(code=1)
 
@@ -1346,6 +1441,7 @@ def path_cmd(
             rprint(f"[dim]Searched to depth {max_depth}; longer paths were not explored.[/dim]")
         elif collapsed:
             rprint("[dim]Equivalent alternate routes were collapsed; this is a sample, not every path.[/dim]")
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes path")
 
 
@@ -1395,6 +1491,7 @@ def types_cmd(
 
         renderer.console().print(Columns([f"[cyan]{sanitize_markup(t)}[/cyan]" for t in types], expand=True))
         rprint(f"[dim]{len(types)} type(s)[/dim]")
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes types")
 
 
@@ -1490,6 +1587,7 @@ def categories_cmd(
                 tbl.add_row(sanitize_markup(p), sanitize_markup(c))
             renderer.console().print(tbl)
             rprint(f"[dim]{len(flat)} categories[/dim]")
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes categories")
 
 
@@ -1568,6 +1666,7 @@ def widget_catalog_cmd(
             },
             *payload.get("warnings", []),
         ]
+    _attach_nodes_target_fields(payload)
 
     if select is not None:
         from comfy_cli.selector import emit_selected

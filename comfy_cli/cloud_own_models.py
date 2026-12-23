@@ -22,7 +22,7 @@ only Cloud's own models makes no extra request.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -130,6 +130,54 @@ def offline_catalog(input_path: str | None) -> bool:
     ``--input`` dump, or a nonempty ``COMFY_OBJECT_INFO_FILE``, which the
     object_info loader reads exactly like ``--input`` (no fetch, no credential)."""
     return input_path is not None or bool(os.environ.get("COMFY_OBJECT_INFO_FILE"))
+
+
+def ready_added_model_rows(deployment: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Ready ``addedModels`` rows from a deployment record formatted like ``/api/assets`` entries."""
+    raw_added = deployment.get("addedModels")
+    if not isinstance(raw_added, list):
+        return []
+    rows: list[dict[str, Any]] = []
+    for entry in raw_added:
+        if not isinstance(entry, dict) or entry.get("status") != "ready":
+            continue
+        filename = entry.get("filename")
+        if not isinstance(filename, str) or not filename:
+            continue
+        row: dict[str, Any] = {"name": filename}
+        size = entry.get("sizeBytes")
+        if isinstance(size, int) and not isinstance(size, bool):
+            row["size"] = size
+        rows.append(row)
+    return rows
+
+
+def for_deployment(deployment: Mapping[str, Any]) -> OwnModels | None:
+    """:class:`OwnModels` for a deployment's ready ``addedModels`` plus its workspace store when enabled."""
+    added = ready_added_model_rows(deployment)
+    reads_store = deployment.get("readsWorkspaceModelStore") is True
+    if not added and not reads_store:
+        return None
+    target = None
+
+    def lookup(name: str) -> list[dict[str, Any]]:
+        nonlocal target
+        matched = [row for row in added if name in row["name"]]
+        if not reads_store:
+            return matched
+        from comfy_cli.command.workflow_check import _fetch_model_assets
+        from comfy_cli.target import resolve_target
+
+        if target is None:
+            target = resolve_target(where="cloud", allow_clear=False)
+        store_rows = _fetch_model_assets(target, name, include_public=False)
+        seen = {row.get("name") for row in matched}
+        for row in store_rows:
+            if row.get("name") not in seen:
+                matched.append(row)
+        return matched
+
+    return OwnModels(lookup)
 
 
 def for_cloud() -> OwnModels:

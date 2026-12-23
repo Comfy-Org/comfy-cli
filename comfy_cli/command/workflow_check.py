@@ -39,7 +39,22 @@ def _plural(count: int, word: str, verb: str = "") -> str:
     return f"{count} {noun}"
 
 
-def _load(renderer, workflow: str) -> tuple[Path, Any]:
+_CHECK_SUPPORTED = ("cloud", "deployment")
+
+
+def _check_error_details(base: dict[str, Any], *, decision: Any = None, dep_catalog: Any = None) -> dict[str, Any]:
+    if decision is not None and decision.is_deployment:
+        from comfy_cli import where as where_module
+
+        return where_module.deployment_preflight_details(
+            decision,
+            catalog_result=dep_catalog,
+            extra=base,
+        )
+    return base
+
+
+def _load(renderer, workflow: str, *, decision: Any = None) -> tuple[Path, Any]:
     from comfy_cli.workflow_coverage import workflow_format
 
     path = Path(workflow).expanduser()
@@ -48,7 +63,7 @@ def _load(renderer, workflow: str) -> tuple[Path, Any]:
             code="workflow_not_found",
             message=f"Workflow file not found: {workflow}",
             hint="check the path",
-            details={"path": str(path)},
+            details=_check_error_details({"path": str(path)}, decision=decision),
         )
         raise typer.Exit(code=1)
     try:
@@ -58,7 +73,7 @@ def _load(renderer, workflow: str) -> tuple[Path, Any]:
             code="workflow_read_error",
             message=f"Unable to read workflow file: {e}",
             hint="check file permissions and encoding",
-            details={"path": str(path)},
+            details=_check_error_details({"path": str(path)}, decision=decision),
         )
         raise typer.Exit(code=1) from e
     try:
@@ -68,7 +83,7 @@ def _load(renderer, workflow: str) -> tuple[Path, Any]:
             code="workflow_invalid_json",
             message=f"Workflow file is not valid JSON: {e}",
             hint="save the workflow again from ComfyUI",
-            details={"path": str(path)},
+            details=_check_error_details({"path": str(path)}, decision=decision),
         )
         raise typer.Exit(code=1) from e
     if workflow_format(data) is None:
@@ -76,7 +91,7 @@ def _load(renderer, workflow: str) -> tuple[Path, Any]:
             code="workflow_format_unknown",
             message="The file is JSON but not a ComfyUI workflow: no `nodes[]` and not an API export.",
             hint="pass a workflow saved from ComfyUI (Workflow > Save) or its API export (Workflow > Export (API))",
-            details={"path": str(path)},
+            details=_check_error_details({"path": str(path)}, decision=decision),
         )
         raise typer.Exit(code=1)
     return path.resolve(), data
@@ -196,17 +211,113 @@ def _cloud_file(target, cloud_value: str, warnings: list[dict]) -> tuple[int | N
     return (size if isinstance(size, int) else None), (hashes.pop() if len(hashes) == 1 else None)
 
 
+def _deployment_own_models(renderer, deployment: dict[str, Any]):
+    from comfy_cli import cloud_own_models
+
+    added = cloud_own_models.ready_added_model_rows(deployment)
+    reads_store = deployment.get("readsWorkspaceModelStore") is True
+    store_lookup = None
+
+    def lookup(name: str) -> list[dict[str, Any]]:
+        nonlocal store_lookup
+        matched = [row for row in added if name in row["name"]]
+        if not reads_store:
+            return matched
+        if store_lookup is None:
+            from comfy_cli.target import resolve_target
+
+            store_target = resolve_target(where="cloud", allow_clear=False)
+            store_lookup = _own_models(renderer, store_target)
+        seen = {row.get("name") for row in matched}
+        for row in store_lookup(name):
+            if row.get("name") not in seen:
+                matched.append(row)
+        return matched
+
+    return lookup
+
+
+def _load_check_target(
+    renderer,
+    *,
+    decision: Any,
+    where: str | None,
+    stale: dict[str, str],
+) -> tuple[dict[str, Any], Any, Any, Any]:
+    from comfy_cli import where as where_module
+    from comfy_cli.comfy_client import CloudProjectRefused
+    from comfy_cli.command._cloud_errors import cloud_project_refused_error
+    from comfy_cli.command.cloud_http import cloud_target_or_local_error
+    from comfy_cli.cql.engine import LoadError
+    from comfy_cli.cql.loader import last_deployment_catalog, load_deployment_catalog, resilient_load_object_info
+    from comfy_cli.deploy_api_errors import DeployAPIError
+
+    if decision.is_deployment:
+        renderer.where = None
+        assert decision.deployment_id is not None
+        try:
+            dep_catalog = load_deployment_catalog(decision.deployment_id)
+        except DeployAPIError as e:
+            where_module.emit_deployment_preflight_error(
+                renderer,
+                e,
+                decision=decision,
+                command="workflow check",
+                catalog_result=last_deployment_catalog(),
+            )
+            raise typer.Exit(code=1) from e
+        return (
+            dep_catalog.object_info,
+            None,
+            _deployment_own_models(renderer, dep_catalog.deployment),
+            dep_catalog,
+        )
+
+    target = cloud_target_or_local_error(where, renderer, command="workflow check")
+    renderer.where = "cloud"
+    if not (target.auth_token or target.api_key):
+        renderer.error(
+            code="auth_not_signed_in",
+            message="`comfy workflow check --where cloud` reads your models on Comfy Cloud and needs a sign-in.",
+            hint="run `comfy cloud login`",
+        )
+        raise typer.Exit(code=1)
+    try:
+        object_info = resilient_load_object_info(
+            mode="cloud", on_stale=lambda source, reason: stale.update(source=source, reason=reason)
+        )
+    except CloudProjectRefused as e:
+        renderer.error(
+            **cloud_project_refused_error(
+                e.project_id, e.reason, e.server_message, {"status": e.status, "operation": "object_info"}
+            )
+        )
+        raise typer.Exit(code=1) from e
+    except LoadError as e:
+        renderer.error(
+            code="cql_no_graph",
+            message=f"Could not read Comfy Cloud's node list: {e}",
+            hint="check `comfy cloud status`, then run the check again",
+        )
+        raise typer.Exit(code=1) from e
+    return (object_info, target, _own_models(renderer, target), None)
+
+
 def _print_summary(renderer, payload: dict[str, Any]) -> None:
     models = payload["models"]
     remaps = [m for m in models if m["status"] == "remap"]
     unproven = [m for m in models if m["identity"] not in (None, "same")]
-    renderer.info(
-        _SUMMARY[payload["verdict"]].format(
-            remaps=_plural(len(remaps), "model", "is"),
-            unproven=_plural(len(unproven), "model", "is"),
-            blocking=_plural(len(payload["blocking"]), "item"),
+    catalog = payload.get("catalog")
+    if payload["verdict"] == "covered_needs_check" and not unproven and isinstance(catalog, dict):
+        renderer.info(f"Nothing is proven missing, but Release catalogue coverage is {catalog.get('coverage')}.")
+    else:
+        renderer.info(
+            _SUMMARY[payload["verdict"]].format(
+                remaps=_plural(len(remaps), "model", "is"),
+                unproven=_plural(len(unproven), "model", "is"),
+                blocking=_plural(len(payload["blocking"]), "item"),
+            )
         )
-    )
     for item in payload["blocking"]:
         if item["kind"] == "node":
             renderer.warn(f"  node type {item['class_type']} (node {', '.join(item['node_ids'])}): not on Comfy Cloud")
@@ -261,70 +372,46 @@ def check_cmd(
     ] = None,
     cloud_project: CloudProjectOption = None,
 ):
-    """Report whether Comfy Cloud runs a workflow as it is, with model remaps, or only with a build."""
+    """Report whether Comfy Cloud or a deployment runs a workflow as it is, with model remaps, or only with a build."""
     from comfy_cli import where as where_module
     from comfy_cli import workflow_coverage as cov
-    from comfy_cli.comfy_client import CloudProjectRefused
-    from comfy_cli.command._cloud_errors import cloud_project_refused_error
-    from comfy_cli.command.cloud_http import cloud_target_or_local_error
-    from comfy_cli.cql.engine import LoadError
-    from comfy_cli.cql.loader import resilient_load_object_info
     from comfy_cli.file_utils import atomic_write_text
     from comfy_cli.hashing import blake3_file
     from comfy_cli.workflow_to_api import WorkflowConversionError
 
     renderer = get_renderer()
-    early_decision = where_module.resolve_default_or_exit(where, command="workflow check", supported=("cloud",))
-    # Deployment-targeted `workflow check` lands in the second PR of the
-    # deployment-targets wave alongside the Release catalogue source.
-    where_module.refuse_deployment_target(early_decision, command="workflow check", supported=("cloud",))
+    early_decision = where_module.resolve_default_or_exit(where, command="workflow check", supported=_CHECK_SUPPORTED)
+    if early_decision.is_deployment:
+        renderer.where = None
     if apply_remaps != (out is not None):
         renderer.error(
             code="missing_argument",
             message="--apply-remaps and --out go together: --out names the file the remapped copy is written to.",
             hint="pass both, e.g. `--apply-remaps --out remapped.json`, or neither",
-            details={"missing": "--out" if apply_remaps else "--apply-remaps"},
+            details=_check_error_details(
+                {"missing": "--out" if apply_remaps else "--apply-remaps"},
+                decision=early_decision,
+            ),
         )
         raise typer.Exit(code=1)
-    path, data = _load(renderer, workflow)
+    path, data = _load(renderer, workflow, decision=early_decision)
     out_path = Path(out).expanduser().resolve() if out is not None else None
     if out_path is not None and out_path == path:
         renderer.error(
             code="workflow_out_is_input",
             message="--out names the workflow being checked; the check never changes its input.",
             hint="pass a new file name to --out",
-            details={"path": str(path)},
+            details=_check_error_details({"path": str(path)}, decision=early_decision),
         )
         raise typer.Exit(code=1)
 
-    target = cloud_target_or_local_error(where, renderer, command="workflow check")
-    renderer.where = "cloud"
-    if not (target.auth_token or target.api_key):
-        renderer.error(
-            code="auth_not_signed_in",
-            message="`comfy workflow check --where cloud` reads your models on Comfy Cloud and needs a sign-in.",
-            hint="run `comfy cloud login`",
-        )
-        raise typer.Exit(code=1)
     stale: dict[str, str] = {}
-    try:
-        object_info = resilient_load_object_info(
-            mode="cloud", on_stale=lambda source, reason: stale.update(source=source, reason=reason)
-        )
-    except CloudProjectRefused as e:
-        renderer.error(
-            **cloud_project_refused_error(
-                e.project_id, e.reason, e.server_message, {"status": e.status, "operation": "object_info"}
-            )
-        )
-        raise typer.Exit(code=1) from e
-    except LoadError as e:
-        renderer.error(
-            code="cql_no_graph",
-            message=f"Could not read Comfy Cloud's node list: {e}",
-            hint="check `comfy cloud status`, then run the check again",
-        )
-        raise typer.Exit(code=1) from e
+    object_info, target, own_lookup, dep_catalog = _load_check_target(
+        renderer,
+        decision=early_decision,
+        where=where,
+        stale=stale,
+    )
 
     try:
         uses = cov.find_uses(data, object_info)
@@ -333,11 +420,26 @@ def check_cmd(
             code="workflow_conversion_failed",
             message=f"Could not read the workflow the way ComfyUI submits it: {e}",
             hint="open it in ComfyUI and save it again, or check its API export (Workflow > Export (API))",
-            details={"path": str(path)},
+            details=_check_error_details({"path": str(path)}, decision=early_decision, dep_catalog=dep_catalog),
         )
         raise typer.Exit(code=1) from e
-    models = cov.resolve_models(uses, object_info, _own_models(renderer, target))
+    models = cov.resolve_models(uses, object_info, own_lookup)
+    if dep_catalog is not None and dep_catalog.pending_move:
+        for model in models:
+            if model["status"] == "missing":
+                model["status"] = "not_checked"
     warnings: list[dict[str, Any]] = []
+    if dep_catalog is not None and dep_catalog.coverage != "complete":
+        warnings.append(
+            {
+                "code": "catalog_incomplete",
+                "message": (
+                    f"Release catalogue coverage is {dep_catalog.coverage}; "
+                    "missing nodes cannot be proven from preflight evidence."
+                ),
+                "details": dep_catalog.catalog_evidence,
+            }
+        )
     if stale:
         # Cloud's node list could not be refreshed: an older copy answered, and a
         # node removed since may still read as available.
@@ -375,13 +477,14 @@ def check_cmd(
             continue
         local = None if index is None else index.get(model["filename"], [])
         size, digest = model.get("cloud_size"), model.get("cloud_hash")
-        if model["source"] == "cloud" and local:
+        if model["source"] == "cloud" and local and target is not None:
             if model["cloud_value"] not in cloud_files:
                 cloud_files[model["cloud_value"]] = _cloud_file(target, model["cloud_value"], warnings)
             size, digest = cloud_files[model["cloud_value"]]
         model["identity"], _ = cov.identity(local, size, digest, hash_file)
 
-    blocked = cov.blocking(uses, object_info, models)
+    catalog_complete = dep_catalog is None or dep_catalog.coverage == "complete"
+    blocked = cov.blocking(uses, object_info, models, catalog_complete=catalog_complete)
     remaps_applied = 0
     if out_path is not None:
         not_applied: list[dict[str, Any]] = []
@@ -394,7 +497,7 @@ def check_cmd(
                 code="workflow_write_error",
                 message=f"could not write the remapped workflow to {out_path}: {e}",
                 hint="check the --out path is writable and the disk has space",
-                details={"path": str(out_path)},
+                details=_check_error_details({"path": str(out_path)}, decision=early_decision, dep_catalog=dep_catalog),
             )
             raise typer.Exit(code=1) from e
         for model in not_applied:
@@ -412,10 +515,17 @@ def check_cmd(
     for model in models:
         for key in ("loc", "cloud_size", "cloud_hash"):
             model.pop(key, None)
+    computed_verdict = cov.verdict(blocked, models)
+    if (
+        not catalog_complete
+        and computed_verdict == "covered"
+        and (dep_catalog.coverage == "unavailable" or any(ct not in object_info for ct in uses["nodes"]))
+    ):
+        computed_verdict = "covered_needs_check"
     payload: dict[str, Any] = {
         "workflow": str(path),
         "format": uses["format"],
-        "verdict": cov.verdict(blocked, models),
+        "verdict": computed_verdict,
         "stale": bool(stale),
         "blocking": blocked,
         "models": models,
@@ -428,6 +538,8 @@ def check_cmd(
         "remaps_applied": remaps_applied,
         "warnings": warnings,
     }
+    where_module.attach_deployment_target_fields(payload, decision=early_decision, catalog_result=dep_catalog)
     if renderer.is_pretty():
         _print_summary(renderer, payload)
-    renderer.emit(payload, command="workflow check", where="cloud", changed=out_path is not None)
+    emit_where = None if early_decision.is_deployment else "cloud"
+    renderer.emit(payload, command="workflow check", where=emit_where, changed=out_path is not None)

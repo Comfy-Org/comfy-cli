@@ -16,14 +16,20 @@ module never opens a socket itself.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import sys
 import time
+import urllib.error
+import urllib.parse
+from collections.abc import Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from comfy_cli.file_utils import atomic_write_text, cache_dir
+from comfy_cli.file_utils import atomic_write_bytes, atomic_write_text, cache_dir
 
 # ---------------------------------------------------------------------------
 # Resilient object_info loading (cache + refresh-retry + stale fallback)
@@ -140,6 +146,312 @@ def read_fresh_object_info_cache(host_key: str, ttl: float) -> dict[str, Any] | 
     return read_object_info_cache(host_key)
 
 
+@dataclass(frozen=True, slots=True)
+class DeploymentCatalogResult:
+    """Loaded Release catalogue and control-plane evidence for a deployment target."""
+
+    deployment_id: str
+    deployment: dict[str, Any]
+    endpoint_origin: str | None
+    release_id: str | None
+    pending_move: bool
+    coverage: str  # "complete" | "partial" | "unavailable"
+    object_info: dict[str, Any]
+    raw_bytes: bytes | None = None
+
+    @property
+    def catalog_evidence(self) -> dict[str, Any]:
+        return {"release_id": self.release_id, "coverage": self.coverage}
+
+
+_LAST_DEPLOYMENT_CATALOG: ContextVar[DeploymentCatalogResult | None] = ContextVar(
+    "comfy_last_deployment_catalog", default=None
+)
+
+
+def last_deployment_catalog() -> DeploymentCatalogResult | None:
+    """Return the ``DeploymentCatalogResult`` from the most recent deployment catalogue load."""
+    return _LAST_DEPLOYMENT_CATALOG.get()
+
+
+def clear_last_deployment_catalog() -> None:
+    """Clear the active ``DeploymentCatalogResult`` context."""
+    _LAST_DEPLOYMENT_CATALOG.set(None)
+
+
+def release_catalog_cache_paths(builder_base_url: str, release_id: str) -> tuple[Path, Path]:
+    """Immutable cache paths keyed strictly by Builder authority and Release ID (never deployment ID)."""
+    key = f"{builder_base_url.rstrip('/')}#release={release_id}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+    root = cache_dir()
+    return (
+        root / f"release_catalog-{digest}.json",
+        root / f"release_catalog-{digest}.meta.json",
+    )
+
+
+def write_release_catalog_cache(
+    builder_base_url: str,
+    release_id: str,
+    raw_bytes: bytes,
+    *,
+    complete: bool,
+) -> None:
+    """Persist verbatim Release catalogue bytes alongside completeness metadata."""
+    raw_path, meta_path = release_catalog_cache_paths(builder_base_url, release_id)
+    try:
+        atomic_write_bytes(raw_path, raw_bytes)
+        atomic_write_text(meta_path, json.dumps({"release_id": release_id, "complete": complete}))
+    except OSError:
+        pass
+
+
+def read_release_catalog_cache(
+    builder_base_url: str,
+    release_id: str,
+) -> tuple[dict[str, Any], bytes, bool] | None:
+    """Return ``(parsed_object_info, raw_bytes, complete)`` from the Release ID cache, or ``None``."""
+    raw_path, meta_path = release_catalog_cache_paths(builder_base_url, release_id)
+    try:
+        meta_raw = meta_path.read_text(encoding="utf-8")
+        raw_bytes = raw_path.read_bytes()
+    except OSError:
+        return None
+    try:
+        meta = json.loads(meta_raw)
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(meta, dict) or meta.get("release_id") != release_id:
+        return None
+    complete = meta.get("complete")
+    if not isinstance(complete, bool) or not isinstance(data, dict):
+        return None
+    return (data, raw_bytes, complete)
+
+
+def _has_pending_release_move(deployment: Mapping[str, Any], serving_release_id: str | None) -> bool:
+    pending = deployment.get("pendingUpdate")
+    if isinstance(pending, dict) and not (
+        pending.get("kind") == "compute" and pending.get("releaseId") == serving_release_id
+    ):
+        return True
+    releases = deployment.get("releases")
+    if isinstance(releases, list):
+        current_ids = {
+            row.get("releaseId")
+            for row in releases
+            if isinstance(row, dict)
+            and row.get("current") is True
+            and isinstance(row.get("releaseId"), str)
+            and row.get("releaseId")
+        }
+        if len(current_ids) > 1 or (serving_release_id and current_ids and serving_release_id not in current_ids):
+            return True
+    return False
+
+
+def _resolve_deployment_builder_url(deployment_id: str, endpoint_origin: str) -> str:
+    from comfy_cli.builder_api import DEFAULT_BUILDER_URL, STAGING_BUILDER_URL
+    from comfy_cli.deploy_api_errors import assert_safe_deploy_url
+    from comfy_cli.deploy_download import DeployEndpointUnknownError, _published_deploy_suffix
+
+    host = (urllib.parse.urlsplit(endpoint_origin).hostname or "").lower()
+    is_staging_endpoint = host.endswith(".stg.run.comfy.app")
+    is_prod_endpoint = not is_staging_endpoint and host.endswith(".run.comfy.app")
+
+    explicit = os.environ.get("COMFY_BUILDER_URL")
+    if explicit and explicit.strip():
+        cleaned = explicit.strip().rstrip("/")
+        assert_safe_deploy_url(cleaned, source="COMFY_BUILDER_URL")
+        if os.environ.get("COMFY_DEPLOY_HOST_SUFFIXES") is None:
+            published = _published_deploy_suffix(cleaned)
+            if published is not None:
+                builder_origin, builder_suffix = published
+                if (is_staging_endpoint and builder_suffix != ".stg.run.comfy.app") or (
+                    is_prod_endpoint and builder_suffix != ".run.comfy.app"
+                ):
+                    raise DeployEndpointUnknownError(
+                        "conflicting builder and deployment authorities select different environments; "
+                        "align COMFY_BUILDER_URL and COMFY_DEPLOY_URL with the credential environment",
+                        details={"deployment_id": deployment_id, "builder_url": builder_origin},
+                    )
+        return cleaned
+    return STAGING_BUILDER_URL if is_staging_endpoint else DEFAULT_BUILDER_URL
+
+
+def _fetch_release_catalog(
+    builder_url: str,
+    deployment_id: str,
+    release_id: str,
+) -> tuple[dict[str, Any], bytes | None, bool | None]:
+    from comfy_cli.builder_api import BuilderAuthError, BuilderClient, BuilderCredentialRefused
+    from comfy_cli.deploy_api_errors import DeployAPIError
+    from comfy_cli.http import ResponseTooLarge
+
+    cached = read_release_catalog_cache(builder_url, release_id)
+    if cached is not None:
+        return cached
+
+    try:
+        builder_client = BuilderClient.from_credentials(builder_url)
+    except BuilderAuthError as exc:
+        raise DeployAPIError(
+            "deploy_not_signed_in",
+            str(exc),
+            status=401,
+            details={"deployment_id": deployment_id, "release_id": release_id},
+        ) from exc
+
+    for attempt in range(2):
+        try:
+            resp = builder_client.get_release_catalog(release_id, partial=True)
+        except BuilderCredentialRefused as exc:
+            exc.close()
+            raise DeployAPIError(
+                "deploy_not_signed_in",
+                "the builder refused the credential (401)",
+                status=401,
+                hint=exc.hint,
+                details={"deployment_id": deployment_id, "release_id": release_id},
+            ) from exc
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code == 401:
+                raise DeployAPIError(
+                    "deploy_not_signed_in",
+                    "the builder refused the credential (401)",
+                    status=401,
+                    details={"deployment_id": deployment_id, "release_id": release_id},
+                ) from exc
+            if code == 403:
+                raise DeployAPIError(
+                    "deploy_forbidden",
+                    f"missing access to release catalogue for {release_id}",
+                    status=403,
+                    details={"deployment_id": deployment_id, "release_id": release_id, "status": 403},
+                ) from exc
+            if code == 404 or (400 <= code < 500 and code != 429):
+                return ({}, None, None)
+            if attempt == 0:
+                continue
+            return ({}, None, None)
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError, ResponseTooLarge):
+            if attempt == 0:
+                continue
+            return ({}, None, None)
+
+        try:
+            parsed = json.loads(resp.raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            parsed = None
+        if not isinstance(parsed, dict):
+            if attempt == 0:
+                continue
+            return ({}, None, None)
+        write_release_catalog_cache(builder_url, release_id, resp.raw_bytes, complete=resp.complete)
+        return (parsed, resp.raw_bytes, resp.complete)
+
+    return ({}, None, None)
+
+
+def load_deployment_catalog(
+    deployment_id: str,
+    *,
+    input_path: str | None = None,
+) -> DeploymentCatalogResult:
+    """Resolve a deployment's serving Release catalogue with coverage classification."""
+    from comfy_cli.cql.engine import _load_from_file
+    from comfy_cli.deploy_api import DeployClient
+    from comfy_cli.deploy_api_errors import DeployAPIError
+    from comfy_cli.deploy_download import validate_endpoint_origin
+
+    _LAST_DEPLOYMENT_CATALOG.set(None)
+    if input_path is not None:
+        data = _load_from_file(input_path)
+        offline_result = DeploymentCatalogResult(
+            deployment_id=deployment_id,
+            deployment={},
+            endpoint_origin=None,
+            release_id=None,
+            pending_move=False,
+            coverage="complete",
+            object_info=data,
+            raw_bytes=None,
+        )
+        _LAST_DEPLOYMENT_CATALOG.set(offline_result)
+        return offline_result
+
+    deploy_client = DeployClient.from_credentials()
+    deployment = deploy_client.get_deployment(deployment_id)
+    status = deployment.get("status")
+    if not isinstance(status, str) or not status.strip():
+        raise DeployAPIError(
+            "deploy_server_error",
+            f"deployment {deployment_id} response is missing status",
+            details={"deployment_id": deployment_id},
+        )
+    if status != "ready":
+        raise DeployAPIError(
+            "deploy_not_ready",
+            f"deployment {deployment_id} is {status}, not ready",
+            details={"deployment_id": deployment_id, "status": status},
+        )
+
+    endpoint_value = deployment.get("endpointUrl")
+    endpoint_url = endpoint_value if isinstance(endpoint_value, str) else None
+    api_key = deploy_client.target.api_key
+    sign_in_base_url = None if api_key else deploy_client.sign_in_base_url
+    endpoint_origin = validate_endpoint_origin(
+        deployment_id,
+        endpoint_url,
+        sign_in_base_url=sign_in_base_url if isinstance(sign_in_base_url, str) else None,
+    )
+
+    raw_release = deployment.get("releaseId")
+    release_id = raw_release.strip() if isinstance(raw_release, str) and raw_release.strip() else None
+    if release_id is not None and set(release_id) == {"."}:
+        release_id = None
+    pending_move = _has_pending_release_move(deployment, release_id)
+
+    provisional = DeploymentCatalogResult(
+        deployment_id=deployment_id,
+        deployment=deployment,
+        endpoint_origin=endpoint_origin,
+        release_id=release_id,
+        pending_move=pending_move,
+        coverage="unavailable",
+        object_info={},
+        raw_bytes=None,
+    )
+    _LAST_DEPLOYMENT_CATALOG.set(provisional)
+    if release_id is None:
+        return provisional
+
+    builder_url = _resolve_deployment_builder_url(deployment_id, endpoint_origin)
+    parsed, raw_bytes, complete_flag = _fetch_release_catalog(builder_url, deployment_id, release_id)
+    if complete_flag is None:
+        coverage = "unavailable"
+    elif complete_flag and not pending_move:
+        coverage = "complete"
+    else:
+        coverage = "partial"
+
+    resolved = DeploymentCatalogResult(
+        deployment_id=deployment_id,
+        deployment=deployment,
+        endpoint_origin=endpoint_origin,
+        release_id=release_id,
+        pending_move=pending_move,
+        coverage=coverage,
+        object_info=parsed,
+        raw_bytes=raw_bytes,
+    )
+    _LAST_DEPLOYMENT_CATALOG.set(resolved)
+    return resolved
+
+
 def _resolve_host_key(mode: str, host: str | None, port: int | None) -> str:
     """Resolve the cache key (the target base URL) without doing any I/O.
 
@@ -189,6 +501,14 @@ def resilient_load_object_info(
     stderr); tests pass their own to assert on it.
     """
     from comfy_cli.cql.engine import LoadError, _load_from_file, _load_from_target
+
+    _LAST_DEPLOYMENT_CATALOG.set(None)
+    if isinstance(mode, str) and mode.strip().lower().startswith("deployment:"):
+        from comfy_cli import where as where_module
+
+        _, dep_id, _ = where_module.parse_target(mode)
+        assert dep_id is not None
+        return load_deployment_catalog(dep_id, input_path=input_path).object_info
 
     if input_path is not None:
         # Explicit dump wins and is intentionally not cached — the user is

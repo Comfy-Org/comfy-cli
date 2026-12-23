@@ -108,21 +108,20 @@ ComfyUI instance when a deployment cannot serve a call.
   over hostname-mode gateway endpoints and are refused at origin validation.
 - Implementation lands in four separately safe waves:
   1. Target parsing, reserved-form and unsupported-command refusals, Ignore
-     command bypass, and environment-keyed origin validation (this wave; routed
-     Support commands and saved defaults `defaults.where` / `where_default`
-     currently emit `where_unsupported` with `details.reason =
-     "not_yet_supported"`, pinned by
-     `tests/comfy_cli/command/test_where_deployment_refusals.py`).
+     command bypass, and environment-keyed origin validation (landed).
   2. Release catalogue source in `resilient_load_object_info`, `nodes` readers,
-     `validate`, `workflow validate`, and `workflow check`.
+     `validate`, `workflow validate`, and `workflow check` (this wave).
   3. Deployment `run`, `jobs status`, `jobs wait`, and `download` with gateway
      receipt fields and unknown-outcome submission handling.
   4. User documentation and bundled skills for `--where deployment:<id>`.
-  Remaining routed Support commands (`jobs ls`, `jobs watch`, `jobs cancel`,
-  `upload`, `workflow list/get/save/delete`, `models *`, `assets *`,
-  `templates *`, `run-template`, `generate`, `logs`, `setup`, `project init`,
-  and saved deployment defaults) stay explicitly refused with
-  `details.reason = "not_yet_supported"` until their follow-up wave lands.
+  Remaining routed Support commands (`run`, `jobs *`, `download`, `upload`,
+  `workflow add-node/set-widget/print/clear/reset-doc/apply/capture/foreach`,
+  `workflow list/get/save/delete`, `workflow models`, `models *`, `assets *`,
+  `templates check/get`, `run-template`, `run-cli`, `generate`, `logs`,
+  `set-default`, `setup`, `project init`, and saved deployment defaults) stay
+  explicitly refused with `details.reason = "not_yet_supported"` until their
+  wave lands, pinned by
+  `tests/comfy_cli/command/test_where_deployment_refusals.py`.
   Target-independent calls (`workflow clear` and `workflow reset-doc` without
   an explicit `--where` flag, `set-default` calls that do not persist
   `--where`, and interactive `setup` without `--where`) ignore ambient
@@ -132,10 +131,13 @@ ComfyUI instance when a deployment cannot serve a call.
 
 `tests/comfy_cli/auth/test_where.py`,
 `tests/comfy_cli/command/test_where_deployment_refusals.py`,
-`tests/comfy_cli/command/test_deploy_download.py`, and
+`tests/comfy_cli/command/test_deploy_download.py`,
+`tests/comfy_cli/cql/test_release_catalog_loader.py`,
+`tests/comfy_cli/command/test_deployment_catalog_commands.py`, and
 `tests/comfy_cli/output/test_error_code_registry.py` pin target parsing,
-precedence, refusal details, Ignore-command behaviour, and environment-keyed
-origin validation.
+precedence, refusal details, Ignore-command behaviour, environment-keyed
+origin validation, Release catalogue loading and caching, and deployment-targeted
+`nodes` and workflow-validation commands.
 
 ## Revisit triggers
 

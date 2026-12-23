@@ -621,13 +621,23 @@ def add_sources(
         model["local_paths"] = [path for path, _ in (index or {}).get(name, [])]
 
 
-def blocking(uses: Mapping[str, Any], object_info: Mapping[str, Any], models: list[dict[str, Any]]) -> list[dict]:
-    """What stops the workflow from running on Comfy Cloud: each missing node type, then each model."""
-    found: list[dict[str, Any]] = [
-        {"kind": "node", "class_type": class_type, "node_ids": node_ids, "reason": "not_on_cloud"}
-        for class_type, node_ids in uses["nodes"].items()
-        if class_type not in object_info
-    ]
+def blocking(
+    uses: Mapping[str, Any],
+    object_info: Mapping[str, Any],
+    models: list[dict[str, Any]],
+    *,
+    catalog_complete: bool = True,
+) -> list[dict]:
+    """What stops the workflow from running on the target: each missing node type, then each model."""
+    found: list[dict[str, Any]] = (
+        [
+            {"kind": "node", "class_type": class_type, "node_ids": node_ids, "reason": "not_on_cloud"}
+            for class_type, node_ids in uses["nodes"].items()
+            if class_type not in object_info
+        ]
+        if catalog_complete
+        else []
+    )
     for model in models:
         reason = None
         if model["status"] == "missing":

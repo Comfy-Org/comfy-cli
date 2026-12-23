@@ -30,16 +30,26 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO, Final
 
 import requests
 
 from comfy_cli import credentials
 from comfy_cli.builder_pagination import PAGE_LIMIT, cursor_pages
 from comfy_cli.credentials import Credential
-from comfy_cli.http import request_json
+from comfy_cli.http import (
+    DEFAULT_HTTP_TIMEOUT,
+    assert_safe_url,
+    authed_urlopen,
+    read_capped,
+    request_json,
+    target_auth_headers,
+)
 from comfy_cli.target import Target
 from comfy_cli.workflow_source import workflow_source_headers
+
+DEFAULT_BUILDER_URL: Final = "https://platformapi.comfy.org/builder"
+STAGING_BUILDER_URL: Final = "https://stagingplatformapi.comfy.org/builder"
 
 # Builder JSON responses are small (ids, status, a manifest pointer); cap well
 # above that but far below anything that could OOM the CLI.
@@ -48,6 +58,8 @@ _MAX_JSON = 5 * 1024 * 1024
 # JSON envelope escapes it on top, so the logs call needs a cap well above 8 MiB
 # or a large log is rejected client-side. Generous headroom for a future raise.
 _MAX_LOG_JSON = 32 * 1024 * 1024
+# Release catalogues match comfy-builder's 64 MiB maxCatalogBytes ceiling.
+_MAX_CATALOG_BYTES: Final = 64 * 1024 * 1024
 # Presigned model PUTs can be many GB: generous read timeout, sane connect.
 _UPLOAD_TIMEOUT = (10, 600)
 # The shared HTTP layer's own default, named here so one call can raise it.
@@ -222,6 +234,12 @@ def _expiring(part: BlobPart) -> bool:
     return part.expires_at is not None and part.expires_at - _LINK_MARGIN <= datetime.now(timezone.utc)
 
 
+@dataclass(frozen=True, slots=True)
+class ReleaseCatalogResponse:
+    raw_bytes: bytes
+    complete: bool
+
+
 class BuilderAuthError(Exception):
     """No workspace API key and no usable Cloud JWT to authenticate with."""
 
@@ -338,6 +356,40 @@ class BuilderClient:
             before_retry()
         try:
             return request_json(url, self.target, **kwargs)
+        except urllib.error.HTTPError as error:
+            if error.code != 401:
+                raise
+            raise BuilderCredentialRefused(error, self._refused_hint) from error
+
+    def _send_raw(
+        self,
+        url: str,
+        *,
+        max_bytes: int,
+        timeout: float = DEFAULT_HTTP_TIMEOUT,
+    ) -> tuple[int, bytes, Any]:
+        """GET raw bytes from a builder endpoint without JSON re-encoding, preserving 401 refresh."""
+        if max_bytes < 1:
+            raise ValueError(f"max_bytes must be >= 1, got {max_bytes}")
+
+        def _fetch() -> tuple[int, bytes, Any]:
+            if target_auth_headers(self.target):
+                assert_safe_url(url)
+            with authed_urlopen(url, self.target, method="GET", timeout=timeout) as resp:
+                return resp.status, read_capped(resp, url, max_bytes=max_bytes), resp.headers
+
+        try:
+            return _fetch()
+        except urllib.error.HTTPError as error:
+            if error.code != 401:
+                raise
+            token = credentials.refreshed_access_token(self.target.auth_token) if self._refreshes_on_401 else None
+            if token is None:
+                raise BuilderCredentialRefused(error, self._refused_hint) from error
+            error.close()
+        self.target = replace(self.target, auth_token=token)
+        try:
+            return _fetch()
         except urllib.error.HTTPError as error:
             if error.code != 401:
                 raise
@@ -758,6 +810,29 @@ class BuilderClient:
         """GET /v1/releases/{id}/manifest -> the release's models and
         runtime policies."""
         return self._get(("releases", release_id, "manifest"))
+
+    def get_release_catalog(self, release_id: str, *, partial: bool = True) -> ReleaseCatalogResponse:
+        """GET /v1/releases/{id}/catalog -> raw ``object_info`` bytes and completeness flag.
+
+        Preserves the server's raw UTF-8 JSON bytes verbatim so required-input
+        key order and 64-bit integer literals are never altered by re-encoding.
+        """
+        release_id = (release_id or "").strip()
+        if not release_id or set(release_id) == {"."}:
+            raise ValueError("release_id must name one release, not an empty or dot-only path segment")
+        encoded_id = urllib.parse.quote(release_id, safe="")
+        url = self.target.url("releases", encoded_id, "catalog")
+        if partial:
+            url = f"{url}?partial=true"
+        _, raw_bytes, headers = self._send_raw(url, max_bytes=_MAX_CATALOG_BYTES)
+        complete_header: str | None = None
+        if headers is not None:
+            for key, value in headers.items():
+                if str(key).lower() == "x-catalog-complete":
+                    complete_header = str(value)
+                    break
+        complete = (complete_header or "true").strip().lower() == "true"
+        return ReleaseCatalogResponse(raw_bytes=raw_bytes, complete=complete)
 
     def get_artifact_download(self, artifact_id: str) -> dict:
         """GET /v1/build-artifacts/{id}/download -> ``{downloadUrl, expiresAt?}``."""

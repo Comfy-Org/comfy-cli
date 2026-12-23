@@ -364,6 +364,88 @@ def empty_catalog_evidence() -> dict[str, Any]:
     return {"release_id": None, "coverage": "unavailable"}
 
 
+def attested_deployment_id(catalog_result: Any) -> str:
+    """Deployment ID attested by the control-plane deployment record, or ``'unattested'``."""
+    deployment = getattr(catalog_result, "deployment", None)
+    if isinstance(deployment, Mapping):
+        dep_id = deployment.get("id")
+        if isinstance(dep_id, str) and dep_id.strip():
+            return dep_id.strip()
+    return "unattested"
+
+
+def catalog_evidence_for(catalog_result: Any) -> dict[str, Any]:
+    """Return ``{'release_id': ..., 'coverage': ...}`` from *catalog_result* or default unavailable."""
+    evidence = getattr(catalog_result, "catalog_evidence", None)
+    if isinstance(evidence, Mapping):
+        return dict(evidence)
+    return empty_catalog_evidence()
+
+
+def attach_deployment_target_fields(
+    payload: dict[str, Any],
+    *,
+    decision: WhereResolution,
+    catalog_result: Any = None,
+) -> dict[str, Any]:
+    """Attach targeted receipt/evidence fields to a non-job deployment result payload."""
+    if not decision.is_deployment:
+        return payload
+    payload["requested_target"] = decision.raw
+    payload["selection_mode"] = "explicit"
+    payload["deployment_id"] = attested_deployment_id(catalog_result)
+    payload["catalog"] = catalog_evidence_for(catalog_result)
+    return payload
+
+
+def deployment_preflight_details(
+    decision: WhereResolution,
+    *,
+    catalog_result: Any = None,
+    phase: str = "preflight",
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build structured refusal details for a deployment-targeted preflight/admission/runtime error."""
+    details: dict[str, Any] = dict(extra) if extra else {}
+    details.update(
+        {
+            "phase": phase,
+            "validation_phase": phase,
+            "requested_target": decision.raw,
+            "selection_mode": "explicit",
+            "catalog": catalog_evidence_for(catalog_result),
+        }
+    )
+    return details
+
+
+def emit_deployment_preflight_error(
+    renderer: Any,
+    error: Any,
+    *,
+    decision: WhereResolution,
+    command: str = "",
+    catalog_result: Any = None,
+    phase: str = "preflight",
+) -> None:
+    """Emit a ``DeployAPIError`` for a deployment-targeted command with phase and catalogue evidence."""
+    renderer.where = None
+    cmd = active_command_name(command)
+    details = deployment_preflight_details(
+        decision,
+        catalog_result=catalog_result,
+        phase=phase,
+        extra=getattr(error, "details", None),
+    )
+    renderer.error(
+        code=error.code,
+        message=str(error),
+        hint=getattr(error, "hint", None),
+        details=details,
+        command=cmd or None,
+    )
+
+
 def refusal_details(
     *,
     command: str,

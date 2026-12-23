@@ -1,0 +1,511 @@
+"""CLI-level tests for deployment-targeted `nodes` readers, `validate`, `workflow validate`, and `workflow check`."""
+
+from __future__ import annotations
+
+import io
+import json
+import urllib.error
+import urllib.request
+from email.message import Message
+from pathlib import Path
+from typing import Any
+
+import jsonschema
+import pytest
+from typer.testing import CliRunner
+
+from comfy_cli import cmdline
+from comfy_cli import where as where_module
+from comfy_cli.discovery import COMMAND_SCHEMAS, _read_schema
+
+_RELEASE_CATALOG_BYTES = (
+    b"{\n"
+    b'  "EmptyImage": {\n'
+    b'    "input": {\n'
+    b'      "required": {\n'
+    b'        "width": ["INT", {"default": 512, "min": 1, "max": 16384}],\n'
+    b'        "height": ["INT", {"default": 512, "min": 1, "max": 16384}],\n'
+    b'        "batch_size": ["INT", {"default": 1, "min": 1, "max": 64}],\n'
+    b'        "color": ["INT", {"default": 0, "min": 0, "max": 16777215}]\n'
+    b"      }\n"
+    b"    },\n"
+    b'    "output": ["IMAGE"],\n'
+    b'    "output_is_list": [false],\n'
+    b'    "output_name": ["IMAGE"],\n'
+    b'    "name": "EmptyImage",\n'
+    b'    "display_name": "EmptyImage",\n'
+    b'    "description": "Create an empty image batch",\n'
+    b'    "category": "image",\n'
+    b'    "output_node": false\n'
+    b"  },\n"
+    b'  "CheckpointLoaderSimple": {\n'
+    b'    "input": {\n'
+    b'      "required": {\n'
+    b'        "ckpt_name": [["sealed_base.safetensors"]]\n'
+    b"      }\n"
+    b"    },\n"
+    b'    "output": ["MODEL", "CLIP", "VAE"],\n'
+    b'    "output_is_list": [false, false, false],\n'
+    b'    "output_name": ["MODEL", "CLIP", "VAE"],\n'
+    b'    "name": "CheckpointLoaderSimple",\n'
+    b'    "display_name": "Load Checkpoint",\n'
+    b'    "description": "Load a checkpoint",\n'
+    b'    "category": "loaders",\n'
+    b'    "output_node": false\n'
+    b"  },\n"
+    b'  "KSampler": {\n'
+    b'    "input": {\n'
+    b'      "required": {\n'
+    b'        "model": ["MODEL"],\n'
+    b'        "z_prompt_tag": ["STRING", {"default": "tag"}],\n'
+    b'        "seed": ["INT", {"default": 0, "min": 0, "max": 18446744073709551615}],\n'
+    b'        "a_steps": ["INT", {"default": 20, "min": 1, "max": 10000}]\n'
+    b"      }\n"
+    b"    },\n"
+    b'    "output": ["IMAGE"],\n'
+    b'    "output_is_list": [false],\n'
+    b'    "output_name": ["IMAGE"],\n'
+    b'    "name": "KSampler",\n'
+    b'    "display_name": "KSampler",\n'
+    b'    "description": "Sample an image",\n'
+    b'    "category": "sampling",\n'
+    b'    "output_node": false\n'
+    b"  },\n"
+    b'  "SaveImage": {\n'
+    b'    "input": {\n'
+    b'      "required": {\n'
+    b'        "images": ["IMAGE"],\n'
+    b'        "filename_prefix": ["STRING", {"default": "ComfyUI"}]\n'
+    b"      }\n"
+    b"    },\n"
+    b'    "output": [],\n'
+    b'    "output_is_list": [],\n'
+    b'    "output_name": [],\n'
+    b'    "name": "SaveImage",\n'
+    b'    "display_name": "Save Image",\n'
+    b'    "description": "Save images",\n'
+    b'    "category": "image",\n'
+    b'    "output_node": true\n'
+    b"  }\n"
+    b"}"
+)
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body: bytes, *, status: int = 200, headers: dict[str, str] | None = None) -> None:
+        self._buf = io.BytesIO(body)
+        self.status = status
+        msg = Message()
+        for k, v in (headers or {}).items():
+            msg[k] = v
+        self.headers = msg
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read(n)
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        return None
+
+
+def _validate_envelope_and_command_schema(envelope: dict[str, Any], command_key: str) -> None:
+    from referencing import Registry, Resource
+
+    schemas_dir = Path(cmdline.__file__).resolve().parent / "schemas"
+    resources = []
+    for p in schemas_dir.glob("*.json"):
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        res = Resource.from_contents(doc)
+        resources.append((p.name, res))
+        resources.append((f"https://comfy.org/schemas/{p.name}", res))
+        if "$id" in doc:
+            resources.append((doc["$id"], res))
+    registry = Registry().with_resources(resources)
+
+    envelope_schema = _read_schema("envelope")
+    jsonschema.Draft202012Validator(envelope_schema, registry=registry).validate(envelope)
+
+    schema_name = COMMAND_SCHEMAS[command_key]
+    data_schema = _read_schema(schema_name)
+    jsonschema.Draft202012Validator(data_schema, registry=registry).validate(envelope["data"])
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setenv("COMFY_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("COMFY_SECRETS_PATH", str(tmp_path / "secrets.json"))
+    monkeypatch.setenv("COMFY_CLOUD_API_KEY", "comfyui-test-key")
+    monkeypatch.delenv("COMFY_WHERE", raising=False)
+    monkeypatch.delenv("COMFY_CLOUD_BASE_URL", raising=False)
+    monkeypatch.delenv("COMFY_DEPLOY_URL", raising=False)
+    monkeypatch.delenv("COMFY_BUILDER_URL", raising=False)
+    monkeypatch.delenv("COMFY_DEPLOY_HOST_SUFFIXES", raising=False)
+    monkeypatch.delenv("COMFY_OBJECT_INFO_FILE", raising=False)
+    monkeypatch.setattr("comfy_cli.cql.engine.Graph._try_default_annotations", lambda self: None)
+    where_module.set_global_flag(None)
+    yield
+    where_module.set_global_flag(None)
+
+
+def _install_mock_services(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    deployment: dict[str, Any] | None = None,
+    catalog_status: int = 200,
+    catalog_bytes: bytes = _RELEASE_CATALOG_BYTES,
+    catalog_complete: bool = True,
+) -> list[str]:
+    dep = deployment or {
+        "id": "dep-demo-001",
+        "status": "ready",
+        "releaseId": "rel-12",
+        "endpointUrl": "https://dep-demo-001.run.comfy.app",
+    }
+    calls: list[str] = []
+
+    def _fake_open(self_opener: Any, req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+        url = req.full_url
+        calls.append(url)
+        if "/v1/deployments/" in url:
+            return _FakeHTTPResponse(json.dumps(dep).encode("utf-8"))
+        if "/v1/releases/" in url and "/catalog" in url:
+            if catalog_status >= 400:
+                raise urllib.error.HTTPError(
+                    url, catalog_status, f"HTTP {catalog_status}", Message(), io.BytesIO(b"{}")
+                )
+            return _FakeHTTPResponse(
+                catalog_bytes,
+                headers={"X-Catalog-Complete": "true" if catalog_complete else "false"},
+            )
+        raise AssertionError(f"unexpected network call: {url}")
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", _fake_open)
+    return calls
+
+
+def _invoke_json(argv: list[str], *, env: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+    run_env = {"NO_COLOR": "1", "COMFY_OUTPUT": "json", "AI_AGENT": "1"}
+    if env:
+        run_env.update(env)
+    result = CliRunner().invoke(cmdline.app, argv, env=run_env)
+    assert result.exception is None or isinstance(result.exception, SystemExit), (
+        f"unexpected exception: {result.exception!r}\nstdout={result.stdout!r}\nstderr={result.stderr!r}"
+    )
+    return result.exit_code, json.loads(result.stdout)
+
+
+class TestDeploymentNodesReaders:
+    @pytest.mark.parametrize(
+        ("argv", "command_key"),
+        [
+            (["nodes", "ls"], "comfy nodes ls"),
+            (["nodes", "show", "KSampler"], "comfy nodes show"),
+            (["nodes", "search", "sampler"], "comfy nodes search"),
+            (["nodes", "categories"], "comfy nodes categories"),
+            (["nodes", "types"], "comfy nodes types"),
+            (["nodes", "path", "MODEL", "IMAGE"], "comfy nodes path"),
+            (["nodes", "upstream", "SaveImage"], "comfy nodes upstream"),
+            (["nodes", "downstream", "CheckpointLoaderSimple"], "comfy nodes downstream"),
+            (["nodes", "widget-catalog"], "comfy nodes widget-catalog"),
+        ],
+    )
+    def test_all_nine_nodes_readers_emit_where_null_receipt_fields_and_match_schemas(
+        self,
+        argv: list[str],
+        command_key: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _install_mock_services(monkeypatch)
+        rc, env = _invoke_json(["--json", *argv, "--where", "deployment:dep-demo-001"])
+        assert rc == 0, env
+        assert env["schema"] == "envelope/1"
+        assert env["ok"] is True
+        assert env["where"] is None
+
+        data = env["data"]
+        assert data["requested_target"] == "deployment:dep-demo-001"
+        assert data["selection_mode"] == "explicit"
+        assert data["deployment_id"] == "dep-demo-001"
+        assert data["catalog"] == {"release_id": "rel-12", "coverage": "complete"}
+        _validate_envelope_and_command_schema(env, command_key)
+
+        if command_key == "comfy nodes show":
+            seed_entry = next(i for i in data["inputs"] if i["name"] == "seed")
+            assert seed_entry["options"]["max"] == 18446744073709551615
+            input_names = [i["name"] for i in data["inputs"]]
+            assert input_names == ["model", "z_prompt_tag", "seed", "a_steps"]
+        elif command_key == "comfy nodes widget-catalog":
+            assert data["types"]["KSampler"]["widget_order"] == [
+                "z_prompt_tag",
+                "seed",
+                "control_after_generate",
+                "a_steps",
+            ]
+
+    def test_nodes_show_under_partial_coverage_does_not_claim_deployment_lacks_node(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_mock_services(monkeypatch, catalog_complete=False)
+        rc, env = _invoke_json(["--json", "nodes", "show", "UnlistedPackNode", "--where", "deployment:dep-demo-001"])
+        assert rc == 1
+        assert env["ok"] is False
+        assert env["where"] is None
+        assert env["error"]["code"] == "node_not_found"
+        assert "coverage: partial" in env["error"]["message"]
+        assert "may still serve it" in env["error"]["message"]
+        details = env["error"]["details"]
+        assert details["phase"] == "preflight"
+        assert details["requested_target"] == "deployment:dep-demo-001"
+        assert details["catalog"] == {"release_id": "rel-12", "coverage": "partial"}
+
+    def test_nodes_stopped_deployment_refuses_with_deploy_not_ready_and_preflight_details(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = _install_mock_services(
+            monkeypatch,
+            deployment={
+                "id": "dep-demo-001",
+                "status": "stopped",
+                "releaseId": "rel-12",
+                "endpointUrl": "https://dep-demo-001.run.comfy.app",
+            },
+        )
+        rc, env = _invoke_json(["--json", "--where", "deployment:dep-demo-001", "nodes", "ls"])
+        assert rc == 1
+        assert env["where"] is None
+        assert env["error"]["code"] == "deploy_not_ready"
+        details = env["error"]["details"]
+        assert details["phase"] == "preflight"
+        assert details["requested_target"] == "deployment:dep-demo-001"
+        assert details["catalog"] == {"release_id": None, "coverage": "unavailable"}
+        assert all("/start" not in u and "/releases/" not in u for u in calls)
+
+
+class TestDeploymentWorkflowValidationAndCheck:
+    def _write_valid_wf(self, tmp_path: Path) -> Path:
+        wf = tmp_path / "valid.json"
+        wf.write_text(
+            json.dumps(
+                {
+                    "1": {
+                        "class_type": "EmptyImage",
+                        "inputs": {"width": 512, "height": 512, "batch_size": 1, "color": 0},
+                    },
+                    "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0], "filename_prefix": "out"}},
+                }
+            )
+        )
+        return wf
+
+    def _write_missing_node_wf(self, tmp_path: Path) -> Path:
+        wf = tmp_path / "bad_node.json"
+        wf.write_text(
+            json.dumps(
+                {
+                    "1": {
+                        "class_type": "EmptyImage",
+                        "inputs": {"width": 512, "height": 512, "batch_size": 1, "color": 0},
+                    },
+                    "2": {"class_type": "SaveImageTypo", "inputs": {"images": ["1", 0], "filename_prefix": "out"}},
+                }
+            )
+        )
+        return wf
+
+    @pytest.mark.parametrize(
+        ("cmd_prefix", "command_key"),
+        [
+            (["validate"], "comfy validate"),
+            (["workflow", "validate"], "comfy workflow validate"),
+        ],
+    )
+    def test_validate_succeeds_with_complete_catalog_and_emits_context_fields(
+        self,
+        cmd_prefix: list[str],
+        command_key: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _install_mock_services(monkeypatch)
+        wf = self._write_valid_wf(tmp_path)
+        rc, env = _invoke_json(
+            ["--json", *cmd_prefix, "--workflow", str(wf)],
+            env={"COMFY_WHERE": "deployment:dep-demo-001"},
+        )
+        assert rc == 0, env
+        assert env["ok"] is True
+        assert env["where"] is None
+        data = env["data"]
+        assert data["valid"] is True
+        assert data["requested_target"] == "deployment:dep-demo-001"
+        assert data["selection_mode"] == "explicit"
+        assert data["deployment_id"] == "dep-demo-001"
+        assert data["catalog"] == {"release_id": "rel-12", "coverage": "complete"}
+        assert data["object_info_source"] == {
+            "mode": "deployment",
+            "deployment_id": "dep-demo-001",
+            "release_id": "rel-12",
+            "coverage": "complete",
+        }
+        _validate_envelope_and_command_schema(env, command_key)
+
+    def test_validate_reports_missing_node_only_when_coverage_is_complete(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_mock_services(monkeypatch, catalog_complete=True)
+        wf = self._write_missing_node_wf(tmp_path)
+        rc, env = _invoke_json(
+            ["--json", "workflow", "validate", "--workflow", str(wf), "--where", "deployment:dep-demo-001"]
+        )
+        assert rc == 1
+        assert env["ok"] is False
+        assert env["where"] is None
+        assert env["error"]["code"] == "workflow_unknown_nodes"
+        details = env["error"]["details"]
+        assert details["phase"] == "preflight"
+        assert details["validation_phase"] == "preflight"
+        assert details["requested_target"] == "deployment:dep-demo-001"
+        assert details["catalog"] == {"release_id": "rel-12", "coverage": "complete"}
+        assert any(e["code"] == "unknown_class_type" for e in details["errors"])
+
+    @pytest.mark.parametrize(
+        ("pending_move", "catalog_status", "catalog_complete", "expected_coverage"),
+        [
+            (True, 200, True, "partial"),
+            (False, 200, False, "partial"),
+            (False, 404, True, "unavailable"),
+            (False, 503, True, "unavailable"),
+        ],
+    )
+    def test_validate_makes_no_missing_node_claim_when_catalog_is_partial_or_unavailable(
+        self,
+        pending_move: bool,
+        catalog_status: int,
+        catalog_complete: bool,
+        expected_coverage: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        dep: dict[str, Any] = {
+            "id": "dep-demo-001",
+            "status": "ready",
+            "releaseId": f"rel-{expected_coverage}-{catalog_status}-{'move' if pending_move else 'steady'}",
+            "endpointUrl": "https://dep-demo-001.run.comfy.app",
+        }
+        if pending_move:
+            dep["pendingUpdate"] = {
+                "releaseId": "rel-next",
+                "baseRevision": 1,
+                "status": "provisioning",
+                "since": "2026-12-23T00:00:00Z",
+            }
+        _install_mock_services(
+            monkeypatch,
+            deployment=dep,
+            catalog_status=catalog_status,
+            catalog_complete=catalog_complete,
+        )
+        wf = self._write_missing_node_wf(tmp_path)
+        rc, env = _invoke_json(["--json", "validate", "--workflow", str(wf), "--where", "deployment:dep-demo-001"])
+        assert rc == 0, env
+        assert env["ok"] is True
+        assert env["where"] is None
+        assert env["data"]["valid"] is True
+        assert env["data"]["errors"] == []
+        assert env["data"]["catalog"]["coverage"] == expected_coverage
+
+    def test_validate_admits_ready_added_models_on_deployment_without_cloud_assets_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_mock_services(
+            monkeypatch,
+            deployment={
+                "id": "dep-demo-001",
+                "status": "ready",
+                "releaseId": "rel-12",
+                "endpointUrl": "https://dep-demo-001.run.comfy.app",
+                "addedModels": [
+                    {
+                        "id": "mdl-1",
+                        "type": "checkpoints",
+                        "filename": "added_on_deploy.safetensors",
+                        "status": "ready",
+                        "sizeBytes": 4096,
+                    }
+                ],
+                "readsWorkspaceModelStore": False,
+            },
+        )
+        wf = tmp_path / "added_model.json"
+        wf.write_text(
+            json.dumps(
+                {
+                    "1": {
+                        "class_type": "CheckpointLoaderSimple",
+                        "inputs": {"ckpt_name": "added_on_deploy.safetensors"},
+                    },
+                    "2": {
+                        "class_type": "KSampler",
+                        "inputs": {"model": ["1", 0], "z_prompt_tag": "ok", "seed": 7, "a_steps": 10},
+                    },
+                    "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0], "filename_prefix": "out"}},
+                }
+            )
+        )
+        rc, env = _invoke_json(["--json", "validate", "--workflow", str(wf), "--where", "deployment:dep-demo-001"])
+        assert rc == 0, env
+        assert env["data"]["valid"] is True
+
+    def test_workflow_check_complete_vs_partial_and_unavailable_coverage(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Complete catalogue, valid workflow -> covered
+        _install_mock_services(monkeypatch, catalog_complete=True)
+        valid_wf = self._write_valid_wf(tmp_path)
+        rc_ok, env_ok = _invoke_json(
+            ["--json", "workflow", "check", str(valid_wf), "--where", "deployment:dep-demo-001"]
+        )
+        assert rc_ok == 0, env_ok
+        assert env_ok["where"] is None
+        assert env_ok["data"]["verdict"] == "covered"
+        assert env_ok["data"]["blocking"] == []
+        assert env_ok["data"]["requested_target"] == "deployment:dep-demo-001"
+        assert env_ok["data"]["catalog"] == {"release_id": "rel-12", "coverage": "complete"}
+        _validate_envelope_and_command_schema(env_ok, "comfy workflow check")
+
+        # 2. Complete catalogue, missing node -> needs_build with node in blocking
+        bad_wf = self._write_missing_node_wf(tmp_path)
+        rc_miss, env_miss = _invoke_json(
+            ["--json", "workflow", "check", str(bad_wf), "--where", "deployment:dep-demo-001"]
+        )
+        assert rc_miss == 0, env_miss
+        assert env_miss["where"] is None
+        assert env_miss["data"]["verdict"] == "needs_build"
+        assert env_miss["data"]["blocking"] == [
+            {"kind": "node", "class_type": "SaveImageTypo", "node_ids": ["2"], "reason": "not_on_cloud"}
+        ]
+        _validate_envelope_and_command_schema(env_miss, "comfy workflow check")
+
+        # 3. Partial catalogue, missing node -> ZERO missing-node claims in blocking!
+        _install_mock_services(
+            monkeypatch,
+            deployment={
+                "id": "dep-demo-001",
+                "status": "ready",
+                "releaseId": "rel-partial-check",
+                "endpointUrl": "https://dep-demo-001.run.comfy.app",
+            },
+            catalog_complete=False,
+        )
+        rc_part, env_part = _invoke_json(
+            ["--json", "workflow", "check", str(bad_wf), "--where", "deployment:dep-demo-001"]
+        )
+        assert rc_part == 0, env_part
+        assert env_part["where"] is None
+        assert env_part["data"]["blocking"] == []
+        assert env_part["data"]["verdict"] == "covered_needs_check"
+        assert env_part["data"]["catalog"] == {"release_id": "rel-partial-check", "coverage": "partial"}
+        assert any(w["code"] == "catalog_incomplete" for w in env_part["data"]["warnings"])
+        _validate_envelope_and_command_schema(env_part, "comfy workflow check")
