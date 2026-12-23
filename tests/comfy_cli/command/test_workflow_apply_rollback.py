@@ -108,3 +108,24 @@ def test_successful_batch_is_unaffected(patched_graph, tmp_path, capsys):  # noq
     after = json.loads(Path(path).read_text())
     types = {n["type"] for n in after["nodes"]}
     assert {"VAEDecode", "BatchImagesNode"} <= types, types
+
+
+def test_apply_rejects_add_node_path_before_writing_batch(patched_graph, tmp_path, capsys):  # noqa: F811
+    path = Path(_write(tmp_path, _base_workflow()))
+    before = path.read_bytes()
+    ops = tmp_path / "interior.json"
+    ops.write_text(
+        json.dumps(
+            [
+                {"op": "add_node", "class_type": "VAEDecode"},
+                {"op": "add_node", "class_type": "VAEDecode", "path": ["90"]},
+            ]
+        )
+    )
+
+    env = _run(["apply", str(path), "--ops", str(ops)], capsys)
+    assert env["ok"] is False, env
+    assert "spec #1 (add_node)" in env["error"]["message"]
+    assert "path" in env["error"]["message"]
+    assert "top level" in env["error"]["message"]
+    assert path.read_bytes() == before

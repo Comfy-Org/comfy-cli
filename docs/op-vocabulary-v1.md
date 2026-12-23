@@ -629,8 +629,9 @@ Current contract, pinned:
   links plus their endpoint references. It refuses a shared definition rather
   than deleting from every instance, and refuses a node that backs a promoted
   widget. A later interior `set_widget` on the deleted node is a no-op (delete
-  wins). `add_node` still cannot address an interior location from the CLI
-  authoring surface.
+  wins). The CLI only adds nodes at the top level. An `add_node` batch spec
+  with a `path` key fails before the batch is saved. Use the ComfyUI editor
+  to add a node inside a subgraph.
 * An interior **widget** write to a shared definition forks the definition at
   apply time (`engine._isolate_shared_subgraph`): the definition is deep-copied
   under `"sg-" + sha256(def_id + "\x00" + instance_id)[:32]` — deterministic,
