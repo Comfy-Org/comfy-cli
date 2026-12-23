@@ -248,3 +248,24 @@ def test_apply_batch_refuses_a_colliding_spelling_without_mutating(tmp_path, cap
     assert env["error"]["details"]["failed"]["index"] == 1
     assert env["error"]["details"]["applied_count"] == 0
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["connect", "{path}", "9.CONDITIONING", "70:1.text"], id="connect"),
+        pytest.param(["disconnect", "{path}", "70:1.text"], id="disconnect"),
+        pytest.param(["delete-node", "{path}", "70:1"], id="delete-node"),
+    ],
+)
+def test_every_node_targeting_verb_refuses_a_colliding_spelling(args, tmp_path, capsys):
+    """Consistency is the point: one undecidable address, one answer."""
+    workflow = _colliding_workflow()
+    workflow["nodes"].append(_encode(9, "a source"))
+    path = _write(tmp_path, workflow)
+    before = path.read_bytes()
+    env = _run([a.format(path=str(path)) for a in args], capsys)
+    assert env["ok"] is False
+    assert env["error"]["code"] == "workflow_node_address_ambiguous"
+    assert env["error"]["details"]["paths"] == [["70", "1"], ["70:1"]]
+    assert path.read_bytes() == before
