@@ -1660,10 +1660,17 @@ def _binding_address(workflow: dict, graph, node_id: Any) -> Any:
         bindings = render_py(workflow, graph).bindings
     except Exception:  # noqa: BLE001 — a render failure just means "no alias"
         return None
+    if "/" in str(node_id) and node_address.node_address_interpretations(workflow, str(node_id)):
+        return None
     bound = bindings.get(str(node_id))
     if bound is None and "/" in str(node_id):
         host, _, name = str(node_id).rpartition("/")
-        segments = node_address.split_node_address(workflow, host)
+        readings = node_address.node_address_interpretations(workflow, host)
+        if not readings:
+            return None
+        if len(readings) > 1:
+            raise node_address.AmbiguousNodeAddress(host, readings)
+        segments = readings[0]
         bound = bindings.get(node_address.format_execution_id([*segments, name]))
     if bound is None or bound == str(node_id):
         return None

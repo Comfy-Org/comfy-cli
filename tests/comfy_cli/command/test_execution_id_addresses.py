@@ -302,7 +302,8 @@ def test_budget_collision(tmp_path, capsys):
     before = path.read_bytes()
     env = _run(["delete-node", str(path), target], capsys)
     assert path.read_bytes() == before
-    assert env["error"]["code"] == "workflow_node_address_ambiguous"
+    assert env["error"]["code"] == "workflow_node_address_limit"
+    assert env["error"]["details"]["paths"] == [[target]]
 
 
 def test_slot_enrichment_collision(tmp_path, capsys):
@@ -344,3 +345,89 @@ def test_host_slots_warn_on_shared_address(tmp_path, capsys):
     env = _run(["slots", str(path), "--node", "70"], capsys)
     assert "70:1.text" in [s["address"] for s in env["data"]["slots"]]
     assert env["data"]["warnings"][0]["code"] == "workflow_node_address_ambiguous"
+
+
+def test_vary_collision(tmp_path, capsys):
+    path = _write(tmp_path, _colliding_workflow())
+    before = path.read_bytes()
+    env = _run(["vary", str(path), "--slot", '70:1.text=["x"]'], capsys)
+    assert path.read_bytes() == before
+    assert env["error"]["code"] == "workflow_node_address_ambiguous"
+    assert env["error"]["details"]["paths"] == [["70", "1"], ["70:1"]]
+
+
+@pytest.mark.parametrize("literal", [True, False])
+def test_binding_requires_real_host_and_no_literal(tmp_path, capsys, literal):
+    root = {"id": "70/clip_text_encode", "type": "EmptyLatentImage", "widgets_values": [512, 512, 1]}
+    wf = _workflow([_instance(70), root] if literal else [_instance("70:3")], [_encode(1, "inside")])
+    path = _write(tmp_path, wf)
+    before = path.read_bytes()
+    operand = "70/clip_text_encode.text" if literal else "70/3/clip_text_encode.text"
+    env = _run(["set-widget", str(path), operand, "x"], capsys)
+    assert path.read_bytes() == before
+    assert not env["ok"]
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_host_filter_preserves_path(tmp_path, capsys, same):
+    root = (
+        _encode("70:1", "root") if same else {"id": "70:1", "type": "EmptyLatentImage", "widgets_values": [512, 512, 1]}
+    )
+    path = _write(tmp_path, _workflow([root, _instance(70)], [_encode(1, "inside")]))
+    env = _run(["slots", str(path), "--node", "70"], capsys)
+    assert env["data"]["warnings"][0]["code"] == "workflow_node_address_ambiguous"
+    assert [s["address"] for s in env["data"]["slots"]] == ["70:1.text"]
+    assert env["data"]["slots"][0]["current_value"] == "inside"
+    listing = _run(["slots", str(path)], capsys)
+    assert listing["data"]["warnings"][0]["details"]["paths"] == [["70", "1"], ["70:1"]]
+    before = path.read_bytes()
+    refused = _run(["set-slot", str(path), "70:1.text=x"], capsys)
+    assert refused["error"]["code"] == "workflow_node_address_ambiguous"
+    assert path.read_bytes() == before
+    assert _run(["set-slot", str(path), "70/1.text=x"], capsys)["ok"]
+    edited = json.loads(path.read_bytes())
+    assert edited["nodes"][0] == root
+    assert _interior(edited, 1)["widgets_values"] == ["x"]
+
+
+def test_filter_ignores_unrelated_budget(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(node_address, "_MAX_PARSE_STEPS", 1)
+    path = _write(tmp_path, _workflow([_encode(9, "wanted"), _encode("a:b:c", "other")], []))
+    env = _run(["slots", str(path), "--node", "9"], capsys)
+    assert env["data"]["count"] == 1
+
+
+def test_depth_refusal(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr("comfy_cli.cql.engine._MAX_SUBGRAPH_DEPTH", 0)
+    path = _write(tmp_path, _colliding_workflow())
+    before = path.read_bytes()
+    env = _run(["delete-node", str(path), "70:1"], capsys)
+    assert path.read_bytes() == before
+    assert env["error"]["code"] == "workflow_node_address_limit"
+
+
+@pytest.mark.parametrize("args", [["slots", "--node", "70/1"], ["set-slot", "70/1.text=x"]])
+def test_missing_interior_never_selects_root(args, tmp_path, capsys):
+    path = _write(tmp_path, _workflow([_instance(70), _encode("70:1", "root")], []))
+    before = path.read_bytes()
+    env = _run([args[0], str(path), *args[1:]], capsys)
+    assert path.read_bytes() == before
+    assert env["error"]["code"] == "workflow_slot_invalid"
+
+
+@pytest.mark.parametrize("budget", [1, 3])
+def test_incomplete_readings(tmp_path, capsys, monkeypatch, budget):
+    monkeypatch.setattr(node_address, "_MAX_PARSE_STEPS", budget)
+    target = "70:3:1"
+    wf = _workflow([_instance("70:3"), _encode(target, "root")] if budget == 3 else [], [_encode(1, "inside")])
+    path = _write(tmp_path, wf)
+    before = path.read_bytes()
+    error = _run(["delete-node", str(path), target], capsys)["error"]
+    assert path.read_bytes() == before
+    if budget == 1:
+        assert error["code"] == "workflow_node_address_limit"
+        assert error["details"]["paths"] == []
+        assert "rename" not in error["hint"].lower()
+    else:
+        assert error["code"] == "workflow_node_address_ambiguous"
+        assert error["details"]["paths"] == [["70:3", "1"], [target]]

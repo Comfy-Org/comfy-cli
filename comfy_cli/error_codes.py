@@ -916,6 +916,12 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "(`comfy workflow slots <file>` for exact `<node_id>.<input>` addresses, `comfy nodes search` for class names)",
     ),
     ErrorCode(
+        "workflow_node_address_limit",
+        "The address search reached its step or depth limit. Nothing changed. "
+        "Any readings in details.paths are incomplete and cannot establish uniqueness.",
+        "use a shorter address or simplify nested or overlapping node IDs",
+    ),
+    ErrorCode(
         "workflow_node_address_ambiguous",
         "A node address reads more than one way in this workflow: the text spells both a root node's own id and "
         "an interior node under a host (`70:1` is root node `70:1` and interior `1` of instance `70`). "

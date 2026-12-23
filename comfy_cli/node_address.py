@@ -60,17 +60,12 @@ class AmbiguousNodeAddress(ValueError):
     """
 
     code = "workflow_node_address_ambiguous"
+    hint = "Rename one of the nodes in the ComfyUI editor or address the interior from a distinct host."
 
     def __init__(self, address: str, interpretations: list[list[str]]) -> None:
         self.address = address
         self.interpretations = interpretations
         self.descriptions = [describe_segments(segments) for segments in interpretations]
-        if not interpretations:
-            super().__init__(
-                f"Cannot establish a unique node address for {address!r} within the parse budget. "
-                "Use a shorter address or simplify overlapping node IDs. Nothing was changed."
-            )
-            return
         super().__init__(
             f"node address {address!r} is ambiguous in this workflow: it names "
             f"{' and '.join(self.descriptions)}. Both spell {address!r}, so no delimiter or precedence rule can "
@@ -86,6 +81,19 @@ class AmbiguousNodeAddress(ValueError):
             "paths": self.interpretations,
             "interpretations": self.descriptions,
         }
+
+
+class NodeAddressLimit(AmbiguousNodeAddress):
+    """Incomplete search. Preserve partial paths without claiming a collision."""
+
+    code = "workflow_node_address_limit"
+    hint = "Use a shorter address or simplify nested or overlapping node IDs."
+
+    def __init__(self, address: str, paths: list[list[str]], limit: str) -> None:
+        self.address = address
+        self.interpretations = paths
+        self.descriptions = [describe_segments(path) for path in paths]
+        ValueError.__init__(self, f"Cannot verify {address!r} within the {limit}. Nothing was changed.")
 
 
 def format_execution_id(segments: Any) -> str:
@@ -173,10 +181,15 @@ def node_address_interpretations(workflow: dict, text: str) -> list[list[str]]:
     found: list[list[str]] = []
     budget = _MAX_PARSE_STEPS
 
+    def refuse_incomplete(limit: str) -> None:
+        if len(found) > 1:
+            raise AmbiguousNodeAddress(text, sorted(found, key=lambda path: (len(path), path), reverse=True))
+        raise NodeAddressLimit(text, found, limit)
+
     def walk(nodes: Any, start: int, acc: list[str], depth: int) -> None:
         nonlocal budget
         if depth > _MAX_SUBGRAPH_DEPTH:
-            return
+            refuse_incomplete("subgraph depth limit")
         ids: dict[str, dict] = {}
         for node in nodes if isinstance(nodes, list) else []:
             if isinstance(node, dict):
@@ -186,7 +199,7 @@ def node_address_interpretations(workflow: dict, text: str) -> list[list[str]]:
         for end in range(len(tokens), start, -2):
             if budget == 0:
                 # Partial readings cannot establish uniqueness, even a literal match.
-                raise AmbiguousNodeAddress(text, [])
+                refuse_incomplete("parse budget")
             budget -= 1
             candidate = _join(tokens, start, end)
             node = ids.get(candidate)

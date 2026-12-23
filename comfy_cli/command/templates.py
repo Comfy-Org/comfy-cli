@@ -2378,10 +2378,11 @@ def _resolve_param_addresses(
             continue
         target, dot, widget = key.partition(".")
         if dot and "/" in target:
-            segments = node_address.split_node_address(workflow, target)
-            canonical = f"{node_address.format_execution_id(segments)}.{widget}"
-            if canonical in addresses:
-                resolved[canonical] = value
+            readings = node_address.node_address_interpretations(workflow, target)
+            if len(readings) > 1:
+                raise node_address.AmbiguousNodeAddress(target, readings)
+            if readings and f"{node_address.format_execution_id(readings[0])}.{widget}" in addresses:
+                resolved[key] = value
                 continue
         candidates = by_name.get(key.lower(), [])
         if len(candidates) == 1:
