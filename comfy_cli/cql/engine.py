@@ -5923,10 +5923,18 @@ def _extract_frontend_slots(workflow: dict, graph: Graph, warnings: list[dict] |
     defs_by_id = _subgraph_defs_by_id(workflow)
     slots: list[dict] = []
     seen_addrs: set[str] = set()
+    checked_duplicates: set[str] = set()
 
     def add(slot: dict) -> None:
         addr = slot["address"]
         if addr in seen_addrs:
+            iid = slot["instance_id"]
+            if warnings is not None and iid not in checked_duplicates:
+                checked_duplicates.add(iid)
+                try:
+                    node_address.split_node_address(workflow, iid)
+                except node_address.AmbiguousNodeAddress as e:
+                    warnings.append({"code": e.code, "message": str(e), "instance_id": iid, "details": e.details})
             return
         seen_addrs.add(addr)
         slots.append(slot)
@@ -7067,6 +7075,8 @@ def _apply_one_slot(workflow: dict, addr: str, value: Any, graph: Graph) -> list
     """
     try:
         return _apply_one_slot_impl(workflow, addr, value, graph)
+    except node_address.AmbiguousNodeAddress:
+        raise
     except ValueError as e:
         if "not found" not in str(e):
             raise

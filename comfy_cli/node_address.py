@@ -65,6 +65,12 @@ class AmbiguousNodeAddress(ValueError):
         self.address = address
         self.interpretations = interpretations
         self.descriptions = [describe_segments(segments) for segments in interpretations]
+        if not interpretations:
+            super().__init__(
+                f"Cannot establish a unique node address for {address!r} within the parse budget. "
+                "Use a shorter address or simplify overlapping node IDs. Nothing was changed."
+            )
+            return
         super().__init__(
             f"node address {address!r} is ambiguous in this workflow: it names "
             f"{' and '.join(self.descriptions)}. Both spell {address!r}, so no delimiter or precedence rule can "
@@ -169,7 +175,7 @@ def node_address_interpretations(workflow: dict, text: str) -> list[list[str]]:
 
     def walk(nodes: Any, start: int, acc: list[str], depth: int) -> None:
         nonlocal budget
-        if budget <= 0 or depth > _MAX_SUBGRAPH_DEPTH:
+        if depth > _MAX_SUBGRAPH_DEPTH:
             return
         ids: dict[str, dict] = {}
         for node in nodes if isinstance(nodes, list) else []:
@@ -178,9 +184,10 @@ def node_address_interpretations(workflow: dict, text: str) -> list[list[str]]:
         # Longest candidate first: the deepest-nesting reading and the
         # longest-id reading are both reported, order only affects the message.
         for end in range(len(tokens), start, -2):
+            if budget == 0:
+                # Partial readings cannot establish uniqueness, even a literal match.
+                raise AmbiguousNodeAddress(text, [])
             budget -= 1
-            if budget <= 0:
-                return
             candidate = _join(tokens, start, end)
             node = ids.get(candidate)
             if node is None:

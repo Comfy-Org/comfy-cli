@@ -965,10 +965,10 @@ class TestSetWidgetSubgraph:
         assert _instance(wf)["widgets_values"][0] == "a flattened cat"
 
     def test_flattened_colon_converges_with_nested_form(self):
-        """`57:27.text` and `57:27.text` resolve to the SAME CRDT write target."""
+        """`57/27.text` and `57:27.text` resolve to the SAME CRDT write target."""
         wf = _subgraph_workflow()
         _, colon = workflow_ops.set_widget(copy.deepcopy(wf), _graph(), "57:27", "text", "A")
-        _, nested = workflow_ops.set_widget(copy.deepcopy(wf), _graph(), "57:27", "text", "B")
+        _, nested = workflow_ops.set_widget(copy.deepcopy(wf), _graph(), "57/27", "text", "B")
         assert workflow_ops._write_target(colon) == workflow_ops._write_target(nested)
 
     def test_flattened_colon_address_unknown_interior_errors(self, patched_graph, tmp_path, capsys):

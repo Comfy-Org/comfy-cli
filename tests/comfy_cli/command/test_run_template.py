@@ -660,3 +660,26 @@ def test_bad_port_terminates_the_stream_with_an_envelope(app, gallery_file, temp
     assert env["error"]["code"] == "host_port_invalid"
     probe.assert_not_called()
     assert run_spy.calls == []
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_execution_id_param(app, gallery_file, template_body, server_up, run_spy, collision):
+    from test_execution_id_addresses import _encode, _instance, _workflow
+
+    _force_json_renderer()
+    wf = _workflow([_instance(70)], [_encode(1, "inside")])
+    if collision:
+        wf["nodes"].append(_encode("70:1", "root"))
+    template_body(wf)
+    param = "70:1.text=x" if collision else "70/1.text=x"
+    result = CliRunner().invoke(
+        app, ["run-template", "--gallery", gallery_file, "image_local_sd", "--param", param, *HOSTPORT]
+    )
+    if collision:
+        error = _envelope(result.stdout)["error"]
+        assert error["code"] == "workflow_node_address_ambiguous"
+        assert error["details"]["paths"] == [["70", "1"], ["70:1"]]
+        assert not run_spy.calls
+    else:
+        assert result.exit_code == 0, result.output
+        assert run_spy.calls[0]["workflow"]["definitions"]["subgraphs"][0]["nodes"][0]["widgets_values"] == ["x"]
