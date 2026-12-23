@@ -460,3 +460,47 @@ class TestLoadDeploymentCatalog:
         res = load_deployment_catalog("dep-stg")
         assert res.coverage == "complete"
         assert any(u.startswith("https://stagingplatformapi.comfy.org/builder/") for u in calls)
+
+    def test_missing_catalog_complete_header_fails_closed_as_partial_and_is_not_cached_forever(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = self._route_http(
+            monkeypatch,
+            deployments={
+                "dep-upgrade": {
+                    "id": "dep-upgrade",
+                    "status": "ready",
+                    "releaseId": "rel-upgrade",
+                    "endpointUrl": "https://dep-upgrade.run.comfy.app",
+                }
+            },
+            catalogs={
+                "rel-upgrade": [
+                    (200, _RAW_CATALOG_BYTES, {}),  # missing X-Catalog-Complete header
+                    (200, _RAW_CATALOG_BYTES, {"X-Catalog-Complete": "false"}),
+                    (200, _RAW_CATALOG_BYTES, {"X-Catalog-Complete": "true"}),
+                ]
+            },
+        )
+
+        # 1. Missing X-Catalog-Complete -> partial, not cached
+        first = load_deployment_catalog("dep-upgrade")
+        assert first.coverage == "partial"
+        raw_path, meta_path = release_catalog_cache_paths("https://platformapi.comfy.org/builder", "rel-upgrade")
+        assert not raw_path.exists()
+        assert not meta_path.exists()
+
+        # 2. X-Catalog-Complete: false -> partial, still not cached permanently
+        second = load_deployment_catalog("dep-upgrade")
+        assert second.coverage == "partial"
+        assert not raw_path.exists()
+
+        # 3. X-Catalog-Complete: true -> complete, now cached
+        third = load_deployment_catalog("dep-upgrade")
+        assert third.coverage == "complete"
+        assert raw_path.exists()
+
+        # 4. Subsequent call hits Release-ID cache with zero extra builder calls
+        fourth = load_deployment_catalog("dep-upgrade")
+        assert fourth.coverage == "complete"
+        assert len([u for u in calls if "rel-upgrade" in u]) == 3

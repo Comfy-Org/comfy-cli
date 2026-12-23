@@ -831,7 +831,10 @@ class BuilderClient:
                 if str(key).lower() == "x-catalog-complete":
                     complete_header = str(value)
                     break
-        complete = (complete_header or "true").strip().lower() == "true"
+        # Fail closed when X-Catalog-Complete is missing or anything other than
+        # "true": only confirmed complete catalogues allow missing-node claims
+        # or permanent Release-ID caching.
+        complete = (complete_header or "").strip().lower() == "true"
         return ReleaseCatalogResponse(raw_bytes=raw_bytes, complete=complete)
 
     def get_artifact_download(self, artifact_id: str) -> dict:

@@ -303,13 +303,38 @@ def _load_check_target(
     return (object_info, target, _own_models(renderer, target), None)
 
 
+def _deployment_target_label(payload: dict[str, Any]) -> str | None:
+    requested = payload.get("requested_target")
+    if not isinstance(requested, str) or not requested:
+        return None
+    dep_id = payload.get("deployment_id")
+    if isinstance(dep_id, str) and dep_id and dep_id != "unattested":
+        return f"deployment {dep_id}"
+    return requested
+
+
 def _print_summary(renderer, payload: dict[str, Any]) -> None:
     models = payload["models"]
     remaps = [m for m in models if m["status"] == "remap"]
     unproven = [m for m in models if m["identity"] not in (None, "same")]
     catalog = payload.get("catalog")
-    if payload["verdict"] == "covered_needs_check" and not unproven and isinstance(catalog, dict):
-        renderer.info(f"Nothing is proven missing, but Release catalogue coverage is {catalog.get('coverage')}.")
+    target_label = _deployment_target_label(payload)
+    if target_label is not None:
+        dep_summary = {
+            "covered": f"Runs on {target_label} as it is.",
+            "covered_with_remaps": (
+                f"Runs on {target_label} once {_plural(len(remaps), 'model', 'is')} pointed at the deployment's copies."
+            ),
+            "covered_needs_check": (
+                f"Nothing is missing on {target_label}, but {_plural(len(unproven), 'model', 'is')} "
+                "not proven the same file as the deployment's copy."
+                if unproven
+                else f"Nothing is proven missing on {target_label}, "
+                f"but Release catalogue coverage is {catalog.get('coverage') if isinstance(catalog, dict) else 'partial'}."
+            ),
+            "needs_build": f"Cannot run on {target_label} as it is: {_plural(len(payload['blocking']), 'item')} below.",
+        }
+        renderer.info(dep_summary[payload["verdict"]])
     else:
         renderer.info(
             _SUMMARY[payload["verdict"]].format(
@@ -320,13 +345,21 @@ def _print_summary(renderer, payload: dict[str, Any]) -> None:
         )
     for item in payload["blocking"]:
         if item["kind"] == "node":
-            renderer.warn(f"  node type {item['class_type']} (node {', '.join(item['node_ids'])}): not on Comfy Cloud")
+            where_label = f"not in {target_label}'s Release catalogue" if target_label else "not on Comfy Cloud"
+            renderer.warn(f"  node type {item['class_type']} (node {', '.join(item['node_ids'])}): {where_label}")
         else:
-            reason = {
-                "not_on_cloud": "not on Comfy Cloud",
-                "ambiguous": "several Cloud files share this name",
-                "different_file": "Cloud's file of this name is a different file",
-            }[item["reason"]]
+            if target_label is not None:
+                reason = {
+                    "not_on_cloud": f"not available on {target_label}",
+                    "ambiguous": f"several files on {target_label} share this name",
+                    "different_file": f"{target_label}'s file of this name is a different file",
+                }[item["reason"]]
+            else:
+                reason = {
+                    "not_on_cloud": "not on Comfy Cloud",
+                    "ambiguous": "several Cloud files share this name",
+                    "different_file": "Cloud's file of this name is a different file",
+                }[item["reason"]]
             where = f" (belongs in models/{item['folder']})" if item["folder"] else ""
             renderer.warn(f"  model {item['value']} (node {item['node_id']}): {reason}{where}")
             for local in item["local_paths"]:

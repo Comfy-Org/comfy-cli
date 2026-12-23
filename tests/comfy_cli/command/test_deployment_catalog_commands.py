@@ -509,3 +509,17 @@ class TestDeploymentWorkflowValidationAndCheck:
         assert env_part["data"]["catalog"] == {"release_id": "rel-partial-check", "coverage": "partial"}
         assert any(w["code"] == "catalog_incomplete" for w in env_part["data"]["warnings"])
         _validate_envelope_and_command_schema(env_part, "comfy workflow check")
+
+    def test_workflow_check_pretty_output_names_deployment_not_comfy_cloud(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_mock_services(monkeypatch, catalog_complete=True)
+        bad_wf = self._write_missing_node_wf(tmp_path)
+        result = CliRunner().invoke(
+            cmdline.app,
+            ["--no-json", "workflow", "check", str(bad_wf), "--where", "deployment:dep-demo-001"],
+            env={"NO_COLOR": "1", "COMFY_OUTPUT": "pretty", "AI_AGENT": ""},
+        )
+        assert result.exit_code == 0, result.output
+        assert "deployment dep-demo-001" in result.output
+        assert "Comfy Cloud" not in result.output

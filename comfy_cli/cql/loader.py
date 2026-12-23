@@ -225,9 +225,9 @@ def read_release_catalog_cache(
     if not isinstance(meta, dict) or meta.get("release_id") != release_id:
         return None
     complete = meta.get("complete")
-    if not isinstance(complete, bool) or not isinstance(data, dict):
+    if complete is not True or not isinstance(data, dict):
         return None
-    return (data, raw_bytes, complete)
+    return (data, raw_bytes, True)
 
 
 def _has_pending_release_move(deployment: Mapping[str, Any], serving_release_id: str | None) -> bool:
@@ -350,7 +350,8 @@ def _fetch_release_catalog(
             if attempt == 0:
                 continue
             return ({}, None, None)
-        write_release_catalog_cache(builder_url, release_id, resp.raw_bytes, complete=resp.complete)
+        if resp.complete:
+            write_release_catalog_cache(builder_url, release_id, resp.raw_bytes, complete=True)
         return (parsed, resp.raw_bytes, resp.complete)
 
     return ({}, None, None)
