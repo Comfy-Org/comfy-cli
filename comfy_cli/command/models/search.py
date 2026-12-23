@@ -269,6 +269,8 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
         # so name the source rather than accusing the user of a flag they may
         # never have typed.
         source = _WHERE_SOURCE_PHRASES.get(decision.source, f"resolved to cloud by {decision.source}")
+        from comfy_cli.local_address import _redact_userinfo
+
         renderer.error(
             code="host_flag_cloud",
             message=f"--host/--port target a local ComfyUI server, but this run is {source}",
@@ -276,7 +278,12 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
                 "pass --where local to aim at a local server; to reach a different cloud address "
                 "set COMFY_CLOUD_BASE_URL or run `comfy cloud set-base-url`"
             ),
-            details={"host": host, "port": port, "where": effective_where, "where_source": decision.source},
+            details={
+                "host": _redact_userinfo(host) if host is not None else None,
+                "port": port,
+                "where": effective_where,
+                "where_source": decision.source,
+            },
         )
         raise typer.Exit(code=1)
 

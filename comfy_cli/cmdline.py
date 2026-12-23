@@ -2168,6 +2168,8 @@ def run(
         # combination, as `upload` and `models search` already do.
         if decision.target is where_module.WhereTarget.CLOUD and (host is not None or port is not None):
             source = _WHERE_SOURCE_PHRASES.get(decision.source, f"resolved to cloud by {decision.source}")
+            from comfy_cli.local_address import _redact_userinfo
+
             renderer.error(
                 code="host_flag_cloud",
                 message=f"--host/--port target a local ComfyUI server, but this run is {source}",
@@ -2175,7 +2177,12 @@ def run(
                     "pass --where local to aim at a local server; to reach a different cloud address "
                     "set COMFY_CLOUD_BASE_URL or run `comfy cloud set-base-url`"
                 ),
-                details={"host": host, "port": port, "where": "cloud", "where_source": decision.source},
+                details={
+                    "host": _redact_userinfo(host) if host is not None else None,
+                    "port": port,
+                    "where": "cloud",
+                    "where_source": decision.source,
+                },
             )
             raise typer.Exit(code=1)
 
@@ -2432,6 +2439,8 @@ def upload(
         # so name the source rather than accusing the user of passing a flag
         # they may never have typed.
         source = _WHERE_SOURCE_PHRASES.get(decision.source, f"resolved to cloud by {decision.source}")
+        from comfy_cli.local_address import _redact_userinfo
+
         renderer.error(
             code="host_flag_cloud",
             message=f"--host/--port target a local ComfyUI server, but this run is {source}",
@@ -2439,7 +2448,12 @@ def upload(
                 "pass --where local to aim at a local server; to reach a different cloud address "
                 "set COMFY_CLOUD_BASE_URL or run `comfy cloud set-base-url`"
             ),
-            details={"host": host, "port": port, "where": effective_where, "where_source": decision.source},
+            details={
+                "host": _redact_userinfo(host) if host is not None else None,
+                "port": port,
+                "where": effective_where,
+                "where_source": decision.source,
+            },
         )
         raise typer.Exit(code=1)
     if effective_where == "cloud":

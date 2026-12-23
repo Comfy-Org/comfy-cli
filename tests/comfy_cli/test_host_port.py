@@ -593,3 +593,24 @@ def test_run_host_with_explicit_cloud_is_rejected(tmp_path):
     assert result.exit_code == 1, result.output
     assert "host_flag_cloud" in result.output
     mock_cloud.assert_not_called()
+
+
+def test_run_host_flag_cloud_redacts_userinfo(tmp_path):
+    import json
+
+    from typer.testing import CliRunner
+
+    from comfy_cli.cmdline import app
+
+    with patch("comfy_cli.command.run.execute_cloud") as mock_cloud:
+        result = CliRunner().invoke(
+            app,
+            ["--json", "run", "--workflow", _write_workflow(tmp_path), "--host", "user:s3cret@10.0.0.5"],
+            env={"COMFY_WHERE": "cloud"},
+        )
+    assert result.exit_code == 1, result.output
+    assert "s3cret" not in result.output
+    env = json.loads(result.output.strip().splitlines()[-1])
+    assert env["error"]["code"] == "host_flag_cloud"
+    assert env["error"]["details"]["host"] == "***@10.0.0.5"
+    mock_cloud.assert_not_called()
