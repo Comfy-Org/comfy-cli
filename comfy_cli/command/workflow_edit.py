@@ -210,7 +210,29 @@ def _emit_op(renderer, p: Path, op: dict, base_version: int, command: str) -> No
     renderer.emit(payload, command=command, changed=False)
 
 
+def _check_edit_where(where: str | None, *, command: str) -> None:
+    from comfy_cli import where as where_module
+
+    global_flag = where_module.get_global_flag()
+    if where is None and global_flag is None:
+        return
+    try:
+        decision = where_module.resolve(
+            flag=where,
+            global_flag=global_flag,
+            env={},
+            project_value=None,
+        )
+    except ValueError as e:
+        raise where_module.where_error_exit(e, command=command, supported=("local", "cloud")) from e
+    # Schema-reading workflow edits are deferred to the remaining Support-commands slice.
+    where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
+
+
 def _graph_or_exit(input_path, host, port, renderer, where=None):
+    from comfy_cli.command.workflow import _check_schema_edit_where
+
+    _check_schema_edit_where(where, input_path=input_path, host=host, port=port, command=renderer.command or "")
     return _get_graph(input_path, host, port, where=where)
 
 
@@ -822,6 +844,7 @@ def clear_cmd(
 ):
     renderer = get_renderer()
     renderer.command = "workflow clear"
+    _check_edit_where(where, command="workflow clear")
     p, workflow = _load_clearable_workflow_or_fail(renderer, file)
     workflow, op = workflow_ops.clear(workflow, actor=actor, base_version=base_version)
     _finish(renderer, p, workflow, op, base_version, stdout, "workflow clear")
@@ -857,6 +880,7 @@ def reset_doc_cmd(
     """
     renderer = get_renderer()
     renderer.command = "workflow reset-doc"
+    _check_edit_where(where, command="workflow reset-doc")
     if not confirm:
         renderer.error(
             code="workflow_reset_doc_unconfirmed",

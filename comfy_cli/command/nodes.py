@@ -50,28 +50,36 @@ IncludeDeprecatedOpt = Annotated[
 # ---------------------------------------------------------------------------
 
 
-def _resolved_where(where: str | None) -> str:
-    """Apply the full precedence chain: per-command flag > env > config > default."""
+def _nodes_command_name() -> str:
     from comfy_cli import where as where_module
 
-    # Mirror comfy_cli.target.resolve_target()'s defensive fallback: a corrupt
-    # config must not take the whole `comfy nodes *` surface down with a
-    # traceback before the structured renderer ever runs (resolve_default reads
-    # the persisted where_default defensively for the same reason).
+    cmd = where_module.active_command_name("nodes")
+    if cmd and cmd != "nodes" and not cmd.startswith("nodes "):
+        return f"nodes {cmd}"
+    return cmd or "nodes"
+
+
+def _resolve_nodes_decision(where: str | None, *, command: str = "nodes"):
+    from comfy_cli import where as where_module
+
     try:
-        decision = where_module.resolve_default(flag=where)
+        return where_module.resolve_default(flag=where)
+    except where_module.WhereUnsupportedError as exc:
+        raise where_module.where_error_exit(exc, command=command, supported=("local", "cloud")) from exc
     except ValueError:
-        # An invalid persisted where_default shouldn't be fatal; fall back to
-        # the flag (if valid) or auto-detect with the bad config value dropped.
         try:
-            decision = where_module.resolve(flag=where, config_value=None)
+            return where_module.resolve(flag=where, config_value=None)
         except ValueError as exc:
-            # The flag/env/project value itself is bad, so dropping the config
-            # changed nothing and no further fallback can make it valid. Emit
-            # the shared `where_invalid` envelope and exit, exactly as
-            # `resolve_default_or_exit` does for the non-recovering verbs —
-            # a machine consumer must read `error.code`, not a stack trace.
-            raise where_module.where_invalid_exit(exc) from exc
+            raise where_module.where_error_exit(exc, command=command, supported=("local", "cloud")) from exc
+
+
+def _resolved_where(where: str | None) -> str:
+    """Apply the full precedence chain: per-command flag > global flag > env > project > config > default."""
+    from comfy_cli import where as where_module
+
+    cmd = _nodes_command_name()
+    decision = _resolve_nodes_decision(where, command=cmd)
+    where_module.refuse_deployment_target(decision, command=cmd, supported=("local", "cloud"))
     return decision.target.value  # "local" | "cloud"
 
 
@@ -84,26 +92,23 @@ def _get_graph(
 ) -> Graph:
     """Load the Graph for ``comfy nodes`` commands.
 
-    Routing follows the standard precedence: explicit ``--where`` > env
-    (``COMFY_WHERE``) > config (``where_default``) > local default. The
-    ``--input <path>`` flag short-circuits everything (offline mode). For a
-    live local target the address is resolved with ``resolve_host_port`` —
-    ``--host``/``--port`` > ``COMFY_LOCAL_URL`` > ``config.background`` >
-    127.0.0.1:8188 — so discovery reads the same server ``comfy run`` submits to.
-
-    ``on_stale``, if provided, is forwarded to ``resilient_load_object_info``
-    and fired when a stale-cache fallback occurs (see loader for signature).
+    Routing follows the standard precedence: explicit ``--where`` > global
+    ``--where`` > env (``COMFY_WHERE``) > project > config (``where_default``) >
+    local default.
     """
+    from comfy_cli import where as where_module
     from comfy_cli.cql import model_assets
 
     model_assets.use_where(where)
-    mode = _resolved_where(where)
-    # Every `comfy nodes` verb routes through here, so this is the one place
-    # the target is decided — stamp it on the renderer so the envelopes emitted
-    # downstream (the `cql_no_graph` error below included) carry `where`
-    # instead of `null`. `--input` reads a dump instead of talking to the
-    # backend, but `mode` still says which catalog the dump is interpreted as,
-    # which is what `where` reports (see the field's schema description).
+    cmd = _nodes_command_name()
+    decision = _resolve_nodes_decision(where, command=cmd)
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command=cmd, supported=("local", "cloud")
+    )
+    # Deployment-targeted `nodes` readers land in the second PR of the
+    # deployment-targets wave alongside the Release catalogue source.
+    where_module.refuse_deployment_target(decision, command=cmd, supported=("local", "cloud"))
+    mode = decision.target.value
     get_renderer().where = mode
     # Resolve the local server the same way `comfy run` / `comfy jobs` do —
     # flag > COMFY_LOCAL_URL > config.background > 127.0.0.1:8188. `resolve_target`

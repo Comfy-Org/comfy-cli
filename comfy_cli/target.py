@@ -88,7 +88,18 @@ def resolve_target(
         except Exception:  # noqa: BLE001 — never break target resolution on a bad config
             pass
 
-    decision = where_module.resolve(flag=where, config_value=config_value)
+    try:
+        decision = where_module.resolve(
+            flag=where,
+            global_flag=None if where is not None else where_module._UNSET,
+            config_value=config_value,
+        )
+    except where_module.WhereUnsupportedError as exc:
+        raise where_module.where_error_exit(exc) from exc
+
+    if decision.is_deployment:
+        where_module.refuse_host_port_for_deployment(decision, host=host, port=port)
+        where_module.refuse_deployment_target(decision, command="")
 
     if decision.target is where_module.WhereTarget.CLOUD:
         from comfy_cli.cloud import get_base_url

@@ -164,7 +164,7 @@ def ls_cmd(
     import urllib.parse
 
     renderer = get_renderer()
-    target = cloud_target_or_local_error(where, renderer)
+    target = cloud_target_or_local_error(where, renderer, command="assets library ls")
 
     # `capped_total=false` asks Comfy Cloud for the exact `total` this command
     # forwards; without it the server may answer with a capped count.
@@ -292,7 +292,7 @@ def ensure_cmd(
     import urllib.error
 
     renderer = get_renderer()
-    target = cloud_target_or_local_error(where, renderer)
+    target = cloud_target_or_local_error(where, renderer, command="assets library ensure")
 
     tag_list = [t.strip() for t in tags.split(",") if t.strip()] or ["input"]
     url = target.url("assets/from-hash")
@@ -1160,6 +1160,11 @@ def run_upload(
         return typer.Exit(code=1)
 
     renderer = get_renderer()
+    from comfy_cli import where as where_module
+
+    early_decision = where_module.resolve_default_or_exit(where, command=command, supported=("cloud",))
+    # Deployment-targeted library uploads are deferred to the remaining Support-commands slice.
+    where_module.refuse_deployment_target(early_decision, command=command, supported=("cloud",))
     refusal = _local_refusal(file)
     if refusal is not None:
         raise refuse(*refusal)
@@ -1169,7 +1174,7 @@ def run_upload(
         if m is None:
             raise refuse("bad_expected_sha256", f"--expected-sha256 {expected_sha256!r} is not a 64-hex SHA-256")
         approved = m.group(1).lower()
-    target = cloud_target_or_local_error(where, renderer)
+    target = cloud_target_or_local_error(where, renderer, command=command)
     # A stored sign-in's token can expire during the PUT, so completion and
     # polling keep it fresh, but only from the same sign-in: Comfy Cloud files the
     # staged bytes and the task under the user and workspace that started them.

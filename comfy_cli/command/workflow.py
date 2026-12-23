@@ -89,6 +89,38 @@ def _load_workflow_or_fail(renderer, path: str) -> tuple[Path, dict[str, Any]]:
     return p, data
 
 
+def _check_schema_edit_where(
+    where: str | None,
+    *,
+    input_path: str | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    command: str = "",
+) -> None:
+    """Refuse ``deployment:<id>`` (and ``--host``/``--port`` with it) on schema-reading workflow commands."""
+    from comfy_cli import where as where_module
+
+    if where is not None or input_path is None:
+        decision = where_module.resolve_default_or_exit(where, command=command, supported=("local", "cloud"))
+        where_module.refuse_host_port_for_deployment(
+            decision, host=host, port=port, command=command, supported=("local", "cloud")
+        )
+        # Schema-reading workflow edits are deferred to the remaining Support-commands slice.
+        where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
+        return
+    try:
+        ambient = where_module.resolve_default()
+    except where_module.WhereUnsupportedError as exc:
+        raise where_module.where_error_exit(exc, command=command, supported=("local", "cloud")) from exc
+    except ValueError:
+        return
+    if ambient.is_deployment:
+        where_module.refuse_host_port_for_deployment(
+            ambient, host=host, port=port, command=command, supported=("local", "cloud")
+        )
+        where_module.refuse_deployment_target(ambient, command=command, supported=("local", "cloud"))
+
+
 def _get_graph(input_path: str | None, host: str | None, port: int | None, on_stale=None, where: str | None = None):
     """Build a Graph from the resolved object_info source.
 
@@ -100,6 +132,7 @@ def _get_graph(input_path: str | None, host: str | None, port: int | None, on_st
     ``on_stale``, if provided, is fired when a stale-cache fallback occurs:
     ``on_stale(host_key, error_str)``.
     """
+    from comfy_cli import where as where_module
     from comfy_cli.cql import model_assets
     from comfy_cli.cql.engine import Graph, LoadError, load_error_envelope_fields
 
@@ -109,20 +142,8 @@ def _get_graph(input_path: str | None, host: str | None, port: int | None, on_st
         if input_path is not None:
             # Explicit offline dump — Graph.load reads + annotates it.
             return Graph.load(input_path=input_path, host=host, port=port)
-        # Live fetch: resolve mode from global routing chain, then use resilient loader.
-        from comfy_cli import where as where_module
-
-        # Honor an explicit --where (threaded from the agent edit commands).
-        # ``resolve_default_or_exit`` is main's shared wrapper and emits exactly
-        # the ``where_invalid`` envelope this hand-rolled block used to build,
-        # and it takes the flag — so the branch keeps its --where threading and
-        # drops the duplicate error handling.
-        decision = where_module.resolve_default_or_exit(where)
+        decision = where_module.resolve_for_ignore_command(where)
         mode = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
-        # Routing resolved — stamp it so the `cql_no_graph` envelope below names
-        # the catalog these verbs annotated against, matching what `nodes` does
-        # from its own `_get_graph`. The `where_invalid` raised just above stays
-        # `where: null`: it *is* the failed decision.
         renderer.where = mode
         from comfy_cli.cql.loader import resilient_load_object_info
 
@@ -761,6 +782,7 @@ def print_cmd(
     # list of plain strings (slots' is a list of objects), so it is reported
     # as one, appended to whatever the printer itself warned about.
     _stale: dict = {}
+    _check_schema_edit_where(where, input_path=input_path, host=host, port=port, command="workflow print")
     graph = _get_graph(
         input_path,
         host,
@@ -894,7 +916,12 @@ _LOCAL_SORT_KEYS = {"create_time": "created", "update_time": "modified", "name":
 
 
 def _resolve_where_target(
-    where: str | None, host: str | None = None, port: int | None = None, *, command: str = "workflow"
+    where: str | None,
+    host: str | None = None,
+    port: int | None = None,
+    *,
+    command: str = "workflow",
+    fixed_target: bool = False,
 ):
     """Resolve the routing Target for a saved-workflow verb (cloud or local).
 
@@ -910,29 +937,30 @@ def _resolve_where_target(
     (they resolve as ``where or self.where``), so the success envelopes are
     unchanged.
     """
+    from comfy_cli import where as where_module
     from comfy_cli.target import resolve_target
 
     renderer = get_renderer()
+    decision = where_module.resolve_default_or_exit(
+        where,
+        global_flag=None if fixed_target else where_module._UNSET,
+        command=command,
+        supported=("local", "cloud"),
+    )
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command=command, supported=("local", "cloud")
+    )
+    # Saved-workflow operations for deployment targets are deferred to the remaining Support-commands slice.
+    where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
     if host is None and port is None:
-        target = resolve_target(where=where)
+        target = resolve_target(where=decision.raw)
         renderer.where = target.kind
         return target
 
-    from comfy_cli import where as where_module
     from comfy_cli.host_port import parse_host_port_arg, report_usage_error, validate_host, validate_port
     from comfy_cli.target import local_target
 
-    # Decide the route BEFORE building a Target: resolve_target's cloud branch
-    # refreshes (and on a fatal error clears) the stored session and reads the
-    # project, which a command about to be refused must not do.
-    config_value: str | None = None
-    try:
-        from comfy_cli.config_manager import ConfigManager
-
-        config_value = ConfigManager().get(where_module.CONFIG_KEY_WHERE_DEFAULT)
-    except Exception:  # noqa: BLE001 -- same tolerance as resolve_target
-        pass
-    if where_module.resolve(flag=where, config_value=config_value).target is where_module.WhereTarget.CLOUD:
+    if decision.target is where_module.WhereTarget.CLOUD:
         renderer.where = "cloud"
         renderer.error(
             command=command,
@@ -3005,6 +3033,48 @@ def _collapse_unreachable_warnings(warnings: list[dict], api_workflow: dict) -> 
     return out
 
 
+def _early_refuse_validate_where(where: str | None, *, host: str | None, port: int | None, command: str) -> None:
+    from comfy_cli import where as where_module
+
+    try:
+        decision = where_module.resolve_default(flag=where)
+    except where_module.WhereUnsupportedError as e:
+        raise where_module.where_error_exit(e, command=command, supported=("local", "cloud")) from e
+    except ValueError:
+        return
+    if decision.is_deployment:
+        where_module.refuse_host_port_for_deployment(
+            decision, host=host, port=port, command=command, supported=("local", "cloud")
+        )
+        where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
+
+
+def _resolve_validate_where(where: str | None, *, host: str | None, port: int | None, command: str):
+    from comfy_cli import where as where_module
+
+    try:
+        decision = where_module.resolve_default(flag=where)
+    except where_module.WhereUnsupportedError as e:
+        raise where_module.where_error_exit(e, command=command, supported=("local", "cloud")) from e
+    except ValueError as e:
+        if where is not None or where_module.get_global_flag() is not None:
+            raise where_module.where_error_exit(
+                e,
+                command=command,
+                supported=("local", "cloud"),
+                hint="use `--where local`, `--where cloud`, or `--where deployment:<id>`",
+            ) from e
+        return where_module.WhereTarget.LOCAL
+    if decision.is_deployment:
+        where_module.refuse_host_port_for_deployment(
+            decision, host=host, port=port, command=command, supported=("local", "cloud")
+        )
+        # Deployment-targeted `workflow validate` and `validate` land in the
+        # second PR of the deployment-targets wave alongside the Release catalogue source.
+        where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
+    return decision.target
+
+
 def validate_api_workflow(
     workflow: str,
     *,
@@ -3031,6 +3101,7 @@ def validate_api_workflow(
     from comfy_cli.workflow_to_api import WorkflowConversionError, convert_ui_to_api
 
     renderer = get_renderer()
+    _early_refuse_validate_where(where, host=host, port=port, command=command)
 
     # Load workflow
     wf_path = Path(workflow).expanduser()
@@ -3076,20 +3147,7 @@ def validate_api_workflow(
     # for an *explicit* bad `--where`; a bad env/project/config default has no
     # user to blame, so it drops to the local default instead of breaking the
     # command, matching the pre-existing routing behavior of `nodes`/`jobs`.
-    target = where_module.WhereTarget.LOCAL
-    try:
-        target = where_module.resolve_default(flag=where).target
-    except ValueError as e:
-        if where:
-            renderer.error(
-                command=command,
-                code="where_invalid",
-                message=str(e),
-                hint="use `--where local` or `--where cloud`",
-            )
-            raise typer.Exit(code=1) from e
-        # A bad env/project/config value with no explicit flag never breaks the
-        # command — drop to the local default, as before.
+    target = _resolve_validate_where(where, host=host, port=port, command=command)
     mode = target.value
     # The catalog check's Cloud asset lookup follows the same resolved route.
     from comfy_cli.cql import model_assets

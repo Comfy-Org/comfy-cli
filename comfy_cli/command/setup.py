@@ -50,25 +50,47 @@ def execute(
     if api_key and not where:
         where = "cloud"
 
-    # Non-interactive requires --where
-    if non_interactive and not where:
+    from comfy_cli import where as where_module
+
+    global_flag = where_module.get_global_flag()
+    # Validate explicit --where / global --where early (ignoring ambient COMFY_WHERE / saved config)
+    if where is not None or global_flag is not None:
+        try:
+            decision = where_module.resolve(
+                flag=where,
+                global_flag=global_flag,
+                env={},
+                project_value=None,
+            )
+        except where_module.WhereUnsupportedError as e:
+            raise where_module.where_error_exit(e, command="setup", supported=("local", "cloud")) from e
+        except ValueError as e:
+            hint = (
+                None
+                if isinstance(e, where_module.WhereError) and "targets" in e.details
+                else "use --where local or --where cloud"
+            )
+            raise where_module.where_error_exit(
+                e,
+                command="setup",
+                supported=("local", "cloud"),
+                hint=hint,
+            ) from e
+        if decision.is_deployment:
+            # Saving a deployment default in setup is deferred to the saved-defaults slice.
+            where_module.refuse_deployment_target(
+                decision,
+                command="setup",
+                supported=("local", "cloud"),
+            )
+        where = decision.raw
+    elif non_interactive:
         renderer.error(
             code="setup_missing_where",
             message="--non-interactive requires --where (local or cloud)",
             hint="comfy setup --non-interactive --where cloud --api-key sk-...",
         )
         raise typer.Exit(code=1)
-
-    # Validate --where value early
-    if where:
-        from comfy_cli import where as where_module
-
-        try:
-            where_module._parse(where)
-        except ValueError as e:
-            renderer.error(code="where_invalid", message=str(e), hint="use --where local or --where cloud")
-            raise typer.Exit(code=1) from e
-        where = where.strip().lower()
 
     # ------------------------------------------------------------------
     # 1. Welcome

@@ -695,18 +695,58 @@ def request_civitai_model_api(model_id: int, version_id: int = None, headers: di
     raise ValueError(f"Version ID {version_id} not found for model ID {model_id}")
 
 
-def _download_routes_to_cloud(where: str | None) -> bool:
-    """Whether `model download --where` names cloud. Omitted means local, whatever COMFY_WHERE says."""
+def _download_routes_to_cloud(where: str | None, *, host: str | None = None, port: int | None = None) -> bool:
+    """Whether `model download --where` names cloud. Omitted means local unless an ambient target names a deployment."""
     from comfy_cli import where as where_module
 
     if where is None:
+        where_module.refuse_ambient_deployment_target(
+            command="model download",
+            supported=("local", "cloud"),
+            host=host,
+            port=port,
+        )
         return False
+
     try:
-        return where_module._parse(where) is where_module.WhereTarget.CLOUD
+        decision = where_module.resolve(flag=where)
+    except where_module.WhereUnsupportedError as exc:
+        raise where_module.where_error_exit(exc, command="model download", supported=("local", "cloud")) from exc
+    except where_module.WhereInvalidError as exc:
+        if "targets" in exc.details:
+            raise where_module.where_error_exit(exc, command="model download", supported=("local", "cloud")) from exc
+        raise _download_failure(
+            code="where_invalid",
+            message=str(exc),
+            hint="use --where local or --where cloud",
+            details=where_module.refusal_details(
+                command="model download",
+                target=where.strip() or where,
+                source="flag",
+                supported=("local", "cloud"),
+                extra={"where": where},
+            ),
+        ) from None
     except ValueError as e:
         raise _download_failure(
-            code="where_invalid", message=str(e), hint="use --where local or --where cloud", details={"where": where}
+            code="where_invalid",
+            message=str(e),
+            hint="use --where local or --where cloud",
+            details=where_module.refusal_details(
+                command="model download",
+                target=where.strip() or where,
+                source="flag",
+                supported=("local", "cloud"),
+                extra={"where": where},
+            ),
         ) from None
+    if decision.is_deployment:
+        where_module.refuse_host_port_for_deployment(
+            decision, host=host, port=port, command="model download", supported=("local", "cloud")
+        )
+        # Deployment-targeted `model download` is deferred to the remaining Support-commands slice.
+        where_module.refuse_deployment_target(decision, command="model download", supported=("local", "cloud"))
+    return decision.target is where_module.WhereTarget.CLOUD
 
 
 def _lookup_address(host: str | None, port: int | None) -> tuple[str | None, int | None]:
@@ -885,7 +925,7 @@ def download(
     in-flight scan, the destination claim, foreground vs `--background`) is
     keyed on the resolved destination, so it is settled first.
     """
-    if _download_routes_to_cloud(where):
+    if _download_routes_to_cloud(where, host=host, port=port):
         _import_to_cloud(
             url,
             folder,

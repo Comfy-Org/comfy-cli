@@ -262,6 +262,7 @@ def check_cmd(
     cloud_project: CloudProjectOption = None,
 ):
     """Report whether Comfy Cloud runs a workflow as it is, with model remaps, or only with a build."""
+    from comfy_cli import where as where_module
     from comfy_cli import workflow_coverage as cov
     from comfy_cli.comfy_client import CloudProjectRefused
     from comfy_cli.command._cloud_errors import cloud_project_refused_error
@@ -273,6 +274,10 @@ def check_cmd(
     from comfy_cli.workflow_to_api import WorkflowConversionError
 
     renderer = get_renderer()
+    early_decision = where_module.resolve_default_or_exit(where, command="workflow check", supported=("cloud",))
+    # Deployment-targeted `workflow check` lands in the second PR of the
+    # deployment-targets wave alongside the Release catalogue source.
+    where_module.refuse_deployment_target(early_decision, command="workflow check", supported=("cloud",))
     if apply_remaps != (out is not None):
         renderer.error(
             code="missing_argument",
@@ -292,7 +297,7 @@ def check_cmd(
         )
         raise typer.Exit(code=1)
 
-    target = cloud_target_or_local_error(where, renderer)
+    target = cloud_target_or_local_error(where, renderer, command="workflow check")
     renderer.where = "cloud"
     if not (target.auth_token or target.api_key):
         renderer.error(

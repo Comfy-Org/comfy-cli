@@ -365,8 +365,18 @@ REGISTRY: tuple[ErrorCode, ...] = (
     # --- routing / cloud / auth ---------------------------------------------
     ErrorCode(
         "where_invalid",
-        "`--where` value was neither `local` nor `cloud`.",
-        "use `--where local` or `--where cloud`",
+        "`--where` value was malformed (not `local`, `cloud`, or `deployment:<id>`), was a bare deployment ID "
+        "without `deployment:`, or gave two different targets in one call.",
+        "use `--where local`, `--where cloud`, or `--where deployment:<id>`",
+    ),
+    ErrorCode(
+        "where_unsupported",
+        "The `--where` target uses a reserved form (`details.reason` is `reserved` and `details.form` names it), "
+        "comes from a saved default that does not yet accept deployment targets (`details.reason` is "
+        "`not_yet_supported`), or names a target this command cannot serve (`details.command`, `details.source`, "
+        "and `details.supported`). Nothing ran and no network request was made.",
+        "use one of `details.supported` (such as `--where local` or `--where cloud`), or use `comfy deploy` for "
+        "deployment management",
     ),
     ErrorCode(
         "host_port_invalid",
@@ -2100,7 +2110,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "deploy_endpoint_unknown",
         "The control plane returned a null or untrusted deployment `endpointUrl`, or a data-plane follow-up/output "
         "link named an origin outside the configured exact-origin allowlists. No data-plane credential is attached.",
-        "check COMFY_DEPLOY_HOST_SUFFIXES or COMFY_DEPLOY_STORAGE_ORIGINS, then retry with a trusted platform origin",
+        "check COMFY_CLOUD_BASE_URL, COMFY_DEPLOY_HOST_SUFFIXES, or COMFY_DEPLOY_STORAGE_ORIGINS, then retry with a trusted platform origin",
     ),
     # --- deploy data plane ---------------------------------------------------
     ErrorCode(

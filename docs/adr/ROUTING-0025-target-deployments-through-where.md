@@ -1,0 +1,144 @@
+# ADR-ROUTING-0025: Target Deployments Through `--where deployment:<id>`
+
+Date: 2026-12-23
+
+## Status
+
+Accepted
+
+Relation: Builds on ADR-AUTOMATION-0003, ADR-AUTHENTICATION-0007, and
+ADR-RUN-CONSENT-0022. The `envelope/1` output dialect, append-only error-code
+registry, session-refresh recovery, and spend-approval gates remain unchanged.
+
+## Context
+
+`comfy-cli` historically accepted only `local` and `cloud` for `--where`, while
+serverless deployment execution lived on a separate `comfy deploy run` surface.
+Agents and users need one target identifier, `deployment:<id>`, across `--where`,
+`COMFY_WHERE`, and routed workflow, node, job, and download commands without
+altering untargeted calls or silently falling back to Standard Cloud or a local
+ComfyUI instance when a deployment cannot serve a call.
+
+## Decision
+
+- `comfy_cli.where` adds `WhereTarget.DEPLOYMENT` for `deployment:<id>`, where
+  `<id>` is a `dep-` or legacy `dep_` deployment identifier.
+- Precedence is command `--where`, global `comfy --where`, `COMFY_WHERE`,
+  `defaults.where` in `comfy.yaml`, saved `where_default`, and auto-detect. Two
+  different `--where` targets in one invocation are refused before any network
+  request.
+- Reserved target forms (`cloud:standard`, `workspace-default`,
+  `deployment:<build>/<name>`, `host:port`, URLs, `deployment://...`) return
+  `where_unsupported` with `details.reason = "reserved"` so they never acquire a
+  conflicting meaning. Malformed values and bare deployment IDs return
+  `where_invalid`.
+- Machine output stays `envelope/1` with `where: null` for every deployment
+  target; deployment and Release identity travel in receipt fields read from the
+  gateway job record (`requested_target`, `selection_mode`, `job_backend`,
+  `deployment_id`, `release_id`, `prompt_id`, `catalog`).
+- Commands that address a single machine (`system-stats`, `free`) refuse
+  `deployment:<id>` with `where_unsupported` and point to `comfy deploy status`.
+  Routed Support commands whose deployment implementation has not yet landed
+  refuse with `where_unsupported` and `details.reason = "not_yet_supported"`
+  rather than falling back to `local` or `cloud`. Ignore commands (`workflow
+  compose`, `decompose`, `define-subgraph`, `fragment ls/show/validate`,
+  `insert-workflow`, `ls-nodes`, `notes`, `set-node-field`, `set-slot`, `slots`,
+  `vary`, `preview`, `cloud *`, `auth *`, `build *`, `deploy *`, `templates
+  ls/show/fetch/refresh`, `knowledge *`, `nodes refresh`, `skills *`, `env`,
+  `discover`, `project status`, and local install/process management commands)
+  ignore ambient deployment targets without error, falling through to remaining
+  non-deployment defaults before auto-detect.
+- `--host` and `--port` together with a deployment target are refused before any
+  network call.
+- Deployment host origin validation derives its default trusted DNS suffix from
+  the active Cloud/deploy environment authorities (`https://cloud.comfy.org` /
+  `https://platformapi.comfy.org` trust only `<id>.run.comfy.app`;
+  `https://stagingcloud.comfy.org` / `https://stagingplatformapi.comfy.org`
+  trust only `<id>.stg.run.comfy.app`), refusing conflicting cross-environment
+  authority configurations, cross-environment endpoints, non-published
+  authorities (unless `COMFY_DEPLOY_HOST_SUFFIXES` is explicitly set), or legacy
+  `dep_` endpoints before any data-plane request with `deploy_endpoint_unknown`
+  naming the deployment.
+- Deployment catalogue reads go through `resilient_load_object_info` using the
+  Release catalogue (`GET /v1/releases/{id}/catalog`), preserving raw bytes and
+  key order, caching by Release ID only, and claiming missing nodes only when
+  catalogue coverage is `complete`.
+
+## Alternatives considered
+
+- Bump the envelope schema or set `envelope.where` to `"deployment:<id>"`.
+  Rejected because existing `envelope/1` consumers branch on `"local"`,
+  `"cloud"`, or `null`, and `ADR-AUTOMATION-0003` keeps additive fields inside
+  `data` without breaking schema consumers.
+- Trust both `.run.comfy.app` and `.stg.run.comfy.app` by default regardless of
+  Cloud authority. Rejected because a production credential must never be sent to
+  a staging deployment host, or vice versa.
+- Synthesize `<deployment-id>.run.comfy.app` on the client instead of reading
+  and validating the deployment record's `endpointUrl`. Rejected because
+  readiness, serving Release, pending moves, and legacy `dep_` refusal come from
+  the control-plane record.
+
+## What we reject
+
+- Silent fallback from a `deployment:<id>` target to `cloud` or `local` on any
+  Support or Refuse command or error path.
+- Auto-starting a stopped or non-ready deployment from a targeted read or run.
+- Automatic resubmission after a lost job-submission response.
+- Caching a Release catalogue by deployment ID instead of immutable Release ID.
+
+## Consequences
+
+### Positive
+
+- Every command has an explicit, deterministic contract for `deployment:<id>`:
+  honour it, refuse it with structured details (`command`, `source`,
+  `supported`, `phase`, `requested_target`, `catalog`), or ignore it when
+  target-independent.
+- Credentials stay confined to the selected Cloud environment's deployment host
+  suffix.
+
+### Negative
+
+- Routed commands must handle `WhereTarget.DEPLOYMENT` explicitly rather than
+  treating non-`cloud` targets as `local`.
+
+### Known limits
+
+- Legacy `dep_` deployments without a published DNS hostname remain unroutable
+  over hostname-mode gateway endpoints and are refused at origin validation.
+- Implementation lands in four separately safe waves:
+  1. Target parsing, reserved-form and unsupported-command refusals, Ignore
+     command bypass, and environment-keyed origin validation (this wave; routed
+     Support commands and saved defaults `defaults.where` / `where_default`
+     currently emit `where_unsupported` with `details.reason =
+     "not_yet_supported"`, pinned by
+     `tests/comfy_cli/command/test_where_deployment_refusals.py`).
+  2. Release catalogue source in `resilient_load_object_info`, `nodes` readers,
+     `validate`, `workflow validate`, and `workflow check`.
+  3. Deployment `run`, `jobs status`, `jobs wait`, and `download` with gateway
+     receipt fields and unknown-outcome submission handling.
+  4. User documentation and bundled skills for `--where deployment:<id>`.
+  Remaining routed Support commands (`jobs ls`, `jobs watch`, `jobs cancel`,
+  `upload`, `workflow list/get/save/delete`, `models *`, `assets *`,
+  `templates *`, `run-template`, `generate`, `logs`, `setup`, `project init`,
+  and saved deployment defaults) stay explicitly refused with
+  `details.reason = "not_yet_supported"` until their follow-up wave lands.
+  Target-independent calls (`workflow clear` and `workflow reset-doc` without
+  an explicit `--where` flag, `set-default` calls that do not persist
+  `--where`, and interactive `setup` without `--where`) ignore ambient
+  `COMFY_WHERE` and saved defaults without error.
+
+## Validation
+
+`tests/comfy_cli/auth/test_where.py`,
+`tests/comfy_cli/command/test_where_deployment_refusals.py`,
+`tests/comfy_cli/command/test_deploy_download.py`, and
+`tests/comfy_cli/output/test_error_code_registry.py` pin target parsing,
+precedence, refusal details, Ignore-command behaviour, and environment-keyed
+origin validation.
+
+## Revisit triggers
+
+- A third published Cloud environment with managed deployment hosts is added.
+- Named deployment targets (`deployment:<build>/<name>`) or `workspace-default`
+  are promoted from reserved forms to active target syntax.
