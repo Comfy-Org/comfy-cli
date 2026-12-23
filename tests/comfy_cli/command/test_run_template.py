@@ -683,3 +683,26 @@ def test_execution_id_param(app, gallery_file, template_body, server_up, run_spy
     else:
         assert result.exit_code == 0, result.output
         assert run_spy.calls[0]["workflow"]["definitions"]["subgraphs"][0]["nodes"][0]["widgets_values"] == ["x"]
+
+
+@pytest.mark.parametrize("case", ["missing", "same", "different"])
+def test_slash_param_keeps_original_target(app, gallery_file, template_body, server_up, run_spy, case):
+    from test_execution_id_addresses import _encode, _instance, _workflow
+
+    _force_json_renderer()
+    root = _encode("70:1", "root")
+    if case == "different":
+        root = {"id": "70:1", "type": "KSampler", "widgets_values": [42, "fixed", 20, 8.0, "euler", "normal", 1.0]}
+    wf = _workflow([root, _instance(70)], [] if case == "missing" else [_encode(1, "inside")])
+    template_body(wf)
+    result = CliRunner().invoke(
+        app, ["run-template", "--gallery", gallery_file, "image_local_sd", "--param", "70/1.text=x", *HOSTPORT]
+    )
+    if case == "missing":
+        assert not run_spy.calls
+        assert _envelope(result.stdout)["error"]["code"] == "workflow_slot_invalid"
+    else:
+        assert result.exit_code == 0, result.output
+        edited = run_spy.calls[0]["workflow"]
+        assert edited["nodes"][0] == root
+        assert edited["definitions"]["subgraphs"][0]["nodes"][0]["widgets_values"] == ["x"]

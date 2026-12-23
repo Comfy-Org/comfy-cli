@@ -3170,7 +3170,7 @@ class Graph:
 
     # -- Workflow slot editing --
 
-    def get_template_schema(self, template_id: str, workflow: dict) -> dict:
+    def get_template_schema(self, template_id: str, workflow: dict, *, node_prefix: list[str] | None = None) -> dict:
         """Extract the slot manifest from a frontend-format workflow.
 
         ``warnings`` is present only when a node contributed no slots for a
@@ -3178,7 +3178,7 @@ class Graph:
         current catalog cannot reconcile.
         """
         warnings: list[dict] = []
-        slots = _extract_frontend_slots(workflow, self, warnings)
+        slots = _extract_frontend_slots(workflow, self, warnings, node_prefix)
         schema = {"id": template_id, "slots": slots}
         if warnings:
             schema["warnings"] = warnings
@@ -5900,7 +5900,9 @@ def _node_widget_slots(node: dict, prefix: str, graph: Graph, warnings: list[dic
     return slots
 
 
-def _extract_frontend_slots(workflow: dict, graph: Graph, warnings: list[dict] | None = None) -> list[dict]:
+def _extract_frontend_slots(
+    workflow: dict, graph: Graph, warnings: list[dict] | None = None, node_prefix: list[str] | None = None
+) -> list[dict]:
     """Walk workflow nodes and extract tweakable slots.
 
     For every node we surface its widget inputs at ``<nodePath>.<input>``. When
@@ -5923,38 +5925,34 @@ def _extract_frontend_slots(workflow: dict, graph: Graph, warnings: list[dict] |
     defs_by_id = _subgraph_defs_by_id(workflow)
     slots: list[dict] = []
     seen_addrs: set[str] = set()
-    checked_duplicates: set[str] = set()
+    # Keep actual paths until after filtering. Printed IDs are not injective.
+    paths: dict[str, list[list[str]]] = {}
 
-    def add(slot: dict) -> None:
-        addr = slot["address"]
-        if addr in seen_addrs:
-            iid = slot["instance_id"]
-            if warnings is not None and iid not in checked_duplicates:
-                checked_duplicates.add(iid)
-                try:
-                    node_address.split_node_address(workflow, iid)
-                except node_address.AmbiguousNodeAddress as e:
-                    warnings.append({"code": e.code, "message": str(e), "instance_id": iid, "details": e.details})
+    def add(slot: dict, path: list[str]) -> None:
+        if node_prefix is not None and path[: len(node_prefix)] != node_prefix:
             return
-        seen_addrs.add(addr)
-        slots.append(slot)
+        if slot["address"] not in seen_addrs:
+            seen_addrs.add(slot["address"])
+            slots.append(slot)
 
     from comfy_cli.cql import promoted as _promoted
 
-    def walk(nodes: list, prefix: str, depth: int, exclude: set[tuple[str, str]], scope: dict) -> None:
+    def walk(nodes: list, prefix: list[str], depth: int, exclude: set[tuple[str, str]], scope: dict) -> None:
         if depth > _MAX_SUBGRAPH_DEPTH:
             return
         for node in nodes:
             if not isinstance(node, dict):
                 continue
             node_id = str(node.get("id", ""))
-            node_path = node_address.qualify(prefix, node_id)
+            path = [*prefix, node_id]
+            node_path = node_address.format_execution_id(path)
+            paths.setdefault(node_path, []).append(path)
             node_type = node.get("type", "")
             sg = defs_by_id.get(node_type)
             if sg is None:
                 for slot in _node_widget_slots(node, node_path, graph, warnings):
                     if (node_id, slot["name"]) not in exclude:
-                        add(slot)
+                        add(slot, path)
                 continue
 
             # Subgraph instance. Its promoted widgets are advertised at the
@@ -5969,16 +5967,24 @@ def _extract_frontend_slots(workflow: dict, graph: Graph, warnings: list[dict] |
             declared, fully_curated = _declared_subgraph_slots(node, sg, node_path, graph, workflow, scope)
             for slot in declared:
                 if (node_id, slot["name"]) not in exclude:
-                    add(slot)
+                    add(slot, path)
             promoted = [p for p in _promoted.promoted_inputs(sg, defs_by_id) if p.is_widget]
             if fully_curated and not promoted:
                 continue
             hidden = {(str(p.source_node), str(p.source_widget or p.source_input)) for p in promoted}
             # …and the interior widgets a pending legacy repair will own.
             hidden |= _promoted.planned_hidden_sources(workflow, node, graph, defs_by_id)
-            walk(sg.get("nodes") or [], node_path, depth + 1, hidden, sg)
+            walk(sg.get("nodes") or [], path, depth + 1, hidden, sg)
 
-    walk(workflow.get("nodes") or [], "", 0, set(), workflow)
+    walk(workflow.get("nodes") or [], [], 0, set(), workflow)
+    if warnings is not None:
+        for iid in dict.fromkeys(slot["instance_id"] for slot in slots):
+            readings = paths[iid]
+            if len(readings) > 1:
+                e = node_address.AmbiguousNodeAddress(
+                    iid, sorted(readings, key=lambda path: (len(path), path), reverse=True)
+                )
+                warnings.append({"code": e.code, "message": str(e), "instance_id": iid, "details": e.details})
     return slots
 
 

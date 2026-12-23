@@ -102,8 +102,7 @@ def _emit_edit_error(
         renderer.error(
             code=e.code,
             message=f"{message_prefix}{e}",
-            hint="rename one of the two nodes in the ComfyUI editor, or address the interior node from a host "
-            "whose id does not collide — `comfy workflow ls-nodes <file>` lists both",
+            hint=e.hint,
             details=details,
         )
         return

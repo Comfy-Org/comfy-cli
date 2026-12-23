@@ -233,14 +233,13 @@ def slots_cmd(
 
     template_id = template_id or p.stem
     try:
-        schema = graph.get_template_schema(template_id, workflow)
+        want = _node_path_or_exit(renderer, workflow, graph, node.strip()) if node is not None else None
+        schema = graph.get_template_schema(template_id, workflow, node_prefix=want)
     except (ValueError, KeyError) as e:
         renderer.error(code="workflow_slot_invalid", message=f"Could not extract slots: {e}")
         raise typer.Exit(code=1) from e
 
     slots = _with_template_node_ids(workflow, schema.get("slots") or [])
-    if node is not None:
-        slots = _node_slots_or_exit(renderer, workflow, graph, slots, node.strip())
     payload = {
         "workflow": str(p),
         "id": schema.get("id"),
@@ -310,8 +309,8 @@ def _with_template_node_ids(workflow: dict, slots: list) -> list:
     return slots
 
 
-def _node_slots_or_exit(renderer, workflow: dict, graph, slots: list, node: str) -> list:
-    """The slots ``--node`` names, with read-side node-address precedence: a
+def _node_path_or_exit(renderer, workflow: dict, graph, node: str) -> list:
+    """The path ``--node`` names, with read-side node-address precedence: a
     literal id wins, else the one inserted node it is the template id of, else
     a ``print`` binding name (``workflow_ops._template_id``).
 
@@ -340,8 +339,7 @@ def _node_slots_or_exit(renderer, workflow: dict, graph, slots: list, node: str)
         renderer.error(
             code=e.code,
             message=str(e),
-            hint="rename one of the two nodes in the ComfyUI editor, or name the interior node's host instead — "
-            "`comfy workflow ls-nodes <file>` lists both",
+            hint=e.hint,
             details={**e.details, "candidates": []},
         )
         raise typer.Exit(code=1) from e
@@ -351,24 +349,7 @@ def _node_slots_or_exit(renderer, workflow: dict, graph, slots: list, node: str)
     except ValueError as e:
         resolution_error = e
     else:
-        # Compared by path segment: an interior id can itself contain a separator.
-        paths: dict[str, list[list[str]]] = {}
-        rows = []
-        for s in slots:
-            iid = s.get("instance_id") if isinstance(s, dict) else None
-            if not isinstance(iid, str):
-                continue
-            if iid not in paths:
-                try:
-                    paths[iid] = node_address.node_address_interpretations(workflow, iid) or [
-                        node_address.fallback_segments(workflow, iid)
-                    ]
-                except node_address.AmbiguousNodeAddress as e:
-                    renderer.error(code=e.code, message=str(e), details=e.details)
-                    raise typer.Exit(code=1) from e
-            if any(path[: len(want)] == want for path in paths[iid]):
-                rows.append(s)
-        return rows
+        return want
     candidates = workflow_ops.inserted_candidates(workflow, node_ref)
     if len(candidates) > 1:
         message = (
@@ -432,8 +413,7 @@ def set_slot_cmd(
         renderer.error(
             code=e.code,
             message=str(e),
-            hint="rename one of the two nodes in the ComfyUI editor, or address the interior node from a host "
-            "whose id does not collide — `comfy workflow ls-nodes <file>` lists both",
+            hint=e.hint,
             details=e.details,
         )
         raise typer.Exit(code=1) from e
@@ -564,6 +544,9 @@ def vary_cmd(
 
     try:
         workflows, warnings = graph.expand_variations(workflow, variations)
+    except node_address.AmbiguousNodeAddress as e:
+        renderer.error(code=e.code, message=str(e), hint=e.hint, details=e.details)
+        raise typer.Exit(code=1) from e
     except ValueError as e:
         renderer.error(code="workflow_slot_invalid", message=str(e))
         raise typer.Exit(code=1) from e

@@ -1,0 +1,1 @@
+- **Breaking:** `run-template` preserves legacy slash paths so a missing interior node cannot redirect an edit to a root node. `workflow slots` warns about colliding node IDs even when widgets differ. Incomplete address searches now report `workflow_node_address_limit` and include any paths found.
