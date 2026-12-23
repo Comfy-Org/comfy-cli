@@ -330,7 +330,7 @@ def test_out_of_range_output_slot_inside_a_definition_is_marked_and_qualified(sd
     link["origin_slot"] = 9
     res = render_py(wf, graph)
     assert any(
-        w.startswith(f"BROKEN link {link['id']} into input ") and f"of node 10/{link['target_id']}:" in w
+        w.startswith(f"BROKEN link {link['id']} into input ") and f"of node 10:{link['target_id']}:" in w
         for w in res.warnings
     ), res.warnings
     assert f"BROKEN link {link['id']}: node {link['origin_id']} has no output slot 9" in res.source
@@ -569,34 +569,34 @@ def test_subgraph_instance_and_definition(sd15_graph):
     assert "# subgraph d33c1791-dfd2-4102-8540-aa63e4434cd2" in src
     # item 6: the header states BOTH address forms — inner-node ids and the
     # (differently shaped) keys the `bindings` map uses.
-    assert "instances: 10" in src and "address inner nodes as 10/<id>" in src
+    assert "instances: 10" in src and "address inner nodes as 10:<id>" in src
     header = next(ln for ln in src.splitlines() if ln.startswith("# subgraph d33c1791"))
-    assert header.endswith("(address inner nodes as 10/<id>; bindings keyed 10/<name>)")
-    assert any(k.startswith("10/") and res.bindings[k].startswith("10/") for k in res.bindings)
+    assert header.endswith("(address inner nodes as 10:<id>; bindings keyed 10:<name>)")
+    assert any(k.startswith("10:") and res.bindings[k].startswith("10:") for k in res.bindings)
     assert "IN.value" in src and "OUT.IMAGE = " in src
     # inner nodes are addressable
-    assert any(v.startswith("10/") or "/" in v for v in res.bindings.values())
+    assert any(v.startswith("10:") or ":" in v for v in res.bindings.values())
     # interior instance 3 of definition f2228dc9 (node 19's subgraph) is itself a
     # subgraph instance whose own definition is missing from the fixture; it's
     # printed opaquely with a warning rather than refusing the whole render.
     assert (
-        "node 19/3: subgraph definition 6d92985e-3e1e-49e2-acea-91c5259d86a8 missing; printed opaquely" in res.warnings
+        "node 19:3: subgraph definition 6d92985e-3e1e-49e2-acea-91c5259d86a8 missing; printed opaquely" in res.warnings
     )
     # no skipped id is a bare top-level id of a DIFFERENT node: the interior
     # MarkdownNote (bare inner id "5", inside da09b826 which is itself nested
-    # under instance 10 at inner id 3) must be addressed "10/3/5", not "5" —
+    # under instance 10 at inner id 3) must be addressed "10:3:5", not "5" —
     # top-level node 5 is an unrelated SaveImage.
     top_level_ids = {str(n["id"]) for n in wf["nodes"]}
     assert not any(s["id"] in top_level_ids for s in res.skipped)
-    assert {"id": "10/3/5", "type": "MarkdownNote", "reason": "note"} in res.skipped
+    assert {"id": "10:3:5", "type": "MarkdownNote", "reason": "note"} in res.skipped
     # da09b826 ("Batch Prompt Iterator") is instantiated only by inner node 3
     # of instance 10 — its header must show the fully qualified address, and
     # inner-node addressing follows the same qualified path.
     assert (
-        '# subgraph da09b826-d678-40e0-a4e4-5f2178043ab6 "Batch Prompt Iterator" — instances: 10/3 '
-        "(address inner nodes as 10/3/<id>; bindings keyed 10/3/<name>)" in src
+        '# subgraph da09b826-d678-40e0-a4e4-5f2178043ab6 "Batch Prompt Iterator" — instances: 10:3 '
+        "(address inner nodes as 10:3:<id>; bindings keyed 10:3:<name>)" in src
     )
-    assert any(v.startswith("10/3/") for v in res.bindings.values())
+    assert any(v.startswith("10:3:") for v in res.bindings.values())
     # bracket/binding for that nested instance (no title of its own) fall back
     # to the definition's own name, not the bare inner id.
     assert 'Subgraph["Batch Prompt Iterator"](' in src
@@ -821,7 +821,7 @@ def test_definition_lists_every_instance_address(sd15_graph):
     }
     res = render_py(wf, sd15_graph)
     header = next(ln for ln in res.source.splitlines() if ln.startswith(f"# subgraph {inner_uuid}"))
-    assert "100/5" in header
+    assert "100:5" in header
     assert "200" in header
 
 
@@ -1004,7 +1004,7 @@ def test_definition_validation_reasons_identify_the_subgraph():
 def test_nested_definition_expands_through_every_ancestor_instance(sd15_graph):
     # Outer is instantiated TWICE (100, 200); its interior — rendered once,
     # under the first instance — holds Inner at inner id 5. Inner therefore
-    # really exists at 100/5 AND 200/5, and its header must say so.
+    # really exists at 100:5 AND 200:5, and its header must say so.
     inner_uuid = "33333333-4444-5555-6666-777777777777"
     outer_uuid = "44444444-5555-6666-7777-888888888888"
     outer_def = {
@@ -1024,9 +1024,9 @@ def test_nested_definition_expands_through_every_ancestor_instance(sd15_graph):
     }
     res = render_py(wf, sd15_graph)
     header = next(ln for ln in res.source.splitlines() if ln.strip().startswith(f"# subgraph {inner_uuid}"))
-    assert "instances: 100/5, 200/5" in header
+    assert "instances: 100:5, 200:5" in header
     # bindings may still key off the first instance only
-    assert "address inner nodes as 100/5/<id>; bindings keyed 100/5/<name>" in header
+    assert "address inner nodes as 100:5:<id>; bindings keyed 100:5:<name>" in header
 
 
 def test_bypassed_source_is_marked_on_the_consumer(sd15_graph):
@@ -1082,8 +1082,8 @@ def test_definition_output_warning_is_not_double_qualified(sd15_graph):
     }
     res = render_py(wf, sd15_graph)
     assert "OUT.IMAGE = None" in res.source
-    assert "node 11/OUT: input 'IMAGE' reads GetNode 11/9 variable 'nope' that no SetNode publishes" in res.warnings
-    assert not any("11/11" in w for w in res.warnings)
+    assert "node 11:OUT: input 'IMAGE' reads GetNode 11:9 variable 'nope' that no SetNode publishes" in res.warnings
+    assert not any("11:11" in w for w in res.warnings)
 
 
 def test_reroute_cycle_warns_instead_of_silently_printing_none(sd15_graph):
@@ -1275,10 +1275,10 @@ def test_out_of_range_input_slot_inside_a_definition_is_qualified(sd15_graph):
     res = render_py(wf, graph)
     n_inputs = len(tgt.get("inputs") or [])
     assert (
-        f"link 9999 targets input slot 42 on node 10/{tgt['id']}, which has {n_inputs} inputs; "
-        f"no input holds it, so it feeds nothing and was ignored. It was wired from node 10/{src['id']} output 0 — "
-        f"if that value was meant for node 10/{tgt['id']}, re-wire it with `connect 10/{src['id']}.0 "
-        f"10/{tgt['id']}.<input>` rather than retyping the value"
+        f"link 9999 targets input slot 42 on node 10:{tgt['id']}, which has {n_inputs} inputs; "
+        f"no input holds it, so it feeds nothing and was ignored. It was wired from node 10:{src['id']} output 0 — "
+        f"if that value was meant for node 10:{tgt['id']}, re-wire it with `connect 10:{src['id']}.0 "
+        f"10:{tgt['id']}.<input>` rather than retyping the value"
     ) in res.warnings
 
 
@@ -1306,7 +1306,7 @@ def test_out_of_range_input_slot_fed_by_the_definition_input_proxy_is_reported(s
     res = render_py(wf, graph)
     n_inputs = len(tgt.get("inputs") or [])
     assert any(
-        f"link 9998 targets input slot 42 on node 10/{tgt['id']}, which has {n_inputs} inputs" in warning
+        f"link 9998 targets input slot 42 on node 10:{tgt['id']}, which has {n_inputs} inputs" in warning
         and "a leftover row" in warning
         for warning in res.warnings
     )
@@ -1414,7 +1414,7 @@ def test_in_range_unheld_definition_input_proxy_link_is_reported_as_leftover():
     res = render_py(wf, graph)
 
     assert any(
-        warning.startswith(f"link 9999 targets input slot 0 on node 10/{target['id']}") and "a leftover row" in warning
+        warning.startswith(f"link 9999 targets input slot 0 on node 10:{target['id']}") and "a leftover row" in warning
         for warning in res.warnings
     )
 
@@ -1454,7 +1454,7 @@ def test_definition_inputs_are_normalized_before_promoted_lookup(sd15_graph):
     wf = _mini([_node(10, subgraph_id)], [])
     wf["definitions"] = {"subgraphs": [definition]}
     res = render_py(wf, sd15_graph)
-    assert "node 10/7 has non-list inputs; treated as empty" in res.warnings
+    assert "node 10:7 has non-list inputs; treated as empty" in res.warnings
 
 
 def test_link_row_is_retargeted_to_the_input_that_holds_it(sd15_graph):
@@ -1976,8 +1976,8 @@ def test_definition_retarget_emits_a_qualified_warning():
     res = render_py(wf, graph)
 
     assert any(
-        warning.startswith("link 3 targets input slot 1 on node 10/9")
-        and warning.endswith("rendered through input 'value' on node 10/3, which holds it")
+        warning.startswith("link 3 targets input slot 1 on node 10:9")
+        and warning.endswith("rendered through input 'value' on node 10:3, which holds it")
         for warning in res.warnings
     )
     assert "promoted widgets: IN.value" in res.source
@@ -1994,8 +1994,8 @@ def test_definition_retarget_calls_out_a_missing_declared_target():
     res = render_py(wf, graph)
 
     assert any(
-        warning.startswith("link 3 targets missing node 10/999")
-        and warning.endswith("rendered through input 'value' on node 10/3, which holds it")
+        warning.startswith("link 3 targets missing node 10:999")
+        and warning.endswith("rendered through input 'value' on node 10:3, which holds it")
         for warning in res.warnings
     )
     assert "promoted widgets: IN.value" in res.source

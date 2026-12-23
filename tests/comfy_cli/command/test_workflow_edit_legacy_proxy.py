@@ -179,9 +179,9 @@ def test_mixed_legacy_and_declared_writes_preserve_values(graph, order, reload_b
 
 def test_interior_address_of_a_legacy_promotion_is_redirected_to_the_host(graph):
     wf = _load(FLUX)
-    wf, op = workflow_ops.set_widget(wf, graph, "56/52", "seed", 5)
+    wf, op = workflow_ops.set_widget(wf, graph, "56:52", "seed", 5)
     assert op["node_id"] == 56 and op["widget"] == "seed"
-    assert op["redirected_from"] == "56/52.seed"
+    assert op["redirected_from"] == "56:52.seed"
     assert _node(wf, 56)["widgets_values"][-1] == 5
     assert _interior(wf, 56, 52)["widgets_values"][0] == FLUX_SEED
 
@@ -189,7 +189,7 @@ def test_interior_address_of_a_legacy_promotion_is_redirected_to_the_host(graph)
 def test_flat_and_interior_forms_share_one_write_target(graph):
     wf = _load(FLUX)
     _, flat = workflow_ops.set_widget(copy.deepcopy(wf), graph, 56, "seed", 1)
-    _, nested = workflow_ops.set_widget(copy.deepcopy(wf), graph, "56/52", "seed", 2)
+    _, nested = workflow_ops.set_widget(copy.deepcopy(wf), graph, "56:52", "seed", 2)
     assert workflow_ops._write_target(flat) == workflow_ops._write_target(nested) == ("widget", "56", "seed")
     assert workflow_ops.detect_conflict(flat, nested) is True
 
@@ -257,7 +257,7 @@ def test_ambiguous_legacy_alias_is_refused_with_the_minted_names(graph):
 
 
 def test_interior_address_owned_by_a_legacy_entry_is_redirected_even_when_link_fed(graph):
-    """``143/135.choice`` fed by interior node 2: with no legacy entry naming
+    """``143:135.choice`` fed by interior node 2: with no legacy entry naming
     it the widget write is refused (the link supplies the value). With the
     legacy entry, the frontend's own migration replaces that link with the
     boundary link on load, so the host value is what will run — the write is
@@ -271,10 +271,10 @@ def test_interior_address_owned_by_a_legacy_entry_is_redirected_even_when_link_f
     _interior(wf, 143, 2)["outputs"][0]["links"].append(999001)
     unowned = copy.deepcopy(wf)
     _node(unowned, 143)["properties"]["proxyWidgets"] = [["156", "value"], ["142", "value"]]
-    with pytest.raises(ValueError, match="fed by interior node 143/2"):
+    with pytest.raises(ValueError, match="fed by interior node 143:2"):
         promoted.resolve_write(unowned, graph, ["143", "135"], "choice")
     target = promoted.resolve_write(wf, graph, ["143", "135"], "choice")
-    assert target.kind == "host" and target.widget == "choice" and target.redirected_from == "143/135.choice"
+    assert target.kind == "host" and target.widget == "choice" and target.redirected_from == "143:135.choice"
     assert target.repair is not None and target.repair.original == ["135", "choice"]
     # (``choice`` is a COMBO the catalog lists no options for, so the write
     # itself is refused by validation; the flush that drops the feeder link is
@@ -394,8 +394,8 @@ def test_slots_advertise_a_legacy_promotion_at_the_host_address(graph):
     slots = {s["address"]: s for s in graph.get_template_schema("t", wf)["slots"]}
     assert slots["56.seed"]["current_value"] == FLUX_SEED
     assert slots["56.seed"]["type"] == "INT"
-    assert "56/52.seed" not in slots  # layer 2: the surface value wins
-    assert "56/52.cfg" in slots  # unpromoted interior widgets stay reachable
+    assert "56:52.seed" not in slots  # layer 2: the surface value wins
+    assert "56:52.cfg" in slots  # unpromoted interior widgets stay reachable
     assert "56.control_after_generate" not in slots  # quarantined: never a host widget
 
 
@@ -405,7 +405,7 @@ def test_slots_advertise_primitive_fanouts_under_their_planned_name(graph):
     assert slots["143.resolution"]["current_value"] == "2K"
     assert slots["143.aspect_ratio"]["current_value"] == "16:9"
     assert slots["143.choice"]["current_value"] == "Nano Banana 2"
-    assert "143/130.resolution" not in slots and "143/157.model.resolution" not in slots
+    assert "143:130.resolution" not in slots and "143:157.model.resolution" not in slots
 
 
 def test_set_slot_path_repairs_like_set_widget(graph):

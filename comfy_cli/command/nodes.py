@@ -561,7 +561,7 @@ def show_cmd(
                 ),
                 hint=(
                     "inspect the instance's editable inputs with `comfy workflow slots <file>` / `ls-nodes`; "
-                    "interior nodes are addressed `<instance>/<interior>` and written with `set-widget`."
+                    "interior nodes are addressed `<instance>:<interior>` and written with `set-widget`."
                 ),
                 details=_nodes_error_details({"requested": name, "subgraph_id": True}),
             )
