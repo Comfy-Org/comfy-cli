@@ -2436,7 +2436,7 @@ def upload(
     files: Annotated[list[str], typer.Argument(help="Local file paths to upload.")],
     where: Annotated[
         str | None,
-        typer.Option("--where", show_default=False, help="Routing target: 'local' or 'cloud'."),
+        typer.Option("--where", show_default=False, help="Routing target: 'local', 'cloud' or 'deployment:<id>'."),
     ] = None,
     overwrite: Annotated[
         bool,
