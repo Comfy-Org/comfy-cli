@@ -136,13 +136,17 @@ without `--where`. Mention routing only when the user asks to switch.
 A managed deployment is a third target: `--where deployment:<id>` (also
 via `COMFY_WHERE`). `run`, `jobs status`, `jobs wait`, `download`, every
 `nodes` reader and workflow validation support it; the envelope's `where`
-is `null` and the result carries `requested_target`, `deployment_id`,
-`release_id` and `catalog` receipt fields. Other commands refuse a
-deployment target with `where_unsupported` rather than falling back to
-cloud or local. `--host`/`--port` cannot be combined with a deployment
+is `null`. Job results carry the full receipt (`requested_target`,
+`selection_mode`, `job_backend`, `deployment_id`, `release_id`,
+`prompt_id`, `catalog`); catalogue readers carry `requested_target`,
+`deployment_id` and `catalog`. Routed commands that do not support a
+deployment refuse it with `where_unsupported` rather than falling back to
+cloud or local; commands whose result does not depend on the target
+ignore it. `--host`/`--port` cannot be combined with a deployment
 target. A submit whose answer is lost reports
-`deploy_job_submit_unknown` once — check the deployment's jobs before
-submitting again; never resubmit blindly.
+`deploy_job_submit_unknown` once — the job may already exist and be
+charged, so do not submit again until a job check positively confirms
+no job was created.
 
 `COMFY_WHERE` picks the backend; `COMFY_LOCAL_URL` sets the **local
 address** for every command when it isn't `127.0.0.1:8188` (e.g. a ComfyUI
