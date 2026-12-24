@@ -344,3 +344,27 @@ def test_host_slots_warn_on_shared_address(tmp_path, capsys):
     env = _run(["slots", str(path), "--node", "70"], capsys)
     assert "70:1.text" in [s["address"] for s in env["data"]["slots"]]
     assert env["data"]["warnings"][0]["code"] == "workflow_node_address_ambiguous"
+
+
+def test_separator_heavy_address_cost_is_bounded(monkeypatch):
+    # A self-nesting definition whose ids are short, addressed by a text with
+    # 20,000 separators. Every candidate longer than the longest id at a level
+    # is skipped unbuilt, so the characters copied stay small. The parent
+    # copied each candidate in full and fallback_segments was quadratic.
+    # https://github.com/Comfy-Org/comfy-cli/pull/1357#discussion_r5026829671
+    wf = _workflow([_instance(70)], [_instance("a"), _instance("a:a")])
+    address = "70:" + ":".join(["a"] * 20_000)
+    copied = 0
+    join = node_address._join
+
+    def counting_join(tokens, start, end):
+        nonlocal copied
+        out = join(tokens, start, end)
+        copied += len(out)
+        return out
+
+    monkeypatch.setattr(node_address, "_join", counting_join)
+    with pytest.raises(node_address.AmbiguousNodeAddress):
+        node_address.split_node_address(wf, address)
+    node_address.fallback_segments(wf, address)
+    assert copied < 1_000_000
