@@ -214,6 +214,8 @@ def _install_mock_services(
             return _FakeHTTPResponse(json.dumps(payload).encode("utf-8"))
         raise AssertionError(f"unexpected network call: {url}")
 
+    # Library requests use a cached opener whose instance may already have a bound open method.
+    monkeypatch.setattr("comfy_cli.command.cloud_http._follow_opener", lambda: _FakeOpener(_fake_open))
     monkeypatch.setattr("comfy_cli.http._AUTHED_OPENER", _FakeOpener(_fake_open))
     monkeypatch.setattr("comfy_cli.http._PLAIN_OPENER", _FakeOpener(_fake_open))
     monkeypatch.setattr(urllib.request, "urlopen", _fake_open)
