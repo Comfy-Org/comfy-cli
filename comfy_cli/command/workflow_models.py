@@ -3,7 +3,7 @@
 The cloud question (``comfy workflow check --where cloud``) and this one share the
 reading and comparing in :mod:`comfy_cli.workflow_coverage`: a model is installed
 when the loader's dropdown in the server's ``object_info`` lists it. This command
-asks the LOCAL server (or ``--input``'s saved catalog) and says, for each file it
+asks the local server, a deployment Release or ``--input``'s saved catalog and says, for each file it
 does not have, which models folder it belongs in and where the workflow says to
 download it from, so an agent can fetch it with ``comfy model download`` without
 the person naming a path.
@@ -109,6 +109,42 @@ def missing_downloads(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(rows.values())
 
 
+def release_model_files(catalog, renderer, decision) -> dict[str, set[str]]:
+    """Keep only folder and filename from the serving Release manifest, never signed URLs."""
+    import http.client
+    from urllib.parse import quote
+
+    from comfy_cli import where
+    from comfy_cli.builder_api import BuilderAuthError, BuilderClient
+    from comfy_cli.http import ResponseTooLarge
+
+    folders: dict[str, set[str]] = {}
+    if not catalog.builder_url or not catalog.release_id:
+        return folders
+    try:
+        client = BuilderClient.from_credentials(catalog.builder_url)
+        manifest = client.get_release_manifest(quote(catalog.release_id, safe=""))
+        rows = manifest.get("models") if isinstance(manifest, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError("invalid model manifest")
+        for entry in rows:
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("type"), str)
+                or not isinstance(entry.get("filename"), str)
+            ):
+                raise ValueError("invalid model entry")
+            folders.setdefault(entry["type"], set()).add(entry["filename"])
+    except (BuilderAuthError, OSError, ValueError, ResponseTooLarge, http.client.HTTPException) as exc:
+        renderer.error(
+            code="deploy_server_error",
+            message="Could not read the serving Release model manifest.",
+            details=where.deployment_preflight_details(decision, catalog_result=catalog),
+        )
+        raise typer.Exit(1) from exc
+    return folders
+
+
 @tracking.track_command("workflow")
 def models_cmd(
     workflow: Annotated[
@@ -131,7 +167,7 @@ def models_cmd(
         ),
     ] = None,
 ):
-    """Report which model files a workflow needs that the local ComfyUI does not have, and where each goes."""
+    """Report which model files a workflow needs that the selected ComfyUI does not have, and where each goes."""
     from comfy_cli import where as where_module
     from comfy_cli import workflow_coverage as cov
     from comfy_cli.command.workflow import _resolve_where_target
@@ -193,6 +229,12 @@ def models_cmd(
         lookup, check_failures = _deployment_own_models(renderer, decision=decision, dep_catalog=catalog)
         models = cov.resolve_models(uses, object_info, lookup)
         check_failures(uses, object_info)
+        cov.add_sources(models, data, None)
+        if any(model["status"] == "missing" for model in models):
+            sealed = release_model_files(catalog, renderer, decision)
+            for model in models:
+                if model["status"] == "missing" and model["value"] in sealed.get(model["folder"], ()):
+                    model.update(status="present", cloud_value=model["value"])
         if not complete:
             warnings.append(
                 {"code": "catalog_incomplete", "message": "The Release catalogue cannot prove missing nodes or models."}
@@ -202,7 +244,7 @@ def models_cmd(
                     model["status"] = "not_checked"
     else:
         models = cov.resolve_models(uses, object_info, lambda _name: [])
-    cov.add_sources(models, data, None)
+        cov.add_sources(models, data, None)
     if stale:
         warnings.append(
             {

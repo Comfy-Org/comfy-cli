@@ -182,6 +182,10 @@ def _install_mock_services(
             return _FakeHTTPResponse(json.dumps({"deploymentId": dep["id"], "comfyuiLog": "first\nlast\n"}).encode())
         if "/v1/deployments/" in url:
             return _FakeHTTPResponse(json.dumps(dep).encode("utf-8"))
+        if url.endswith("/releases/rel-12/manifest"):
+            return _FakeHTTPResponse(
+                json.dumps({"models": [{"type": "checkpoints", "filename": "manifest.safetensors"}]}).encode()
+            )
         if "/v1/releases/" in url and "/catalog" in url:
             if catalog_status >= 400:
                 raise urllib.error.HTTPError(
@@ -921,14 +925,16 @@ def test_deployment_model_and_template_checks(monkeypatch, tmp_path, complete):
     rc, env = _invoke_json([*prefix, "workflow", "models", str(wf)])
     assert rc == 0, env
     assert env["data"]["models"][0]["status"] == "present" and env["where"] is None
+    wf.write_text(wf.read_text().replace("sealed_base.safetensors", "manifest.safetensors"))
+    rc, env = _invoke_json([*prefix, "workflow", "models", str(wf)])
+    assert rc == 0 and env["data"]["models"][0]["status"] == "present"
     row = {"name": "demo", "title": "demo"}
     template = {
         "nodes": [
             {
                 "type": "CheckpointLoaderSimple",
                 "id": 1,
-                "widgets_values": ["sealed_base.safetensors"],
-                "properties": {"models": [{"name": "sealed_base.safetensors", "directory": "checkpoints"}]},
+                "widgets_values": ["manifest.safetensors"],
             }
         ],
         "links": [],
@@ -939,5 +945,6 @@ def test_deployment_model_and_template_checks(monkeypatch, tmp_path, complete):
     for args in [["check", "demo"], ["get", "--where", "name=demo"]]:
         rc, env = _invoke_json([*prefix, "templates", *args])
         assert rc == 0, env
+        assert env["data"]["models"]["present"] == ["manifest.safetensors"]
         assert env["data"]["verdict"] == ("runnable" if complete else "unknown")
         assert env["data"]["catalog"]["release_id"] == "rel-12"

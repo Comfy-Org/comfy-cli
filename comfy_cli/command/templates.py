@@ -1916,6 +1916,7 @@ def _check_template(
     listings: dict[str, list[str] | None],
     *,
     graph: Any = None,
+    requirements: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Phase-1 runnable verdict for ONE template — the core shared by ``check``
     and ``ls --runnable``.
@@ -1936,7 +1937,7 @@ def _check_template(
     warning, exactly as the single-template ``check`` does.
     """
     name = row.get("name") or ""
-    required = _collect_model_requirements(wf)
+    required = requirements if requirements is not None else _collect_model_requirements(wf)
     node_types = _collect_node_class_types(wf)
 
     # API dependence: index heuristic, upgraded by object_info when a graph is
@@ -2028,9 +2029,22 @@ def _deployment_template_check(renderer, decision, row, wf):
             details=where.deployment_preflight_details(decision, catalog_result=catalog),
         )
         raise typer.Exit(1) from exc
-    folders = deployment_model_folders(context, renderer)
-    listings = {req["directory"]: sorted(folders.get(req["directory"], ())) for req in _collect_model_requirements(wf)}
-    payload = _check_template(row, wf, listings, graph=graph)
+    from comfy_cli.command.workflow_models import release_model_files
+
+    required = _collect_model_requirements(wf)
+    seen = {(req["directory"], _basename(req["name"])) for req in required}
+    workflow_coverage.add_sources(uses["models"], wf, None)
+    for model in uses["models"]:
+        key = (model["folder"], model["filename"])
+        if model["folder"] and key not in seen:
+            seen.add(key)
+            required.append({"directory": model["folder"], "name": model["value"], "url": model["url"] or ""})
+    folders = deployment_model_folders(context, renderer) if required else {}
+    if required:
+        for folder, files in release_model_files(catalog, renderer, decision).items():
+            folders.setdefault(folder, set()).update(files)
+    listings = {req["directory"]: sorted(folders.get(req["directory"], ())) for req in required}
+    payload = _check_template(row, wf, listings, graph=graph, requirements=required)
     if catalog.coverage != "complete":
         payload["models"]["missing"] = []
         payload["verdict"] = "unknown"
