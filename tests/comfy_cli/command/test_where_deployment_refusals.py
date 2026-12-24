@@ -180,10 +180,6 @@ class TestSupportRowGroupRefusals:
                 "_watch _watch-job",
                 ["local", "cloud"],
             ),
-            # Row 2: Inputs and outputs (`download` supports deployment targets
-            # since PR 3; `upload`/`assets push` still refuse.)
-            (["upload", "in.png", "--where", "deployment:dep-demo-001"], False, "upload", ["local", "cloud"]),
-            (["assets", "push", "--where", "deployment:dep-demo-001"], False, "assets push", ["local", "cloud"]),
             # Row 4: Validation and checks (remaining unimplemented commands)
             (["workflow", "models", "wf.json"], True, "workflow models", ["local"]),
             (["templates", "check", "flux_schnell"], True, "templates check", ["local"]),

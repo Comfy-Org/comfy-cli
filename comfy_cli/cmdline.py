@@ -2468,13 +2468,18 @@ def upload(
     try:
         decision = where_module.resolve(flag=where, config_value=config.get(where_module.CONFIG_KEY_WHERE_DEFAULT))
     except ValueError as e:
-        raise where_module.where_error_exit(e, command="upload", supported=("local", "cloud")) from e
+        raise where_module.where_error_exit(e, command="upload", supported=("local", "cloud", "deployment")) from e
 
     where_module.refuse_host_port_for_deployment(
-        decision, host=host, port=port, command="upload", supported=("local", "cloud")
+        decision, host=host, port=port, command="upload", supported=("local", "cloud", "deployment")
     )
-    # Deployment-targeted `upload` is deferred to the remaining Support-commands slice.
-    where_module.refuse_deployment_target(decision, command="upload", supported=("local", "cloud"))
+    if decision.is_deployment:
+        from comfy_cli.deployment_target import load_context
+
+        renderer.where = None
+        context = load_context(decision, renderer=renderer, command="upload")
+        transfer_inner.execute_upload(files, deployment=context)
+        return
 
     effective_where = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     # Routing is decided, so every error envelope from here down can name the
