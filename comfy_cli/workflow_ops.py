@@ -1663,7 +1663,9 @@ def _binding_address(workflow: dict, graph, node_id: Any) -> Any:
     bound = bindings.get(str(node_id))
     if bound is None and "/" in str(node_id):
         host, _, name = str(node_id).rpartition("/")
-        segments = node_address.split_node_address(workflow, host)
+        segments = node_address.resolved_segments(workflow, host)
+        if not segments:
+            return None
         bound = bindings.get(node_address.format_execution_id([*segments, name]))
     if bound is None or bound == str(node_id):
         return None
@@ -3830,6 +3832,28 @@ def _split_ref_slot(spec_val: str, aliases: dict[str, Any]) -> tuple[Any, Any]:
     return resolve_ref(node_part, aliases), slot
 
 
+def preflight_targets(workflow: dict, graph, *targets: Any) -> None:
+    """Check literal and expanded targets before earlier edits can erase a collision."""
+    _refuse_ambiguous(workflow, *targets)
+    _template_ids(workflow, graph, *targets)
+
+
+def _original_targets(spec: dict, aliases: set[str]):
+    kind = spec.get("op")
+    if kind in ("connect", "disconnect"):
+        keys = ("from", "to") if kind == "connect" else ("to",)
+        refs = [str(spec[key]).partition(".")[0] for key in keys if key in spec]
+    elif kind in ("delete_node", "set_widget", "set_node_field", "set_dynamic_group_rows"):
+        refs = [spec.get("node", spec.get("node_id"))]
+    else:
+        return
+    for ref in refs:
+        if isinstance(ref, str) and ref.removeprefix("$") in aliases:
+            continue
+        if isinstance(ref, (str, int)):
+            yield resolve_ref(ref, {})
+
+
 def apply_specs(
     workflow: dict, graph, specs: list, *, actor: str = "cli", base_version: int = 0
 ) -> tuple[dict, list, dict]:
@@ -3880,6 +3904,15 @@ def apply_specs(
     replaced: dict[tuple, bool] = {}
     input_targets: set[str] = set()
     try:
+        if workflow.get("nodes"):
+            declared: set[str] = set()
+            for i, spec in enumerate(specs):
+                if not isinstance(spec, dict):
+                    continue
+                if spec.get("op") == "add_node" and isinstance(spec.get("as"), str):
+                    declared.add(spec["as"])
+                if targets := list(_original_targets(spec, declared)):
+                    preflight_targets(workflow, graph, *targets)
         for i, spec in enumerate(specs):
             if not isinstance(spec, dict) or "op" not in spec:
                 raise ValueError(f"spec #{i} must be an object with an 'op' field")

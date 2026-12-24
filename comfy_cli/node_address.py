@@ -306,7 +306,7 @@ def fallback_segments(workflow: dict, text: str) -> list[str]:
     return segments + rest
 
 
-def split_node_address(workflow: dict, text: Any) -> list[str]:
+def resolved_segments(workflow: dict, text: Any) -> list[str] | None:
     """Resolve a node address to the ids it walks through.
 
     :raises AmbiguousNodeAddress: the document supports more than one reading.
@@ -315,6 +315,9 @@ def split_node_address(workflow: dict, text: Any) -> list[str]:
     readings = node_address_interpretations(workflow, text)
     if len(readings) > 1:
         raise AmbiguousNodeAddress(text, readings)
-    if readings:
-        return readings[0]
-    return fallback_segments(workflow, text)
+    return readings[0] if readings else None
+
+
+def split_node_address(workflow: dict, text: Any) -> list[str]:
+    """Include fallback segments for missing-node diagnostics only."""
+    return resolved_segments(workflow, text) or fallback_segments(workflow, str(text))

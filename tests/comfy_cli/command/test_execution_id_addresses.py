@@ -368,3 +368,46 @@ def test_separator_heavy_address_cost_is_bounded(monkeypatch):
         node_address.split_node_address(wf, address)
     node_address.fallback_segments(wf, address)
     assert copied < 1_000_000
+
+
+@pytest.mark.parametrize("host,target", [("70", "70:1"), ("insert:op", "27")])
+def test_delete_batch_preserves_original_ambiguity(host, target, tmp_path, capsys):
+    wf = (
+        _colliding_workflow()
+        if host == "70"
+        else _workflow(
+            [_instance(host), _encode("insert:op:root:node:27", "root")], [_encode("root:node:27", "inside")]
+        )
+    )
+    path = _write(tmp_path, wf)
+    before = path.read_bytes()
+    env = _run(["delete-nodes", str(path), host, target], capsys)
+    assert env["error"]["code"] == "workflow_node_address_ambiguous"
+    assert path.read_bytes() == before
+
+
+def test_missing_legacy_host_cannot_select_literal_binding(tmp_path, capsys):
+    path = _write(tmp_path, _workflow([_instance("70:1")], [_encode(9, "inside")]))
+    before = path.read_bytes()
+    env = _run(["delete-node", str(path), "70/1/clip_text_encode"], capsys)
+    assert not env["ok"]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        {"op": "delete_node", "node": "70:1"},
+        {"op": "set_widget", "node": "70:1", "widget": "text", "value": "changed"},
+        {"op": "connect", "from": "70:1.0", "to": "9.0"},
+    ],
+)
+def test_apply_preserves_original_ambiguity(later, tmp_path, capsys):
+    path = _write(tmp_path, _colliding_workflow())
+    before = path.read_bytes()
+    ops = tmp_path / "ops.json"
+    ops.write_text(json.dumps([{"op": "delete_node", "node": 70}, later]))
+    env = _run(["apply", str(path), "--ops", str(ops), "--ack", "summary"], capsys)
+    assert env["error"]["code"] == "workflow_node_address_ambiguous"
+    assert env["error"]["details"]["failed"]["index"] == 1
+    assert path.read_bytes() == before

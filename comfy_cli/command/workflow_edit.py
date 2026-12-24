@@ -750,9 +750,9 @@ def delete_nodes_cmd(
     pre_batch_hint = workflow_ops._available_nodes_hint(workflow)
     ops: list[dict] = []
     try:
-        for raw in nodes:
-            raw = raw.strip()
-            node_id: Any = int(raw) if raw.lstrip("-").isdigit() else raw
+        targets = [int(raw) if raw.lstrip("-").isdigit() else raw for raw in map(str.strip, nodes)]
+        workflow_ops.preflight_targets(workflow, graph, *targets)
+        for node_id in targets:
             workflow, op = workflow_ops.delete_node(workflow, graph, node_id, actor=actor, base_version=base_version)
             ops.append(op)
     except node_address.AmbiguousNodeAddress as e:

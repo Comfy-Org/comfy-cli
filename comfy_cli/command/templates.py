@@ -2403,8 +2403,7 @@ def _resolve_param_addresses(
             resolved[key] = value
             continue
         target, dot, widget = key.partition(".")
-        if dot and "/" in target:
-            segments = node_address.split_node_address(workflow, target)
+        if dot and "/" in target and (segments := node_address.resolved_segments(workflow, target)):
             canonical = f"{node_address.format_execution_id(segments)}.{widget}"
             if canonical in addresses:
                 resolved[canonical] = value

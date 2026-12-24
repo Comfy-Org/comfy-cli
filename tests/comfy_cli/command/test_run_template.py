@@ -683,3 +683,16 @@ def test_execution_id_param(app, gallery_file, template_body, server_up, run_spy
     else:
         assert result.exit_code == 0, result.output
         assert run_spy.calls[0]["workflow"]["definitions"]["subgraphs"][0]["nodes"][0]["widgets_values"] == ["x"]
+
+
+def test_missing_legacy_path_cannot_select_literal_slot(app, gallery_file, template_body, server_up, run_spy):
+    from test_execution_id_addresses import _encode, _workflow
+
+    _force_json_renderer()
+    template_body(_workflow([_encode("70:1", "root")], []))
+    result = CliRunner().invoke(
+        app, ["run-template", "--gallery", gallery_file, "image_local_sd", "--param", "70/1.text=x", *HOSTPORT]
+    )
+    assert result.exit_code != 0
+    assert _envelope(result.stdout)["error"]["code"] == "workflow_slot_invalid"
+    assert not run_spy.calls
