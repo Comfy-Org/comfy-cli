@@ -136,7 +136,6 @@ ComfyUI instance when a deployment cannot serve a call.
      receipt fields and unknown-outcome submission handling.
   4. User documentation and bundled skills for `--where deployment:<id>`.
   Remaining routed Support commands (
-  `workflow add-node/set-widget/print/clear/reset-doc/apply/capture/foreach`,
   `workflow list/get/save/delete`, `models search/show`, `assets library *`,
   `set-default`, `setup`, `project init`, and saved deployment defaults) stay
   explicitly refused with `details.reason = "not_yet_supported"` until their
