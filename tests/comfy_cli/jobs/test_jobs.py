@@ -3886,9 +3886,13 @@ def test_wait_cmd_error_row_carries_structured_failure(monkeypatch, capsys, stru
         "node_type": "KSampler",
         "exception_type": "RuntimeError",
         "exception_message": "model input mismatch",
-        "current_inputs": {"api_key": "secret"},
+        "traceback": ["frame-1", "frame-2", "frame-3"],
+        "current_inputs": {"widget": "dummy-private-marker"},
     }
-    public_failure = {key: value for key, value in failure.items() if key != "current_inputs"}
+    public_failure = {
+        **{key: value for key, value in failure.items() if key not in ("current_inputs", "traceback")},
+        "traceback": ["frame-2", "frame-3"],
+    }
     monkeypatch.setattr(
         jobs_mod,
         "_wait_fetch_snapshot",
@@ -3904,6 +3908,10 @@ def test_wait_cmd_error_row_carries_structured_failure(monkeypatch, capsys, stru
     env = json.loads([ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1])
     assert env["error"]["details"]["failed"] == 1
     assert env["error"]["details"]["jobs"][0][structured_key] == public_failure
+    # Exporting a wait result must not rewrite the live snapshot or cached
+    # record that supplied it.
+    assert failure["current_inputs"] == {"widget": "dummy-private-marker"}
+    assert failure["traceback"] == ["frame-1", "frame-2", "frame-3"]
 
 
 def test_wait_cmd_cached_error_row_carries_recorded_failure(monkeypatch, capsys):
@@ -3915,9 +3923,26 @@ def test_wait_cmd_cached_error_row_carries_recorded_failure(monkeypatch, capsys)
     recorded_error = {
         "code": "execution_error",
         "message": "ComfyUI reported an execution error.",
-        "details": {"error": {"node_id": "7", "node_type": "VAEDecode", "exception_message": "boom"}},
+        "details": {
+            "error": {
+                "node_id": "7",
+                "node_type": "VAEDecode",
+                "exception_message": "boom",
+                "traceback": ["frame-1", "frame-2", "frame-3"],
+                "current_inputs": {"widget": "dummy-cached-private-marker"},
+            }
+        },
     }
-    state = SimpleNamespace(status="error", outputs=[], error=recorded_error)
+    state = jobs_state.new(
+        prompt_id="cached-failure",
+        client_id="client",
+        workflow="workflow.json",
+        where="local",
+        host="127.0.0.1",
+        port=8188,
+    )
+    state.status = "error"
+    state.error = recorded_error
     monkeypatch.setattr(jobs_state, "read", lambda pid: state)
     monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: False)
 
@@ -3929,7 +3954,76 @@ def test_wait_cmd_cached_error_row_carries_recorded_failure(monkeypatch, capsys)
     env = json.loads([ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1])
     row = env["error"]["details"]["jobs"][0]
     assert row["error_message"] == recorded_error["message"]
-    assert row["error"] == recorded_error
+    assert row["error"]["code"] == "execution_error"
+    assert row["error"]["message"] == "ComfyUI reported an execution error."
+    assert row["error"]["details"]["error"] == {
+        "node_id": "7",
+        "node_type": "VAEDecode",
+        "exception_message": "boom",
+        "traceback": ["frame-2", "frame-3"],
+    }
+    rendered = json.dumps(row)
+    assert "dummy-cached-private-marker" not in rendered
+    # The persisted object is input, not an export buffer.
+    assert recorded_error["details"]["error"]["current_inputs"] == {"widget": "dummy-cached-private-marker"}
+    assert recorded_error["details"]["error"]["traceback"] == ["frame-1", "frame-2", "frame-3"]
+
+
+@pytest.mark.parametrize(
+    ("where", "record_host", "record_port"),
+    [
+        ("cloud", None, None),
+        ("local", "127.0.0.1", 8199),
+    ],
+)
+def test_wait_cached_fallback_rejects_a_record_for_another_target(monkeypatch, where, record_host, record_port):
+    """A down local server must not borrow a same-id record from elsewhere."""
+    from comfy_cli import jobs_state
+
+    state = jobs_state.new(
+        prompt_id="shared-prompt",
+        client_id="client",
+        workflow="workflow.json",
+        where=where,
+        host=record_host,
+        port=record_port,
+    )
+    state.status = "error"
+    state.error = {"code": "execution_error", "message": "wrong target"}
+    monkeypatch.setattr(jobs_state, "read", lambda pid: state)
+
+    assert (
+        jobs_mod._wait_fetch_snapshot("shared-prompt", cloud=False, host="127.0.0.1", port=8188, server_up=False)
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("record_host", "record_port"),
+    [
+        ("127.0.0.1", 8188),
+        (None, None),
+    ],
+)
+def test_wait_cached_fallback_accepts_current_and_legacy_records_for_target(monkeypatch, record_host, record_port):
+    """Pre-target-metadata local records remain a compatible fallback."""
+    from comfy_cli import jobs_state
+
+    state = jobs_state.new(
+        prompt_id="local-prompt",
+        client_id="client",
+        workflow="workflow.json",
+        where="local",
+        host=record_host,
+        port=record_port,
+    )
+    state.status = "error"
+    state.error = {"code": "execution_error", "message": "local failure"}
+    monkeypatch.setattr(jobs_state, "read", lambda pid: state)
+
+    snap = jobs_mod._wait_fetch_snapshot("local-prompt", cloud=False, host="127.0.0.1", port=8188, server_up=False)
+    assert snap["status"] == "error"
+    assert snap["error"]["message"] == "local failure"
 
 
 def test_wait_cmd_no_ids_errors():
