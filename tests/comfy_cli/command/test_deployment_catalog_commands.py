@@ -178,6 +178,8 @@ def _install_mock_services(
     def _fake_open(req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
         url = req.full_url
         calls.append(url)
+        if url.endswith("/deployments/dep-demo-001/logs"):
+            return _FakeHTTPResponse(json.dumps({"deploymentId": dep["id"], "comfyuiLog": "first\nlast\n"}).encode())
         if "/v1/deployments/" in url:
             return _FakeHTTPResponse(json.dumps(dep).encode("utf-8"))
         if "/v1/releases/" in url and "/catalog" in url:
@@ -864,3 +866,13 @@ class TestDeploymentWorkflowValidationAndCheck:
         )
         assert rc_val_fail == 1, env_val_fail
         assert env_val_fail["data"]["valid"] is False
+
+
+def test_logs_tail_uses_captured_deployment_log(monkeypatch):
+    calls = _install_mock_services(monkeypatch)
+    rc, env = _invoke_json(["--json", "logs", "--tail", "1", "--where", "deployment:dep-demo-001"])
+    assert rc == 0 and env["where"] is None
+    assert calls[-1].endswith("/deployments/dep-demo-001/logs")
+    assert env["data"]["deployment_id"] == "dep-demo-001"
+    assert env["data"]["lines"] == ["last\n"]
+    assert not env["data"]["truncated"]

@@ -2822,7 +2822,7 @@ def logs(
     ] = 200,
     where: Annotated[
         str | None,
-        typer.Option("--where", show_default=False, help="Routing target. Only 'local' is supported."),
+        typer.Option("--where", show_default=False, help="Routing target: 'local' or 'deployment:<id>'."),
     ] = None,
     port: Annotated[
         int | None,
