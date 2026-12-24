@@ -6,6 +6,15 @@
   "required": ["builds"],
   "additionalProperties": true,
   "properties": {
+    "name": {"type": "string", "description": "The `--name` searched for. Every row's name equals it exactly."},
+    "nextCursor": {
+      "type": ["string", "null"],
+      "description": "Present with --name, --limit or --cursor: pass as `--cursor`, with the same flags, to read on; null when nothing follows."
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "Present with --name, --limit or --cursor: false when pages remained unread, so more rows may follow. A name search reads at most 10 pages of 100 builds."
+    },
     "builds": {
       "type": "array",
       "description": "The workspace's builds.",
@@ -14,6 +23,7 @@
         "additionalProperties": true,
         "properties": {
           "id": {"type": "string"},
+          "build": {"type": "string", "pattern": "^build:.+", "description": "The Build, as build:<id>."},
           "name": {"type": "string"}
         }
       }

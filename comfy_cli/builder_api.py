@@ -691,6 +691,19 @@ class BuilderClient:
             builds.extend(page.get("builds", []))
         return builds
 
+    def iter_build_pages(
+        self, *, name: str | None = None, limit: int = PAGE_LIMIT, cursor: str | None = None
+    ) -> Iterator[dict]:
+        """GET /v1/builds pages from ``cursor`` on, ``name`` matched exactly by the builder.
+
+        The filter is resent with every cursor, as the builder requires: the
+        cursor carries the position, not the filter."""
+        return cursor_pages(
+            lambda after: self._get(("builds",), {"cursor": after, "limit": limit, "name": name}),
+            "builds",
+            start=cursor,
+        )
+
     def release_labels(self, release_ids: list[str]) -> list[dict]:
         """GET /v1/release-labels -> ``{releaseId, buildId, buildName, version}`` for
         each id that is a live release of this workspace, any member's Build
@@ -726,6 +739,18 @@ class BuilderClient:
         for page in pages:
             releases.extend(page.get("releases") or page.get("versions") or [])
         return releases
+
+    def iter_release_pages(
+        self, build_id: str, *, limit: int = PAGE_LIMIT, cursor: str | None = None
+    ) -> Iterator[dict]:
+        """GET /v1/builds/{id}/releases pages from ``cursor`` on."""
+        return cursor_pages(
+            lambda after: self._get(
+                ("builds", urllib.parse.quote(build_id, safe=""), "releases"), {"cursor": after, "limit": limit}
+            ),
+            "releases",
+            start=cursor,
+        )
 
     def get_release_logs(self, release_id: str, *, os: str | None = None, gpu: str | None = None) -> dict:
         """GET /v1/releases/{id}/logs -> the build log for one target

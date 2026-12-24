@@ -99,7 +99,10 @@ def test_show_with_explicit_id_ignores_path_and_renders_raw_record(monkeypatch, 
 
     # Then
     assert result.exit_code == 0
-    assert _envelope(result)["data"] == {**client.detail, "id": "dep-explicit"}
+    data = _envelope(result)["data"]
+    # The raw record, with discovery's fields beside it.
+    assert {key: data[key] for key in client.detail} == {**client.detail, "id": "dep-explicit"}
+    assert data["deployment"] == data["target"] == "deployment:dep-explicit"
     assert builder.calls == []
     assert client.calls == [("show", "dep-explicit")]
 

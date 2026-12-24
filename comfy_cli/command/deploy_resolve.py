@@ -463,7 +463,7 @@ def deployment_id_for(
 ) -> str:
     """The id of the deployment `value` names, for every command taking one.
 
-    ``value`` is an id, a name among the live deployments of the Build in the
+    ``value`` is an id (bare, or ``deployment:<id>``), a name among the live deployments of the Build in the
     folder at ``path`` (or of ``build_id`` where the caller already knows it),
     or ``<build>/<name>`` with the Build given by its name or id.
 
@@ -473,6 +473,9 @@ def deployment_id_for(
     predates names ignores the filter and answers every deployment. A row
     with no name, from either kind of server, is unnamed.
     """
+    if value.startswith("deployment:") and "/" not in value:
+        # The namespaced id discovery prints, and `--where` takes, is an id.
+        return value[len("deployment:") :]
     build, slash, name = value.rpartition("/")
     is_id = name.startswith(_ID_PREFIXES)
     if is_id and not slash:
