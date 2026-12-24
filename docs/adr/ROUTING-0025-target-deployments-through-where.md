@@ -7,8 +7,10 @@ Date: 2026-12-23
 Accepted
 
 Relation: Builds on ADR-AUTOMATION-0003, ADR-AUTHENTICATION-0007, and
-ADR-RUN-CONSENT-0022. The `envelope/1` output dialect, append-only error-code
-registry, session-refresh recovery, and spend-approval gates remain unchanged.
+ADR-RUN-CONSENT-0022; relates to ADR-COVERAGE-0010 (Proposed, non-binding) for
+name-based model matching and coverage classification. The `envelope/1` output
+dialect, append-only error-code registry, session-refresh recovery, and
+spend-approval gates remain unchanged.
 
 ## Context
 
@@ -61,15 +63,27 @@ ComfyUI instance when a deployment cannot serve a call.
   naming the deployment.
 - Deployment catalogue reads go through `resilient_load_object_info` using the
   Release catalogue (`GET /v1/releases/{id}/catalog`), preserving raw bytes and
-  key order, caching complete catalogues by Builder authority and Release ID,
-  never by deployment ID (see `release_catalog_cache_paths` in
+  key order (with `cql/engine.py` `_ordered_names` preserving insertion order
+  when `input_order` is absent so positional inputs match `workflow_to_api`
+  across all targets), caching complete catalogues by Builder authority and
+  Release ID, never by deployment ID (see `release_catalog_cache_paths` in
   `comfy_cli/cql/loader.py`, scoping by Builder authority so staging and
   production Release namespaces cannot collide on disk), and claiming missing
   nodes only when catalogue coverage is `complete`. With `partial` or
   `unavailable` coverage, preflight validation emits a `catalog_incomplete`
-  warning and keeps `valid: true` (`ok: true`, exit `0`) when no observed node
-  fails, so targeted submissions continue to gateway admission and runtime
+  warning, drops `unknown_class_type` findings (plus pending-move
+  `unknown_enum_value` and `no_options_available` model-input errors, since live
+  traffic during a move may reach the incoming Release's model set), checks
+  omitted classes against the bundled static partner-node list for credit-spend
+  screening, and keeps `valid: true` (`ok: true`, exit `0`) when no observed
+  node fails so targeted submissions continue to gateway admission and runtime
   validation rather than failing on unproven missing-node claims.
+- Deployment model presence combines ready `addedModels` entries on the
+  deployment record with the environment-bound workspace `/api/assets` model
+  store when `readsWorkspaceModelStore` is `true`, matching by model filename
+  (consistent with Cloud's `/api/assets` model library), preserving confirmed
+  exact `addedModels` filename matches if the optional store lookup fails, and
+  failing closed when a model's availability depends on a failed store lookup.
 
 ## Alternatives considered
 
@@ -151,3 +165,7 @@ origin validation, Release catalogue loading and caching, and deployment-targete
 - A third published Cloud environment with managed deployment hosts is added.
 - Named deployment targets (`deployment:<build>/<name>`) or `workspace-default`
   are promoted from reserved forms to active target syntax.
+- Deployment runtime model loading restricts `addedModels` resolution to a
+  single per-entry model subfolder rather than matching across ready filenames,
+  or Builder guarantees synchronous `complete` catalogues for every `ready`
+  Release.

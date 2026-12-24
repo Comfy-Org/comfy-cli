@@ -3463,7 +3463,11 @@ def validate_api_workflow(
     # so agents can answer "will this spend credits?" without running. `wf_data`
     # is API format at this point (any UI export already converted above), which
     # is the format the detector reads. Purely informational — no exit-code gate.
-    partner_nodes = _detect_partner_nodes(wf_data, graph.object_info)
+    partner_nodes = _detect_partner_nodes(
+        wf_data,
+        graph.object_info,
+        catalog_complete=(dep_catalog is None or dep_catalog.coverage == "complete"),
+    )
 
     payload = {
         "workflow": str(wf_path),

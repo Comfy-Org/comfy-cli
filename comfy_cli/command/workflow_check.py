@@ -267,6 +267,10 @@ def _deployment_own_models(renderer, *, decision: Any, dep_catalog: Any):
                     not_found_hint="check the Cloud base URL with `comfy cloud status`",
                     id_label="model",
                     resource_id=model_name,
+                    extra_details=where_module.deployment_preflight_details(
+                        decision,
+                        catalog_result=dep_catalog,
+                    ),
                     is_cloud=True,
                 ) from exc
 
@@ -279,7 +283,11 @@ def _deployment_own_models(renderer, *, decision: Any, dep_catalog: Any):
                     code="cloud_http_error",
                     message=f"unexpected response from /api/assets while looking up {model_name!r}: {exc}",
                     hint="check whether a proxy or captive portal is intercepting the request",
-                    details={"operation": "model lookup", "model": model_name},
+                    details=_check_error_details(
+                        {"operation": "model lookup", "model": model_name},
+                        decision=decision,
+                        dep_catalog=dep_catalog,
+                    ),
                 )
                 raise typer.Exit(code=1) from exc
 
@@ -660,7 +668,11 @@ def check_cmd(
     if (
         not catalog_complete
         and computed_verdict in ("covered", "covered_with_remaps")
-        and (dep_catalog.coverage == "unavailable" or any(ct not in object_info for ct in uses["nodes"]))
+        and (
+            dep_catalog.coverage == "unavailable"
+            or any(ct not in object_info for ct in uses["nodes"])
+            or any(m["status"] == "not_checked" for m in models)
+        )
     ):
         computed_verdict = "covered_needs_check"
     payload: dict[str, Any] = {

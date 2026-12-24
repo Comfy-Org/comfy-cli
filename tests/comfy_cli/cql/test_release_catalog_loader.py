@@ -544,3 +544,25 @@ class TestLoadDeploymentCatalog:
         assert res.coverage == "complete"
         assert any("rel-corrupt-meta" in u for u in calls)
         assert json.loads(meta_path.read_text(encoding="utf-8"))["complete"] is True
+
+    def test_cross_environment_builder_url_is_refused_even_when_host_suffixes_overridden(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("COMFY_DEPLOY_HOST_SUFFIXES", ".run.comfy.app")
+        monkeypatch.setenv("COMFY_BUILDER_URL", "https://stagingplatformapi.comfy.org/builder")
+        calls = self._route_http(
+            monkeypatch,
+            deployments={
+                "dep-prod": {
+                    "id": "dep-prod",
+                    "status": "ready",
+                    "releaseId": "rel-prod",
+                    "endpointUrl": "https://dep-prod.run.comfy.app",
+                }
+            },
+            catalogs={},
+        )
+        with pytest.raises(DeployAPIError) as exc_info:
+            load_deployment_catalog("dep-prod")
+        assert exc_info.value.code == "deploy_endpoint_unknown"
+        assert all("stagingplatformapi.comfy.org" not in u for u in calls)

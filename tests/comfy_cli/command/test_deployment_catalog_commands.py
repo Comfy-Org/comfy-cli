@@ -702,6 +702,14 @@ class TestDeploymentWorkflowValidationAndCheck:
         )
         assert rc_chk_fail == 1, env_chk_fail
         assert env_chk_fail["ok"] is False
+        assert env_chk_fail["where"] is None
+        assert env_chk_fail["error"]["details"]["phase"] == "preflight"
+        assert env_chk_fail["error"]["details"]["validation_phase"] == "preflight"
+        assert env_chk_fail["error"]["details"]["requested_target"] == "deployment:dep-demo-001"
+        assert env_chk_fail["error"]["details"]["catalog"] == {
+            "release_id": "rel-added-fallback",
+            "coverage": "complete",
+        }
 
     def test_workflow_check_qualifies_covered_with_remaps_when_partial_catalog_leaves_node_unverified(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -766,3 +774,71 @@ class TestDeploymentWorkflowValidationAndCheck:
         assert pretty.exit_code == 0, pretty.output
         assert "remap node 1: base_v1.safetensors -> sub/base_v1.safetensors" in pretty.output
         assert "Release catalogue coverage is partial" in pretty.output
+
+    def test_pending_move_with_remapped_and_unchecked_models_qualifies_verdict_and_partial_catalog_detects_paid_nodes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        catalog_with_two_loaders = json.dumps(
+            {
+                "CheckpointLoaderSimple": {
+                    "input": {"required": {"ckpt_name": [["sub/base_v1.safetensors"]]}},
+                    "output": ["MODEL"],
+                    "output_is_list": [False],
+                    "output_name": ["MODEL"],
+                    "name": "CheckpointLoaderSimple",
+                    "category": "loaders",
+                    "output_node": False,
+                },
+                "VAELoader": {
+                    "input": {"required": {"vae_name": [["ae.safetensors"]]}},
+                    "output": ["VAE"],
+                    "output_is_list": [False],
+                    "output_name": ["VAE"],
+                    "name": "VAELoader",
+                    "category": "loaders",
+                    "output_node": False,
+                },
+                "SaveImage": {
+                    "input": {"required": {"images": ["IMAGE"], "filename_prefix": ["STRING"]}},
+                    "output": [],
+                    "output_is_list": [],
+                    "output_name": [],
+                    "name": "SaveImage",
+                    "category": "image",
+                    "output_node": True,
+                },
+            }
+        ).encode("utf-8")
+        _install_mock_services(
+            monkeypatch,
+            deployment={
+                "id": "dep-demo-001",
+                "status": "ready",
+                "releaseId": "rel-move-remap",
+                "endpointUrl": "https://dep-demo-001.run.comfy.app",
+                "pendingUpdate": {"kind": "promote", "releaseId": "rel-incoming"},
+            },
+            catalog_bytes=catalog_with_two_loaders,
+            catalog_complete=True,
+        )
+        wf = tmp_path / "move_remap_unchecked.json"
+        wf.write_text(
+            json.dumps(
+                {
+                    "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "base_v1.safetensors"}},
+                    "2": {"class_type": "VAELoader", "inputs": {"vae_name": "incoming_only_vae.safetensors"}},
+                    "3": {"class_type": "BeebleSwitchXImageEdit", "inputs": {"model": ["1", 0]}},
+                    "4": {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": "out"}},
+                }
+            )
+        )
+        rc_chk, env_chk = _invoke_json(["--json", "workflow", "check", str(wf), "--where", "deployment:dep-demo-001"])
+        assert rc_chk == 0, env_chk
+        assert env_chk["data"]["verdict"] == "covered_needs_check"
+
+        rc_val, env_val = _invoke_json(
+            ["--json", "validate", "--workflow", str(wf), "--where", "deployment:dep-demo-001"]
+        )
+        assert rc_val == 0, env_val
+        assert env_val["data"]["spends_credits"] is True
+        assert env_val["data"]["partner_nodes"] == ["BeebleSwitchXImageEdit"]

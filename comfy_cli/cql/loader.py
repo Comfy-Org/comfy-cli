@@ -254,28 +254,40 @@ def _has_pending_release_move(deployment: Mapping[str, Any], serving_release_id:
 def _resolve_deployment_builder_url(deployment_id: str, endpoint_origin: str) -> str:
     from comfy_cli.builder_api import DEFAULT_BUILDER_URL, STAGING_BUILDER_URL
     from comfy_cli.deploy_api_errors import assert_safe_deploy_url
-    from comfy_cli.deploy_download import DeployEndpointUnknownError, _published_deploy_suffix
+    from comfy_cli.deploy_download import (
+        DeployEndpointUnknownError,
+        _published_deploy_suffix,
+        _sanitized_authority_diagnostic,
+    )
 
     host = (urllib.parse.urlsplit(endpoint_origin).hostname or "").lower()
     is_staging_endpoint = host.endswith(".stg.run.comfy.app")
     is_prod_endpoint = not is_staging_endpoint and host.endswith(".run.comfy.app")
+    expected_suffix = ".stg.run.comfy.app" if is_staging_endpoint else (".run.comfy.app" if is_prod_endpoint else None)
 
     explicit = os.environ.get("COMFY_BUILDER_URL")
     if explicit and explicit.strip():
         cleaned = explicit.strip().rstrip("/")
         assert_safe_deploy_url(cleaned, source="COMFY_BUILDER_URL")
-        if os.environ.get("COMFY_DEPLOY_HOST_SUFFIXES") is None:
-            published = _published_deploy_suffix(cleaned)
-            if published is not None:
-                builder_origin, builder_suffix = published
-                if (is_staging_endpoint and builder_suffix != ".stg.run.comfy.app") or (
-                    is_prod_endpoint and builder_suffix != ".run.comfy.app"
-                ):
-                    raise DeployEndpointUnknownError(
-                        "conflicting builder and deployment authorities select different environments; "
-                        "align COMFY_BUILDER_URL and COMFY_DEPLOY_URL with the credential environment",
-                        details={"deployment_id": deployment_id, "builder_url": builder_origin},
-                    )
+        published = _published_deploy_suffix(cleaned)
+        if published is not None:
+            builder_origin, builder_suffix = published
+            if builder_suffix != expected_suffix:
+                raise DeployEndpointUnknownError(
+                    "conflicting builder and deployment authorities select different environments; "
+                    "align COMFY_BUILDER_URL and COMFY_DEPLOY_URL with the credential environment",
+                    details={"deployment_id": deployment_id, "builder_url": builder_origin},
+                )
+        elif os.environ.get("COMFY_DEPLOY_HOST_SUFFIXES") is None:
+            safe_builder = _sanitized_authority_diagnostic(cleaned)
+            raise DeployEndpointUnknownError(
+                f"no published deployment host suffix is configured for Builder authority {safe_builder}",
+                details={
+                    "deployment_id": deployment_id,
+                    "builder_url": safe_builder,
+                    "variable": "COMFY_DEPLOY_HOST_SUFFIXES",
+                },
+            )
         return cleaned
     return STAGING_BUILDER_URL if is_staging_endpoint else DEFAULT_BUILDER_URL
 
