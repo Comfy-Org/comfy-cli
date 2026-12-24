@@ -1855,6 +1855,24 @@ def _render_status_pretty(snap: dict, *, host: str, port: int) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _wait_error_for_export(record: dict) -> dict:
+    """Copy and sanitize a structured failure before a wait row exports it.
+
+    Live local/cloud snapshots carry the execution-error record directly.
+    State files written by older releases carry the same record under the
+    persisted envelope's ``details.error``.  Handle those two known shapes
+    without recursively rewriting unrelated failure metadata.
+    """
+    exported = execution_errors.trim_record(record)
+    details = exported.get("details")
+    if not isinstance(details, dict) or not isinstance(details.get("error"), dict):
+        return exported
+    exported_details = dict(details)
+    exported_details["error"] = execution_errors.trim_record(details["error"])
+    exported["details"] = exported_details
+    return exported
+
+
 def _wait_fetch_snapshot(
     prompt_id: str, *, cloud: bool, host: str | None, port: int | None, server_up: bool
 ) -> dict | None:
@@ -1870,12 +1888,9 @@ def _wait_fetch_snapshot(
         if snap is not None:
             _record_terminal_snapshot(prompt_id, snap, host=host, port=port)
             return snap
-    from comfy_cli import jobs_state
-
-    try:
-        st = jobs_state.read(prompt_id)
-    except ValueError:
-        st = None
+    if host is None or port is None:
+        return None
+    st = _state_file_for_local_target(prompt_id, host=host, port=port)
     if st is None:
         return None
     err_msg = st.error.get("message") if isinstance(st.error, dict) else None
@@ -2046,7 +2061,7 @@ def wait_cmd(
             # before this machine-readable error envelope reaches logs.
             for key in ("error", "execution_error"):
                 if isinstance(snap.get(key), dict):
-                    row[key] = execution_errors.redact_record(snap[key])
+                    row[key] = _wait_error_for_export(snap[key])
         if snap.get("note"):
             # Without this the row is a bare `completed` with no `outputs`, and
             # the caller has to go and ask `jobs status` the same question it
