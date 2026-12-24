@@ -410,14 +410,12 @@ def test_resolve_refuses_two_different_targets_in_one_call(global_val: str, flag
         ({"project_value": None, "config_value": "deployment:dep-7f3a"}, "config"),
     ],
 )
-def test_resolve_refuses_deployment_in_saved_defaults_with_not_yet_supported(
-    kwargs: dict, expected_source: str
-) -> None:
-    with pytest.raises(where_module.WhereUnsupportedError) as exc_info:
-        where_module.resolve(flag=None, env={}, **kwargs)
-    assert exc_info.value.code == "where_unsupported"
-    assert exc_info.value.source == expected_source
-    assert exc_info.value.details["reason"] == "not_yet_supported"
+def test_resolve_deployment_in_saved_defaults(kwargs: dict, expected_source: str) -> None:
+    decision = where_module.resolve(flag=None, env={}, **kwargs)
+    assert decision.source == expected_source
+    assert decision.is_deployment
+    assert decision.raw == "deployment:dep-7f3a"
+    assert decision.deployment_id == "dep-7f3a"
 
 
 @pytest.mark.parametrize(

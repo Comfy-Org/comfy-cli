@@ -147,17 +147,6 @@ class WhereResolution:
 _UNSET: Any = object()
 
 
-def _saved_default_unsupported(raw_target: str, *, source: str) -> WhereUnsupportedError:
-    source_label = "`defaults.where` in comfy.yaml" if source == "project" else "saved `where_default`"
-    return WhereUnsupportedError(
-        f"deployment targets in {source_label} are not yet supported ({raw_target})",
-        target=raw_target,
-        source=source,
-        hint=f"pass --where {raw_target} or set COMFY_WHERE={raw_target} per invocation instead",
-        details={"reason": "not_yet_supported"},
-    )
-
-
 def resolve(
     *,
     flag: str | None = None,
@@ -165,7 +154,6 @@ def resolve(
     env: Mapping[str, str] | None = None,
     config_value: str | None = None,
     project_value: str | None = _UNSET,
-    allow_saved_deployment: bool = False,
 ) -> WhereResolution:
     """Pick the target. Invalid or unsupported values raise ``WhereError`` (a ``ValueError``)."""
     e = env if env is not None else os.environ
@@ -206,18 +194,10 @@ def resolve(
         project_value = _project_where_default()
     if project_value:
         target, dep_id, raw = parse_target(project_value, source="project")
-        if target is WhereTarget.DEPLOYMENT and not allow_saved_deployment:
-            # Saved project defaults for deployment targets are deferred to the
-            # remaining Support-commands and saved-defaults slice.
-            raise _saved_default_unsupported(raw, source="project")
         return WhereResolution(target=target, source="project", deployment_id=dep_id, raw=raw)
 
     if config_value:
         target, dep_id, raw = parse_target(config_value, source="config")
-        if target is WhereTarget.DEPLOYMENT and not allow_saved_deployment:
-            # Persisted where_default values for deployment targets are deferred
-            # to the remaining Support-commands and saved-defaults slice.
-            raise _saved_default_unsupported(raw, source="config")
         return WhereResolution(target=target, source="config", deployment_id=dep_id, raw=raw)
 
     # Auto-detect: if cloud credentials are configured, default to cloud.
@@ -232,7 +212,6 @@ def resolve_default(
     global_flag: str | None = _UNSET,
     env: Mapping[str, str] | None = None,
     project_value: str | None = _UNSET,
-    allow_saved_deployment: bool = False,
 ) -> WhereResolution:
     """``resolve()`` with the persisted ``where_default`` config read for you."""
     from comfy_cli.config_manager import ConfigManager
@@ -247,7 +226,6 @@ def resolve_default(
         env=env,
         config_value=config_value,
         project_value=project_value,
-        allow_saved_deployment=allow_saved_deployment,
     )
 
 
@@ -294,7 +272,6 @@ def resolve_for_ignore_command(flag: str | None = None, *, command: str = "") ->
             flag=flag,
             config_value=config_value,
             project_value=project_value,
-            allow_saved_deployment=True,
         )
         if not decision.is_deployment:
             return decision
@@ -586,7 +563,6 @@ def refuse_deployment_target(
     *,
     command: str,
     supported: Sequence[str] = ("local", "cloud"),
-    reason: str | None = "not_yet_supported",
     message: str | None = None,
     hint: str | None = None,
 ) -> None:
@@ -601,17 +577,13 @@ def refuse_deployment_target(
     renderer.where = None
     cmd = active_command_name(command)
     if message is None:
-        if reason == "not_yet_supported":
-            message = f"`{cmd}` does not yet support deployment targets ({decision.raw})"
-        else:
-            message = f"`{cmd}` does not support deployment targets ({decision.raw})"
+        message = f"`{cmd}` does not support deployment targets ({decision.raw})"
     effective_hint = hint or f"supported targets for `{cmd}`: {', '.join(supported)}"
     details = refusal_details(
         command=cmd,
         target=decision.raw,
         source=decision.source,
         supported=supported,
-        reason=reason,
     )
     renderer.error(
         code="where_unsupported",
@@ -621,12 +593,6 @@ def refuse_deployment_target(
         command=cmd or None,
     )
     raise typer.Exit(code=1)
-
-
-def refuse_ambient_deployment_target(*, command: str, supported=("local", "cloud"), host=None, port=None) -> None:
-    decision = ambient_deployment(command=command, supported=supported, host=host, port=port)
-    if decision:
-        refuse_deployment_target(decision, command=command, supported=supported)
 
 
 def ambient_deployment(

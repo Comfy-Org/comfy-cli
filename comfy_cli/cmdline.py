@@ -2846,7 +2846,9 @@ def setup(
     where: Annotated[
         str | None,
         typer.Option(
-            "--where", show_default=False, help="Routing target: 'local' or 'cloud'. Skips the interactive prompt."
+            "--where",
+            show_default=False,
+            help="Routing target: 'local', 'cloud', or 'deployment:<id>'. Skips the interactive prompt.",
         ),
     ] = None,
     api_key: Annotated[
@@ -2903,7 +2905,7 @@ def set_default(
         typer.Option(
             "--where",
             show_default=False,
-            help="Persist the default routing mode: 'local' or 'cloud'. "
+            help="Persist the default routing mode: 'local', 'cloud', or 'deployment:<id>'. "
             "Once set, every command honors it without a per-invocation flag.",
         ),
     ] = None,
@@ -2922,7 +2924,7 @@ def set_default(
     changed_where = False
 
     global_flag = where_module.get_global_flag()
-    if where is not None:
+    if where is not None or global_flag is not None:
         try:
             decision = where_module.resolve(
                 flag=where,
@@ -2936,7 +2938,7 @@ def set_default(
             hint = (
                 None
                 if isinstance(e, where_module.WhereError) and "targets" in e.details
-                else "use --where local or --where cloud"
+                else "use --where local, --where cloud, or --where deployment:<id>"
             )
             raise where_module.where_error_exit(
                 e,
@@ -2944,31 +2946,9 @@ def set_default(
                 supported=("local", "cloud"),
                 hint=hint,
             ) from e
-        if decision.is_deployment:
-            # Persisting a deployment default is deferred to the saved-defaults slice.
-            where_module.refuse_deployment_target(
-                decision,
-                command="set-default",
-                supported=("local", "cloud"),
-            )
-        config.set(where_module.CONFIG_KEY_WHERE_DEFAULT, decision.raw)
-        changed_where = True
-    elif global_flag is not None:
-        try:
-            global_decision = where_module.resolve(
-                flag=None,
-                global_flag=global_flag,
-                env={},
-                project_value=None,
-            )
-        except ValueError as e:
-            raise where_module.where_error_exit(e, command="set-default", supported=("local", "cloud")) from e
-        if global_decision.is_deployment:
-            where_module.refuse_deployment_target(
-                global_decision,
-                command="set-default",
-                supported=("local", "cloud"),
-            )
+        if where is not None or decision.is_deployment:
+            config.set(where_module.CONFIG_KEY_WHERE_DEFAULT, decision.raw)
+            changed_where = True
 
     if clear_where:
         config.set(where_module.CONFIG_KEY_WHERE_DEFAULT, "")

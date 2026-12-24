@@ -105,7 +105,7 @@ def init_cmd(
         str | None,
         typer.Option(
             "--where",
-            help="Default backend for this project (local|cloud). Omitted: auto-detect "
+            help="Default backend for this project (local|cloud|deployment:<id>). Omitted: auto-detect "
             "(cloud if cloud credentials are configured, else local).",
         ),
     ] = None,
@@ -129,9 +129,7 @@ def init_cmd(
     except ValueError as e:
         renderer.error(code="invalid_argument", message=str(e))
         raise typer.Exit(code=1) from e
-    # Saving a deployment default in `project init` is deferred to the saved-defaults slice.
-    where_module.refuse_deployment_target(decision, command="project init", supported=("local", "cloud"))
-    default_where = decision.target.value
+    default_where = decision.raw
 
     existing = find_project(cwd)
     if existing is not None:
