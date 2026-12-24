@@ -332,5 +332,7 @@ def run_deploy(ctx: typer.Context, request: DeployRunRequest) -> None:
         renderer.error(code="deploy_not_signed_in", message=str(error))
         raise typer.Exit(code=1) from error
     except (ResponseTooLarge, TimeoutError, urllib.error.URLError, KeyError, OSError) as error:
-        renderer.error(code="deploy_server_error", message=str(error))
+        # After submit the job exists: keep its locator, as the deadline handler does.
+        details = {"job_id": state.job.get("id")} if state.job is not None else None
+        renderer.error(code="deploy_server_error", message=str(error), details=details)
         raise typer.Exit(code=1) from error

@@ -89,36 +89,30 @@ def _load_workflow_or_fail(renderer, path: str) -> tuple[Path, dict[str, Any]]:
     return p, data
 
 
-def _check_schema_edit_where(
-    where: str | None,
-    *,
-    input_path: str | None = None,
-    host: str | None = None,
-    port: int | None = None,
-    command: str = "",
-) -> None:
-    """Refuse ``deployment:<id>`` (and ``--host``/``--port`` with it) on schema-reading workflow commands."""
+def _deployment_edit_graph(where, *, input_path, host, port, command):
+    """Keep the shared file-only graph loader independent of ambient deployments."""
     from comfy_cli import where as where_module
+    from comfy_cli.cql import model_assets
 
-    if where is not None or input_path is None:
-        decision = where_module.resolve_default_or_exit(where, command=command, supported=("local", "cloud"))
-        where_module.refuse_host_port_for_deployment(
-            decision, host=host, port=port, command=command, supported=("local", "cloud")
-        )
-        # Schema-reading workflow edits are deferred to the remaining Support-commands slice.
-        where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
-        return
     try:
-        ambient = where_module.resolve_default()
-    except where_module.WhereUnsupportedError as exc:
-        raise where_module.where_error_exit(exc, command=command, supported=("local", "cloud")) from exc
-    except ValueError:
-        return
-    if ambient.is_deployment:
-        where_module.refuse_host_port_for_deployment(
-            ambient, host=host, port=port, command=command, supported=("local", "cloud")
-        )
-        where_module.refuse_deployment_target(ambient, command=command, supported=("local", "cloud"))
+        decision = where_module.resolve_default(where)
+    except ValueError as exc:
+        if input_path is not None and where is None and not isinstance(exc, where_module.WhereUnsupportedError):
+            return None
+        raise where_module.where_error_exit(exc, command=command, supported=("local", "cloud", "deployment")) from exc
+    if not decision.is_deployment:
+        return None
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command=command, supported=("local", "cloud", "deployment")
+    )
+    renderer = get_renderer()
+    renderer.where = None
+    model_assets.use_where(decision.raw)
+    graph, catalog = _load_validate_graph(
+        decision, host=host, port=port, input_path=input_path, command=command, renderer=renderer
+    )
+    where_module.attach_deployment_target_fields(renderer.deployment_receipt, decision=decision, catalog_result=catalog)
+    return graph
 
 
 def _get_graph(input_path: str | None, host: str | None, port: int | None, on_stale=None, where: str | None = None):
@@ -813,14 +807,15 @@ def print_cmd(
     # list of plain strings (slots' is a list of objects), so it is reported
     # as one, appended to whatever the printer itself warned about.
     _stale: dict = {}
-    _check_schema_edit_where(where, input_path=input_path, host=host, port=port, command="workflow print")
-    graph = _get_graph(
-        input_path,
-        host,
-        port,
-        on_stale=lambda key, err: _stale.update(source=key, reason=err),
-        where=where,
-    )
+    graph = _deployment_edit_graph(where, input_path=input_path, host=host, port=port, command="workflow print")
+    if graph is None:
+        graph = _get_graph(
+            input_path,
+            host,
+            port,
+            on_stale=lambda key, err: _stale.update(source=key, reason=err),
+            where=where,
+        )
     try:
         res = render_py(workflow, graph)
     except PrintUnsupported as e:
@@ -981,8 +976,10 @@ def _resolve_where_target(
     where_module.refuse_host_port_for_deployment(
         decision, host=host, port=port, command=command, supported=("local", "cloud")
     )
-    # Saved-workflow operations for deployment targets are deferred to the remaining Support-commands slice.
-    where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
+    if decision.is_deployment:
+        from comfy_cli.command.cloud_http import deployment_workspace
+
+        return deployment_workspace(decision, renderer, command=command)
     if host is None and port is None:
         target = resolve_target(where=decision.raw)
         renderer.where = target.kind
@@ -2765,6 +2762,8 @@ def save_cmd(
             raise typer.Exit(code=1)
         expected_sha256 = expected_sha256.lower()
     target = _resolve_where_target(where, host, port, command="workflow save")
+    if deployment is None and renderer.deployment_receipt:
+        deployment = renderer.deployment_receipt["deployment_id"]
     if not target.is_cloud:
         if replace is not None:
             renderer.error(

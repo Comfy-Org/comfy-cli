@@ -338,12 +338,19 @@ def _state_str(value: Any) -> str | None:
 
 
 def _state_where(value: Any) -> str:
-    """Narrow a state file's ``where`` to the published ``local``/``cloud`` enum.
+    """Validate a state file's routing target.
 
     Missing, empty, or unrecognized (a legacy ``"remote"``) reads as ``local``,
     matching the filter in ``_gather_local_state_files`` — so a row can never be
     scoped as local yet report a ``where`` the schema rejects.
     """
+    if isinstance(value, str) and value.startswith("deployment:"):
+        from comfy_cli.where import parse_target
+
+        try:
+            return parse_target(value)[2]
+        except ValueError:
+            return "local"
     return value if value in ("local", "cloud") else "local"
 
 
@@ -675,7 +682,7 @@ def ls_cmd(
     limit: Annotated[int, typer.Option(help="How many history entries to include.")] = 10,
     where: Annotated[
         str | None,
-        typer.Option("--where", help="'local' (default) or 'cloud'. Cloud requires `comfy cloud login`."),
+        typer.Option("--where", help="'local', 'cloud', or 'deployment:<id>'."),
     ] = None,
     local_only: Annotated[
         bool,
@@ -745,6 +752,11 @@ def ls_cmd(
             hint="drop --json, or run `while true; do comfy --json jobs ls; sleep 2; done`",
         )
         raise typer.Exit(code=1)
+
+    if target_where == "deployment":
+        return _deployment_ls(
+            _deployment_decision(where, command="jobs ls"), limit, watch, local_only, orphaned, all_wheres
+        )
 
     # Once per invocation, and above the watch branch rather than inside the
     # gatherer: the live table re-gathers every 2s and would otherwise re-sweep
@@ -1509,12 +1521,15 @@ def status_cmd(
     port: Annotated[int | None, typer.Option()] = None,
     where: Annotated[
         str | None,
-        typer.Option("--where", help="'local' (default) or 'cloud'."),
+        typer.Option("--where", help="'local' (default), 'cloud', or 'deployment:<id>'."),
     ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
-    if _stamp_where(renderer, where, command="jobs status", host=host, port=port) == "cloud":
+    _label = _stamp_where(renderer, where, command="jobs status", host=host, port=port)
+    if _label == "deployment":
+        return _deployment_status(prompt_id, _deployment_decision(where, command="jobs status"))
+    if _label == "cloud":
         return _cloud_status(prompt_id)
 
     with report_usage_error(renderer, command="jobs status"):
@@ -1973,7 +1988,9 @@ def wait_cmd(
     ] = None,
     host: Annotated[str | None, typer.Option()] = None,
     port: Annotated[int | None, typer.Option()] = None,
-    where: Annotated[str | None, typer.Option("--where", help="'local' (default) or 'cloud'.")] = None,
+    where: Annotated[
+        str | None, typer.Option("--where", help="'local' (default), 'cloud', or 'deployment:<id>'.")
+    ] = None,
     poll_interval: Annotated[
         float,
         typer.Option("--poll-interval", help="Seconds between status polls (these are long jobs; don't hammer)."),
@@ -1985,6 +2002,8 @@ def wait_cmd(
     renderer = get_renderer()
     where_label = _stamp_where(renderer, where, command="jobs wait", host=host, port=port)
     cloud = where_label == "cloud"
+    deployment = where_label == "deployment"
+    deployment_decision = _deployment_decision(where, command="jobs wait") if deployment else None
 
     ids = list(prompt_ids or [])
     if wait_all:
@@ -2003,7 +2022,7 @@ def wait_cmd(
     server_up = False
     if cloud:
         cloud_preflight_or_exit()
-    else:
+    elif not deployment:
         with report_usage_error(renderer, command="jobs wait"):
             h, p = _resolve_host_port(host, port)
         server_up = _server_or_error(h, p, raise_on_missing=False)
@@ -2012,6 +2031,9 @@ def wait_cmd(
     deadline = start + timeout
 
     def fetch(pid: str) -> dict | None:
+        if deployment:
+            assert deployment_decision is not None
+            return _deployment_snapshot(pid, deployment_decision)
         return _wait_fetch_snapshot(pid, cloud=cloud, host=h, port=p, server_up=server_up)
 
     if renderer.is_pretty():
@@ -2043,6 +2065,10 @@ def wait_cmd(
             # The --output-node-ids verdict of a targeted cloud job: the row
             # is the whole result of the wait, so it carries the verdict too.
             row["warnings"] = snap["warnings"]
+        if deployment:
+            for key in ("requested_target", "selection_mode", "job_backend", "deployment_id", "release_id", "catalog"):
+                if key in snap:
+                    row[key] = snap[key]
         jobs_list.append(row)
 
     completed = sum(1 for r in jobs_list if r["status"] == "completed")
@@ -2062,8 +2088,17 @@ def wait_cmd(
     if renderer.is_pretty():
         _render_wait_pretty(summary)
 
+    if deployment:
+        summary = {
+            **summary,
+            **{
+                k: jobs_list[0][k]
+                for k in ("requested_target", "selection_mode", "job_backend", "deployment_id", "release_id", "catalog")
+                if jobs_list and k in jobs_list[0]
+            },
+        }
     if failed == 0 and cancelled == 0 and timed_out == 0:
-        renderer.emit(summary, command="jobs wait", where=where_label)
+        renderer.emit(summary, command="jobs wait", where=None if deployment else where_label)
         return
 
     # Literal codes (not a variable) so the error-code registry ratchet can
@@ -2103,12 +2138,20 @@ def cancel_cmd(
     port: Annotated[int | None, typer.Option()] = None,
     where: Annotated[
         str | None,
-        typer.Option("--where", help="'local' (default) or 'cloud'."),
+        typer.Option("--where", help="'local', 'cloud', or 'deployment:<id>'."),
     ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
-    if _stamp_where(renderer, where, command="jobs cancel", host=host, port=port) == "cloud":
+    label = _stamp_where(renderer, where, command="jobs cancel", host=host, port=port)
+    if label == "deployment":
+        decision = _deployment_decision(where, command="jobs cancel")
+        snap = _deployment_snapshot(prompt_id, decision, cancel=True)
+        if renderer.is_pretty():
+            renderer.info(f"Job {prompt_id} on {decision.raw}: {snap['status_raw']}")
+        renderer.emit(snap, command="jobs cancel")
+        return
+    if label == "cloud":
         return _cloud_cancel(prompt_id)
     with report_usage_error(renderer, command="jobs cancel"):
         h, p = _resolve_host_port(host, port)
@@ -2879,15 +2922,15 @@ def watch_cmd(
     ] = 30,
     where: Annotated[
         str | None,
-        typer.Option("--where", help="'local' (WebSocket) or 'cloud' (HTTP polling)."),
+        typer.Option("--where", help="'local' (WebSocket), 'cloud' or 'deployment:<id>' (HTTP polling)."),
     ] = None,
     poll_interval: Annotated[
         float,
-        typer.Option("--poll-interval", help="Cloud-only: seconds between status polls."),
+        typer.Option("--poll-interval", help="Cloud or deployment: seconds between status polls."),
     ] = 1.5,
     max_wait: Annotated[
         float,
-        typer.Option("--max-wait", help="Cloud-only: give up after this many seconds total."),
+        typer.Option("--max-wait", help="Cloud or deployment: give up after this many seconds total."),
     ] = 600.0,
     client_id: Annotated[
         str | None,
@@ -2923,7 +2966,18 @@ def watch_cmd(
         raise typer.Exit(code=1)
     client_id = client_id.strip() if client_id is not None else None
 
-    if _stamp_where(renderer, where, command="jobs watch", host=host, port=port) == "cloud":
+    label = _stamp_where(renderer, where, command="jobs watch", host=host, port=port)
+    if label == "deployment":
+        from comfy_cli.deployment_target import load_context
+
+        if client_id:
+            renderer.error(code="client_id_rejected", message="--client-id is local only")
+            raise typer.Exit(1)
+        context = load_context(
+            _deployment_decision(where, command="jobs watch"), renderer=renderer, command="jobs watch"
+        )
+        return _cloud_watch(prompt_id, poll_interval=poll_interval, max_wait=max_wait, deployment=context)
+    if label == "cloud":
         return _cloud_watch(prompt_id, poll_interval=poll_interval, max_wait=max_wait)
 
     with report_usage_error(renderer, command="jobs watch"):
@@ -3186,7 +3240,6 @@ def _is_cloud(where: str | None) -> bool:
     from comfy_cli import where as where_module
 
     decision = _resolve_jobs_decision(where, command="jobs")
-    where_module.refuse_deployment_target(decision, command="jobs", supported=("local", "cloud"))
     return decision.target is where_module.WhereTarget.CLOUD
 
 
@@ -3203,15 +3256,98 @@ def _stamp_where(
 
     decision = _resolve_jobs_decision(where, command=command)
     where_module.refuse_host_port_for_deployment(
-        decision, host=host, port=port, command=command, supported=("local", "cloud")
+        decision, host=host, port=port, command=command, supported=("local", "cloud", "deployment")
     )
-    # Deployment-targeted `jobs status` and `jobs wait` land in the third PR of
-    # the deployment-targets wave; `jobs ls`, `jobs watch`, and `jobs cancel`
-    # are deferred to the remaining Support-commands slice.
-    where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
-    label = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
-    renderer.where = label
-    return label
+    renderer.where = decision.envelope_where
+    return decision.target.value
+
+
+def _deployment_decision(where: str | None, *, command: str):
+    return _resolve_jobs_decision(where, command=command)
+
+
+def _deployment_snapshot(prompt_id: str, decision, *, cancel=False, context=None) -> dict:
+    """Read or cancel a gateway job and return its snapshot with receipt fields."""
+    from comfy_cli import deployment_target
+    from comfy_cli.deploy_api_errors import DeployAPIError
+
+    renderer = get_renderer()
+    command = "jobs cancel" if cancel else renderer.command or "jobs status"
+    try:
+        context = context or deployment_target.load_context(decision, renderer=renderer, command=command)
+        operation = deployment_target.cancel_job if cancel else deployment_target.get_job
+        job = operation(context, prompt_id)
+    except DeployAPIError as e:
+        from comfy_cli import where as where_module
+        from comfy_cli.cql.loader import last_deployment_catalog
+
+        where_module.emit_deployment_preflight_error(
+            renderer, e, decision=decision, command=command, catalog_result=last_deployment_catalog()
+        )
+        raise typer.Exit(code=1) from e
+    status, raw = deployment_target.gateway_status(job)
+    outputs = job.get("outputs") if isinstance(job.get("outputs"), list) else []
+    receipt = deployment_target.receipt_fields(decision, context.catalog, job)
+    return {
+        "prompt_id": prompt_id,
+        "status": status,
+        "status_raw": raw,
+        "outputs": outputs,
+        **receipt,
+    }
+
+
+def _deployment_ls(decision, limit, watch, local_only, orphaned, all_wheres):
+    from comfy_cli import deployment_target, where
+    from comfy_cli.deploy_api_errors import DeployAPIError
+
+    renderer = get_renderer()
+    context = None if local_only else deployment_target.load_context(decision, renderer=renderer, command="jobs ls")
+    scope = None if all_wheres or orphaned else decision.raw
+    while True:
+        rows = _gather_local_state_files(limit=limit, where=scope, orphaned_only=orphaned)
+        receipts = {}
+        if context:
+            try:
+                jobs = deployment_target.list_jobs(context, limit)
+            except DeployAPIError as exc:
+                where.emit_deployment_preflight_error(renderer, exc, decision=decision, catalog_result=context.catalog)
+                raise typer.Exit(1) from exc
+            server_rows = []
+            for job in jobs:
+                status, _ = deployment_target.gateway_status(job)
+                server_rows.append(
+                    JobRow(
+                        job["id"], status, None, None, None, 0, where=decision.raw, updated_at=job.get("update_time")
+                    )
+                )
+                receipts[job["id"]] = deployment_target.receipt_fields(decision, context.catalog, job)
+            rows = _merge_jobs(rows, server_rows)[:limit]
+        if renderer.is_pretty():
+            _render_jobs_pretty(rows, host=decision.raw, port=443)
+        if not watch:
+            payload = {
+                "jobs": [{**_row_to_dict(row), **receipts.get(row.prompt_id, {})} for row in rows],
+                "count": len(rows),
+                "scope": scope or "all",
+                "where": decision.raw,
+            }
+            where.attach_deployment_target_fields(
+                payload, decision=decision, catalog_result=context.catalog if context else None
+            )
+            renderer.emit(payload, command="jobs ls")
+            return
+        if cancellation.get_token().is_set():
+            return
+        time.sleep(2)
+
+
+def _deployment_status(prompt_id: str, decision) -> None:
+    renderer = get_renderer()
+    snap = _deployment_snapshot(prompt_id, decision)
+    if renderer.is_pretty():
+        renderer.console().print(f"[bold]{snap['status']}[/bold] job {prompt_id} on deployment {snap['deployment_id']}")
+    renderer.emit(snap, command="jobs status", where=None)
 
 
 def _cloud_job_to_row(j: dict) -> JobRow:
@@ -3572,11 +3708,14 @@ def _cloud_status(prompt_id: str) -> None:
     renderer.emit(snap, command="jobs status", where="cloud")
 
 
-def _cloud_watch(prompt_id: str, *, poll_interval: float, max_wait: float) -> None:
-    """Poll cloud's job status, emit NDJSON events on each transition."""
-    cloud_preflight_or_exit()
+def _cloud_watch(prompt_id: str, *, poll_interval: float, max_wait: float, deployment=None) -> None:
+    """Poll the selected job host, emitting NDJSON events on each transition."""
     renderer = get_renderer()
-    base_url = _cloud_client().target.base_url
+    if deployment:
+        base_url = deployment.endpoint_origin
+    else:
+        cloud_preflight_or_exit()
+        base_url = _cloud_client().target.base_url
 
     cancel_token = cancellation.get_token()
     deadline = time.time() + max_wait
@@ -3585,13 +3724,17 @@ def _cloud_watch(prompt_id: str, *, poll_interval: float, max_wait: float) -> No
 
     if renderer.is_pretty():
         renderer.console().print(
-            f"[bold]Watching cloud prompt[/bold] {sanitize_markup(prompt_id)}   "
+            f"[bold]Watching {'deployment' if deployment else 'cloud'} prompt[/bold] {sanitize_markup(prompt_id)}   "
             f"[dim]({sanitize_markup(base_url)}, Ctrl-C to stop)[/dim]"
         )
 
     final_snap: dict | None = None
     while not cancel_token.is_set():
-        snap = _cloud_status_snapshot(prompt_id)
+        snap = (
+            _deployment_snapshot(prompt_id, deployment.decision, context=deployment)
+            if deployment
+            else _cloud_status_snapshot(prompt_id)
+        )
         if snap is None:
             # Not yet known to the cloud — wait briefly.
             if time.time() >= deadline:
@@ -3601,7 +3744,7 @@ def _cloud_watch(prompt_id: str, *, poll_interval: float, max_wait: float) -> No
                     details={"prompt_id": prompt_id, "base_url": base_url},
                 )
                 raise typer.Exit(code=1)
-            time.sleep(min(poll_interval, deadline - time.time()))
+            time.sleep(max(0, min(poll_interval, deadline - time.time())))
             continue
 
         if snap["status"] != last_state:
@@ -3619,7 +3762,9 @@ def _cloud_watch(prompt_id: str, *, poll_interval: float, max_wait: float) -> No
             for u in snap.get("outputs") or []:
                 renderer.event("output", url=u, prompt_id=prompt_id)
                 if renderer.is_pretty():
-                    renderer.console().print(f"[bold green]✓[/bold green] output: [cyan]{sanitize_markup(u)}[/cyan]")
+                    renderer.console().print(
+                        f"[bold green]✓[/bold green] output: [cyan]{sanitize_markup(str(u))}[/cyan]"
+                    )
             if renderer.is_pretty():
                 _print_snapshot_warnings(renderer, snap)
             final_snap = snap
@@ -3633,16 +3778,16 @@ def _cloud_watch(prompt_id: str, *, poll_interval: float, max_wait: float) -> No
             renderer.error(
                 code="cloud_timeout",
                 message=f"prompt {prompt_id} still {stuck_at} after {max_wait}s",
-                hint="raise --max-wait or re-run with --where cloud",
+                hint="raise --max-wait" if deployment else "raise --max-wait or re-run with --where cloud",
                 details=snap,
             )
             raise typer.Exit(code=1)
 
-        time.sleep(min(poll_interval, deadline - time.time()))
+        time.sleep(max(0, min(poll_interval, deadline - time.time())))
 
     payload = final_snap or {"prompt_id": prompt_id, "status": "cancelled"}
     payload["elapsed_seconds"] = time.time() - start
-    _emit_terminal(renderer, payload, command="jobs watch", where="cloud")
+    _emit_terminal(renderer, payload, command="jobs watch", where=None if deployment else "cloud")
 
 
 def _safe_close_ws(ws) -> None:

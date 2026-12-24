@@ -40,6 +40,11 @@ _ROUTES: dict[tuple[str, str], tuple[int, JsonObject]] = {
         },
     ),
     ("DELETE", f"/v1/builds/{BUILD_ID}"): (204, {}),
+    # `deploy show` names the deployment's Build from its release's label.
+    ("GET", "/v1/release-labels"): (
+        200,
+        {"labels": [{"releaseId": RELEASE_ID, "buildId": BUILD_ID, "buildName": "Matrix", "version": 1}]},
+    ),
     ("POST", f"/v1/builds/{BUILD_ID}/releases"): (201, {"releaseId": RELEASE_ID, "statusUrl": STATUS_URL}),
     ("GET", f"/v1/builds/{BUILD_ID}/releases"): (
         200,

@@ -178,8 +178,14 @@ def _install_mock_services(
     def _fake_open(req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
         url = req.full_url
         calls.append(url)
+        if url.endswith("/deployments/dep-demo-001/logs"):
+            return _FakeHTTPResponse(json.dumps({"deploymentId": dep["id"], "comfyuiLog": "first\nlast\n"}).encode())
         if "/v1/deployments/" in url:
             return _FakeHTTPResponse(json.dumps(dep).encode("utf-8"))
+        if url.endswith("/releases/rel-12/manifest"):
+            return _FakeHTTPResponse(
+                json.dumps({"models": [{"type": "checkpoints", "filename": "manifest.safetensors"}]}).encode()
+            )
         if "/v1/releases/" in url and "/catalog" in url:
             if catalog_status >= 400:
                 raise urllib.error.HTTPError(
@@ -189,6 +195,12 @@ def _install_mock_services(
                 catalog_bytes,
                 headers={"X-Catalog-Complete": "true" if catalog_complete else "false"},
             )
+        if url.endswith("/api/workspaces/current"):
+            return _FakeHTTPResponse(b'{"id":"w-demo"}')
+        if url.endswith("/api/user"):
+            return _FakeHTTPResponse(b'{"id":"account-1"}')
+        if "/api/workflows?" in url:
+            return _FakeHTTPResponse(b'{"data":[],"total":0}')
         if "/api/assets" in url:
             if assets_status >= 400:
                 raise urllib.error.HTTPError(
@@ -202,6 +214,8 @@ def _install_mock_services(
             return _FakeHTTPResponse(json.dumps(payload).encode("utf-8"))
         raise AssertionError(f"unexpected network call: {url}")
 
+    # Library requests use a cached opener whose instance may already have a bound open method.
+    monkeypatch.setattr("comfy_cli.command.cloud_http._follow_opener", lambda: _FakeOpener(_fake_open))
     monkeypatch.setattr("comfy_cli.http._AUTHED_OPENER", _FakeOpener(_fake_open))
     monkeypatch.setattr("comfy_cli.http._PLAIN_OPENER", _FakeOpener(_fake_open))
     monkeypatch.setattr(urllib.request, "urlopen", _fake_open)
@@ -864,3 +878,136 @@ class TestDeploymentWorkflowValidationAndCheck:
         )
         assert rc_val_fail == 1, env_val_fail
         assert env_val_fail["data"]["valid"] is False
+
+
+def test_logs_tail_uses_captured_deployment_log(monkeypatch):
+    calls = _install_mock_services(monkeypatch)
+    rc, env = _invoke_json(["--json", "logs", "--tail", "1", "--where", "deployment:dep-demo-001"])
+    assert rc == 0 and env["where"] is None
+    assert calls[-1].endswith("/deployments/dep-demo-001/logs")
+    assert env["data"]["deployment_id"] == "dep-demo-001"
+    assert env["data"]["lines"] == ["last\n"]
+    assert not env["data"]["truncated"]
+
+
+@pytest.mark.parametrize("alias", ["model", "models"])
+def test_folder_union_is_scoped_and_deduplicated(monkeypatch, alias):
+    dep = {
+        "id": "dep-demo-001",
+        "status": "ready",
+        "releaseId": "rel-12",
+        "endpointUrl": "https://dep-demo-001.run.comfy.app",
+        "readsWorkspaceModelStore": True,
+        "addedModels": [
+            {"type": "checkpoints", "filename": "added.safetensors", "status": "ready"},
+            {"type": "checkpoints", "filename": "pending.safetensors", "status": "pending"},
+        ],
+    }
+    _install_mock_services(
+        monkeypatch,
+        deployment=dep,
+        assets_rows=[
+            {"name": name, "tags": ["models", "checkpoints"]} for name in ("added.safetensors", "workspace.safetensors")
+        ],
+    )
+    prefix = ["--json", "--where", "deployment:dep-demo-001", alias]
+    rc, env = _invoke_json([*prefix, "list-folders"])
+    assert rc == 0 and env["where"] is None
+    assert "checkpoints" in [r["name"] for r in env["data"]["folders"]]
+    rc, env = _invoke_json([*prefix, "list-folder", "checkpoints"])
+    assert rc == 0 and env["data"]["catalog"]["coverage"] == "complete"
+    assert [f["name"] for f in env["data"]["files"]] == [
+        "added.safetensors",
+        "sealed_base.safetensors",
+        "workspace.safetensors",
+    ]
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_deployment_model_and_template_checks(monkeypatch, tmp_path, complete):
+    _install_mock_services(monkeypatch, catalog_complete=complete)
+    target = "deployment:dep-demo-001"
+    wf = tmp_path / "wf.json"
+    wf.write_text('{"1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"sealed_base.safetensors"}}}')
+    prefix = ["--json", "--where", target]
+    rc, env = _invoke_json([*prefix, "workflow", "models", str(wf)])
+    assert rc == 0, env
+    assert env["data"]["models"][0]["status"] == "present" and env["where"] is None
+    wf.write_text(wf.read_text().replace("sealed_base.safetensors", "manifest.safetensors"))
+    rc, env = _invoke_json([*prefix, "workflow", "models", str(wf)])
+    assert rc == 0 and env["data"]["models"][0]["status"] == "present"
+    row = {"name": "demo", "title": "demo"}
+    template = {
+        "nodes": [
+            {
+                "type": "CheckpointLoaderSimple",
+                "id": 1,
+                "widgets_values": ["manifest.safetensors"],
+            }
+        ],
+        "links": [],
+    }
+    monkeypatch.setattr("comfy_cli.command.templates._load_gallery", lambda *a, **kw: [{"templates": [row]}])
+    monkeypatch.setattr("comfy_cli.command.templates._template_workflow", lambda *a, **kw: (row, template))
+    monkeypatch.setattr("comfy_cli.command.templates._fetch_template_workflow", lambda name: json.dumps(template))
+    for args in [["check", "demo"], ["get", "--where", "name=demo"]]:
+        rc, env = _invoke_json([*prefix, "templates", *args])
+        assert rc == 0, env
+        assert env["data"]["models"]["present"] == ["manifest.safetensors"]
+        assert env["data"]["verdict"] == ("runnable" if complete else "unknown")
+        assert env["data"]["catalog"]["release_id"] == "rel-12"
+
+
+def test_edit_uses_release_widget_order(monkeypatch, tmp_path):
+    calls = _install_mock_services(monkeypatch)
+    wf = tmp_path / "ui.json"
+    wf.write_text('{"nodes":[],"links":[],"last_node_id":0,"last_link_id":0}')
+    target = "deployment:dep-demo-001"
+    rc, env = _invoke_json(["--json", "workflow", "add-node", str(wf), "EmptyImage", "--where", target])
+    assert rc == 0, env
+    assert env["where"] is None and env["data"]["catalog"]["release_id"] == "rel-12"
+    assert any("/releases/rel-12/catalog" in url for url in calls)
+    rc, env = _invoke_json(
+        [
+            "--json",
+            "--where",
+            target,
+            "workflow",
+            "set-widget",
+            str(wf),
+            f"{json.loads(wf.read_text())['nodes'][0]['id']}.height",
+            "128",
+        ]
+    )
+    assert rc == 0, env
+    assert json.loads(wf.read_text())["nodes"][0]["widgets_values"] == [512, 128, 1, 0]
+
+
+@pytest.mark.parametrize(
+    "args", [["assets", "library", "ls"], ["workflow", "list"], ["model", "search"], ["models", "search"]]
+)
+def test_workspace_commands_name_authenticated_scope(monkeypatch, args):
+    calls = _install_mock_services(monkeypatch)
+    rc, env = _invoke_json(["--json", "--where", "deployment:dep-demo-001", *args])
+    assert rc == 0, env
+    assert env["where"] is None
+    assert env["data"]["workspace_id"] == "w-demo"
+    assert env["data"]["account_id"] == "account-1"
+    assert env["data"]["deployment_id"] == "dep-demo-001"
+    assert calls[-1].startswith("https://cloud.comfy.org/api/")
+
+
+def test_workspace_mismatch_stops_before_delete(monkeypatch):
+    calls = _install_mock_services(
+        monkeypatch,
+        deployment={
+            "id": "dep-demo-001",
+            "workspaceId": "w-other",
+            "status": "ready",
+            "releaseId": "rel-12",
+            "endpointUrl": "https://dep-demo-001.run.comfy.app",
+        },
+    )
+    rc, env = _invoke_json(["--json", "--where", "deployment:dep-demo-001", "workflow", "delete", "workflow-1"])
+    assert rc == 1 and env["error"]["code"] == "deploy_forbidden", env
+    assert calls[-1].endswith("/workspaces/current")

@@ -4,7 +4,7 @@ Invoked as ``comfy run-cli``. Subprocess-executes the CLI itself step by step
 so what the user sees is the real CLI, not a recording. For most commands the
 demo shows two views of the same call — the pretty terminal output and the
 ``--json`` envelope an agent would parse. Toward the end the demo fires a
-fleet of jobs in parallel via ``--async`` to show background execution and
+fleet of jobs in parallel asynchronously to show background execution and
 queue inspection.
 """
 
@@ -238,7 +238,7 @@ def _run_step(step: Step, state: _DemoState, *, pause_seconds: float, show_agent
 
 
 def _submit_one_async(argv: list[str], idx: int) -> tuple[int, str | None, float]:
-    """Submit one workflow with --async, return (idx, prompt_id, elapsed)."""
+    """Submit one workflow asynchronously, return (idx, prompt_id, elapsed)."""
     env = _child_env()
     t0 = time.time()
     try:
@@ -270,13 +270,13 @@ def _fleet_step(state: _DemoState, pause_seconds: float, show_agent: bool) -> in
     state.fleet_workflow_paths = workflow_paths
 
     pprint(
-        f"[dim]Submitting {FLEET_SIZE} workflows concurrently with --async. "
+        f"[dim]Submitting {FLEET_SIZE} workflows concurrently asynchronously. "
         "Each runs a 4096×4096 invert + scale pipeline (≈1s of CPU work). "
         "ComfyUI processes them one at a time, so you'll see the queue with one "
         "running and the rest pending in `jobs ls`.[/dim]"
     )
     _print_subhead(f"submit ×{FLEET_SIZE} in parallel", "agent")
-    example_argv = [*comfy, "--json", "run", "--workflow", workflow_paths[0], "--async"]
+    example_argv = [*comfy, "--json", "run", "--workflow", workflow_paths[0]]
     _print_command(example_argv)
     pprint(f"[dim]…and {FLEET_SIZE - 1} more like it, in parallel via a thread pool.[/dim]")
 
@@ -286,7 +286,7 @@ def _fleet_step(state: _DemoState, pause_seconds: float, show_agent: bool) -> in
     with concurrent.futures.ThreadPoolExecutor(max_workers=FLEET_SIZE) as ex:
         futures = []
         for i, path in enumerate(workflow_paths):
-            argv = [*comfy, "--json", "run", "--workflow", path, "--async"]
+            argv = [*comfy, "--json", "run", "--workflow", path]
             futures.append(ex.submit(_submit_one_async, argv, i))
         for fut in concurrent.futures.as_completed(futures):
             idx, pid, el = fut.result()
@@ -460,8 +460,8 @@ def _build_steps(state: _DemoState) -> list[Step]:
             title="run — synchronous, with progress bar",
             invocations=[
                 Invocation(
-                    argv=[*comfy, "run", "--workflow", wf, "--verbose"],
-                    label="comfy run --verbose",
+                    argv=[*comfy, "run", "--workflow", wf, "--wait", "--verbose"],
+                    label="comfy run --wait --verbose",
                 ),
             ],
         ),
@@ -475,11 +475,11 @@ def _build_steps(state: _DemoState) -> list[Step]:
             ],
         ),
         Step(
-            title="run --async — single background submission",
+            title="run async — single background submission",
             invocations=[
                 Invocation(
-                    argv=[*comfy, "--json", "run", "--workflow", wf, "--async"],
-                    label="comfy --json run --async",
+                    argv=[*comfy, "--json", "run", "--workflow", wf],
+                    label="comfy --json run",
                     capture=True,
                     on_output=_capture_prompt_id(state),
                 ),
@@ -516,7 +516,7 @@ def _build_steps(state: _DemoState) -> list[Step]:
         ),
         Step(
             title=f"FLEET — {FLEET_SIZE} jobs submitted in parallel, queue drains live",
-            desc="Concurrent --async submission via a thread pool, then jobs ls / status / watch on the fleet.",
+            desc="Concurrent async submission via a thread pool, then jobs ls / status / watch on the fleet.",
             custom=_fleet_step,
         ),
         Step(

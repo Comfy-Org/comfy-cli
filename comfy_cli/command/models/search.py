@@ -246,8 +246,15 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
     where_module.refuse_host_port_for_deployment(
         decision, host=host, port=port, command=effective_command, supported=supported
     )
-    # Deployment-targeted model discovery and listing are deferred to the remaining Support-commands slice.
-    where_module.refuse_deployment_target(decision, command=effective_command, supported=supported)
+    if decision.is_deployment and command in ("models list-folder", "models list-folders"):
+        from comfy_cli.deployment_target import load_context
+
+        renderer.where = None
+        return load_context(decision, renderer=renderer, command=effective_command)
+    if decision.is_deployment:
+        from comfy_cli.command.cloud_http import deployment_workspace
+
+        return deployment_workspace(decision, renderer, command=effective_command)
 
     effective_where = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     # Routing is decided, so every error envelope from here down can name the
@@ -291,6 +298,73 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
 # ---------------------------------------------------------------------------
 
 
+def deployment_model_folders(context, renderer) -> dict[str, set[str]]:
+    """Combine sealed model choices with ready additions and the enabled workspace store."""
+    import http.client
+
+    from comfy_cli import where
+    from comfy_cli.cloud_own_models import deployment_store_target
+    from comfy_cli.command.cloud_http import ResponseUnparseable
+    from comfy_cli.command.workflow_check import _fetch_model_assets
+    from comfy_cli.deploy_api_errors import DeployAPIError
+    from comfy_cli.workflow_coverage import catalog_model_folders
+
+    folders = catalog_model_folders(context.catalog.object_info)
+    deployment = context.catalog.deployment
+    for item in deployment.get("addedModels") or []:
+        if isinstance(item, dict) and item.get("status") == "ready":
+            folder = item.get("type") or item.get("folder")
+            name = item.get("filename")
+            if isinstance(folder, str) and isinstance(name, str):
+                folders.setdefault(folder, set()).add(name)
+    if deployment.get("readsWorkspaceModelStore") is True:
+        try:
+            store = deployment_store_target(context.deployment_id, context.endpoint_origin)
+            rows = _fetch_model_assets(store, "", include_public=False)
+        except DeployAPIError as exc:
+            where.emit_deployment_preflight_error(
+                renderer, exc, decision=context.decision, catalog_result=context.catalog
+            )
+            raise typer.Exit(1) from exc
+        except (OSError, ValueError, http.client.HTTPException, ResponseUnparseable, ResponseTooLarge) as exc:
+            renderer.error(
+                code="cloud_http_error",
+                message="Could not list the deployment workspace model library.",
+                details=where.deployment_preflight_details(context.decision, catalog_result=context.catalog),
+            )
+            raise typer.Exit(1) from exc
+        for asset in rows:
+            row = _asset_to_row(asset)
+            if row["name"] and "missing" not in asset["tags"]:
+                folders.setdefault(row["type"], set()).add(row["name"])
+    return folders
+
+
+def _list_deployment(context, renderer, *, folder=None, limit=None):
+    from comfy_cli.where import attach_deployment_target_fields
+
+    folders = deployment_model_folders(context, renderer)
+    payload = attach_deployment_target_fields(
+        {"mode": "deployment"}, decision=context.decision, catalog_result=context.catalog
+    )
+    if folder is None:
+        names = sorted(folders)
+        payload.update(count=len(names), folders=[{"name": name, "subfolders": []} for name in names])
+    else:
+        names = sorted(folders.get(folder, ()))
+        total = len(names)
+        if limit is not None:
+            names = names[: max(0, limit)]
+        payload.update(
+            folder=folder, total=total, shown=len(names), files=[{"name": name, "pathIndex": 0} for name in names]
+        )
+    if renderer.is_pretty():
+        for name in names:
+            renderer.console().print(sanitize_markup(name))
+        renderer.info(f"{len(names)} on {context.decision.raw} (catalogue: {context.catalog.coverage})")
+    renderer.emit(payload, command=renderer.command)
+
+
 @app.command(
     "list-folders",
     help="List model folders on the backend/cloud — the resolved server "
@@ -313,7 +387,11 @@ def list_folders_cmd(
     ] = None,
 ):
     renderer = get_renderer()
+    from comfy_cli.deployment_target import DeploymentContext
+
     target = _resolve_and_stamp(renderer, where, command="models list-folders", host=host, port=port)
+    if isinstance(target, DeploymentContext):
+        return _list_deployment(target, renderer)
     url = target.url(*_models_path_parts(target))
 
     try:
@@ -397,7 +475,11 @@ def list_folder_cmd(
 ):
     renderer = get_renderer()
     _reject_unsafe_path_segment(folder, kind="folder", renderer=renderer)
+    from comfy_cli.deployment_target import DeploymentContext
+
     target = _resolve_and_stamp(renderer, where, command="models list-folder", host=host, port=port)
+    if isinstance(target, DeploymentContext):
+        return _list_deployment(target, renderer, folder=folder, limit=limit)
     # Percent-encoded for the same reason `_local_folder_matches` does it: the
     # relaxed validation above admits spaces, `?`/`#`, and non-ASCII, none of
     # which may be allowed to alter the request. Error payloads below carry the

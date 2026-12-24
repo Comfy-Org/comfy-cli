@@ -133,6 +133,42 @@ comfy --json cloud whoami   # signed_in, auth_method, base_url
 If the user is signed in, commands auto-route to cloud — just run them
 without `--where`. Mention routing only when the user asks to switch.
 
+A managed deployment is a third target: `--where deployment:<id>` (also
+via `COMFY_WHERE`). Persist it with `comfy set-default --where deployment:<id>`
+or `comfy setup --where deployment:<id>`. For one project, use
+`comfy project init --where deployment:<id>` or edit `defaults.where` in
+`comfy.yaml`. Find the id from a name with
+`comfy --json deploy ls --name <name> [--build <build name or id>]`: every
+exact match comes back with its Build and a ready `target`. `run`, `jobs ls/status/wait/watch/cancel`, `download`, `upload`, `assets push`, every
+`nodes` reader, schema-based workflow edits and workflow validation support it; the envelope's `where`
+is `null`. Job results carry the full receipt (`requested_target`,
+`selection_mode`, `job_backend`, `deployment_id`, `release_id`,
+`prompt_id`, `catalog`); catalogue readers carry `requested_target`,
+`deployment_id` and `catalog`. Routed commands that do not support a
+deployment refuse it with `where_unsupported` rather than falling back to
+cloud or local; commands whose result does not depend on the target
+ignore it. `--host`/`--port` cannot be combined with a deployment
+target. A submit whose answer is lost reports
+`deploy_job_submit_unknown` once — the job may already exist and be
+charged, so do not submit again until a job check positively confirms
+no job was created.
+
+For `run-template`, `generate` and the multi-job `run-cli` demo, put the
+target before the command, e.g. `comfy --where deployment:<id> run-template NAME`.
+Deployment generation requires a partner-node mapping (`emit_supported` in
+`generate list`). Check consent before running paid nodes.
+
+Use `comfy models list-folder checkpoints --where deployment:<id>` to see
+Release choices, ready additions, and workspace files when the deployment reads
+that store. Check `catalog.coverage` before concluding a file is absent.
+
+Put `--where deployment:<id>` before `workflow models`, `templates check`
+or `templates get`. The latter still takes `--where name=...` filters.
+
+Deployment-targeted `assets library`, model search, show, upload, download
+and saved workflow commands use the Cloud workspace. The receipt includes
+`workspace_id` and `account_id`. Uploading a model does not change a Release.
+
 `COMFY_WHERE` picks the backend; `COMFY_LOCAL_URL` sets the **local
 address** for every command when it isn't `127.0.0.1:8188` (e.g. a ComfyUI
 started outside comfy-cli): `export COMFY_LOCAL_URL=http://127.0.0.1:8189`

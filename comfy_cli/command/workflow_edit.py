@@ -239,14 +239,17 @@ def _check_edit_where(where: str | None, *, command: str) -> None:
         )
     except ValueError as e:
         raise where_module.where_error_exit(e, command=command, supported=("local", "cloud")) from e
-    # Schema-reading workflow edits are deferred to the remaining Support-commands slice.
-    where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
+    if decision.is_deployment:
+        # Clear and reset discard the document and need no schema lookup.
+        where_module.attach_deployment_target_fields(get_renderer().deployment_receipt, decision=decision)
 
 
 def _graph_or_exit(input_path, host, port, renderer, where=None):
-    from comfy_cli.command.workflow import _check_schema_edit_where
+    from comfy_cli.command.workflow import _deployment_edit_graph
 
-    _check_schema_edit_where(where, input_path=input_path, host=host, port=port, command=renderer.command or "")
+    graph = _deployment_edit_graph(where, input_path=input_path, host=host, port=port, command=renderer.command or "")
+    if graph is not None:
+        return graph
     return _get_graph(input_path, host, port, where=where)
 
 
@@ -262,7 +265,13 @@ def _cloud_own_models(input_path: str | None, where: str | None):
         return None
     from comfy_cli import where as where_module
 
-    if where_module.resolve_default_or_exit(where).target is not where_module.WhereTarget.CLOUD:
+    decision = where_module.resolve_default_or_exit(where)
+    if decision.is_deployment:
+        from comfy_cli.command.workflow import _validate_own_models
+        from comfy_cli.cql.loader import last_deployment_catalog
+
+        return _validate_own_models(decision, input_path=input_path, dep_catalog=last_deployment_catalog())
+    if decision.target is not where_module.WhereTarget.CLOUD:
         return None
     return cloud_own_models.for_cloud()
 

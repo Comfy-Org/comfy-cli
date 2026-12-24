@@ -168,7 +168,7 @@ The stream always ends with exactly one line of `type: "envelope"`:
 | `ok`      | bool         | `true` on success, `false` on failure                           |
 | `command` | str          | The subcommand (`"run"`)                                        |
 | `version` | str          | comfy-cli version                                               |
-| `where`   | str \| null  | Target this invocation was routed to: `"local"` or `"cloud"`. Set as soon as routing resolves, so client-side failures that never reach that backend still carry it (e.g. `workflow_not_found`). `null` for commands that don't route, and for errors raised *before* routing resolves (e.g. `where_invalid`). |
+| `where`   | str \| null  | Target this invocation was routed to: `"local"` or `"cloud"`. Set as soon as routing resolves, so client-side failures that never reach that backend still carry it (e.g. `workflow_not_found`). `null` for commands that don't route, for errors raised *before* routing resolves (e.g. `where_invalid`), and for every deployment-targeted invocation (`--where deployment:<id>`), which names its target in the receipt fields instead. |
 | `data`    | dict \| null | Result payload on success (see [Success envelope](#success-envelope)) |
 | `error`   | dict \| null | Error object on failure (see [Error object](#error-object))     |
 
@@ -221,9 +221,25 @@ envelope, and the exit-code mapping — is identical on both targets.
 
 ## Per-target differences
 
-`comfy run` has two execution targets — `--where local` (the default: an HTTP
-submit plus a WebSocket session against a ComfyUI server you run) and
-`--where cloud` (an HTTPS submit plus polling against Comfy Cloud). They emit
+`comfy run` has three execution targets — `--where local` (the default: an HTTP
+submit plus a WebSocket session against a ComfyUI server you run),
+`--where cloud` (an HTTPS submit plus polling against Comfy Cloud), and
+`--where deployment:<id>` (a submit to a managed deployment's endpoint,
+preflighted against that deployment's Release catalogue). A deployment is
+not a routing alias: the envelope stays `envelope/1` with `where: null`,
+and the result carries the receipt fields `requested_target`,
+`selection_mode` (`explicit`), `job_backend` (`gateway`), `deployment_id`,
+`release_id`, `prompt_id`, and `catalog` (`{release_id, coverage}`). The
+IDs are read from the service's records, never copied from the requested
+string. A submit whose response is lost fails once with
+`deploy_job_submit_unknown` and `job_created: "unknown"`; it is never
+resubmitted. Jobs, transfers, node readers, schema-based edits, validation,
+templates, model folders and captured logs accept deployment targets.
+Library and saved workflow results also include `workspace_id` and
+`account_id`. Save a target with `set-default`, `setup` or `project init`.
+`free` and `system-stats` refuse it with `where_unsupported`. Target-independent
+commands ignore it. Omit `--host` and `--port` when targeting deployments.
+The local/cloud targets emit
 the **same event dialect** and the same envelope framing, but the targets are
 not the same machine and a few things genuinely cannot match. The complete
 list of differences:
@@ -1295,3 +1311,51 @@ Transport errors still retry and exit 1 when the retry limit is reached.
 Release list and show pass through the received states. Older responses without
 a stopped count keep their existing behavior. Authentication loss, transport
 recovery and unknown-status errors retain their existing results.
+
+## Discovery commands
+
+These read commands find a Build, a release or a deployment by name and return
+the id a run takes. They need no Build folder, each returns `envelope/1`, and
+each row carries namespaced ids beside the raw ones: `build: "build:<id>"`,
+`release: "release:<id>"`, `deployment: "deployment:<id>"`, and on deployments
+`target`, the value `--where` takes. Commands that take an id also accept its
+namespaced form (`--id build:<id>`, `release:<id>`, `--deployment deployment:<id>`).
+
+| Command | Adds |
+|---|---|
+| `build ls` | `--name` (exact, case kept; every Build holding it), `--limit`, `--cursor` |
+| `build release ls` | `--limit`, `--cursor`; `--id` takes a Build id with no folder |
+| `build release show <release>` | `release` and `build` fields |
+| `build release logs <release>` | `--target` is optional (the builder picks one); `--tail N` returns only the last N lines, at most 64 KiB, with `tail: {lines, omittedLines}` |
+| `build release catalog <release>` | New. Node classes in the release's catalogue whose class or display name contains `--query` (any case), in the catalogue's order, `--limit`/`--cursor` bounded, with `total` and `coverage` |
+| `deploy ls` | `--build` (an exact Build name or an id), `--name` (exact), `--cursor` |
+| `deploy show` | `name`, `build`/`buildName`, `release`, `pendingMove` (the `pendingUpdate` it waits on, or `null`) and `target`, beside the raw record |
+
+**Paging.** With `--limit` or `--cursor` (and always on `deploy ls` and
+`build release catalog`), the payload carries `nextCursor` and `complete`.
+Pass `nextCursor` back as `--cursor`, with the same flags, to read on; it
+resumes exactly where the last call stopped, mid-page included. Without
+those flags, `build ls` and `build release ls` still read every page and
+carry neither field.
+
+**Name searches.** A name search returns every exact match and never picks
+one. The service's own name filter is used where it has one (the builder's
+on `/v1/builds`; comfy-deploy's within a Build), and every returned name is
+checked again, so a service that ignores the filter still yields only exact
+matches. A search reads at most 10 pages of 100 rows; when it stops before
+the listing ends, `complete` is `false` and `nextCursor` continues it. Without
+`--build` or a Build folder, `deploy ls --name` searches the workspace's
+deployments, and each row's `build` comes from the builder's release labels
+(`null` where the builder cannot say). `deploy ls --build <name>` lists one
+Build; when several Builds hold that name it refuses with
+`deploy_ambiguous_build` (`details.buildIds`), unless `--name` is given, when
+it searches all of them (`scope: "builds"`, no `nextCursor`).
+
+**Catalogue coverage.** `build release catalog` reads
+`GET /v1/releases/{id}/catalog` through the same loader as deployment
+targets, cached by release id. `coverage` is `complete` when the builder
+served the whole catalogue (a class it lacks is missing from the release),
+`partial` when it served a partial one (`X-Catalog-Complete: false`; a class
+it lists is present, nothing is proven missing), and `unavailable` when none
+could be read (the release has none, or the builder failed after one retry):
+`nodes` is then empty and proves nothing.

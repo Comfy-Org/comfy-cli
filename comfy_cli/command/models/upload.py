@@ -70,10 +70,7 @@ def upload_command(
     from comfy_cli.command.assets_library import DEPLOYMENT_POINTER, run_upload
     from comfy_cli.output.renderer import get_renderer
 
-    decision = where_module.resolve_default_or_exit(where, command="model upload", supported=("cloud",))
-    # Deployment-targeted `model upload` is deferred to the remaining Support-commands slice.
-    where_module.refuse_deployment_target(decision, command="model upload", supported=("cloud",))
-
+    where_module.resolve_default_or_exit(where, command="model upload", supported=("cloud", "deployment"))
     get_renderer().info(DEPLOYMENT_POINTER)
     run_upload(
         file,

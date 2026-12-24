@@ -13,6 +13,7 @@ import typer
 from comfy_cli.builder_api import BuilderAuthError
 from comfy_cli.command.build_paths import BuildSpecNotFoundError, resolve_build_paths
 from comfy_cli.command.build_spec import BuildSpecInvalidError, JsonObject, JsonValue, read_build_spec
+from comfy_cli.command.deploy_ls import release_build_labels
 from comfy_cli.command.deploy_resolve import (
     BuilderReleaseClient,
     BuildNotPushedError,
@@ -28,6 +29,7 @@ from comfy_cli.command.deploy_rollback import history
 from comfy_cli.command.deploy_runtime import command_clients as _command_clients
 from comfy_cli.command.deploy_runtime import render_spec_error
 from comfy_cli.command.deploy_types import (
+    deployment_name,
     optional_revision,
     release_label,
     release_summary,
@@ -36,6 +38,7 @@ from comfy_cli.command.deploy_types import (
 )
 from comfy_cli.deploy_api_errors import DeployAPIError
 from comfy_cli.http import ResponseTooLarge
+from comfy_cli.listing_cursor import namespaced
 from comfy_cli.output import get_renderer
 from comfy_cli.output.renderer import Renderer
 
@@ -106,11 +109,41 @@ def resolve_deployment_id(
 ReadAction: TypeAlias = Callable[[Renderer, BuilderReleaseClient, DeploymentReadClient, str], None]
 
 
+def _pending_move(deployment: JsonObject) -> JsonObject | None:
+    """The update the deployment waits on, as discovery reports it; None when there is none."""
+    pending = deployment.get("pendingUpdate")
+    if not isinstance(pending, dict):
+        return None
+    release_id = pending.get("releaseId")
+    return {
+        "releaseId": release_id,
+        "release": namespaced("release", release_id),
+        "kind": pending.get("kind"),
+        "status": pending.get("status"),
+        "since": pending.get("since"),
+    }
+
+
 def _show(renderer: Renderer, builder: BuilderReleaseClient, client: DeploymentReadClient, deployment_id: str) -> None:
     deployment = client.get_deployment(deployment_id)
     if renderer.is_pretty():
         renderer.console().print_json(json.dumps(deployment))
-    renderer.emit(deployment, command="deploy show", changed=False)
+    label = release_build_labels(builder, [deployment]).get(deployment.get("releaseId"), {})
+    build_id = label.get("buildId") if isinstance(label.get("buildId"), str) else None
+    build_name = label.get("buildName") if isinstance(label.get("buildName"), str) else None
+    # Beside the raw record: namespaced ids, the Build, the pending move and the run target.
+    identified = namespaced("deployment", deployment.get("id") or deployment_id)
+    payload = {
+        **deployment,
+        "name": deployment_name(deployment),
+        "deployment": identified,
+        "release": namespaced("release", deployment.get("releaseId")),
+        "build": namespaced("build", build_id),
+        "buildName": build_name,
+        "pendingMove": _pending_move(deployment),
+        "target": identified,
+    }
+    renderer.emit(payload, command="deploy show", changed=False)
 
 
 def _logs(renderer: Renderer, builder: BuilderReleaseClient, client: DeploymentReadClient, deployment_id: str) -> None:

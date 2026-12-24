@@ -142,7 +142,6 @@ class TestPermanentRefuseCommands:
 
         rc, env = _invoke_json(argv, env=extra_env)
         assert rc == 1
-        expected_reason = "not_yet_supported" if source_kind in {"project", "config"} else None
         _assert_refusal_envelope(
             env,
             code="where_unsupported",
@@ -150,215 +149,45 @@ class TestPermanentRefuseCommands:
             target="deployment:dep-demo-001",
             source=expected_source,
             supported=["local", "cloud"],
-            reason=expected_reason,
+            reason=None,
         )
 
 
-class TestSupportRowGroupRefusals:
-    """Every Support row group in the CLI design refuses with `not_yet_supported` until implemented."""
+@pytest.mark.parametrize("command", ["setup", "set-default", "project"])
+def test_save_and_resolve_deployment_default(command, monkeypatch, tmp_path):
+    from types import SimpleNamespace
 
-    @pytest.mark.parametrize(
-        ("argv", "use_global_where", "expected_command", "expected_supported"),
-        [
-            # Row 1: Run and jobs
-            (["run", "--workflow", "wf.json", "--where", "deployment:dep-demo-001"], False, "run", ["local", "cloud"]),
-            (["run-template", "flux_schnell"], True, "run-template", ["local"]),
-            (["run-cli", "--no-pause"], True, "run-cli", ["local"]),
-            (["generate", "list"], True, "generate", ["cloud"]),
-            (["jobs", "ls", "--where", "deployment:dep-demo-001"], False, "jobs ls", ["local", "cloud"]),
-            (
-                ["jobs", "status", "job-1", "--where", "deployment:dep-demo-001"],
-                False,
-                "jobs status",
-                ["local", "cloud"],
-            ),
-            (["jobs", "wait", "job-1", "--where", "deployment:dep-demo-001"], False, "jobs wait", ["local", "cloud"]),
-            (["jobs", "watch", "job-1", "--where", "deployment:dep-demo-001"], False, "jobs watch", ["local", "cloud"]),
-            (
-                ["jobs", "cancel", "job-1", "--where", "deployment:dep-demo-001"],
-                False,
-                "jobs cancel",
-                ["local", "cloud"],
-            ),
-            (
-                ["_watch", "_watch-job", "job-1", "--where", "deployment:dep-demo-001"],
-                False,
-                "_watch _watch-job",
-                ["local", "cloud"],
-            ),
-            # Row 2: Inputs and outputs
-            (["upload", "in.png", "--where", "deployment:dep-demo-001"], False, "upload", ["local", "cloud"]),
-            (["download", "job-1", "--where", "deployment:dep-demo-001"], False, "download", ["local", "cloud"]),
-            (["assets", "push", "--where", "deployment:dep-demo-001"], False, "assets push", ["local", "cloud"]),
-            # Row 4: Validation and checks (remaining unimplemented commands)
-            (["workflow", "models", "wf.json"], True, "workflow models", ["local"]),
-            (["templates", "check", "flux_schnell"], True, "templates check", ["local"]),
-            (["templates", "get", "--where", "name=flux"], True, "templates get", ["local", "cloud"]),
-            # Row 5: Workflow edits that read node schemas
-            (
-                ["workflow", "add-node", "ui.json", "KSampler", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow add-node",
-                ["local", "cloud"],
-            ),
-            (
-                ["workflow", "set-widget", "ui.json", "1.seed", "42", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow set-widget",
-                ["local", "cloud"],
-            ),
-            (
-                ["workflow", "print", "ui.json", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow print",
-                ["local", "cloud"],
-            ),
-            (
-                ["workflow", "clear", "ui.json", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow clear",
-                ["local", "cloud"],
-            ),
-            (
-                ["workflow", "reset-doc", "ui.json", "--confirm", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow reset-doc",
-                ["local", "cloud"],
-            ),
-            # Row 6: Models available to the deployment
-            (
-                ["model", "list-folders", "--where", "deployment:dep-demo-001"],
-                False,
-                "model list-folders",
-                ["local", "cloud"],
-            ),
-            (
-                ["model", "list-folder", "loras", "--where", "deployment:dep-demo-001"],
-                False,
-                "model list-folder",
-                ["local", "cloud"],
-            ),
-            (
-                ["models", "list-folders", "--where", "deployment:dep-demo-001"],
-                False,
-                "models list-folders",
-                ["local", "cloud"],
-            ),
-            (
-                ["models", "list-folder", "loras", "--where", "deployment:dep-demo-001"],
-                False,
-                "models list-folder",
-                ["local", "cloud"],
-            ),
-            # Row 7: Logs
-            (["logs", "--where", "deployment:dep-demo-001"], False, "logs", ["local"]),
-            # Row 8: Workspace library and saved workflows
-            (["assets", "library", "ls", "--where", "deployment:dep-demo-001"], False, "assets library ls", ["cloud"]),
-            (
-                ["assets", "library", "ensure", "--hash", "deadbeef", "--where", "deployment:dep-demo-001"],
-                False,
-                "assets library ensure",
-                ["cloud"],
-            ),
-            (
-                [
-                    "assets",
-                    "library",
-                    "upload",
-                    "m.safetensors",
-                    "--type",
-                    "loras",
-                    "--where",
-                    "deployment:dep-demo-001",
-                ],
-                False,
-                "assets library upload",
-                ["cloud"],
-            ),
-            (
-                ["model", "upload", "m.safetensors", "--type", "loras", "--where", "deployment:dep-demo-001"],
-                False,
-                "model upload",
-                ["cloud"],
-            ),
-            (
-                [
-                    "model",
-                    "download",
-                    "--url",
-                    "https://example.com/m.safetensors",
-                    "--where",
-                    "deployment:dep-demo-001",
-                ],
-                False,
-                "model download",
-                ["local", "cloud"],
-            ),
-            (
-                ["model", "search", "--text", "flux", "--where", "deployment:dep-demo-001"],
-                False,
-                "model search",
-                ["local", "cloud"],
-            ),
-            (["model", "show", "m.safetensors", "--where", "deployment:dep-demo-001"], False, "model show", ["cloud"]),
-            (
-                ["models", "search", "--text", "flux", "--where", "deployment:dep-demo-001"],
-                False,
-                "models search",
-                ["local", "cloud"],
-            ),
-            (
-                ["models", "show", "m.safetensors", "--where", "deployment:dep-demo-001"],
-                False,
-                "models show",
-                ["cloud"],
-            ),
-            (["workflow", "list", "--where", "deployment:dep-demo-001"], False, "workflow list", ["local", "cloud"]),
-            (
-                ["workflow", "get", "wf-1", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow get",
-                ["local", "cloud"],
-            ),
-            (
-                ["workflow", "delete", "wf-1", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow delete",
-                ["local", "cloud"],
-            ),
-            # Row 9: Saving a default target
-            (["set-default", "--where", "deployment:dep-demo-001"], False, "set-default", ["local", "cloud"]),
-            (["setup", "--non-interactive", "--where", "deployment:dep-demo-001"], False, "setup", ["local", "cloud"]),
-            (["project", "init", "--where", "deployment:dep-demo-001"], False, "project init", ["local", "cloud"]),
-        ],
-        ids=lambda val: "-".join(val[:3]) if isinstance(val, list) else None,
-    )
-    def test_support_command_refuses_with_not_yet_supported_and_zero_requests(
-        self,
-        argv: list[str],
-        use_global_where: bool,
-        expected_command: str,
-        expected_supported: list[str],
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        monkeypatch.chdir(tmp_path)
-        (tmp_path / "wf.json").write_text(json.dumps({"1": {"class_type": "KSampler", "inputs": {}}}))
-        (tmp_path / "ui.json").write_text(json.dumps({"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}))
-        (tmp_path / "m.safetensors").write_bytes(b"weights")
+    from comfy_cli.command import setup
+    from comfy_cli.config_manager import ConfigManager
 
-        full_argv = ["--json", "--where", "deployment:dep-demo-001", *argv] if use_global_where else ["--json", *argv]
-        rc, env = _invoke_json(full_argv)
-        assert rc == 1
-        _assert_refusal_envelope(
-            env,
-            code="where_unsupported",
-            command=expected_command,
-            target="deployment:dep-demo-001",
-            source="global_flag" if use_global_where else "flag",
-            supported=expected_supported,
-            reason="not_yet_supported",
-        )
+    monkeypatch.chdir(tmp_path)
+    config = {}
+    monkeypatch.setattr(ConfigManager(), "set", config.__setitem__)
+    monkeypatch.setattr(ConfigManager(), "get", config.get)
+    target = "deployment:dep-demo-001"
+    if command == "setup":
+        for step in ("_do_project_dir", "_do_preview", "_do_consent"):
+            monkeypatch.setattr(setup, step, lambda *args, **kwargs: None)
+        monkeypatch.setattr(setup, "_auth_api_key_direct", lambda key: True)
+        verified = []
+
+        def load(dep_id):
+            verified.append(dep_id)
+            return SimpleNamespace(coverage="complete")
+
+        monkeypatch.setattr("comfy_cli.cql.loader.load_deployment_catalog", load)
+        rc, env = _invoke_json(["--json", "--where", target, "setup", "-y", "--skip-skills", "--api-key", "test"])
+        assert verified == ["dep-demo-001"]
+    elif command == "project":
+        rc, env = _invoke_json(["--json", "project", "init", "--where", target])
+        assert env["data"]["where_default"] == target
+    else:
+        rc, env = _invoke_json(["--json", "set-default", "--where", target])
+        assert env["data"]["default_where"] == target
+    assert rc == 0, env
+    decision = where_module.resolve_default()
+    assert decision.raw == target
+    assert decision.source == ("project" if command == "project" else "config")
 
 
 class TestReservedInvalidAndHostPortRefusals:
@@ -706,21 +535,12 @@ class TestIgnoreCommands:
             ["--no-json", "generate", "schema", "flux-pro", "--json"],
         ],
     )
-    def test_generate_command_local_json_flag_emits_envelope_on_deployment_refusal(self, argv: list[str]) -> None:
+    def test_generate_catalogue_metadata_stays_readable_with_deployment(self, argv: list[str]) -> None:
         rc, env = _invoke_json(
             argv,
             env={"COMFY_OUTPUT": "pretty", "AI_AGENT": "", "COMFY_WHERE": "deployment:dep-demo-001"},
         )
-        assert rc == 1
-        _assert_refusal_envelope(
-            env,
-            code="where_unsupported",
-            command="generate",
-            target="deployment:dep-demo-001",
-            source="env",
-            supported=["cloud"],
-            reason="not_yet_supported",
-        )
+        assert rc == 0 and env["ok"] and env["where"] is None
 
     @pytest.mark.parametrize("bad_where", ["deployment:bad", "dep-demo-001"])
     def test_ambient_malformed_deployment_or_bare_id_is_refused_on_generate_refresh(
@@ -805,7 +625,7 @@ class TestIgnoreCommands:
             ("reset-doc", ["--confirm"], "workflow reset-doc"),
         ],
     )
-    def test_global_deployment_flag_is_refused_on_workflow_clear_and_reset_doc(
+    def test_global_deployment_flag_on_workflow_clear_and_reset_doc(
         self, subcmd: str, extra: list[str], cmd_name: str, tmp_path: Path
     ) -> None:
         ui_wf = tmp_path / "ui.json"
@@ -814,14 +634,7 @@ class TestIgnoreCommands:
         )
         ui_wf.write_text(original)
         rc, env = _invoke_json(["--json", "--where", "deployment:dep-demo-001", "workflow", subcmd, str(ui_wf), *extra])
-        assert rc == 1
-        _assert_refusal_envelope(
-            env,
-            code="where_unsupported",
-            command=cmd_name,
-            target="deployment:dep-demo-001",
-            source="global_flag",
-            supported=["local", "cloud"],
-            reason="not_yet_supported",
-        )
-        assert ui_wf.read_text() == original
+        assert rc == 0 and env["command"] == cmd_name
+        assert env["data"]["requested_target"] == "deployment:dep-demo-001"
+        assert env["where"] is None
+        assert json.loads(ui_wf.read_text())["nodes"] == []
