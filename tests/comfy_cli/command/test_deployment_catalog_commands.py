@@ -909,3 +909,35 @@ def test_folder_union_is_scoped_and_deduplicated(monkeypatch, alias):
         "sealed_base.safetensors",
         "workspace.safetensors",
     ]
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_deployment_model_and_template_checks(monkeypatch, tmp_path, complete):
+    _install_mock_services(monkeypatch, catalog_complete=complete)
+    target = "deployment:dep-demo-001"
+    wf = tmp_path / "wf.json"
+    wf.write_text('{"1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"sealed_base.safetensors"}}}')
+    prefix = ["--json", "--where", target]
+    rc, env = _invoke_json([*prefix, "workflow", "models", str(wf)])
+    assert rc == 0, env
+    assert env["data"]["models"][0]["status"] == "present" and env["where"] is None
+    row = {"name": "demo", "title": "demo"}
+    template = {
+        "nodes": [
+            {
+                "type": "CheckpointLoaderSimple",
+                "id": 1,
+                "widgets_values": ["sealed_base.safetensors"],
+                "properties": {"models": [{"name": "sealed_base.safetensors", "directory": "checkpoints"}]},
+            }
+        ],
+        "links": [],
+    }
+    monkeypatch.setattr("comfy_cli.command.templates._load_gallery", lambda *a, **kw: [{"templates": [row]}])
+    monkeypatch.setattr("comfy_cli.command.templates._template_workflow", lambda *a, **kw: (row, template))
+    monkeypatch.setattr("comfy_cli.command.templates._fetch_template_workflow", lambda name: json.dumps(template))
+    for args in [["check", "demo"], ["get", "--where", "name=demo"]]:
+        rc, env = _invoke_json([*prefix, "templates", *args])
+        assert rc == 0, env
+        assert env["data"]["verdict"] == ("runnable" if complete else "unknown")
+        assert env["data"]["catalog"]["release_id"] == "rel-12"

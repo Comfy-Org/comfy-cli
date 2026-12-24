@@ -1344,27 +1344,27 @@ def get_cmd(
     from comfy_cli import where as where_module
 
     renderer = get_renderer()
-    # `templates get` uses repeatable `--where key=value` filters, so check both
-    # an accidental `--where deployment:<id>` token and any ambient deployment target.
-    for raw in where or ():
-        if "=" not in raw:
-            try:
-                parsed_target, dep_id, parsed_raw = where_module.parse_target(raw, source="flag")
-            except where_module.WhereUnsupportedError as exc:
-                raise where_module.where_error_exit(exc, command="templates get", supported=("local", "cloud")) from exc
-            except ValueError:
-                parsed_target = None
-            if parsed_target is where_module.WhereTarget.DEPLOYMENT:
-                where_module.refuse_deployment_target(
-                    where_module.WhereResolution(
-                        target=parsed_target, source="flag", deployment_id=dep_id, raw=parsed_raw
-                    ),
-                    command="templates get",
-                    supported=("local", "cloud"),
-                )
-    # Deployment-targeted `templates get` is deferred to the remaining Support-commands slice.
-    where_module.refuse_ambient_deployment_target(command="templates get", supported=("local", "cloud"))
-    filters = _parse_get_filters(renderer, list(where or []))
+    # Keep --where key=value as filters. A standalone deployment token is a route.
+    terms = []
+    decision = None
+    for value in where or ():
+        if "=" not in value and value.lower().startswith(("deployment:", "dep-", "dep_")):
+            route = where_module.resolve_default_or_exit(value, command="templates get")
+            if decision and decision.raw != route.raw:
+                renderer.error(code="where_invalid", message="conflicting --where deployment targets")
+                raise typer.Exit(1)
+            decision = route
+        else:
+            if "=" not in value:
+                try:
+                    where_module.parse_target(value, source="flag")
+                except where_module.WhereUnsupportedError as exc:
+                    raise where_module.where_error_exit(exc, command="templates get") from exc
+                except ValueError:
+                    pass
+            terms.append(value)
+    decision = decision or where_module.ambient_deployment(command="templates get")
+    filters = _parse_get_filters(renderer, terms)
 
     try:
         cats = _load_gallery(gallery_path, refresh=refresh)
@@ -1448,6 +1448,9 @@ def get_cmd(
         "node_count": _workflow_node_count(wf),
         "workflow": wf,
     }
+    if decision:
+        check = _deployment_template_check(renderer, decision, match, wf)
+        payload.update(check)
     if renderer.is_pretty():
         # Pipeable, exactly like `fetch` with no --out.
         import sys
@@ -2006,6 +2009,41 @@ def _check_template(
     }
 
 
+def _deployment_template_check(renderer, decision, row, wf):
+    from comfy_cli import where, workflow_coverage
+    from comfy_cli.command.models.search import deployment_model_folders
+    from comfy_cli.cql.engine import Graph
+    from comfy_cli.deployment_target import load_context
+    from comfy_cli.workflow_to_api import WorkflowConversionError
+
+    context = load_context(decision, renderer=renderer, command=renderer.command)
+    catalog = context.catalog
+    graph = Graph.from_object_info(catalog.object_info)
+    try:
+        uses = workflow_coverage.find_uses(wf, catalog.object_info)
+    except (ValueError, WorkflowConversionError) as exc:
+        renderer.error(
+            code="workflow_conversion_failed",
+            message=str(exc),
+            details=where.deployment_preflight_details(decision, catalog_result=catalog),
+        )
+        raise typer.Exit(1) from exc
+    folders = deployment_model_folders(context, renderer)
+    listings = {req["directory"]: sorted(folders.get(req["directory"], ())) for req in _collect_model_requirements(wf)}
+    payload = _check_template(row, wf, listings, graph=graph)
+    if catalog.coverage != "complete":
+        payload["models"]["missing"] = []
+        payload["verdict"] = "unknown"
+        payload["warnings"] = ["The Release catalogue cannot prove missing nodes or models."]
+    else:
+        missing = sorted(set(uses["nodes"]) - catalog.object_info.keys())
+        payload["nodes_missing"] = missing
+        if missing:
+            payload["verdict"] = "unknown"
+            payload["warnings"].append("Absent from the Release catalogue: " + ", ".join(missing))
+    return where.attach_deployment_target_fields(payload, decision=decision, catalog_result=catalog)
+
+
 def _unknown_verdict(row: dict[str, Any], reason: str) -> dict[str, Any]:
     """A synthetic ``unknown`` verdict for a template whose workflow could not be
     fetched or parsed — so a single template's failure degrades to a warning row
@@ -2132,8 +2170,7 @@ def check_cmd(
     from comfy_cli import where as where_module
 
     renderer = get_renderer()
-    # Deployment-targeted `templates check` is deferred to the remaining Support-commands slice.
-    where_module.refuse_ambient_deployment_target(command="templates check", supported=("local",))
+    decision = where_module.ambient_deployment(command="templates check", supported=("local", "deployment"))
 
     # 1-2. Resolve the name against the gallery index (same affordance as `fetch`)
     #      and read the per-template workflow JSON from cache or fetch it.
@@ -2142,6 +2179,15 @@ def check_cmd(
     except TemplateCheckError as e:
         renderer.error(code=e.code, message=e.message, hint=e.hint, details=e.details)
         raise typer.Exit(code=1) from e
+
+    if decision:
+        payload = _deployment_template_check(renderer, decision, match, wf)
+        if renderer.is_pretty():
+            renderer.info(f"{name}: {payload['verdict']} on {decision.raw}")
+            for warning in payload["warnings"]:
+                renderer.warn(warning)
+        renderer.emit(payload, command="templates check")
+        return
 
     # 3. Model requirements (top-level + subgraph walk) and node class types.
     required = _collect_model_requirements(wf)

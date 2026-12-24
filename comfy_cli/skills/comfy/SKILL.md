@@ -161,6 +161,11 @@ Release choices, ready additions, and workspace files when the deployment reads
 that store. Check `catalog.coverage` before concluding a file is absent.
 
 
+
+Put `--where deployment:<id>` before `workflow models`, `templates check`
+or `templates get`. The latter still takes `--where name=...` filters.
+
+
 `COMFY_WHERE` picks the backend; `COMFY_LOCAL_URL` sets the **local
 address** for every command when it isn't `127.0.0.1:8188` (e.g. a ComfyUI
 started outside comfy-cli): `export COMFY_LOCAL_URL=http://127.0.0.1:8189`

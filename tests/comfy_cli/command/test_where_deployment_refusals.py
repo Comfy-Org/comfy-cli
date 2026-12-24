@@ -160,10 +160,6 @@ class TestSupportRowGroupRefusals:
     @pytest.mark.parametrize(
         ("argv", "use_global_where", "expected_command", "expected_supported"),
         [
-            # Row 4: Validation and checks (remaining unimplemented commands)
-            (["workflow", "models", "wf.json"], True, "workflow models", ["local"]),
-            (["templates", "check", "flux_schnell"], True, "templates check", ["local"]),
-            (["templates", "get", "--where", "name=flux"], True, "templates get", ["local", "cloud"]),
             # Row 5: Workflow edits that read node schemas
             (
                 ["workflow", "add-node", "ui.json", "KSampler", "--where", "deployment:dep-demo-001"],
