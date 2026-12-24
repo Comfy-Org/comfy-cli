@@ -251,7 +251,12 @@ def _has_pending_release_move(deployment: Mapping[str, Any], serving_release_id:
     return False
 
 
-def _resolve_deployment_builder_url(deployment_id: str, endpoint_origin: str) -> str:
+def _resolve_deployment_builder_url(
+    deployment_id: str,
+    endpoint_origin: str,
+    *,
+    deploy_base_url: str | None = None,
+) -> str:
     from comfy_cli.builder_api import DEFAULT_BUILDER_URL, STAGING_BUILDER_URL
     from comfy_cli.deploy_api_errors import assert_safe_deploy_url
     from comfy_cli.deploy_download import (
@@ -264,6 +269,10 @@ def _resolve_deployment_builder_url(deployment_id: str, endpoint_origin: str) ->
     is_staging_endpoint = host.endswith(".stg.run.comfy.app")
     is_prod_endpoint = not is_staging_endpoint and host.endswith(".run.comfy.app")
     expected_suffix = ".stg.run.comfy.app" if is_staging_endpoint else (".run.comfy.app" if is_prod_endpoint else None)
+    if expected_suffix is None and isinstance(deploy_base_url, str) and deploy_base_url.strip():
+        published_deploy = _published_deploy_suffix(deploy_base_url.strip().rstrip("/"))
+        if published_deploy is not None:
+            expected_suffix = published_deploy[1]
 
     explicit = os.environ.get("COMFY_BUILDER_URL")
     if explicit and explicit.strip():
@@ -272,7 +281,7 @@ def _resolve_deployment_builder_url(deployment_id: str, endpoint_origin: str) ->
         published = _published_deploy_suffix(cleaned)
         if published is not None:
             builder_origin, builder_suffix = published
-            if builder_suffix != expected_suffix:
+            if expected_suffix is not None and builder_suffix != expected_suffix:
                 raise DeployEndpointUnknownError(
                     "conflicting builder and deployment authorities select different environments; "
                     "align COMFY_BUILDER_URL and COMFY_DEPLOY_URL with the credential environment",
@@ -289,7 +298,15 @@ def _resolve_deployment_builder_url(deployment_id: str, endpoint_origin: str) ->
                 },
             )
         return cleaned
-    return STAGING_BUILDER_URL if is_staging_endpoint else DEFAULT_BUILDER_URL
+    if expected_suffix == ".stg.run.comfy.app":
+        return STAGING_BUILDER_URL
+    if expected_suffix == ".run.comfy.app":
+        return DEFAULT_BUILDER_URL
+    raise DeployEndpointUnknownError(
+        f"no Builder authority is configured for deployment {deployment_id}; "
+        "set COMFY_BUILDER_URL to the matching environment",
+        details={"deployment_id": deployment_id, "variable": "COMFY_BUILDER_URL"},
+    )
 
 
 def _fetch_release_catalog(
@@ -442,7 +459,11 @@ def load_deployment_catalog(
     if release_id is None:
         return provisional
 
-    builder_url = _resolve_deployment_builder_url(deployment_id, endpoint_origin)
+    builder_url = _resolve_deployment_builder_url(
+        deployment_id,
+        endpoint_origin,
+        deploy_base_url=deploy_client.target.base_url,
+    )
     parsed, raw_bytes, complete_flag = _fetch_release_catalog(builder_url, deployment_id, release_id)
     if complete_flag is None:
         coverage = "unavailable"

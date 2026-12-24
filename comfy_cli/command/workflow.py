@@ -3163,7 +3163,14 @@ def _validate_own_models(decision: Any, *, input_path: str | None, dep_catalog: 
     return None
 
 
-def _apply_deployment_coverage_filter(graph: Any, wf_data: dict, result: dict[str, Any], dep_catalog: Any) -> None:
+def _apply_deployment_coverage_filter(
+    graph: Any,
+    wf_data: dict,
+    result: dict[str, Any],
+    dep_catalog: Any,
+    *,
+    own_models: Any = None,
+) -> None:
     """Suppress missing-node (and pending-move model-enum) claims unless catalogue coverage is complete."""
     if dep_catalog is None or dep_catalog.coverage == "complete":
         return
@@ -3176,7 +3183,11 @@ def _apply_deployment_coverage_filter(graph: Any, wf_data: dict, result: dict[st
             continue
         if dep_catalog.pending_move and code in cloud_own_models.ADMITTABLE_CODES:
             refused = cloud_own_models._refused_value(wf_data, err)
-            if refused is not None and cloud_own_models.loads_a_model(graph, refused[0], refused[1]):
+            if (
+                refused is not None
+                and cloud_own_models.loads_a_model(graph, refused[0], refused[1])
+                and (own_models is None or own_models.place(refused[2])[0] != "unknown")
+            ):
                 continue
         kept.append(err)
     result["errors"] = kept
@@ -3403,7 +3414,7 @@ def validate_api_workflow(
         else:
             result = graph.validate_workflow(wf_data)
 
-    _apply_deployment_coverage_filter(graph, wf_data, result, dep_catalog)
+    _apply_deployment_coverage_filter(graph, wf_data, result, dep_catalog, own_models=own_models)
 
     # When the caller handed us a CANVAS graph, they have never seen the
     # flattened ids the lowering mints for subgraph interiors (`57:3`) — their

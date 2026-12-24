@@ -566,3 +566,46 @@ class TestLoadDeploymentCatalog:
             load_deployment_catalog("dep-prod")
         assert exc_info.value.code == "deploy_endpoint_unknown"
         assert all("stagingplatformapi.comfy.org" not in u for u in calls)
+
+    def test_custom_suffix_binds_default_builder_to_deploy_control_plane_and_allows_explicit_builder_on_custom_plane(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Custom suffix + staging control plane + unset COMFY_BUILDER_URL -> STAGING_BUILDER_URL (never prod!)
+        monkeypatch.setenv("COMFY_DEPLOY_HOST_SUFFIXES", ".private.example")
+        monkeypatch.setenv("COMFY_DEPLOY_URL", "https://stagingplatformapi.comfy.org/deploy")
+        monkeypatch.delenv("COMFY_BUILDER_URL", raising=False)
+        stg_calls = self._route_http(
+            monkeypatch,
+            deployments={
+                "dep-custom": {
+                    "id": "dep-custom",
+                    "status": "ready",
+                    "releaseId": "rel-custom-stg",
+                    "endpointUrl": "https://dep-custom.private.example",
+                }
+            },
+            catalogs={"rel-custom-stg": [(200, _RAW_CATALOG_BYTES, {"X-Catalog-Complete": "true"})]},
+        )
+        res_stg = load_deployment_catalog("dep-custom")
+        assert res_stg.coverage == "complete"
+        assert any(u.startswith("https://stagingplatformapi.comfy.org/builder/") for u in stg_calls)
+        assert all("https://platformapi.comfy.org" not in u for u in stg_calls)
+
+        # 2. Custom suffix + custom control plane + explicit published COMFY_BUILDER_URL -> allowed
+        monkeypatch.setenv("COMFY_DEPLOY_URL", "https://deploy.private.example/deploy")
+        monkeypatch.setenv("COMFY_BUILDER_URL", "https://platformapi.comfy.org/builder")
+        custom_calls = self._route_http(
+            monkeypatch,
+            deployments={
+                "dep-custom": {
+                    "id": "dep-custom",
+                    "status": "ready",
+                    "releaseId": "rel-custom-explicit",
+                    "endpointUrl": "https://dep-custom.private.example",
+                }
+            },
+            catalogs={"rel-custom-explicit": [(200, _RAW_CATALOG_BYTES, {"X-Catalog-Complete": "true"})]},
+        )
+        res_custom = load_deployment_catalog("dep-custom")
+        assert res_custom.coverage == "complete"
+        assert any(u.startswith("https://platformapi.comfy.org/builder/") for u in custom_calls)

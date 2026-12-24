@@ -448,7 +448,7 @@ class TestDeploymentWorkflowValidationAndCheck:
     def test_validate_admits_ready_added_models_on_deployment_without_cloud_assets_call(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _install_mock_services(
+        calls = _install_mock_services(
             monkeypatch,
             deployment={
                 "id": "dep-demo-001",
@@ -486,6 +486,7 @@ class TestDeploymentWorkflowValidationAndCheck:
         rc, env = _invoke_json(["--json", "validate", "--workflow", str(wf), "--where", "deployment:dep-demo-001"])
         assert rc == 0, env
         assert env["data"]["valid"] is True
+        assert all("/api/assets" not in u for u in calls)
 
     def test_workflow_check_complete_vs_partial_and_unavailable_coverage(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -842,3 +843,24 @@ class TestDeploymentWorkflowValidationAndCheck:
         assert rc_val == 0, env_val
         assert env_val["data"]["spends_credits"] is True
         assert env_val["data"]["partner_nodes"] == ["BeebleSwitchXImageEdit"]
+
+        # When readsWorkspaceModelStore is true and /api/assets fails, pending_move must NOT erase the store failure.
+        _install_mock_services(
+            monkeypatch,
+            deployment={
+                "id": "dep-demo-001",
+                "status": "ready",
+                "releaseId": "rel-move-store-fail",
+                "endpointUrl": "https://dep-demo-001.run.comfy.app",
+                "pendingUpdate": {"kind": "promote", "releaseId": "rel-incoming"},
+                "readsWorkspaceModelStore": True,
+            },
+            catalog_bytes=catalog_with_two_loaders,
+            catalog_complete=True,
+            assets_status=502,
+        )
+        rc_val_fail, env_val_fail = _invoke_json(
+            ["--json", "validate", "--workflow", str(wf), "--where", "deployment:dep-demo-001"]
+        )
+        assert rc_val_fail == 1, env_val_fail
+        assert env_val_fail["data"]["valid"] is False
