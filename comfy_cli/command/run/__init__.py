@@ -1956,6 +1956,7 @@ def execute_deployment(
     allow_spend: bool = False,
     output_node_ids: list[str] | None = None,
     allow_upload: list[str] | None = None,
+    api_key: str | None = None,
 ) -> None:
     """``comfy run --where deployment:<id>``: preflight against the Release
     catalogue, resolve input files through the deployment's asset probe, and
@@ -2051,7 +2052,15 @@ def execute_deployment(
             raise typer.Exit(code=1)
 
     partner_nodes = _detect_partner_nodes(run_graph, object_info, catalog_complete=catalog_complete)
-    consent_nodes = _consent_partner_nodes(parsed_workflow, object_info, partner_nodes, output_node_ids)
+    # Consent covers the whole submitted graph (a targeted gateway run has no
+    # partial-execution guarantee), with the same coverage-aware detection:
+    # a partner node missing from a partial catalogue still counts via the
+    # bundled list, so spend is never consented blind.
+    consent_nodes = (
+        _detect_partner_nodes(parsed_workflow, object_info, catalog_complete=catalog_complete)
+        if output_node_ids
+        else partner_nodes
+    )
     _spend_gate(renderer, consent_nodes, allow_spend, details={"partner_nodes": consent_nodes, "where": None})
 
     # Input files go through deploy run's asset resolution: a probe by
@@ -2074,11 +2083,24 @@ def execute_deployment(
             )
             submit_workflow = assets.workflow
         except DeployAPIError as e:
-            where_module_emit(renderer, e, decision=decision, catalog=catalog)
+            _emit_deployment_error(renderer, e, decision=decision, catalog=catalog)
             raise typer.Exit(code=1) from e
 
-    api_key = context.deploy_client.target.api_key
-    partner_credential = keyed_partner_credential(api_key) if api_key else resolve_partner_credential()
+    # The submitted graph is the one preflight validated: strip the compose
+    # provenance block the gateway would reject, and narrow to the targets'
+    # subgraph when --output-node-ids selected outputs (the gateway has no
+    # partial-execution field, so an unselected branch must never be sent).
+    pop_compose_meta(submit_workflow)
+    if output_node_ids:
+        submit_workflow = target_subgraph(submit_workflow, output_node_ids)
+
+    control_api_key = context.deploy_client.target.api_key
+    if api_key:
+        partner_credential = ("api_key_comfy_org", api_key)
+    elif control_api_key:
+        partner_credential = keyed_partner_credential(control_api_key)
+    else:
+        partner_credential = resolve_partner_credential()
     try:
         submitted = DeployJobClient(context.endpoint_origin, context.token.current()).submit_job(
             JobSubmitRequest(submit_workflow, str(uuid.uuid4()), context.deployment_id, partner_credential),
@@ -2097,7 +2119,7 @@ def execute_deployment(
                 details=details,
             )
             raise typer.Exit(code=1) from e
-        where_module_emit(renderer, e, decision=decision, catalog=catalog)
+        _emit_deployment_error(renderer, e, decision=decision, catalog=catalog)
         raise typer.Exit(code=1) from e
 
     receipt = deployment_target.receipt_fields(decision, catalog, submitted)
@@ -2128,10 +2150,23 @@ def execute_deployment(
         resolve_endpoint_link(context.endpoint_origin, str(events_link)),
         context.token,
     )
+    from comfy_cli.command.deploy_run_watch import DeployRunTimeoutError, watch_with_timeout
+
     try:
-        watched = watch_job(watch_request, JobEventCallbacks(), time.sleep)
+        watched = (
+            watch_with_timeout(watch_request, float(timeout), time.sleep)
+            if timeout
+            else watch_job(watch_request, JobEventCallbacks(), time.sleep)
+        )
+    except DeployRunTimeoutError as e:
+        renderer.error(
+            code="deploy_server_error",
+            message=str(e),
+            details={**receipt, "timeout": e.seconds, "prompt_id": prompt_id},
+        )
+        raise typer.Exit(code=1) from e
     except DeployAPIError as e:
-        where_module_emit(renderer, e, decision=decision, catalog=catalog)
+        _emit_deployment_error(renderer, e, decision=decision, catalog=catalog)
         raise typer.Exit(code=1) from e
     final_receipt = deployment_target.receipt_fields(decision, catalog, watched.job)
     status, _raw = deployment_target.gateway_status(watched.job)
@@ -2160,7 +2195,7 @@ def execute_deployment(
     )
 
 
-def where_module_emit(renderer, error, *, decision, catalog) -> None:
+def _emit_deployment_error(renderer, error, *, decision, catalog) -> None:
     """Emit a DeployAPIError for a deployment run with receipt-phase details."""
     from comfy_cli import where as where_module
 

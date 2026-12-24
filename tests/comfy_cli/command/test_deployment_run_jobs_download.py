@@ -133,7 +133,15 @@ def _install(
 
     def _open(req: urllib.request.Request, timeout: float = 30.0) -> _Resp:
         url = req.full_url
-        calls.append({"url": url, "method": req.get_method(), "auth": req.get_header("Authorization")})
+        body = req.data
+        calls.append(
+            {
+                "url": url,
+                "method": req.get_method(),
+                "auth": req.get_header("Authorization"),
+                "body": json.loads(body) if body else None,
+            }
+        )
         if "/v1/deployments/" in url:
             return _Resp(json.dumps(dep).encode())
         if "/v1/releases/" in url and "/catalog" in url:
@@ -242,6 +250,33 @@ class TestDeploymentRun:
         rc, env = _invoke(["--json", "run", "--workflow", _wf(tmp_path, wf), "--where", "deployment:dep-demo-001"])
         assert rc == 0, env
         assert env["data"]["catalog"]["coverage"] == "partial"
+
+    def test_run_with_output_node_ids_submits_only_the_target_subgraph(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        svc = _install(monkeypatch)
+        wf = {
+            **_WORKFLOW,
+            "3": {"class_type": "EmptyImage", "inputs": {"width": 32, "height": 32}},
+            "4": {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": "other"}},
+        }
+        rc, env = _invoke(
+            [
+                "--json",
+                "run",
+                "--workflow",
+                _wf(tmp_path, wf),
+                "--where",
+                "deployment:dep-demo-001",
+                "--output-node-ids",
+                "2",
+            ]
+        )
+        assert rc == 0, env
+        posts = [c for c in svc["calls"] if c["method"] == "POST"]
+        assert len(posts) == 1
+        submitted = posts[0]["body"]["workflow"]
+        assert set(submitted) == {"1", "2"}, submitted
 
     def test_run_complete_catalog_refuses_a_missing_node_before_submit(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

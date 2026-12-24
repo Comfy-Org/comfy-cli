@@ -2287,6 +2287,7 @@ def run(
                 allow_spend=allow_spend,
                 output_node_ids=target_ids,
                 allow_upload=allow_upload,
+                api_key=api_key,
             )
         elif decision.target is where_module.WhereTarget.CLOUD:
             where_module.cloud_preflight_or_exit()
