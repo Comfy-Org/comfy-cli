@@ -182,6 +182,10 @@ def _install_mock_services(
             return _FakeHTTPResponse(json.dumps({"deploymentId": dep["id"], "comfyuiLog": "first\nlast\n"}).encode())
         if "/v1/deployments/" in url:
             return _FakeHTTPResponse(json.dumps(dep).encode("utf-8"))
+        if url.endswith("/releases/rel-12/manifest"):
+            return _FakeHTTPResponse(
+                json.dumps({"models": [{"type": "checkpoints", "filename": "manifest.safetensors"}]}).encode()
+            )
         if "/v1/releases/" in url and "/catalog" in url:
             if catalog_status >= 400:
                 raise urllib.error.HTTPError(
@@ -909,3 +913,38 @@ def test_folder_union_is_scoped_and_deduplicated(monkeypatch, alias):
         "sealed_base.safetensors",
         "workspace.safetensors",
     ]
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_deployment_model_and_template_checks(monkeypatch, tmp_path, complete):
+    _install_mock_services(monkeypatch, catalog_complete=complete)
+    target = "deployment:dep-demo-001"
+    wf = tmp_path / "wf.json"
+    wf.write_text('{"1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"sealed_base.safetensors"}}}')
+    prefix = ["--json", "--where", target]
+    rc, env = _invoke_json([*prefix, "workflow", "models", str(wf)])
+    assert rc == 0, env
+    assert env["data"]["models"][0]["status"] == "present" and env["where"] is None
+    wf.write_text(wf.read_text().replace("sealed_base.safetensors", "manifest.safetensors"))
+    rc, env = _invoke_json([*prefix, "workflow", "models", str(wf)])
+    assert rc == 0 and env["data"]["models"][0]["status"] == "present"
+    row = {"name": "demo", "title": "demo"}
+    template = {
+        "nodes": [
+            {
+                "type": "CheckpointLoaderSimple",
+                "id": 1,
+                "widgets_values": ["manifest.safetensors"],
+            }
+        ],
+        "links": [],
+    }
+    monkeypatch.setattr("comfy_cli.command.templates._load_gallery", lambda *a, **kw: [{"templates": [row]}])
+    monkeypatch.setattr("comfy_cli.command.templates._template_workflow", lambda *a, **kw: (row, template))
+    monkeypatch.setattr("comfy_cli.command.templates._fetch_template_workflow", lambda name: json.dumps(template))
+    for args in [["check", "demo"], ["get", "--where", "name=demo"]]:
+        rc, env = _invoke_json([*prefix, "templates", *args])
+        assert rc == 0, env
+        assert env["data"]["models"]["present"] == ["manifest.safetensors"]
+        assert env["data"]["verdict"] == ("runnable" if complete else "unknown")
+        assert env["data"]["catalog"]["release_id"] == "rel-12"
