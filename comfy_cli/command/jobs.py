@@ -1858,20 +1858,78 @@ def _render_status_pretty(snap: dict, *, host: str, port: int) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _wait_error_for_export(record: dict) -> dict:
-    """Copy and sanitize a structured failure before a wait row exports it.
+_WAIT_NODE_ERROR_FIELDS = (
+    "prompt_id",
+    "node_id",
+    "node_type",
+    "class_type",
+    "title",
+    "executed",
+    "exception_type",
+    "exception_message",
+    "traceback",
+    "traceback_tail",
+)
+_WAIT_ERROR_DETAIL_FIELDS = _WAIT_NODE_ERROR_FIELDS + (
+    "status",
+    "host",
+    "port",
+    "last_status",
+    "raw_status",
+    "stall_window_s",
+    "consecutive_failed_probes",
+    "restarted",
+    "missing_for_s",
+    "retry_after",
+    "project_id",
+    "reason",
+    "server_message",
+    "created_at",
+    "updated_at",
+)
 
-    Live local/cloud snapshots carry the execution-error record directly.
-    State files written by older releases carry the same record under the
-    persisted envelope's ``details.error``.  Handle those two known shapes
-    without recursively rewriting unrelated failure metadata.
+
+def _wait_scalar_diagnostics(record: dict, fields: tuple[str, ...]) -> dict:
+    """Select JSON-scalar diagnostics, plus the two bounded sequence fields."""
+    exported = {}
+    for key in fields:
+        if key not in record:
+            continue
+        value = record[key]
+        if key in ("traceback", "traceback_tail"):
+            frames = [value] if isinstance(value, str) else value
+            if isinstance(frames, (list, tuple)):
+                exported[key] = [str(frame) for frame in frames[-2:]]
+        elif key == "executed" and isinstance(value, (list, tuple)):
+            exported[key] = [item for item in value if isinstance(item, (str, int, float, bool))]
+        elif value is None or isinstance(value, (str, int, float, bool)):
+            exported[key] = value
+    return exported
+
+
+def _wait_error_for_export(record: dict) -> dict:
+    """Build the diagnostic subset a failed wait row is allowed to export.
+
+    Live local/cloud snapshots carry the node failure directly. Persisted
+    local state carries an error envelope whose ``details`` may also contain
+    the full failure-time snapshot, including partial text outputs. Select the
+    known diagnostic fields at this output boundary instead of recursively
+    copying arbitrary workflow metadata.
     """
-    exported = execution_errors.trim_record(record)
-    details = exported.get("details")
-    if not isinstance(details, dict) or not isinstance(details.get("error"), dict):
+    if "code" not in record:
+        return _wait_scalar_diagnostics(record, _WAIT_NODE_ERROR_FIELDS)
+
+    exported = {
+        key: value
+        for key in ("code", "message", "hint")
+        if key in record and ((value := record[key]) is None or isinstance(value, (str, int, float, bool)))
+    }
+    details = record.get("details")
+    if not isinstance(details, dict):
         return exported
-    exported_details = dict(details)
-    exported_details["error"] = execution_errors.trim_record(details["error"])
+    exported_details = _wait_scalar_diagnostics(details, _WAIT_ERROR_DETAIL_FIELDS)
+    if isinstance(details.get("error"), dict):
+        exported_details["error"] = _wait_scalar_diagnostics(details["error"], _WAIT_NODE_ERROR_FIELDS)
     exported["details"] = exported_details
     return exported
 
@@ -1939,8 +1997,8 @@ def _wait_loop(prompt_ids, fetch, *, poll_interval: float, deadline: float, rend
     return snapshots, pending
 
 
-def _gather_waitable_ids(cloud: bool) -> list[str]:
-    """Every non-terminal locally-tracked prompt_id whose ``where`` matches routing."""
+def _gather_waitable_ids(cloud: bool, *, host: str | None = None, port: int | None = None) -> list[str]:
+    """Non-terminal tracked ids that belong to the resolved wait target."""
     from comfy_cli import jobs_state
 
     want = "cloud" if cloud else "local"
@@ -1953,6 +2011,11 @@ def _gather_waitable_ids(cloud: bool) -> list[str]:
         st = jobs_state.read(path.stem)
         if st is None or st.where != want or st.is_terminal:
             continue
+        if not cloud:
+            if host is None or port is None:
+                continue
+            if not _record_answers_for_local_target(st, st.prompt_id, host=host, port=port):
+                continue
         out.append(st.prompt_id)
     return out
 
@@ -1991,7 +2054,7 @@ def _render_wait_pretty(summary: dict) -> None:
 def wait_cmd(
     prompt_ids: Annotated[
         list[str] | None,
-        typer.Argument(help="prompt_ids to wait on (omit and use --all to wait on every tracked job)."),
+        typer.Argument(help="prompt_ids to wait on (omit and use --all for every tracked job on this target)."),
     ] = None,
     host: Annotated[str | None, typer.Option()] = None,
     port: Annotated[int | None, typer.Option()] = None,
@@ -2003,7 +2066,9 @@ def wait_cmd(
         typer.Option("--poll-interval", help="Seconds between status polls (these are long jobs; don't hammer)."),
     ] = 5.0,
     timeout: Annotated[float, typer.Option("--timeout", help="Give up after this many seconds total.")] = 1800.0,
-    wait_all: Annotated[bool, typer.Option("--all", help="Wait on all locally-tracked non-terminal jobs.")] = False,
+    wait_all: Annotated[
+        bool, typer.Option("--all", help="Wait on every tracked non-terminal job for the resolved target.")
+    ] = False,
     cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
@@ -2013,25 +2078,31 @@ def wait_cmd(
     deployment_decision = _deployment_decision(where, command="jobs wait") if deployment else None
 
     ids = list(prompt_ids or [])
+    h: str | None = None
+    p: int | None = None
     if wait_all:
-        ids.extend(_gather_waitable_ids(cloud))
+        if cloud:
+            ids.extend(_gather_waitable_ids(True))
+        elif not deployment:
+            with report_usage_error(renderer, command="jobs wait"):
+                h, p = _resolve_host_port(host, port)
+            ids.extend(_gather_waitable_ids(False, host=h, port=p))
     ids = list(dict.fromkeys(ids))  # de-dup, preserve order
     if not ids:
         renderer.error(
             code="no_prompt_ids",
             message="no prompt_ids to wait on",
-            hint="pass one or more prompt_ids, or --all to wait on every tracked job",
+            hint="pass one or more prompt_ids, or --all to wait on every tracked job for this target",
         )
         raise typer.Exit(code=2)
 
-    h: str | None = None
-    p: int | None = None
     server_up = False
     if cloud:
         cloud_preflight_or_exit()
     elif not deployment:
-        with report_usage_error(renderer, command="jobs wait"):
-            h, p = _resolve_host_port(host, port)
+        if h is None or p is None:
+            with report_usage_error(renderer, command="jobs wait"):
+                h, p = _resolve_host_port(host, port)
         server_up = _server_or_error(h, p, raise_on_missing=False)
 
     start = time.time()

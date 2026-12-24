@@ -3875,6 +3875,42 @@ def test_wait_cmd_any_error_exits_one(monkeypatch):
     assert r.exit_code == 1, r.output
 
 
+def test_wait_all_only_selects_jobs_for_the_resolved_local_target(monkeypatch):
+    """``--all --port 8188`` must not wait on another local server's jobs."""
+    from typer.testing import CliRunner
+
+    from comfy_cli import jobs_state
+
+    for prompt_id, port in (("on-8188", 8188), ("on-8199", 8199)):
+        state = jobs_state.new(
+            prompt_id=prompt_id,
+            client_id="client",
+            workflow="workflow.json",
+            where="local",
+            host="127.0.0.1",
+            port=port,
+        )
+        state.status = "running"
+        jobs_state.write(state)
+
+    fetched = []
+
+    def fetch(prompt_id, **kwargs):
+        fetched.append((prompt_id, kwargs["host"], kwargs["port"]))
+        return {"prompt_id": prompt_id, "status": "completed", "outputs": []}
+
+    monkeypatch.setattr(jobs_mod, "_wait_fetch_snapshot", fetch)
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: True)
+
+    result = CliRunner().invoke(
+        jobs_mod.app,
+        ["wait", "--all", "--where", "local", "--host", "127.0.0.1", "--port", "8188", "--poll-interval", "0"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert fetched == [("on-8188", "127.0.0.1", 8188)]
+
+
 @pytest.mark.parametrize("structured_key", ["error", "execution_error"])
 def test_wait_cmd_error_row_carries_structured_failure(monkeypatch, capsys, structured_key):
     """The wait result must diagnose the failed node without a status call."""
@@ -3967,6 +4003,65 @@ def test_wait_cmd_cached_error_row_carries_recorded_failure(monkeypatch, capsys)
     # The persisted object is input, not an export buffer.
     assert recorded_error["details"]["error"]["current_inputs"] == {"widget": "dummy-cached-private-marker"}
     assert recorded_error["details"]["error"]["traceback"] == ["frame-1", "frame-2", "frame-3"]
+
+
+def test_wait_cached_error_exports_diagnostics_not_saved_workflow_content(monkeypatch, capsys):
+    """The real local writer saves a full snapshot; wait exports only its cause."""
+    from comfy_cli import jobs_state
+    from comfy_cli.command import job_watcher
+    from comfy_cli.output import Renderer, set_renderer
+    from comfy_cli.output.renderer import OutputMode
+
+    state = jobs_state.new(
+        prompt_id="partial-failure",
+        client_id="client",
+        workflow="workflow.json",
+        where="local",
+        host="127.0.0.1",
+        port=8188,
+    )
+    snapshot = {
+        "prompt_id": state.prompt_id,
+        "status": "error",
+        "outputs": [],
+        "outputs_by_node": {},
+        "outputs_by_item": {},
+        "text_outputs": {"4": ["private partial workflow output"]},
+        "error": {
+            "node_id": "7",
+            "node_type": "VAEDecode",
+            "exception_type": "RuntimeError",
+            "exception_message": "decode failed",
+            "traceback": ["frame-1", "frame-2", "frame-3"],
+            "current_inputs": {"api_key": "dummy-private-input"},
+        },
+        "host": "127.0.0.1",
+        "port": 8188,
+    }
+    assert job_watcher.apply_local_snapshot(state, snapshot) is True
+    jobs_state.write(state)
+    assert "private partial workflow output" in jobs_state.state_path(state.prompt_id).read_text()
+
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: False)
+    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs wait"))
+    with pytest.raises(typer.Exit) as exc_info:
+        jobs_mod.wait_cmd([state.prompt_id], host="127.0.0.1", port=8188, poll_interval=0.01, timeout=5)
+    assert exc_info.value.exit_code == 1
+
+    env = json.loads([line for line in capsys.readouterr().out.splitlines() if line.strip()][-1])
+    row = env["error"]["details"]["jobs"][0]
+    assert row["error"]["code"] == "execution_error"
+    assert row["error"]["message"] == "ComfyUI reported an execution error."
+    assert row["error"]["details"]["error"] == {
+        "node_id": "7",
+        "node_type": "VAEDecode",
+        "exception_type": "RuntimeError",
+        "exception_message": "decode failed",
+        "traceback": ["frame-2", "frame-3"],
+    }
+    rendered = json.dumps(row)
+    assert "private partial workflow output" not in rendered
+    assert "dummy-private-input" not in rendered
 
 
 @pytest.mark.parametrize(

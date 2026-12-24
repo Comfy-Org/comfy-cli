@@ -1438,7 +1438,7 @@ for wf in workflows/s*.json; do
 done > ids.txt
 # block on the whole batch with one call (NOT a hand-rolled poll loop):
 comfy --json jobs wait $(cat ids.txt)   # summary envelope; exit≠0 if any failed
-#   --all waits on every tracked non-terminal job; --timeout bounds it;
+#   --all waits on every tracked non-terminal job for the resolved target; --timeout bounds it;
 #   a `settled` NDJSON event fires per job as it finishes (--json-stream)
 xargs -a ids.txt -n1 comfy --json download   # then conform with ffmpeg (in shell)
 ```

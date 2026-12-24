@@ -30,11 +30,11 @@
           "error_message": {"type": "string"},
           "error": {
             "type": "object",
-            "description": "Local failed job only: the structured execution_error record from live /history, or the persisted error envelope from the state-file fallback. current_inputs is redacted."
+            "description": "Local failed job only: diagnostic fields from the live execution_error record or persisted error envelope. current_inputs and saved snapshot content are omitted."
           },
           "execution_error": {
             "type": "object",
-            "description": "Cloud failed job only: the structured execution_error record from /api/jobs/<id>. current_inputs is redacted."
+            "description": "Cloud failed job only: diagnostic fields from the structured execution_error record returned by /api/jobs/<id>. current_inputs is omitted."
           }
         }
       }

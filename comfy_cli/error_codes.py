@@ -763,7 +763,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ErrorCode(
         "no_prompt_ids",
         "`jobs wait` was given no prompt_ids to wait on.",
-        "pass one or more prompt_ids, or `--all` to wait on every locally-tracked job",
+        "pass one or more prompt_ids, or `--all` to wait on every tracked job for the resolved target",
     ),
     ErrorCode(
         "wait_timeout",
