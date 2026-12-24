@@ -494,7 +494,7 @@ specs in the same batch reference the minted node by alias.
   carry fully-scoped ids** — a bare interior id is meaningless at the top level
   and is rejected, not guessed. The spelling is resolved against the document,
   never by splitting on the separator: a raw id may itself contain one, and a
-  text two nodes share is refused rather than guessed (ADR-ADDRESSING-0025).
+  text two nodes share is refused rather than guessed (ADR-ADDRESSING-0026).
 * The frontend stable-ID reconciliation sets bit 41 for Agent-bound frontend
   ids and clears bit 40. Clearing bit 40 is what keeps them disjoint from
   `mint_id()` ids; bit 41 is not reserved from Agent random draws.

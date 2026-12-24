@@ -1,4 +1,4 @@
-# ADR-ADDRESSING-0025: Execution IDs are the node address comfy-cli accepts and emits
+# ADR-ADDRESSING-0026: Execution IDs are the node address comfy-cli accepts and emits
 
 Date: 2026-12-23
 

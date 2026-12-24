@@ -1,5 +1,5 @@
 {
-  "_comment": "Language-neutral conformance corpus for docs/adr/ADDRESSING-0025-execution-ids-are-the-node-address.md. Each case resolves one address text against one workflow and states the segments it walks through, or that the document reads it more than one way and the operation must be refused without mutation. A consumer in any language replays these to confirm it agrees with comfy-cli instead of re-deriving the grammar. Run by tests/comfy_cli/test_execution_id_conformance.py.",
+  "_comment": "Language-neutral conformance corpus for docs/adr/ADDRESSING-0026-execution-ids-are-the-node-address.md. Each case resolves one address text against one workflow and states the segments it walks through, or that the document reads it more than one way and the operation must be refused without mutation. A consumer in any language replays these to confirm it agrees with comfy-cli instead of re-deriving the grammar. Run by tests/comfy_cli/test_execution_id_conformance.py.",
   "version": 1,
   "workflows": {
     "roots": {

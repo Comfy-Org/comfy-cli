@@ -7,7 +7,7 @@ there too. It pins the two properties a ``str.split`` cannot have — a raw id
 that contains the separator stays one segment, and a spelling the document
 reads two ways is refused rather than guessed.
 
-See ``docs/adr/ADDRESSING-0025-execution-ids-are-the-node-address.md``.
+See ``docs/adr/ADDRESSING-0026-execution-ids-are-the-node-address.md``.
 """
 
 from __future__ import annotations
