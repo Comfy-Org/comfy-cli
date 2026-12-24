@@ -135,9 +135,7 @@ ComfyUI instance when a deployment cannot serve a call.
   3. Deployment `run`, `jobs status`, `jobs wait`, and `download` with gateway
      receipt fields and unknown-outcome submission handling.
   4. User documentation and bundled skills for `--where deployment:<id>`.
-  Remaining routed Support commands (
-  `workflow list/get/save/delete`, `models search/show`, `assets library *`,
-  `set-default`, `setup`, `project init`, and saved deployment defaults) stay
+  Remaining routed Support commands (`set-default`, `setup`, `project init`, and saved deployment defaults) stay
   explicitly refused with `details.reason = "not_yet_supported"` until their
   wave lands, pinned by
   `tests/comfy_cli/command/test_where_deployment_refusals.py`.

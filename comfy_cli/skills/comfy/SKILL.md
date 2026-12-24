@@ -166,6 +166,12 @@ Put `--where deployment:<id>` before `workflow models`, `templates check`
 or `templates get`. The latter still takes `--where name=...` filters.
 
 
+
+Deployment-targeted `assets library`, model search, show, upload, download
+and saved workflow commands use the Cloud workspace. The receipt includes
+`workspace_id` and `account_id`. Uploading a model does not change a Release.
+
+
 `COMFY_WHERE` picks the backend; `COMFY_LOCAL_URL` sets the **local
 address** for every command when it isn't `127.0.0.1:8188` (e.g. a ComfyUI
 started outside comfy-cli): `export COMFY_LOCAL_URL=http://127.0.0.1:8189`

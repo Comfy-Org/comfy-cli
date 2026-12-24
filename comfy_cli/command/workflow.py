@@ -945,8 +945,10 @@ def _resolve_where_target(
     where_module.refuse_host_port_for_deployment(
         decision, host=host, port=port, command=command, supported=("local", "cloud")
     )
-    # Saved-workflow operations for deployment targets are deferred to the remaining Support-commands slice.
-    where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
+    if decision.is_deployment:
+        from comfy_cli.command.cloud_http import deployment_workspace
+
+        return deployment_workspace(decision, renderer, command=command)
     if host is None and port is None:
         target = resolve_target(where=decision.raw)
         renderer.where = target.kind
@@ -2729,6 +2731,8 @@ def save_cmd(
             raise typer.Exit(code=1)
         expected_sha256 = expected_sha256.lower()
     target = _resolve_where_target(where, host, port, command="workflow save")
+    if deployment is None and renderer.deployment_receipt:
+        deployment = renderer.deployment_receipt["deployment_id"]
     if not target.is_cloud:
         if replace is not None:
             renderer.error(
