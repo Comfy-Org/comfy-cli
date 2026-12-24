@@ -29,11 +29,13 @@ def watch_with_timeout(request: JobWatchRequest, timeout: float, sleep_fn=time.s
             result.set_exception(error)
 
     Thread(target=worker, name="comfy-deploy-watch", daemon=True).start()
+    # `exception()` returns the watch's own error rather than raising it, so
+    # only the deadline raises here. On Python 3.11+ FutureTimeoutError is the
+    # builtin TimeoutError, and a job read that timed out must not pass for it.
     try:
-        return result.result(timeout=timeout)
-    except FutureTimeoutError as error:
-        # On Python 3.11+ this is the builtin TimeoutError, so a watch that
-        # itself failed with one (a job read timing out) lands here too.
-        if result.done():
-            raise
-        raise DeployRunTimeoutError(timeout) from error
+        error = result.exception(timeout=timeout)
+    except FutureTimeoutError as deadline:
+        raise DeployRunTimeoutError(timeout) from deadline
+    if error is not None:
+        raise error
+    return result.result()
