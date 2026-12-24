@@ -1706,6 +1706,12 @@ def _normalize_combo(
     what = "option"
     if canon is None:
         canon = port.canonical_combo(value)
+        if canon is not None:
+            from comfy_cli.cloud_own_models import admit, current_own_models
+
+            own = current_own_models()
+            if own is not None and admit(graph, class_type, port.name, value, own):
+                canon = None
         what = "model"
     if canon is None:
         # '16:9 (Landscape)' / '16:9' → the only option with ratio 16:9.
@@ -3846,6 +3852,11 @@ def apply_specs(
             # wrap it so the batch/recipe caller learns WHICH spec and op are malformed.
             try:
                 if kind == "add_node":
+                    if "path" in spec:
+                        raise ValueError(
+                            f"spec #{i} (add_node): `path` is unsupported. The CLI can only add nodes at the top level. "
+                            "To add a node inside a subgraph, use the ComfyUI editor."
+                        )
                     # `add_node(text=None)` means "omitted" (empty note). A recipe that
                     # spells out `"text": null` is malformed, not shorthand for "" — the
                     # documented rule is that non-string text raises. Catch it here

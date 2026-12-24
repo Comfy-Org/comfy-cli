@@ -721,7 +721,7 @@ def ls_cmd(
     # env (how the top-level `comfy --where` arrives) > config default. Both
     # the server query and the state-file scope key off this single decision,
     # and it is stamped on the renderer so error envelopes carry it too.
-    target_where = _stamp_where(renderer, where)
+    target_where = _stamp_where(renderer, where, command="jobs ls", host=host, port=port)
 
     # --orphaned only makes sense for state files (the server doesn't know
     # whether a watcher crashed), so skip the server query in that mode.
@@ -1509,12 +1509,15 @@ def status_cmd(
     port: Annotated[int | None, typer.Option()] = None,
     where: Annotated[
         str | None,
-        typer.Option("--where", help="'local' (default) or 'cloud'."),
+        typer.Option("--where", help="'local' (default), 'cloud', or 'deployment:<id>'."),
     ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
-    if _stamp_where(renderer, where) == "cloud":
+    _label = _stamp_where(renderer, where, command="jobs status", host=host, port=port, allow_deployment=True)
+    if _label == "deployment":
+        return _deployment_status(prompt_id, _deployment_decision(where, command="jobs status"))
+    if _label == "cloud":
         return _cloud_status(prompt_id)
 
     with report_usage_error(renderer, command="jobs status"):
@@ -1947,12 +1950,17 @@ def _gather_waitable_ids(cloud: bool, *, host: str | None, port: int | None) -> 
         return out
     for path in paths:
         st = jobs_state.read(path.stem)
-        if st is None or st.is_terminal:
+        if st is None:
             continue
         if cloud:
             if st.where != "cloud":
                 continue
-        elif host is None or port is None or not _record_answers_for_local_target(st, path.stem, host=host, port=port):
+        elif host is None or port is None:
+            if st.where != "local":
+                continue
+        elif not _record_answers_for_local_target(st, path.stem, host=host, port=port):
+            continue
+        if st.is_terminal:
             continue
         out.append(st.prompt_id)
     return out
@@ -1996,7 +2004,9 @@ def wait_cmd(
     ] = None,
     host: Annotated[str | None, typer.Option()] = None,
     port: Annotated[int | None, typer.Option()] = None,
-    where: Annotated[str | None, typer.Option("--where", help="'local' (default) or 'cloud'.")] = None,
+    where: Annotated[
+        str | None, typer.Option("--where", help="'local' (default), 'cloud', or 'deployment:<id>'.")
+    ] = None,
     poll_interval: Annotated[
         float,
         typer.Option("--poll-interval", help="Seconds between status polls (these are long jobs; don't hammer)."),
@@ -2006,14 +2016,16 @@ def wait_cmd(
     cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
-    where_label = _stamp_where(renderer, where)
+    where_label = _stamp_where(renderer, where, command="jobs wait", host=host, port=port, allow_deployment=True)
     cloud = where_label == "cloud"
+    deployment = where_label == "deployment"
+    deployment_decision = _deployment_decision(where, command="jobs wait") if deployment else None
 
     h: str | None = None
     p: int | None = None
     ids = list(prompt_ids or [])
     if wait_all:
-        if not cloud:
+        if not cloud and not deployment:
             with report_usage_error(renderer, command="jobs wait"):
                 h, p = _resolve_host_port(host, port)
         ids.extend(_gather_waitable_ids(cloud, host=h, port=p))
@@ -2029,7 +2041,7 @@ def wait_cmd(
     server_up = False
     if cloud:
         cloud_preflight_or_exit()
-    else:
+    elif not deployment:
         if h is None or p is None:
             with report_usage_error(renderer, command="jobs wait"):
                 h, p = _resolve_host_port(host, port)
@@ -2039,6 +2051,9 @@ def wait_cmd(
     deadline = start + timeout
 
     def fetch(pid: str) -> dict | None:
+        if deployment:
+            assert deployment_decision is not None
+            return _deployment_snapshot(pid, deployment_decision)
         return _wait_fetch_snapshot(pid, cloud=cloud, host=h, port=p, server_up=server_up)
 
     if renderer.is_pretty():
@@ -2080,6 +2095,10 @@ def wait_cmd(
             # The --output-node-ids verdict of a targeted cloud job: the row
             # is the whole result of the wait, so it carries the verdict too.
             row["warnings"] = snap["warnings"]
+        if deployment:
+            for key in ("requested_target", "selection_mode", "job_backend", "deployment_id", "release_id", "catalog"):
+                if key in snap:
+                    row[key] = snap[key]
         jobs_list.append(row)
 
     completed = sum(1 for r in jobs_list if r["status"] == "completed")
@@ -2099,8 +2118,17 @@ def wait_cmd(
     if renderer.is_pretty():
         _render_wait_pretty(summary)
 
+    if deployment:
+        summary = {
+            **summary,
+            **{
+                k: jobs_list[0][k]
+                for k in ("requested_target", "selection_mode", "job_backend", "deployment_id", "release_id", "catalog")
+                if jobs_list and k in jobs_list[0]
+            },
+        }
     if failed == 0 and cancelled == 0 and timed_out == 0:
-        renderer.emit(summary, command="jobs wait", where=where_label)
+        renderer.emit(summary, command="jobs wait", where=None if deployment else where_label)
         return
 
     # Literal codes (not a variable) so the error-code registry ratchet can
@@ -2145,7 +2173,7 @@ def cancel_cmd(
     cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
-    if _stamp_where(renderer, where) == "cloud":
+    if _stamp_where(renderer, where, command="jobs cancel", host=host, port=port) == "cloud":
         return _cloud_cancel(prompt_id)
     with report_usage_error(renderer, command="jobs cancel"):
         h, p = _resolve_host_port(host, port)
@@ -2960,7 +2988,7 @@ def watch_cmd(
         raise typer.Exit(code=1)
     client_id = client_id.strip() if client_id is not None else None
 
-    if _stamp_where(renderer, where) == "cloud":
+    if _stamp_where(renderer, where, command="jobs watch", host=host, port=port) == "cloud":
         return _cloud_watch(prompt_id, poll_interval=poll_interval, max_wait=max_wait)
 
     with report_usage_error(renderer, command="jobs watch"):
@@ -3201,55 +3229,98 @@ def watch_cmd(
 # ---------------------------------------------------------------------------
 
 
-def _is_cloud(where: str | None) -> bool:
-    """Resolve the routing target using the same precedence as the rest of
-    the CLI: per-command ``--where`` flag > ``COMFY_WHERE`` env var >
-    persisted ``where_default`` config > default ``local``.
-
-    Honoring the env var matters because the top-level ``comfy --where
-    cloud`` flag is sugar for ``COMFY_WHERE=cloud``: ``cmdline.py`` sets
-    the env so every subcommand inherits the routing decision without
-    repeating the flag. A previous implementation looked only at the
-    per-command parameter, which silently dropped the top-level flag
-    for ``jobs ls/status/watch``.
-    """
+def _resolve_jobs_decision(where: str | None, *, command: str = "jobs"):
     from comfy_cli import where as where_module
 
     try:
-        decision = where_module.resolve_default(flag=where)
+        return where_module.resolve_default(flag=where)
+    except where_module.WhereUnsupportedError as exc:
+        raise where_module.where_error_exit(exc, command=command, supported=("local", "cloud")) from exc
     except ValueError:
-        # An invalid persisted ``where_default`` shouldn't be fatal; fall back to
-        # the flag (if valid) or auto-detect with the bad config value dropped.
         try:
-            decision = where_module.resolve(flag=where, config_value=None)
+            return where_module.resolve(flag=where, config_value=None)
         except ValueError as exc:
-            # The flag/env/project value itself is bad, so dropping the config
-            # changed nothing and no further fallback can make it valid. Emit the
-            # shared ``where_invalid`` envelope and exit, exactly as ``nodes``
-            # does — this used to `return False`, on the assumption that
-            # ``cmdline.py``'s top-level ``--where`` had already validated the
-            # value, but that only covers ``comfy --where X jobs ls``. A
-            # per-command ``comfy jobs ls --where bogus`` (or an exported
-            # ``COMFY_WHERE=bogus``) reaches no such validator, so it silently
-            # routed to local and exited 0 with ``ok: true``: a machine consumer
-            # got a successful *local* answer to a question about a target it
-            # never named.
-            raise where_module.where_invalid_exit(exc) from exc
+            raise where_module.where_error_exit(exc, command=command, supported=("local", "cloud")) from exc
+
+
+def _is_cloud(where: str | None) -> bool:
+    """Resolve the effective backend for ``jobs`` commands: per-command
+    ``--where`` flag > global ``--where`` > ``COMFY_WHERE`` env var > project >
+    persisted ``where_default`` config > default ``local``.
+    """
+    from comfy_cli import where as where_module
+
+    decision = _resolve_jobs_decision(where, command="jobs")
+    where_module.refuse_deployment_target(decision, command="jobs", supported=("local", "cloud"))
     return decision.target is where_module.WhereTarget.CLOUD
 
 
-def _stamp_where(renderer, where: str | None) -> str:
-    """Resolve this invocation's routing target and stamp it on the renderer.
+def _stamp_where(
+    renderer,
+    where: str | None,
+    *,
+    command: str = "jobs",
+    host: str | None = None,
+    port: int | None = None,
+    allow_deployment: bool = False,
+) -> str:
+    """Resolve this invocation's routing target and stamp it on the renderer."""
+    from comfy_cli import where as where_module
 
-    Every ``jobs`` verb calls this at entry, right where it decides
-    local-vs-cloud, so the error envelopes raised downstream carry ``where``
-    instead of ``null``. Returns the label so callers that also need it (the
-    ``ls``/``wait`` payloads) don't resolve twice. Explicit
-    ``emit(..., where=...)`` arguments still take precedence over the stamp.
-    """
-    label = "cloud" if _is_cloud(where) else "local"
+    decision = _resolve_jobs_decision(where, command=command)
+    supported = ("local", "cloud", "deployment") if allow_deployment else ("local", "cloud")
+    where_module.refuse_host_port_for_deployment(decision, host=host, port=port, command=command, supported=supported)
+    if decision.is_deployment:
+        if allow_deployment:
+            renderer.where = None
+            return "deployment"
+        # `jobs ls`, `jobs watch`, and `jobs cancel` with a deployment target
+        # are deferred to the remaining Support-commands slice.
+        where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
+    label = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     renderer.where = label
     return label
+
+
+def _deployment_decision(where: str | None, *, command: str):
+    return _resolve_jobs_decision(where, command=command)
+
+
+def _deployment_snapshot(prompt_id: str, decision) -> dict:
+    """One deployment-host job read as a ``jobs status`` snapshot with receipt fields."""
+    from comfy_cli import deployment_target
+    from comfy_cli.deploy_api_errors import DeployAPIError
+
+    renderer = get_renderer()
+    try:
+        context = deployment_target.load_context(decision, renderer=renderer, command="jobs status")
+        job = deployment_target.get_job(context, prompt_id)
+    except DeployAPIError as e:
+        from comfy_cli import where as where_module
+        from comfy_cli.cql.loader import last_deployment_catalog
+
+        where_module.emit_deployment_preflight_error(
+            renderer, e, decision=decision, command="jobs status", catalog_result=last_deployment_catalog()
+        )
+        raise typer.Exit(code=1) from e
+    status, raw = deployment_target.gateway_status(job)
+    outputs = job.get("outputs") if isinstance(job.get("outputs"), list) else []
+    receipt = deployment_target.receipt_fields(decision, context.catalog, job)
+    return {
+        "prompt_id": prompt_id,
+        "status": status,
+        "status_raw": raw,
+        "outputs": outputs,
+        **receipt,
+    }
+
+
+def _deployment_status(prompt_id: str, decision) -> None:
+    renderer = get_renderer()
+    snap = _deployment_snapshot(prompt_id, decision)
+    if renderer.is_pretty():
+        renderer.console().print(f"[bold]{snap['status']}[/bold] job {prompt_id} on deployment {snap['deployment_id']}")
+    renderer.emit(snap, command="jobs status", where=None)
 
 
 def _cloud_job_to_row(j: dict) -> JobRow:

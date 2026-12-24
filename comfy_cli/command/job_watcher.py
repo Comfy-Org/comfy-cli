@@ -82,6 +82,18 @@ def watch_job(
     cloud_project: CloudProjectOption = None,
     cloud_project_none: CloudProjectNoneOption = False,
 ):
+    from comfy_cli import where as where_module
+
+    try:
+        decision = where_module.resolve_default(flag=where)
+    except ValueError as exc:
+        raise where_module.where_error_exit(exc, command="_watch _watch-job", supported=("local", "cloud")) from exc
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command="_watch _watch-job", supported=("local", "cloud")
+    )
+    # Deployment-targeted `_watch _watch-job` is deferred to the remaining Support-commands slice.
+    where_module.refuse_deployment_target(decision, command="_watch _watch-job", supported=("local", "cloud"))
+
     state = jobs_state.read(prompt_id)
     if state is None:
         # No state file → nothing to watch. Submit must always write the

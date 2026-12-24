@@ -3936,6 +3936,25 @@ def test_wait_cmd_all_discovers_only_jobs_for_the_resolved_local_target(monkeypa
     assert reads == {"current-target": 2, "other-target": 1}
 
 
+def test_wait_all_skips_unrelated_malformed_status_before_terminal_check(monkeypatch, tmp_path):
+    """Routing an unrelated record away must not inspect its malformed status."""
+    from comfy_cli import jobs_state
+
+    cloud = jobs_state.new(
+        prompt_id="unrelated-cloud",
+        client_id="client",
+        workflow="workflow.json",
+        where="cloud",
+    )
+    cloud.status = []
+    (tmp_path / "unrelated-cloud.json").touch()
+
+    monkeypatch.setattr(jobs_state, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(jobs_state, "read", lambda prompt_id: cloud)
+
+    assert jobs_mod._gather_waitable_ids(False, host="127.0.0.1", port=8188) == []
+
+
 @pytest.mark.parametrize("structured_key", ["error", "execution_error"])
 def test_wait_cmd_error_row_carries_structured_failure(monkeypatch, capsys, structured_key):
     """The wait result must diagnose the failed node without a status call."""

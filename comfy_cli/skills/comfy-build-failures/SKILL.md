@@ -186,10 +186,13 @@ repair plan was approved.
 1. `comfy build release show` — **`failureReason` is per target, at
    `artifacts[].failureReason`; the release itself carries none.** The failed
    artifact's line is the build's own final cause and is often enough alone.
-2. `comfy build release logs --target <os>/<gpu>` — the whole stored log for one
-   target. `--target` is required. Read the tail for the summary line, then the
-   middle, which is where the cause usually is. `truncated` says the middle is
-   gone, and it rarely is. `--follow` tails until every target is terminal.
+2. `comfy build release logs <release> --target <os>/<gpu>` — the whole stored
+   log for one target; without `--target` the builder picks one, so name the
+   failed artifact's target. Read the tail for the summary line, then the
+   middle, which is where the cause usually is. `--tail N` returns only the
+   last N lines (at most 64 KiB) when the whole log is too much to read.
+   `truncated` says the middle is gone, and it rarely is. `--follow` tails
+   until every target is terminal.
 
 **When there is no log**, capture is best-effort and the route returns an empty
 string. Fall back to the artifact's `failureReason`. When both are empty, say

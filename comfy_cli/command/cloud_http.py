@@ -18,11 +18,15 @@ import typer
 _MAX_BODY_BYTES = 64 * 1024 * 1024
 
 
-def cloud_target_or_local_error(where: str | None, renderer):
-    """Resolve a cloud Target, or emit ``cloud_only_command`` for a non-cloud target."""
+def cloud_target_or_local_error(where: str | None, renderer, *, command: str = ""):
+    """Resolve a cloud Target, emit ``where_unsupported`` for a deployment target, or ``cloud_only_command`` for local."""
+    from comfy_cli import where as where_module
     from comfy_cli.target import resolve_target
 
-    target = resolve_target(where=where)
+    decision = where_module.resolve_default_or_exit(where, command=command, supported=("cloud",))
+    if decision.is_deployment:
+        where_module.refuse_deployment_target(decision, command=command, supported=("cloud",))
+    target = resolve_target(where=decision.raw)
     if not target.is_cloud:
         renderer.error(
             code="cloud_only_command",

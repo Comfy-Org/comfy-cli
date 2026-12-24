@@ -5,7 +5,7 @@ from __future__ import annotations
 import http.client
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Final, NoReturn, TypeVar
 
@@ -67,6 +67,13 @@ class _BuilderReleaseAdapter:
 
     def release_labels(self, release_ids: list[str]) -> list[JsonObject]:
         return _refusal_as_deploy_error(lambda: self.client.release_labels(release_ids))
+
+    def iter_build_pages(
+        self, *, name: str | None = None, limit: int, cursor: str | None = None
+    ) -> Iterator[JsonObject]:
+        pages = self.client.iter_build_pages(name=name, limit=limit, cursor=cursor)
+        while (page := _refusal_as_deploy_error(lambda: next(pages, None))) is not None:
+            yield page
 
 
 def _refusal_as_deploy_error(call: Callable[[], T]) -> T:

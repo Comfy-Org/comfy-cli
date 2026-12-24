@@ -89,6 +89,38 @@ def _load_workflow_or_fail(renderer, path: str) -> tuple[Path, dict[str, Any]]:
     return p, data
 
 
+def _check_schema_edit_where(
+    where: str | None,
+    *,
+    input_path: str | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    command: str = "",
+) -> None:
+    """Refuse ``deployment:<id>`` (and ``--host``/``--port`` with it) on schema-reading workflow commands."""
+    from comfy_cli import where as where_module
+
+    if where is not None or input_path is None:
+        decision = where_module.resolve_default_or_exit(where, command=command, supported=("local", "cloud"))
+        where_module.refuse_host_port_for_deployment(
+            decision, host=host, port=port, command=command, supported=("local", "cloud")
+        )
+        # Schema-reading workflow edits are deferred to the remaining Support-commands slice.
+        where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
+        return
+    try:
+        ambient = where_module.resolve_default()
+    except where_module.WhereUnsupportedError as exc:
+        raise where_module.where_error_exit(exc, command=command, supported=("local", "cloud")) from exc
+    except ValueError:
+        return
+    if ambient.is_deployment:
+        where_module.refuse_host_port_for_deployment(
+            ambient, host=host, port=port, command=command, supported=("local", "cloud")
+        )
+        where_module.refuse_deployment_target(ambient, command=command, supported=("local", "cloud"))
+
+
 def _get_graph(input_path: str | None, host: str | None, port: int | None, on_stale=None, where: str | None = None):
     """Build a Graph from the resolved object_info source.
 
@@ -100,6 +132,7 @@ def _get_graph(input_path: str | None, host: str | None, port: int | None, on_st
     ``on_stale``, if provided, is fired when a stale-cache fallback occurs:
     ``on_stale(host_key, error_str)``.
     """
+    from comfy_cli import where as where_module
     from comfy_cli.cql import model_assets
     from comfy_cli.cql.engine import Graph, LoadError, load_error_envelope_fields
 
@@ -109,20 +142,8 @@ def _get_graph(input_path: str | None, host: str | None, port: int | None, on_st
         if input_path is not None:
             # Explicit offline dump — Graph.load reads + annotates it.
             return Graph.load(input_path=input_path, host=host, port=port)
-        # Live fetch: resolve mode from global routing chain, then use resilient loader.
-        from comfy_cli import where as where_module
-
-        # Honor an explicit --where (threaded from the agent edit commands).
-        # ``resolve_default_or_exit`` is main's shared wrapper and emits exactly
-        # the ``where_invalid`` envelope this hand-rolled block used to build,
-        # and it takes the flag — so the branch keeps its --where threading and
-        # drops the duplicate error handling.
-        decision = where_module.resolve_default_or_exit(where)
+        decision = where_module.resolve_for_ignore_command(where)
         mode = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
-        # Routing resolved — stamp it so the `cql_no_graph` envelope below names
-        # the catalog these verbs annotated against, matching what `nodes` does
-        # from its own `_get_graph`. The `where_invalid` raised just above stays
-        # `where: null`: it *is* the failed decision.
         renderer.where = mode
         from comfy_cli.cql.loader import resilient_load_object_info
 
@@ -761,6 +782,7 @@ def print_cmd(
     # list of plain strings (slots' is a list of objects), so it is reported
     # as one, appended to whatever the printer itself warned about.
     _stale: dict = {}
+    _check_schema_edit_where(where, input_path=input_path, host=host, port=port, command="workflow print")
     graph = _get_graph(
         input_path,
         host,
@@ -894,7 +916,12 @@ _LOCAL_SORT_KEYS = {"create_time": "created", "update_time": "modified", "name":
 
 
 def _resolve_where_target(
-    where: str | None, host: str | None = None, port: int | None = None, *, command: str = "workflow"
+    where: str | None,
+    host: str | None = None,
+    port: int | None = None,
+    *,
+    command: str = "workflow",
+    fixed_target: bool = False,
 ):
     """Resolve the routing Target for a saved-workflow verb (cloud or local).
 
@@ -910,29 +937,30 @@ def _resolve_where_target(
     (they resolve as ``where or self.where``), so the success envelopes are
     unchanged.
     """
+    from comfy_cli import where as where_module
     from comfy_cli.target import resolve_target
 
     renderer = get_renderer()
+    decision = where_module.resolve_default_or_exit(
+        where,
+        global_flag=None if fixed_target else where_module._UNSET,
+        command=command,
+        supported=("local", "cloud"),
+    )
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command=command, supported=("local", "cloud")
+    )
+    # Saved-workflow operations for deployment targets are deferred to the remaining Support-commands slice.
+    where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
     if host is None and port is None:
-        target = resolve_target(where=where)
+        target = resolve_target(where=decision.raw)
         renderer.where = target.kind
         return target
 
-    from comfy_cli import where as where_module
     from comfy_cli.host_port import parse_host_port_arg, report_usage_error, validate_host, validate_port
     from comfy_cli.target import local_target
 
-    # Decide the route BEFORE building a Target: resolve_target's cloud branch
-    # refreshes (and on a fatal error clears) the stored session and reads the
-    # project, which a command about to be refused must not do.
-    config_value: str | None = None
-    try:
-        from comfy_cli.config_manager import ConfigManager
-
-        config_value = ConfigManager().get(where_module.CONFIG_KEY_WHERE_DEFAULT)
-    except Exception:  # noqa: BLE001 -- same tolerance as resolve_target
-        pass
-    if where_module.resolve(flag=where, config_value=config_value).target is where_module.WhereTarget.CLOUD:
+    if decision.target is where_module.WhereTarget.CLOUD:
         renderer.where = "cloud"
         renderer.error(
             command=command,
@@ -3005,6 +3033,203 @@ def _collapse_unreachable_warnings(warnings: list[dict], api_workflow: dict) -> 
     return out
 
 
+_VALIDATE_SUPPORTED = ("local", "cloud", "deployment")
+
+
+def _early_refuse_validate_where(where: str | None, *, host: str | None, port: int | None, command: str):
+    from comfy_cli import where as where_module
+
+    try:
+        decision = where_module.resolve_default(flag=where)
+    except where_module.WhereUnsupportedError as e:
+        raise where_module.where_error_exit(e, command=command, supported=_VALIDATE_SUPPORTED) from e
+    except where_module.WhereInvalidError as e:
+        if e.deployment_like or where is not None or where_module.get_global_flag() is not None:
+            raise where_module.where_error_exit(
+                e,
+                command=command,
+                supported=_VALIDATE_SUPPORTED,
+                hint="use `--where local`, `--where cloud`, or `--where deployment:<id>`",
+            ) from e
+        return None
+    except ValueError:
+        return None
+    if decision.is_deployment:
+        where_module.refuse_host_port_for_deployment(
+            decision, host=host, port=port, command=command, supported=_VALIDATE_SUPPORTED
+        )
+    return decision
+
+
+def _resolve_validate_where(where: str | None, *, host: str | None, port: int | None, command: str):
+    from comfy_cli import where as where_module
+
+    try:
+        decision = where_module.resolve_default(flag=where)
+    except where_module.WhereUnsupportedError as e:
+        raise where_module.where_error_exit(e, command=command, supported=_VALIDATE_SUPPORTED) from e
+    except ValueError as e:
+        deployment_like = isinstance(e, where_module.WhereInvalidError) and e.deployment_like
+        if deployment_like or where is not None or where_module.get_global_flag() is not None:
+            raise where_module.where_error_exit(
+                e,
+                command=command,
+                supported=_VALIDATE_SUPPORTED,
+                hint="use `--where local`, `--where cloud`, or `--where deployment:<id>`",
+            ) from e
+        return where_module.WhereResolution(target=where_module.WhereTarget.LOCAL, source="default")
+    if decision.is_deployment:
+        where_module.refuse_host_port_for_deployment(
+            decision, host=host, port=port, command=command, supported=_VALIDATE_SUPPORTED
+        )
+    return decision
+
+
+def _validate_error_details(
+    base: dict[str, Any] | None,
+    *,
+    decision: Any,
+    dep_catalog: Any = None,
+) -> dict[str, Any] | None:
+    if decision is not None and decision.is_deployment:
+        from comfy_cli import where as where_module
+
+        return where_module.deployment_preflight_details(
+            decision,
+            catalog_result=dep_catalog,
+            extra=base,
+        )
+    return base
+
+
+def _load_validate_graph(
+    decision: Any,
+    *,
+    host: str | None,
+    port: int | None,
+    input_path: str | None,
+    command: str,
+    renderer: Any,
+):
+    from comfy_cli import where as where_module
+    from comfy_cli.cql.engine import Graph, LoadError, load_error_envelope_fields
+    from comfy_cli.cql.loader import last_deployment_catalog, resilient_load_object_info
+    from comfy_cli.deploy_api_errors import DeployAPIError
+
+    try:
+        raw = resilient_load_object_info(mode=decision.raw, host=host, port=port, input_path=input_path)
+        graph = Graph.from_object_info(raw)
+        graph._try_default_annotations()
+        return graph, (last_deployment_catalog() if decision.is_deployment else None)
+    except DeployAPIError as e:
+        where_module.emit_deployment_preflight_error(
+            renderer,
+            e,
+            decision=decision,
+            command=command,
+            catalog_result=last_deployment_catalog(),
+        )
+        raise typer.Exit(code=1) from e
+    except LoadError as e:
+        hint, details = load_error_envelope_fields(e, "pass --input <object_info.json>, or start the server")
+        renderer.error(
+            command=command,
+            code="cql_no_graph",
+            message=str(e),
+            hint=hint,
+            details=_validate_error_details(
+                dict(details) if details is not None else None,
+                decision=decision,
+                dep_catalog=last_deployment_catalog() if decision.is_deployment else None,
+            ),
+        )
+        raise typer.Exit(code=1) from e
+
+
+def _validate_own_models(decision: Any, *, input_path: str | None, dep_catalog: Any):
+    from comfy_cli import cloud_own_models
+    from comfy_cli import where as where_module
+
+    if decision.is_deployment:
+        if input_path is not None or dep_catalog is None:
+            return None
+        return cloud_own_models.for_deployment(
+            dep_catalog.deployment,
+            deployment_id=decision.deployment_id,
+            endpoint_origin=dep_catalog.endpoint_origin,
+        )
+    if not cloud_own_models.offline_catalog(input_path) and decision.target is where_module.WhereTarget.CLOUD:
+        return cloud_own_models.for_cloud()
+    return None
+
+
+def _apply_deployment_coverage_filter(
+    graph: Any,
+    wf_data: dict,
+    result: dict[str, Any],
+    dep_catalog: Any,
+    *,
+    own_models: Any = None,
+) -> None:
+    """Suppress missing-node (and pending-move model-enum) claims unless catalogue coverage is complete."""
+    if dep_catalog is None or dep_catalog.coverage == "complete":
+        return
+    from comfy_cli import cloud_own_models
+
+    kept: list[dict[str, Any]] = []
+    for err in result["errors"]:
+        code = err.get("code")
+        if code == "unknown_class_type":
+            continue
+        if dep_catalog.pending_move and code in cloud_own_models.ADMITTABLE_CODES:
+            refused = cloud_own_models._refused_value(wf_data, err)
+            if (
+                refused is not None
+                and cloud_own_models.loads_a_model(graph, refused[0], refused[1])
+                and (own_models is None or own_models.place(refused[2])[0] != "unknown")
+            ):
+                continue
+        kept.append(err)
+    result["errors"] = kept
+    result["valid"] = len(kept) == 0
+    result["warnings"].append(
+        {
+            "code": "catalog_incomplete",
+            "message": (
+                f"Release catalogue coverage is {dep_catalog.coverage}; "
+                "missing nodes cannot be proven from preflight evidence."
+            ),
+            "details": dep_catalog.catalog_evidence,
+        }
+    )
+
+
+def _validate_object_info_source(
+    decision: Any,
+    *,
+    input_path: str | None,
+    is_local_fetch: bool,
+    host: str | None,
+    port: int | None,
+    dep_catalog: Any,
+) -> dict[str, Any]:
+    from comfy_cli import where as where_module
+    from comfy_cli.env_checker import _unbracket_host
+
+    if input_path is not None:
+        return {"mode": "file", "path": str(input_path)}
+    if is_local_fetch:
+        return {"mode": decision.target.value, "host": _unbracket_host(host), "port": port}
+    if decision.is_deployment:
+        return {
+            "mode": "deployment",
+            "deployment_id": where_module.attested_deployment_id(dep_catalog),
+            "release_id": dep_catalog.release_id if dep_catalog is not None else None,
+            "coverage": dep_catalog.coverage if dep_catalog is not None else "unavailable",
+        }
+    return {"mode": decision.target.value}
+
+
 def validate_api_workflow(
     workflow: str,
     *,
@@ -3026,11 +3251,11 @@ def validate_api_workflow(
     from comfy_cli import where as where_module
     from comfy_cli.command.run import is_ui_workflow
     from comfy_cli.command.run.preflight import _detect_partner_nodes
-    from comfy_cli.cql.engine import Graph, LoadError, load_error_envelope_fields
-    from comfy_cli.env_checker import _bracket_host, _unbracket_host
+    from comfy_cli.env_checker import _bracket_host
     from comfy_cli.workflow_to_api import WorkflowConversionError, convert_ui_to_api
 
     renderer = get_renderer()
+    early_decision = _early_refuse_validate_where(where, host=host, port=port, command=command)
 
     # Load workflow
     wf_path = Path(workflow).expanduser()
@@ -3040,13 +3265,18 @@ def validate_api_workflow(
             code="workflow_not_found",
             message=f"Workflow file not found: {workflow}",
             hint="check the path",
+            details=_validate_error_details(None, decision=early_decision),
         )
         raise typer.Exit(code=1)
     try:
         wf_data = json.loads(wf_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
         renderer.error(
-            command=command, code="workflow_invalid_json", message=f"Invalid JSON: {e}", hint="re-export from ComfyUI"
+            command=command,
+            code="workflow_invalid_json",
+            message=f"Invalid JSON: {e}",
+            hint="re-export from ComfyUI",
+            details=_validate_error_details(None, decision=early_decision),
         )
         raise typer.Exit(code=1) from e
     except (OSError, UnicodeDecodeError) as e:
@@ -3058,6 +3288,7 @@ def validate_api_workflow(
             code="workflow_read_error",
             message=f"Unable to read workflow file: {e}",
             hint="check file permissions and encoding",
+            details=_validate_error_details(None, decision=early_decision),
         )
         raise typer.Exit(code=1) from e
     if not isinstance(wf_data, dict):
@@ -3066,6 +3297,7 @@ def validate_api_workflow(
             code="workflow_not_api_format",
             message="Workflow must be a JSON object",
             hint="use File > Export (API)",
+            details=_validate_error_details(None, decision=early_decision),
         )
         raise typer.Exit(code=1)
 
@@ -3076,51 +3308,22 @@ def validate_api_workflow(
     # for an *explicit* bad `--where`; a bad env/project/config default has no
     # user to blame, so it drops to the local default instead of breaking the
     # command, matching the pre-existing routing behavior of `nodes`/`jobs`.
-    target = where_module.WhereTarget.LOCAL
-    try:
-        target = where_module.resolve_default(flag=where).target
-    except ValueError as e:
-        if where:
-            renderer.error(
-                command=command,
-                code="where_invalid",
-                message=str(e),
-                hint="use `--where local` or `--where cloud`",
-            )
-            raise typer.Exit(code=1) from e
-        # A bad env/project/config value with no explicit flag never breaks the
-        # command — drop to the local default, as before.
-    mode = target.value
+    decision = _resolve_validate_where(where, host=host, port=port, command=command)
+    target = decision.target
     # The catalog check's Cloud asset lookup follows the same resolved route.
     from comfy_cli.cql import model_assets
 
-    model_assets.use_where(mode)
+    model_assets.use_where(decision.raw)
     # Routing resolved — stamp it so the envelopes below (the object_info load
     # failure and the UI-conversion errors) name the target this validate ran
-    # against. The file-read errors above stay `where: null`: they precede the
-    # decision, as does the `where_invalid` envelope raised just above.
-    renderer.where = mode
+    # against (`None` for deployments). The file-read errors above stay
+    # `where: null`: they precede the decision, as does `where_invalid`.
+    renderer.where = decision.envelope_where
 
-    # Resolve the local object_info server the same way `comfy run` does —
-    # flag > COMFY_LOCAL_URL > config.background > 127.0.0.1:8188. Without the
-    # `config.background` step validate would consult whatever answers on the
-    # default port while `run` submits to the background server comfy-cli
-    # launched on another one, making the verdict meaningless for the server
-    # that will actually execute the workflow. `resolve_target` does
-    # not consult `config.background` on purpose (other callers, e.g. transfer
-    # and system, must not), so — as its docstring says — the callers that do
-    # honor it resolve upstream, here.
     is_local_fetch = input_path is None and target is where_module.WhereTarget.LOCAL
     if is_local_fetch:
         from comfy_cli.host_port import parse_host_port_arg, report_usage_error, resolve_host_port
 
-        # `host is not None` (not `if host:`): `--host ""` must reach the parser
-        # and be rejected, not be read as "no --host given". Likewise the port
-        # merge tests `is None`, so an explicit `--port 0` isn't silently
-        # overridden by a port embedded in the combined `--host h:p` form —
-        # `resolve_host_port` rejects it as out of range instead.
-        # `report_usage_error` gives JSON/NDJSON consumers a terminating
-        # envelope for that rejection instead of an empty stdout (exit stays 2).
         with report_usage_error(renderer, command=command):
             if host is not None:
                 host, parsed_port = parse_host_port_arg(host)
@@ -3128,35 +3331,17 @@ def validate_api_workflow(
                     port = parsed_port
             host, port = resolve_host_port(host, port)
 
-    try:
-        # Through the resilient loader — NOT a direct `Graph.load` — so validate
-        # honors the same chain as every other consumer: `--input` >
-        # COMFY_OBJECT_INFO_FILE > cloud TTL cache > live fetch (+forced-refresh
-        # retry) > stale cache. A direct load silently dropped the env-pinned
-        # offline catalog and every fallback for the one command an agent runs
-        # before every submit.
-        from comfy_cli.cql.loader import resilient_load_object_info
-
-        raw = resilient_load_object_info(mode=mode, host=host, port=port, input_path=input_path)
-        graph = Graph.from_object_info(raw)
-        graph._try_default_annotations()
-    except LoadError as e:
-        hint, details = load_error_envelope_fields(e, "pass --input <object_info.json>, or start the server")
-        renderer.error(
-            command=command,
-            code="cql_no_graph",
-            message=str(e),
-            hint=hint,
-            details=details,
-        )
-        raise typer.Exit(code=1) from e
+    graph, dep_catalog = _load_validate_graph(
+        decision,
+        host=host,
+        port=port,
+        input_path=input_path,
+        command=command,
+        renderer=renderer,
+    )
 
     # Detect a UI-export (frontend/canvas) workflow and lower it to API format
-    # before validating — exactly as `comfy run` does. Without this the wrapper
-    # keys (`nodes`, `links`, `groups`, `config`, …) each emit a `non_node_key`
-    # warning, zero nodes are checked, and the result is a vacuous `valid:true`.
-    # The converter reuses the object_info the graph was already built from
-    # (`graph.object_info`), so offline `--input` works and no second fetch happens.
+    # before validating — exactly as `comfy run` does.
     converted_from_ui = False
     link_errors: list[dict] = []
     link_warnings: list[dict] = []
@@ -3171,6 +3356,7 @@ def validate_api_workflow(
                 code="workflow_not_api_format",
                 message=f"Workflow is a UI export that could not be converted to API format: {e}",
                 hint="use ComfyUI's 'File > Export (API)' to save as API format",
+                details=_validate_error_details(None, decision=decision, dep_catalog=dep_catalog),
             )
             raise typer.Exit(code=1) from e
         except Exception as e:  # noqa: BLE001 — never leak a raw traceback to the agent flow
@@ -3179,7 +3365,11 @@ def validate_api_workflow(
                 code="conversion_crash",
                 message=f"Workflow conversion crashed unexpectedly: {type(e).__name__}: {e}",
                 hint="report this at https://github.com/Comfy-Org/comfy-cli/issues",
-                details={"exception_type": type(e).__name__},
+                details=_validate_error_details(
+                    {"exception_type": type(e).__name__},
+                    decision=decision,
+                    dep_catalog=dep_catalog,
+                ),
             )
             raise typer.Exit(code=1) from e
         if not converted:
@@ -3188,6 +3378,7 @@ def validate_api_workflow(
                 code="workflow_not_api_format",
                 message="Workflow is a UI export that converted to no executable nodes",
                 hint="use ComfyUI's 'File > Export (API)' to save as API format",
+                details=_validate_error_details(None, decision=decision, dep_catalog=dep_catalog),
             )
             raise typer.Exit(code=1)
         editable_ids = _editable_node_ids(wf_data)
@@ -3200,10 +3391,30 @@ def validate_api_workflow(
         wf_data = converted
         converted_from_ui = True
 
-    from comfy_cli.cql.engine import full_enum_options
+    from comfy_cli import cloud_own_models
+    from comfy_cli.cql.engine import full_enum_options, record_cloud_model_assets
 
+    own_models = _validate_own_models(decision, input_path=input_path, dep_catalog=dep_catalog)
+    library_models: list[dict] = []
     with full_enum_options(full_options):
-        result = graph.validate_workflow(wf_data)
+        if own_models is not None:
+            with record_cloud_model_assets() as asset_models:
+                result = graph.validate_workflow(wf_data)
+                if not result["valid"]:
+                    library_models = cloud_own_models.admit_refused(graph, wf_data, result["errors"], own_models)
+                    if library_models:
+                        asset_models.clear()
+                        result = graph.validate_workflow(wf_data)
+                    cloud_own_models.note_refusals(graph, wf_data, result["errors"], own_models)
+            seen = {(row["node_id"], row["field"]) for row in library_models}
+            for row in asset_models:
+                if (row["node_id"], row["field"]) not in seen:
+                    library_models.append(row)
+                    seen.add((row["node_id"], row["field"]))
+        else:
+            result = graph.validate_workflow(wf_data)
+
+    _apply_deployment_coverage_filter(graph, wf_data, result, dep_catalog, own_models=own_models)
 
     # When the caller handed us a CANVAS graph, they have never seen the
     # flattened ids the lowering mints for subgraph interiors (`57:3`) — their
@@ -3212,6 +3423,9 @@ def validate_api_workflow(
     # raw API id alongside for anyone correlating with server node_errors. An
     # already-API input skips this: its ids address the document as given.
     if converted_from_ui:
+        for row in library_models:
+            nid = row["node_id"]
+            row["node_id"] = editable_ids.get(nid, nid.replace(":", "/") if ":" in nid else nid)
         for issue in (*result["errors"], *result["warnings"]):
             nid = str(issue.get("node_id", ""))
             editable = editable_ids.get(nid, nid.replace(":", "/") if ":" in nid else nid)
@@ -3260,7 +3474,11 @@ def validate_api_workflow(
     # so agents can answer "will this spend credits?" without running. `wf_data`
     # is API format at this point (any UI export already converted above), which
     # is the format the detector reads. Purely informational — no exit-code gate.
-    partner_nodes = _detect_partner_nodes(wf_data, graph.object_info)
+    partner_nodes = _detect_partner_nodes(
+        wf_data,
+        graph.object_info,
+        catalog_complete=(dep_catalog is None or dep_catalog.coverage == "complete"),
+    )
 
     payload = {
         "workflow": str(wf_path),
@@ -3271,25 +3489,23 @@ def validate_api_workflow(
         "warnings": result["warnings"],
         "partner_nodes": partner_nodes,
         "spends_credits": bool(partner_nodes),
-        # Name the server (or file) the verdict was computed against, so an
-        # agent comparing `validate` with `run` can see whether they consulted
-        # the same object_info. Populated from the values resolved above, so a
-        # local run reports the concrete host/port actually queried. `host` is
-        # reported unbracketed, matching `Target.host` — brackets belong to the
-        # URL composed for display, not to the address itself.
-        "object_info_source": (
-            {"mode": "file", "path": str(input_path)}
-            if input_path is not None
-            else {"mode": mode, "host": _unbracket_host(host), "port": port}
-            if is_local_fetch
-            else {"mode": mode}
+        "object_info_source": _validate_object_info_source(
+            decision,
+            input_path=input_path,
+            is_local_fetch=is_local_fetch,
+            host=host,
+            port=port,
+            dep_catalog=dep_catalog,
         ),
     }
+    where_module.attach_deployment_target_fields(payload, decision=decision, catalog_result=dep_catalog)
     if converted_from_ui:
         # Signal that validation ran against the converted graph, not the file's
         # literal bytes, and report how many nodes the conversion produced.
         payload["converted_from_ui"] = True
         payload["converted_node_count"] = len(wf_data)
+    if library_models:
+        payload["library_models"] = library_models
 
     if renderer.is_pretty():
         # Workflow-supplied strings (node ids, messages, enum/input values echoed
@@ -3310,11 +3526,26 @@ def validate_api_workflow(
             where_oi = escape(source["path"])
         elif is_local_fetch:
             where_oi = escape(f"http://{_bracket_host(source['host'])}:{source['port']}")
+        elif decision.is_deployment:
+            where_oi = escape(
+                f"{decision.raw} (release {source.get('release_id') or 'none'}, {source.get('coverage')})"
+            )
         else:
             where_oi = escape(source["mode"])
         rprint(f"[dim]object_info from {where_oi}[/dim]")
+        for row in library_models:
+            rprint(
+                f"[dim]✓ node {escape(str(row['node_id']))}: {escape(str(row['value']))} "
+                "is in your Comfy Cloud model library[/dim]"
+            )
         if result["valid"]:
-            rprint(f"[bold green]✓[/bold green] workflow is valid ({len(wf_data)} nodes)")
+            if dep_catalog is not None and dep_catalog.coverage != "complete":
+                rprint(
+                    f"[yellow]⚠[/yellow] no preflight errors found ({len(wf_data)} nodes; "
+                    f"Release catalogue coverage is {escape(str(dep_catalog.coverage))})"
+                )
+            else:
+                rprint(f"[bold green]✓[/bold green] workflow is valid ({len(wf_data)} nodes)")
             for w in result["warnings"]:
                 rprint(f"  [yellow]⚠[/yellow] {escape(str(w.get('message', '')))}")
         else:
@@ -3325,6 +3556,8 @@ def validate_api_workflow(
                 if suggestions:
                     msg += f" (did you mean: {', '.join(str(s) for s in suggestions[:3])}?)"
                 rprint(f"  [red]•[/red] node {escape(str(e.get('node_id', '?')))}: {escape(msg)}")
+                if e.get("library"):
+                    rprint(f"    [dim]{escape(str(e['library']))}[/dim]")
             for w in result["warnings"]:
                 rprint(f"  [yellow]⚠[/yellow] {escape(str(w.get('message', '')))}")
         if partner_nodes:
@@ -3332,13 +3565,23 @@ def validate_api_workflow(
                 f"[yellow]⚠ uses partner-API (paid) nodes that spend Comfy credits: "
                 f"{', '.join(escape(n) for n in partner_nodes)}[/yellow]"
             )
-    renderer.emit(payload, command=command, ok=result["valid"], error=_invalid_workflow_error(result))
+    renderer.emit(
+        payload,
+        command=command,
+        ok=result["valid"],
+        error=_invalid_workflow_error(result, decision=decision, dep_catalog=dep_catalog),
+    )
 
     if not result["valid"]:
         raise typer.Exit(code=1)
 
 
-def _invalid_workflow_error(result: dict[str, Any]) -> dict[str, Any] | None:
+def _invalid_workflow_error(
+    result: dict[str, Any],
+    *,
+    decision: Any = None,
+    dep_catalog: Any = None,
+) -> dict[str, Any] | None:
     """The error block a failed verdict carries, or ``None`` for a valid graph.
 
     ``data`` already holds every per-node error, but a consumer branches on
@@ -3367,11 +3610,16 @@ def _invalid_workflow_error(result: dict[str, Any]) -> dict[str, Any] | None:
     summary = f"workflow has {len(errors)} validation error(s)"
     if seen_codes:
         summary += ": " + ", ".join(seen_codes[:5])
+    details = _validate_error_details(
+        {"errors": errors, "warnings": result["warnings"]},
+        decision=decision,
+        dep_catalog=dep_catalog,
+    )
     return {
         "code": "workflow_unknown_nodes",
         "message": summary,
         "hint": "\n".join(hint_parts),
-        "details": {"errors": errors, "warnings": result["warnings"]},
+        "details": details,
     }
 
 

@@ -105,6 +105,19 @@ from comfy_cli.command.build_validation import (
 from comfy_cli.command.pack_scan import read_pyproject
 from comfy_cli.constants import SUPPORTED_PT_EXTENSIONS
 from comfy_cli.interaction import confirm, require_option
+from comfy_cli.listing_cursor import (
+    DEFAULT_LIMIT,
+    MAX_LIMIT,
+    SEARCH_MAX_PAGES,
+    SEARCH_PAGE_SIZE,
+    Collected,
+    CursorInvalidError,
+    Position,
+    collect,
+    decode_cursor,
+    namespaced,
+    strip_namespace,
+)
 from comfy_cli.output import get_renderer
 from comfy_cli.output.sanitize import sanitize_markup
 from comfy_cli.registry.api import sanitize_error_body
@@ -3233,7 +3246,7 @@ class _BuildScope:
 
 def _resolve_build_id(renderer, client, scope: _BuildScope) -> str:
     if scope.build_id is not None:
-        return scope.build_id
+        return strip_namespace("build", scope.build_id)
     try:
         paths = resolve_build_paths(scope.path)
     except BuildSpecNotFoundError as error:
@@ -3249,18 +3262,103 @@ def _resolve_build_id(renderer, client, scope: _BuildScope) -> str:
     )
 
 
+_LIMIT_OPT = typer.Option(
+    "--limit",
+    min=1,
+    max=MAX_LIMIT,
+    help=f"Return at most this many rows, with a nextCursor to read on (default {DEFAULT_LIMIT}).",
+)
+_CURSOR_OPT = typer.Option("--cursor", help="Continue from the nextCursor a previous call returned.")
+
+
+def _cursor_position(renderer, cursor: str | None) -> Position:
+    try:
+        return decode_cursor(cursor)
+    except CursorInvalidError as error:
+        renderer.error(
+            code="build_missing_input",
+            message=str(error),
+            hint="pass the nextCursor value from the previous call unchanged, with the same filters",
+            details={"invalid": ["--cursor"]},
+        )
+        raise typer.Exit(code=1) from error
+
+
+def _page_fields(collected: Collected) -> dict:
+    """``nextCursor`` and ``complete`` of a bounded read: complete when every page was read."""
+    return {"nextCursor": collected.next_cursor, "complete": collected.complete}
+
+
+def _more_note(renderer, collected: Collected, what: str) -> None:
+    if renderer.is_pretty() and not collected.complete:
+        renderer.info(f"More {what} may follow: pass --cursor {collected.next_cursor}")
+
+
+def _build_row(build: dict) -> dict:
+    return {**build, "build": namespaced("build", build.get("id"))}
+
+
+def _release_row(release: dict, build_id: str | None) -> dict:
+    owner = release.get("buildId") if isinstance(release.get("buildId"), str) else build_id
+    return {**release, "release": namespaced("release", release.get("id")), "build": namespaced("build", owner)}
+
+
 @app.command("ls", help="List the builds you can see: your own, or every member's on enterprise.")
 @tracking.track_command("build")
-def ls_cmd(builder_url: Annotated[str | None, _BUILDER_URL_OPT] = None):
+def ls_cmd(
+    builder_url: Annotated[str | None, _BUILDER_URL_OPT] = None,
+    name: Annotated[
+        str | None,
+        typer.Option("--name", help="Only Builds with exactly this name (case kept); every match is returned."),
+    ] = None,
+    limit: Annotated[int | None, _LIMIT_OPT] = None,
+    cursor: Annotated[str | None, _CURSOR_OPT] = None,
+):
     renderer = get_renderer()
+    position = _cursor_position(renderer, cursor)
     client = _builder_client(renderer, builder_url)
-    builds = _builder_call(renderer, client.list_builds)
+    payload: dict
+    if name is None and limit is None and cursor is None:
+        builds = _builder_call(renderer, client.list_builds)
+        payload = {"builds": [_build_row(build) for build in builds]}
+        collected = None
+    else:
+        if name is not None:
+            # The builder filters by exact name; each row is checked again, so a
+            # builder that ignores the filter still yields only exact matches.
+            def read() -> Collected:
+                return collect(
+                    client.iter_build_pages(name=name, limit=SEARCH_PAGE_SIZE, cursor=position.after),
+                    lambda page: page.get("builds") or [],
+                    position,
+                    limit=limit or DEFAULT_LIMIT,
+                    accept=lambda build: build.get("name") == name,
+                    max_pages=SEARCH_MAX_PAGES,
+                )
+        else:
+
+            def read() -> Collected:
+                return collect(
+                    client.iter_build_pages(limit=limit or DEFAULT_LIMIT, cursor=position.after),
+                    lambda page: page.get("builds") or [],
+                    position,
+                    limit=limit or DEFAULT_LIMIT,
+                    max_pages=SEARCH_MAX_PAGES,
+                )
+
+        collected = _builder_call(renderer, read)
+        builds = collected.rows
+        payload = {"builds": [_build_row(build) for build in builds], **_page_fields(collected)}
+        if name is not None:
+            payload["name"] = name
     if renderer.is_pretty():
         if not builds:
-            renderer.info("No builds yet.")
+            renderer.info("No builds yet." if name is None else f"No Build is named {sanitize_markup(name)!r}.")
         for build in builds:
             renderer.print(f"  {build.get('id', '?')}  {build.get('name', '')}")
-    renderer.emit({"builds": builds}, command="build ls")
+        if collected is not None:
+            _more_note(renderer, collected, "builds")
+    renderer.emit(payload, command="build ls")
 
 
 @app.command("quota", help="Show the releases and active deployments the workspace holds, against its limits.")
@@ -3446,7 +3544,10 @@ def _release_or_path(
     """
     if release is None:
         return None, path
-    if path is None and release.strip():
+    if release.startswith("release:"):
+        # A namespaced id is an id, however it is spelled.
+        release = release[len("release:") :]
+    elif path is None and release.strip():
         path_shaped = _path_shaped(release)
         if path_shaped and build_id is not None:
             # `--id` picks the Build, and PATH is never read then, so a path
@@ -3730,19 +3831,47 @@ def release_ls(
         str | None,
         typer.Argument(help="ComfyUI install directory or build spec path. Default: the current directory."),
     ] = None,
-    build_id: Annotated[str | None, typer.Option("--id", help="List releases for this Build id.")] = None,
+    build_id: Annotated[
+        str | None, typer.Option("--id", help="List releases for this Build id (or build:<id>); no folder needed.")
+    ] = None,
     builder_url: Annotated[str | None, _BUILDER_URL_OPT] = None,
+    limit: Annotated[int | None, _LIMIT_OPT] = None,
+    cursor: Annotated[str | None, _CURSOR_OPT] = None,
 ):
     renderer = get_renderer()
+    position = _cursor_position(renderer, cursor)
     client = _builder_client(renderer, builder_url)
     selected_build_id = _resolve_build_id(renderer, client, _BuildScope(ctx, path, build_id))
-    releases = _builder_call(renderer, lambda: client.list_releases(selected_build_id))
+    collected = None
+    if limit is None and cursor is None:
+        releases = _builder_call(renderer, lambda: client.list_releases(selected_build_id))
+    else:
+        collected = _builder_call(
+            renderer,
+            lambda: collect(
+                client.iter_release_pages(selected_build_id, limit=limit or DEFAULT_LIMIT, cursor=position.after),
+                lambda page: page.get("releases") or page.get("versions") or [],
+                position,
+                limit=limit or DEFAULT_LIMIT,
+                max_pages=SEARCH_MAX_PAGES,
+            ),
+        )
+        releases = collected.rows
     if renderer.is_pretty():
         if not releases:
             renderer.info("No releases yet.")
         for release in releases:
             renderer.print(f"  {release.get('id', '?')}  {release.get('status', '')}")
-    renderer.emit({"buildId": selected_build_id, "releases": releases}, command="build release ls")
+        if collected is not None:
+            _more_note(renderer, collected, "releases")
+    payload = {
+        "buildId": selected_build_id,
+        "build": namespaced("build", selected_build_id),
+        "releases": [_release_row(release, selected_build_id) for release in releases],
+    }
+    if collected is not None:
+        payload.update(_page_fields(collected))
+    renderer.emit(payload, command="build release ls")
 
 
 @release_app.command("show", help="Show a release's per-target build status.")
@@ -3769,7 +3898,19 @@ def release_show(
     detail = _builder_call(renderer, lambda: client.get_release(release_id))
     if renderer.is_pretty():
         renderer.console().print_json(json.dumps(detail))
-    renderer.emit(detail, command="build release show")
+    renderer.emit(
+        {
+            **detail,
+            "release": namespaced("release", detail.get("id") or release_id),
+            "build": namespaced("build", detail.get("buildId")),
+        },
+        command="build release show",
+    )
+
+
+#: ``--tail`` bounds: a line count, and a character cap so one huge line stays bounded too.
+_LOG_TAIL_MAX_LINES: Final = 10000
+_LOG_TAIL_MAX_CHARS: Final = 64 * 1024
 
 
 @release_app.command("logs", help="Read one target's release build log.")
@@ -3788,22 +3929,28 @@ def release_logs(
     ] = None,
     target: Annotated[
         str | None,
-        typer.Option("--target", help=f"Target whose log to read, as {TARGET_FORM} (e.g. linux/nvidia)."),
+        typer.Option(
+            "--target",
+            help=f"Target whose log to read, as {TARGET_FORM} (e.g. linux/nvidia). Default: the builder picks one.",
+        ),
     ] = None,
     follow: Annotated[bool, typer.Option("--follow", "-f", help="Tail until every target is terminal.")] = False,
     build_id: Annotated[str | None, typer.Option("--id", help="Resolve the newest release from this Build id.")] = None,
     builder_url: Annotated[str | None, _BUILDER_URL_OPT] = None,
+    tail: Annotated[
+        int | None,
+        typer.Option(
+            "--tail",
+            min=1,
+            max=_LOG_TAIL_MAX_LINES,
+            help=f"Return only the log's last N lines, at most {_LOG_TAIL_MAX_CHARS} characters "
+            "(with --follow, of the final log).",
+        ),
+    ] = None,
 ):
     renderer = get_renderer()
     release, path = _release_or_path(renderer, release, path, build_id)
-    target_value = require_option(
-        "--target",
-        target,
-        prompt_fn=lambda: None,
-        error_code="build_missing_input",
-        ctx=ctx,
-    )
-    selected_target = _parse_release_targets(renderer, [target_value])[0]
+    selected_target = _parse_release_targets(renderer, [target])[0] if target is not None else None
     client = _builder_client(renderer, builder_url)
     release_id = _selected_release_id(renderer, client, _BuildScope(ctx, path, build_id), release)
     previous_log = ""
@@ -3811,6 +3958,8 @@ def release_logs(
     complete = False
 
     def read_log() -> dict:
+        if selected_target is None:
+            return client.get_release_logs(release_id)
         return client.get_release_logs(release_id, os=selected_target.os, gpu=selected_target.gpu)
 
     while True:
@@ -3832,6 +3981,8 @@ def release_logs(
                 "the final log read came back incomplete; showing the log read before the release became terminal"
             )
         log = content.get("log", "")
+        if tail is not None and not follow and isinstance(log, str):
+            log = _log_tail(log, tail)[0]
         if renderer.is_pretty() and isinstance(log, str) and log:
             renderer.print(log[len(previous_log) :] if log.startswith(previous_log) else log)
             previous_log = log
@@ -3861,7 +4012,23 @@ def release_logs(
     # `releaseId`, so emitting the body untouched would publish a payload that
     # fails this CLI's own schema. The id is already known either way.
     content.pop("versionId", None)
-    renderer.emit({**content, "releaseId": release_id}, command="build release logs")
+    payload = {**content, "releaseId": release_id, "release": namespaced("release", release_id)}
+    if tail is not None:
+        log = content.get("log")
+        tailed, omitted = _log_tail(log if isinstance(log, str) else "", tail)
+        payload.update(log=tailed, tail={"lines": tail, "omittedLines": omitted})
+    renderer.emit(payload, command="build release logs")
+
+
+def _log_tail(log: str, lines: int) -> tuple[str, int]:
+    """The last ``lines`` lines of ``log`` within ``_LOG_TAIL_MAX_CHARS``, and how many lines were left out."""
+    kept = log.splitlines(keepends=True)
+    omitted = max(0, len(kept) - lines)
+    text = "".join(kept[omitted:])
+    if len(text) > _LOG_TAIL_MAX_CHARS:
+        text = text[-_LOG_TAIL_MAX_CHARS:]
+        omitted = len(kept) - len(text.splitlines())
+    return text, omitted
 
 
 @app.command("validate", help="Validate the local comfy-build spec without contacting the builder.")
@@ -4110,6 +4277,89 @@ def release_manifest(
     if renderer.is_pretty():
         renderer.console().print_json(json.dumps(manifest))
     renderer.emit(manifest, command="build release manifest")
+
+
+def _catalog_rows(object_info: Mapping, query: str | None) -> list[dict]:
+    """Node classes of ``object_info`` in the catalogue's own order, matching ``query`` case-insensitively
+    against the class name or its display name."""
+    needle = query.casefold() if query else None
+    rows = []
+    for class_name, info in object_info.items():
+        info = info if isinstance(info, Mapping) else {}
+        display = info.get("display_name") if isinstance(info.get("display_name"), str) else None
+        if needle is not None and needle not in class_name.casefold() and needle not in (display or "").casefold():
+            continue
+        category = info.get("category") if isinstance(info.get("category"), str) else None
+        rows.append({"class": class_name, "displayName": display, "category": category})
+    return rows
+
+
+_CATALOG_COVERAGE: Final = {True: "complete", False: "partial", None: "unavailable"}
+
+
+@release_app.command(
+    "catalog", help="List the node classes in one release's catalogue that match a query, with its coverage."
+)
+@tracking.track_command("build")
+def release_catalog(
+    release: Annotated[str, typer.Argument(help="Release id, or release:<id>. No Build folder is needed.")],
+    query: Annotated[
+        str | None,
+        typer.Option("--query", help="Only node classes whose class or display name contains this (any case)."),
+    ] = None,
+    limit: Annotated[int | None, _LIMIT_OPT] = None,
+    cursor: Annotated[str | None, _CURSOR_OPT] = None,
+    builder_url: Annotated[str | None, _BUILDER_URL_OPT] = None,
+):
+    from comfy_cli.cql.loader import fetch_release_catalog
+
+    renderer = get_renderer()
+    release_id = strip_namespace("release", release.strip())
+    if not release_id or set(release_id) == {"."} or _path_shaped(release_id):
+        renderer.error(
+            code="build_missing_input",
+            message="RELEASE must name one release, not a path, a blank or a dot-only path segment.",
+            hint="pass the release id shown by `comfy build release ls`",
+            details={"invalid": [release]},
+        )
+        raise typer.Exit(code=1)
+    position = _cursor_position(renderer, cursor)
+    client = _builder_client(renderer, builder_url)
+    object_info, _raw, complete = _builder_call(
+        renderer,
+        lambda: fetch_release_catalog(client, client.target.base_url, release_id),
+        {"releaseId": release_id},
+    )
+    coverage = _CATALOG_COVERAGE[complete]
+    matches = _catalog_rows(object_info, query)
+    size = limit or DEFAULT_LIMIT
+    nodes = matches[position.skip : position.skip + size]
+    collected = Collected(
+        rows=nodes,
+        next=Position(None, position.skip + size) if position.skip + size < len(matches) else None,
+    )
+    if renderer.is_pretty():
+        renderer.info(f"Release {release_id}: catalogue coverage {coverage}.")
+        if coverage == "unavailable":
+            renderer.warn("no catalogue could be read for this release, so it shows nothing about its nodes")
+        elif coverage == "partial":
+            renderer.info("A partial catalogue shows which nodes are present, not which are missing.")
+        for node in nodes:
+            shown = f"  ({sanitize_markup(node['displayName'])})" if node["displayName"] else ""
+            renderer.print(f"  {sanitize_markup(node['class'])}{shown}")
+        _more_note(renderer, collected, "node classes")
+    renderer.emit(
+        {
+            "release": namespaced("release", release_id),
+            "releaseId": release_id,
+            "coverage": coverage,
+            "query": query,
+            "total": len(matches),
+            "nodes": nodes,
+            **_page_fields(collected),
+        },
+        command="build release catalog",
+    )
 
 
 @release_app.command("delete", help="Delete a release, freeing its slot against the workspace release limit.")

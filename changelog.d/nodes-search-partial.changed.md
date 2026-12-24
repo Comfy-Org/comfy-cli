@@ -1,1 +1,0 @@
-- `comfy nodes search` no longer comes back empty when no node has every word of the query: it lists up to 10 nodes nearest to it (at least half of the words, or a rare one in the name), best first, with `partial_match: true` and each row's `matched_words`.

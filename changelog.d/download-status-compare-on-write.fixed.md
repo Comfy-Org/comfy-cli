@@ -1,0 +1,1 @@
+- `comfy model download-status` and `comfy model downloads` no longer mark a finished background download `failed` when they poll in the moment its worker writes `completed` and exits. A poll now writes its correction only when the record is unchanged since it read it; otherwise it reports the newer record.

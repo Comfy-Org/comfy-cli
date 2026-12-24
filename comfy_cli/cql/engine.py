@@ -133,6 +133,8 @@ ENUM_INLINE_MAX = 12
 ENUM_SUGGEST_MAX = 5
 
 _FULL_ENUM_OPTIONS: ContextVar[bool] = ContextVar("comfy_full_enum_options", default=False)
+_CLOUD_ASSET_RECEIPTS: ContextVar[list[dict[str, Any]] | None] = ContextVar("comfy_cloud_asset_receipts", default=None)
+_CLOUD_ASSET_HITS: ContextVar[list[Any] | None] = ContextVar("comfy_cloud_asset_hits", default=None)
 
 
 @contextmanager
@@ -144,6 +146,18 @@ def full_enum_options(enabled: bool = True) -> Iterator[None]:
         yield
     finally:
         _FULL_ENUM_OPTIONS.reset(token)
+
+
+@contextmanager
+def record_cloud_model_assets() -> Iterator[list[dict[str, Any]]]:
+    """Within this block, collect ``{node_id, class_type, field, value}`` rows for
+    values accepted via :meth:`Port.is_cloud_model_asset` without repeating the lookup."""
+    receipts: list[dict[str, Any]] = []
+    token = _CLOUD_ASSET_RECEIPTS.set(receipts)
+    try:
+        yield receipts
+    finally:
+        _CLOUD_ASSET_RECEIPTS.reset(token)
 
 
 def enum_option_fields(options: list, closest: list | None = None) -> dict[str, Any]:
@@ -332,6 +346,11 @@ class Port:
     # in the spec's ``options`` blocks and is NOT recoverable from the parsed
     # fields above. Output ports carry ``None``.
     raw_spec: Any = None
+    # Values admitted into this input by :meth:`Graph.admit_combo_value`: models the
+    # workspace's Comfy Cloud library holds, which the catalog does not list. They
+    # are options here only because a value naming one was admitted, so basename
+    # normalization never rewrites another value to one of them.
+    admitted_values: list[Any] = field(default_factory=list, compare=False)
 
     @property
     def is_socketless(self) -> bool:
@@ -780,7 +799,8 @@ class Port:
             return None
         opts = [str(e) for e in self.enum_values]
         s = str(value)
-        if s in opts:
+        admitted = {str(v) for v in self.admitted_values}
+        if s in opts or s in admitted:
             return None
         base = s.rsplit("/", 1)[-1].lower()
         matches = [o for o in opts if o.rsplit("/", 1)[-1].lower() == base]
@@ -1039,10 +1059,23 @@ class Port:
             if isinstance(value, float) and value.is_integer():
                 candidates.add(str(int(value)))
             enum_str = {str(e) for e in self.enum_values}
+            admitted_str = {str(v) for v in self.admitted_values}
+            cloud_asset = False
             if (
                 not (candidates & enum_str)
+                and not (candidates & admitted_str)
                 and not self._numeric_combo_member(value)
-                and not self.is_cloud_model_asset(value)
+            ):
+                cloud_asset = self.is_cloud_model_asset(value)
+                if cloud_asset:
+                    hits = _CLOUD_ASSET_HITS.get()
+                    if hits is not None:
+                        hits.append(value)
+            if (
+                not (candidates & enum_str)
+                and not (candidates & admitted_str)
+                and not self._numeric_combo_member(value)
+                and not cloud_asset
             ):
                 suggestions = self.suggest_combo(value, limit=ENUM_SUGGEST_MAX)
                 best = self.best_combo_match(value)
@@ -1068,7 +1101,7 @@ class Port:
                     warning["message"] += f" ({best!r} is the only option starting {lead!r})"
                 self._note_precision_sibling(warning, value)
                 warnings.append(warning)
-        elif self.type == "COMBO" and self.enum_declared:
+        elif self.type == "COMBO" and self.enum_declared and str(value) not in {str(v) for v in self.admitted_values}:
             # The server declared this field's choices and shipped NONE of them:
             # the folder backing it is empty — no models (or inputs) installed.
             # An empty option list is STRONGER evidence the value is unavailable
@@ -1608,14 +1641,14 @@ def _is_scalar_choice(v: Any) -> bool:
 
 
 def _ordered_names(raw: dict, order: list[str] | None) -> list[str]:
-    """Return input names in declared order, falling back to alphabetical."""
+    """Return input names in declared ``input_order``, falling back to raw dict key order."""
     seen: set[str] = set()
     out: list[str] = []
     for name in order or []:
         if name in raw and name not in seen:
             out.append(name)
             seen.add(name)
-    for name in sorted(raw.keys()):
+    for name in raw:
         if name not in seen:
             out.append(name)
     return out
@@ -2009,9 +2042,10 @@ class Graph:
         port = next((p for p in m.inputs if p.name == input_name), None) if m is not None else None
         if port is None or port.type != "COMBO":
             return False
-        if value not in port.enum_values:
-            # A new list: the old one can be the catalog payload's own.
-            port.enum_values = [*port.enum_values, value]
+        if value not in port.enum_values and value not in port.admitted_values:
+            # Keep admitted uploads separate from enum_values so they never become
+            # a fresh node's default or a normalization target for another value.
+            port.admitted_values = [*port.admitted_values, value]
         return True
 
     def all_nodes(self) -> list[Morphism]:
@@ -2084,6 +2118,19 @@ class Graph:
                             changed = True
             self._free_types = frozenset(free)
         return self._free_types
+
+    @staticmethod
+    def _is_direct_converter(node: Morphism, source: str, target: str) -> bool:
+        """Prefer a converter fed by one required link over a generator or sink.
+
+        A target input or source output can indicate passthrough. Count
+        sockets individually because a two-video mixer needs a second link.
+        """
+        if node.is_api_node or node.is_output_node or not node.has_output(target):
+            return False
+        if node.has_input(target) or node.has_output(source):
+            return False
+        return [p.type for p in node.inputs if p.is_link and p.required] == [source]
 
     def search_paths(
         self,
@@ -2169,6 +2216,10 @@ class Graph:
                     if consumers:
                         result["depth_limited"] = True
                     continue
+                if exact and not steps and from_type != to_type and to_type != "*":
+                    # Rank before max_paths can discard a direct conversion.
+                    # Keep ID order on ties and leave the shared index intact.
+                    consumers = sorted(consumers, key=lambda m: not self._is_direct_converter(m, from_type, to_type))
                 available = free | produced | {from_type}
                 for consumer in consumers:
                     if exact and not consumer.can_apply(available):
@@ -3447,6 +3498,49 @@ def _closest_options(value: Any, options: list) -> list:
     return [by_str[m] for m in difflib.get_close_matches(str(value), list(by_str), n=ENUM_SUGGEST_MAX, cutoff=0.5)]
 
 
+# Core nodes_lt.py and nodes_wan.py allocate (length - 1) // stride + 1
+# temporal slots. Most widget steps are UI increments only. Never infer a
+# restriction from step alone, or change a workflow the server will accept.
+_VIDEO_LENGTH_STRIDES = {
+    "EmptyLTXVLatentVideo": 8,
+    "LTXVImgToVideo": 8,
+    "WanImageToVideo": 4,
+    "WanFirstLastFrameToVideo": 4,
+    "WanFunControlToVideo": 4,
+    "Wan22FunControlToVideo": 4,
+}
+
+
+def _video_length_warning(node_id: str, class_type: str, port: Port, value: Any) -> dict | None:
+    stride = _VIDEO_LENGTH_STRIDES.get(class_type)
+    if stride is None or port.type != "INT":
+        return None
+    # Validation accepts 80.0 as an INT, so it needs the same advice as 80.
+    if type(value) is float and value.is_integer():
+        value = int(value)
+    if type(value) is not int:
+        return None
+    opts = port.options
+    if opts.step != stride or opts.min is None or opts.min < 1 or (opts.min - 1) % stride:
+        return None
+    lower = value - (value - 1) % stride
+    if lower == value:
+        return None
+    upper = lower + stride
+    hint = f"Use {lower} frames"
+    if opts.max is None or upper <= opts.max:
+        hint += f" or generate {upper} and trim to {value}"
+    return {
+        "node_id": node_id,
+        "field": f"{node_id}.{class_type}.length",
+        "code": "video_length_alignment",
+        "severity": SEVERITY_WARNING,
+        "value": value,
+        "message": f"length={value} produces the same temporal latent size as {lower} frames ({stride}n+1).",
+        "hint": hint + ". Check the output FPS and duration.",
+    }
+
+
 def _validate_catalog_value(
     node_id: str, class_type: str, input_name: str, port: Port, value: Any, *, range_is_error: bool = True
 ) -> tuple[list[dict], list[dict]]:
@@ -3462,7 +3556,19 @@ def _validate_catalog_value(
     """
     errors: list[dict] = []
     warnings: list[dict] = []
-    for w in port.validate_catalog(value):
+    receipts = _CLOUD_ASSET_RECEIPTS.get()
+    if receipts is not None:
+        hits: list[Any] = []
+        token = _CLOUD_ASSET_HITS.set(hits)
+        try:
+            findings = port.validate_catalog(value)
+        finally:
+            _CLOUD_ASSET_HITS.reset(token)
+        if hits:
+            receipts.append({"node_id": node_id, "class_type": class_type, "field": input_name, "value": value})
+    else:
+        findings = port.validate_catalog(value)
+    for w in findings:
         if w["code"] == "unknown_enum_value":
             # The closest options and the count, not the whole list (see
             # enum_option_fields): a short list is still carried whole.
@@ -3533,6 +3639,10 @@ def _validate_catalog_value(
         else:
             w["field"] = f"{node_id}.{class_type}.{w['field']}"
             warnings.append(w)
+    if input_name == "length" and range_is_error and not errors:
+        alignment = _video_length_warning(node_id, class_type, port, value)
+        if alignment:
+            warnings.append(alignment)
     return errors, warnings
 
 

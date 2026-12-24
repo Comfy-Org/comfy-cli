@@ -1341,7 +1341,29 @@ def get_cmd(
     resolves the same filter predicates and, when exactly ONE template matches,
     returns its workflow in the same envelope `fetch` uses.
     """
+    from comfy_cli import where as where_module
+
     renderer = get_renderer()
+    # `templates get` uses repeatable `--where key=value` filters, so check both
+    # an accidental `--where deployment:<id>` token and any ambient deployment target.
+    for raw in where or ():
+        if "=" not in raw:
+            try:
+                parsed_target, dep_id, parsed_raw = where_module.parse_target(raw, source="flag")
+            except where_module.WhereUnsupportedError as exc:
+                raise where_module.where_error_exit(exc, command="templates get", supported=("local", "cloud")) from exc
+            except ValueError:
+                parsed_target = None
+            if parsed_target is where_module.WhereTarget.DEPLOYMENT:
+                where_module.refuse_deployment_target(
+                    where_module.WhereResolution(
+                        target=parsed_target, source="flag", deployment_id=dep_id, raw=parsed_raw
+                    ),
+                    command="templates get",
+                    supported=("local", "cloud"),
+                )
+    # Deployment-targeted `templates get` is deferred to the remaining Support-commands slice.
+    where_module.refuse_ambient_deployment_target(command="templates get", supported=("local", "cloud"))
     filters = _parse_get_filters(renderer, list(where or []))
 
     try:
@@ -2107,7 +2129,11 @@ def check_cmd(
         typer.Option("--refresh", help="Re-fetch the gallery index AND the template workflow before checking."),
     ] = False,
 ):
+    from comfy_cli import where as where_module
+
     renderer = get_renderer()
+    # Deployment-targeted `templates check` is deferred to the remaining Support-commands slice.
+    where_module.refuse_ambient_deployment_target(command="templates check", supported=("local",))
 
     # 1-2. Resolve the name against the gallery index (same affordance as `fetch`)
     #      and read the per-template workflow JSON from cache or fetch it.
@@ -2487,12 +2513,15 @@ def run_template_cmd(
     """
     import tempfile
 
+    from comfy_cli import where as where_module
     from comfy_cli.command import run as run_module
     from comfy_cli.env_checker import check_comfy_server_running
 
     renderer = get_renderer()
     if json_output:
         renderer.force_stream()
+    # Deployment-targeted `run-template` is deferred to the remaining Support-commands slice.
+    where_module.refuse_ambient_deployment_target(command="run-template", supported=("local",), host=host, port=port)
 
     # -- Parse --param pairs up front so syntax errors fail before any I/O.
     overrides: dict[str, Any] = {}

@@ -1087,7 +1087,7 @@ def test_push_refuses_model_entries_the_builder_would_refuse_before_any_upload(
             {"type": "loras", "sourceUri": "https://civitai.com/api/download/models/128713"},
             {
                 "type": "loras",
-                "filename": "add_detail (v1.1).safetensors",
+                "filename": "add_detail: v1.1.safetensors",
                 "sourceUri": "https://h.example/b.safetensors",
             },
             {"type": "loras", "sha256": "8A0B5F4C2E", "sourceUri": "https://h.example/c.safetensors"},

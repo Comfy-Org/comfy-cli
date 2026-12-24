@@ -1498,3 +1498,55 @@ def test_knowledge_import_does_not_pull_httpx():
     )
     imported = {line.rsplit("|", 1)[-1].strip() for line in proc.stderr.splitlines()}
     assert "httpx" not in imported
+
+
+def _ok_stream_response():
+    response = Mock()
+    response.status_code = 200
+    response.headers = {"Content-Length": "9"}
+    response.iter_bytes.return_value = [b"test data"]
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=None)
+    return response
+
+
+@pytest.mark.parametrize("pretty", [True, False])
+def test_download_retry_diagnostics_stay_off_stdout_outside_pretty_mode(tmp_path, capsys, pretty):
+    """In --json/--ndjson stdout carries only the envelope; a retried-then-successful
+    download must not put its retry notice ahead of it. Pretty mode keeps stdout."""
+    calls = {"n": 0}
+
+    def flaky_stream(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.ConnectError("boom")
+        return _ok_stream_response()
+
+    with (
+        patch("httpx.stream", side_effect=flaky_stream),
+        patch.object(file_utils, "_pretty_output", return_value=pretty),
+        patch.object(file_utils.time, "sleep"),
+    ):
+        download_file("http://example.com", tmp_path / "retry.bin")
+
+    out, err = capsys.readouterr()
+    assert (tmp_path / "retry.bin").read_bytes() == b"test data"
+    noisy, quiet = (out, err) if pretty else (err, out)
+    assert "Retrying in" in noisy
+    assert "Retrying in" not in quiet
+
+
+@pytest.mark.parametrize("error", [ValueError("closed"), OSError("bad descriptor")])
+def test_download_retries_when_stderr_write_fails(tmp_path, capsys, error):
+    stderr = Mock()
+    stderr.write.side_effect = error
+    with (
+        patch("httpx.stream", side_effect=[httpx.ConnectError("boom"), _ok_stream_response()]),
+        patch.object(file_utils, "_pretty_output", return_value=False),
+        patch.object(file_utils.time, "sleep"),
+        patch("sys.stderr", stderr),
+    ):
+        download_file("http://example.com", tmp_path / "retry.bin")
+
+    assert (tmp_path / "retry.bin").read_bytes() == b"test data"
+    assert capsys.readouterr().out.strip() == ""

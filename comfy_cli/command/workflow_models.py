@@ -132,6 +132,7 @@ def models_cmd(
     ] = None,
 ):
     """Report which model files a workflow needs that the local ComfyUI does not have, and where each goes."""
+    from comfy_cli import where as where_module
     from comfy_cli import workflow_coverage as cov
     from comfy_cli.command.workflow import _resolve_where_target
     from comfy_cli.command.workflow_check import _load
@@ -140,7 +141,9 @@ def models_cmd(
     from comfy_cli.workflow_to_api import WorkflowConversionError
 
     renderer = get_renderer()
-    target = _resolve_where_target("local", host, port, command="workflow models")
+    # Deployment-targeted `workflow models` is deferred to the remaining Support-commands slice.
+    where_module.refuse_ambient_deployment_target(command="workflow models", supported=("local",), host=host, port=port)
+    target = _resolve_where_target("local", host, port, command="workflow models", fixed_target=True)
     path, data = _load(renderer, workflow)
 
     stale: dict[str, str] = {}

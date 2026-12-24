@@ -187,6 +187,7 @@ def _emit_http_error(e: urllib.error.HTTPError, *, renderer, target, message: st
 # module stays free of a `cmdline` import cycle.
 _WHERE_SOURCE_PHRASES = {
     "flag": "targeting cloud via --where cloud",
+    "global_flag": "targeting cloud via --where cloud",
     "env": "targeting cloud via the COMFY_WHERE environment variable",
     "project": "targeting cloud via this project's configured default",
     "config": "targeting cloud via your saved `where_default` setting",
@@ -223,7 +224,9 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
     # the usage-error, ``where_invalid`` and ``host_flag_cloud`` rejections
     # and the verb's own downstream errors — names the same ``command`` as
     # the verb's success envelope rather than the renderer's group default.
-    renderer.command = command
+    effective_command = where_module.active_command_name(command)
+    renderer.command = effective_command
+    supported = ("cloud",) if effective_command.endswith(" show") else ("local", "cloud")
 
     # Validate the flags before resolving anything: the host lands verbatim in
     # ``http://{host}:{port}/...``, so a URL-special or control character is a
@@ -234,26 +237,17 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
     with report_usage_error(renderer):
         if host is not None:
             host = validate_host(host)
-            # ``validate_host`` only proves the host *can* be IDNA-encoded; it
-            # hands back the Unicode form. ``urllib`` copies the URL authority
-            # into the ``Host`` header, which ``http.client`` encodes as
-            # Latin-1, so ``--host 例え.test`` would raise an uncaught
-            # ``UnicodeEncodeError`` before connecting. Forward the ASCII
-            # (punycode) form instead; IP literals are already ASCII. IDNA's
-            # NFKC step can fold characters into ones ``validate_host`` rejects
-            # (fullwidth ``％`` becomes ``%``, so ``localhost％0d％0a`` turns into
-            # a percent-encoded CRLF), so validate the converted form too.
             if not host.isascii():
                 host = validate_host(host.encode("idna").decode("ascii"))
         if port is not None and not (1 <= port <= 65535):
             raise typer.BadParameter(f"invalid port: {port} is out of range (1-65535)")
 
-    # ``resolve_default_or_exit`` reads the persisted ``where_default``
-    # defensively (a broken config drops to the next precedence source, as
-    # ``resolve_target`` did before these flags existed) and turns a bad
-    # --where / COMFY_WHERE / project / config value into a ``where_invalid``
-    # envelope whose hint names all of those sources.
-    decision = where_module.resolve_default_or_exit(flag=where)
+    decision = where_module.resolve_default_or_exit(flag=where, command=effective_command, supported=supported)
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command=effective_command, supported=supported
+    )
+    # Deployment-targeted model discovery and listing are deferred to the remaining Support-commands slice.
+    where_module.refuse_deployment_target(decision, command=effective_command, supported=supported)
 
     effective_where = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     # Routing is decided, so every error envelope from here down can name the
@@ -269,6 +263,8 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
         # so name the source rather than accusing the user of a flag they may
         # never have typed.
         source = _WHERE_SOURCE_PHRASES.get(decision.source, f"resolved to cloud by {decision.source}")
+        from comfy_cli.local_address import _redact_host_value
+
         renderer.error(
             code="host_flag_cloud",
             message=f"--host/--port target a local ComfyUI server, but this run is {source}",
@@ -276,7 +272,12 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
                 "pass --where local to aim at a local server; to reach a different cloud address "
                 "set COMFY_CLOUD_BASE_URL or run `comfy cloud set-base-url`"
             ),
-            details={"host": host, "port": port, "where": effective_where, "where_source": decision.source},
+            details={
+                "host": _redact_host_value(host) if host is not None else None,
+                "port": port,
+                "where": effective_where,
+                "where_source": decision.source,
+            },
         )
         raise typer.Exit(code=1)
 

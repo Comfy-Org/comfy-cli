@@ -133,6 +133,23 @@ comfy --json cloud whoami   # signed_in, auth_method, base_url
 If the user is signed in, commands auto-route to cloud — just run them
 without `--where`. Mention routing only when the user asks to switch.
 
+A managed deployment is a third target: `--where deployment:<id>` (also
+via `COMFY_WHERE`). Find the id from a name with
+`comfy --json deploy ls --name <name> [--build <build name or id>]`: every
+exact match comes back with its Build and a ready `target`. `run`, `jobs status`, `jobs wait`, `download`, every
+`nodes` reader and workflow validation support it; the envelope's `where`
+is `null`. Job results carry the full receipt (`requested_target`,
+`selection_mode`, `job_backend`, `deployment_id`, `release_id`,
+`prompt_id`, `catalog`); catalogue readers carry `requested_target`,
+`deployment_id` and `catalog`. Routed commands that do not support a
+deployment refuse it with `where_unsupported` rather than falling back to
+cloud or local; commands whose result does not depend on the target
+ignore it. `--host`/`--port` cannot be combined with a deployment
+target. A submit whose answer is lost reports
+`deploy_job_submit_unknown` once — the job may already exist and be
+charged, so do not submit again until a job check positively confirms
+no job was created.
+
 `COMFY_WHERE` picks the backend; `COMFY_LOCAL_URL` sets the **local
 address** for every command when it isn't `127.0.0.1:8188` (e.g. a ComfyUI
 started outside comfy-cli): `export COMFY_LOCAL_URL=http://127.0.0.1:8189`
@@ -1285,11 +1302,12 @@ Hard-won lessons per domain. Not a tutorial — a reference card.
 - Output format is FLAC, not MP3
 - For instrumental: set lyrics to empty string `""`
 - Wire both positive AND negative to same TextEncode output when cfg=1.0
-- **Cloud can't load uploaded audio.** `LoadAudio` AND `VHS_LoadAudioUpload`
-  enums are blind to uploads (only ever list `bedroom.mp4`), even though
-  `LoadImage` sees uploaded images. Don't upload→LoadAudio — it wall-fails with
-  no signpost. Generate audio **in-graph** (a TTS / music node) and wire it by
-  connection into the consumer (e.g. KlingAvatar `sound_file`).
+- **Uploaded audio loads on cloud.** `comfy --json upload <file> --where cloud`,
+  then set `LoadAudio`'s `audio` to `data.uploads[0].cloud_name`. Always read
+  that value from the upload response; the server assigns it, so never derive
+  it from the file. When the audio is generated in the same job,
+  still prefer wiring it by connection into the consumer (e.g. KlingAvatar
+  `sound_file`) over a download/upload round trip.
 - **Emotional TTS:** `eleven_multilingual_v2` is a flat reader. For real emotion
   use `eleven_v3` + inline performance tags in the text (`[whispers]`,
   `[voice breaking]`, `[long pause]`) + lower `stability` (~0.30) for swing.
@@ -1357,9 +1375,9 @@ assembled film; if review fails a scene, fix and re-run the graph (the
 extra assembly cost is small next to the video generations). The
 job-boundary alternative (save clips → download → `assets push` →
 LoadVideo in a second graph) is the fallback for a genuine review gate —
-and note its current limit: pushed *images* appear in LoadImage's choices,
-pushed *videos* are not yet catalogued for LoadVideo on cloud, so the
-cross-job video handoff requires local assembly today.
+and it works on cloud: an uploaded video loads by setting `LoadVideo`'s `file`
+input to its `cloud_name`, the same way an uploaded image loads via
+`LoadImage`'s `image`.
 
 Some steps don't belong in a Comfy graph at all — final assembly, format
 conversion, timing/structure analysis of generated media. Comfy outputs are
