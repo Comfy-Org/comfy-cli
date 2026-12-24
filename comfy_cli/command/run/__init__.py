@@ -1967,6 +1967,7 @@ def execute_deployment(
     (``deploy_events.watch_job``). A submit whose response is lost is reported
     as an unknown outcome and is never resubmitted.
     """
+    import urllib.error
     import uuid
     from pathlib import Path
 
@@ -2168,6 +2169,16 @@ def execute_deployment(
     except DeployAPIError as e:
         _emit_deployment_error(renderer, e, decision=decision, catalog=catalog)
         raise typer.Exit(code=1) from e
+    except urllib.error.HTTPError as e:
+        # The watch re-raises a refused job read (a 401 it could not refresh
+        # past, a 404) as the raw HTTPError: map it as `jobs wait` maps it.
+        mapped = deployment_target.job_http_error(context, str(prompt_id), e)
+        _emit_watch_lost(renderer, mapped, decision=decision, catalog=catalog, receipt=receipt)
+        raise typer.Exit(code=1) from e
+    except (TimeoutError, urllib.error.URLError) as e:
+        mapped = deployment_target.job_transport_error(context, str(prompt_id), e)
+        _emit_watch_lost(renderer, mapped, decision=decision, catalog=catalog, receipt=receipt)
+        raise typer.Exit(code=1) from e
     final_receipt = deployment_target.receipt_fields(decision, catalog, watched.job)
     status, _raw = deployment_target.gateway_status(watched.job)
     if status != "completed":
@@ -2192,6 +2203,33 @@ def execute_deployment(
         },
         command="run",
         where=None,
+    )
+
+
+def _emit_watch_lost(renderer, error, *, decision, catalog, receipt) -> None:
+    """Report a job read lost after the deployment accepted the job.
+
+    The job exists and may still run (and be charged), so the error carries its
+    locator and points to the same job, never to a sign-in and resubmit.
+    """
+    from comfy_cli import where as where_module
+
+    renderer.where = None
+    details = where_module.deployment_preflight_details(
+        decision,
+        catalog_result=catalog,
+        phase="runtime",
+        extra={**(getattr(error, "details", None) or {}), **receipt, "job_created": True},
+    )
+    renderer.error(
+        code=error.code,
+        message=f"{error}. The deployment accepted job {receipt['prompt_id']}; it may still be running.",
+        hint=(
+            f"check the job with `comfy jobs wait {receipt['prompt_id']} --where {decision.raw}` "
+            "before submitting again"
+        ),
+        details=details,
+        command="run",
     )
 
 
