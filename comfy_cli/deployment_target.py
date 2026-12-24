@@ -172,7 +172,7 @@ def get_job(context: DeploymentContext, prompt_id: str) -> dict[str, Any]:
         except urllib.error.HTTPError as e:
             if e.code == 401 and attempt == 0 and context.token.after_rejection():
                 continue
-            _raise_job_http_error(context, prompt_id, e)
+            raise job_http_error(context, prompt_id, e) from e
     else:  # pragma: no cover - the loop always breaks or raises
         raise AssertionError("unreachable job-read state")
     if not isinstance(parsed, dict):
@@ -184,24 +184,35 @@ def get_job(context: DeploymentContext, prompt_id: str) -> dict[str, Any]:
     return parsed
 
 
-def _raise_job_http_error(context: DeploymentContext, prompt_id: str, e: urllib.error.HTTPError) -> None:
+def job_http_error(context: DeploymentContext, prompt_id: str, e: urllib.error.HTTPError) -> DeployAPIError:
+    """The ``deploy_*`` error for an HTTP refusal of a job read on the deployment host."""
+    details = {"deployment_id": context.deployment_id, "prompt_id": prompt_id}
     if e.code == 404:
-        raise DeployAPIError(
+        return DeployAPIError(
             "deploy_not_found",
             f"no job {prompt_id!r} on deployment {context.deployment_id}",
             status=404,
-            details={"deployment_id": context.deployment_id, "prompt_id": prompt_id},
-        ) from e
+            details=details,
+        )
     if e.code == 401:
-        raise DeployAPIError(
+        return DeployAPIError(
             "deploy_not_signed_in",
             "the deployment host refused the credential (401)",
             status=401,
-            details={"deployment_id": context.deployment_id, "prompt_id": prompt_id},
-        ) from e
-    raise DeployAPIError(
+            details=details,
+        )
+    return DeployAPIError(
         "deploy_server_error",
         f"the deployment host answered HTTP {e.code} for job {prompt_id!r}",
         status=e.code,
+        details=details,
+    )
+
+
+def job_transport_error(context: DeploymentContext, prompt_id: str, e: OSError) -> DeployAPIError:
+    """The error for a job read that never got an HTTP answer, after the watch's own retries."""
+    return DeployAPIError(
+        "deploy_server_error",
+        f"could not reach the deployment host for job {prompt_id!r}: {e}",
         details={"deployment_id": context.deployment_id, "prompt_id": prompt_id},
-    ) from e
+    )

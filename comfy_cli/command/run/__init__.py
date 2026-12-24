@@ -1967,6 +1967,7 @@ def execute_deployment(
     (``deploy_events.watch_job``). A submit whose response is lost is reported
     as an unknown outcome and is never resubmitted.
     """
+    import urllib.error
     import uuid
     from pathlib import Path
 
@@ -2167,6 +2168,16 @@ def execute_deployment(
         raise typer.Exit(code=1) from e
     except DeployAPIError as e:
         _emit_deployment_error(renderer, e, decision=decision, catalog=catalog)
+        raise typer.Exit(code=1) from e
+    except urllib.error.HTTPError as e:
+        # The watch re-raises a refused job read (a 401 it could not refresh
+        # past, a 404) as the raw HTTPError: map it as `jobs wait` maps it.
+        mapped = deployment_target.job_http_error(context, str(prompt_id), e)
+        _emit_deployment_error(renderer, mapped, decision=decision, catalog=catalog)
+        raise typer.Exit(code=1) from e
+    except (TimeoutError, urllib.error.URLError) as e:
+        mapped = deployment_target.job_transport_error(context, str(prompt_id), e)
+        _emit_deployment_error(renderer, mapped, decision=decision, catalog=catalog)
         raise typer.Exit(code=1) from e
     final_receipt = deployment_target.receipt_fields(decision, catalog, watched.job)
     status, _raw = deployment_target.gateway_status(watched.job)
