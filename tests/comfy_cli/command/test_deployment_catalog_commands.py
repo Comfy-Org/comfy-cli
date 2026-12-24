@@ -948,3 +948,28 @@ def test_deployment_model_and_template_checks(monkeypatch, tmp_path, complete):
         assert env["data"]["models"]["present"] == ["manifest.safetensors"]
         assert env["data"]["verdict"] == ("runnable" if complete else "unknown")
         assert env["data"]["catalog"]["release_id"] == "rel-12"
+
+
+def test_edit_uses_release_widget_order(monkeypatch, tmp_path):
+    calls = _install_mock_services(monkeypatch)
+    wf = tmp_path / "ui.json"
+    wf.write_text('{"nodes":[],"links":[],"last_node_id":0,"last_link_id":0}')
+    target = "deployment:dep-demo-001"
+    rc, env = _invoke_json(["--json", "workflow", "add-node", str(wf), "EmptyImage", "--where", target])
+    assert rc == 0, env
+    assert env["where"] is None and env["data"]["catalog"]["release_id"] == "rel-12"
+    assert any("/releases/rel-12/catalog" in url for url in calls)
+    rc, env = _invoke_json(
+        [
+            "--json",
+            "--where",
+            target,
+            "workflow",
+            "set-widget",
+            str(wf),
+            f"{json.loads(wf.read_text())['nodes'][0]['id']}.height",
+            "128",
+        ]
+    )
+    assert rc == 0, env
+    assert json.loads(wf.read_text())["nodes"][0]["widgets_values"] == [512, 128, 1, 0]

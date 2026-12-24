@@ -1,0 +1,1 @@
+- Use the deployment Release catalogue for widget names and order in schema-based workflow edits and `workflow print`. Explicit deployment targets also work with `clear` and `reset-doc` offline.

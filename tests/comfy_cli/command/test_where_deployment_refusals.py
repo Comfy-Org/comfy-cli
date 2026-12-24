@@ -160,37 +160,6 @@ class TestSupportRowGroupRefusals:
     @pytest.mark.parametrize(
         ("argv", "use_global_where", "expected_command", "expected_supported"),
         [
-            # Row 5: Workflow edits that read node schemas
-            (
-                ["workflow", "add-node", "ui.json", "KSampler", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow add-node",
-                ["local", "cloud"],
-            ),
-            (
-                ["workflow", "set-widget", "ui.json", "1.seed", "42", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow set-widget",
-                ["local", "cloud"],
-            ),
-            (
-                ["workflow", "print", "ui.json", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow print",
-                ["local", "cloud"],
-            ),
-            (
-                ["workflow", "clear", "ui.json", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow clear",
-                ["local", "cloud"],
-            ),
-            (
-                ["workflow", "reset-doc", "ui.json", "--confirm", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow reset-doc",
-                ["local", "cloud"],
-            ),
             # Row 8: Workspace library and saved workflows
             (["assets", "library", "ls", "--where", "deployment:dep-demo-001"], False, "assets library ls", ["cloud"]),
             (
@@ -735,7 +704,7 @@ class TestIgnoreCommands:
             ("reset-doc", ["--confirm"], "workflow reset-doc"),
         ],
     )
-    def test_global_deployment_flag_is_refused_on_workflow_clear_and_reset_doc(
+    def test_global_deployment_flag_on_workflow_clear_and_reset_doc(
         self, subcmd: str, extra: list[str], cmd_name: str, tmp_path: Path
     ) -> None:
         ui_wf = tmp_path / "ui.json"
@@ -744,14 +713,7 @@ class TestIgnoreCommands:
         )
         ui_wf.write_text(original)
         rc, env = _invoke_json(["--json", "--where", "deployment:dep-demo-001", "workflow", subcmd, str(ui_wf), *extra])
-        assert rc == 1
-        _assert_refusal_envelope(
-            env,
-            code="where_unsupported",
-            command=cmd_name,
-            target="deployment:dep-demo-001",
-            source="global_flag",
-            supported=["local", "cloud"],
-            reason="not_yet_supported",
-        )
-        assert ui_wf.read_text() == original
+        assert rc == 0 and env["command"] == cmd_name
+        assert env["data"]["requested_target"] == "deployment:dep-demo-001"
+        assert env["where"] is None
+        assert json.loads(ui_wf.read_text())["nodes"] == []
