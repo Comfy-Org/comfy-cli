@@ -32,4 +32,8 @@ def watch_with_timeout(request: JobWatchRequest, timeout: float, sleep_fn=time.s
     try:
         return result.result(timeout=timeout)
     except FutureTimeoutError as error:
+        # On Python 3.11+ this is the builtin TimeoutError, so a watch that
+        # itself failed with one (a job read timing out) lands here too.
+        if result.done():
+            raise
         raise DeployRunTimeoutError(timeout) from error

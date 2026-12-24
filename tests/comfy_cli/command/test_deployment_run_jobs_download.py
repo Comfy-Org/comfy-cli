@@ -278,6 +278,15 @@ def _assert_full_receipt(data: dict[str, Any]) -> None:
     assert data["prompt_id"] == "job-1"
 
 
+def _assert_watch_lost(err: dict[str, Any]) -> None:
+    """A read lost after submit is a runtime error naming the accepted job, never a resubmit hint."""
+    details = err["details"]
+    _assert_full_receipt(details)
+    assert details["phase"] == "runtime"
+    assert details["job_created"] is True
+    assert "comfy jobs wait job-1 --where deployment:dep-demo-001" in err["hint"], err
+
+
 class TestDeploymentRun:
     def test_run_submits_and_returns_receipt_with_bearer_on_all_hosts(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -485,13 +494,20 @@ class TestDeploymentRunWait:
         posts = [c for c in svc["calls"] if c["method"] == "POST" and c["url"].endswith("/api/v2/jobs")]
         assert len(posts) == 1
 
+    @pytest.mark.parametrize(
+        "read_error",
+        [urllib.error.URLError("connection reset"), TimeoutError("read timed out")],
+        ids=["url_error", "timeout_error"],
+    )
     def test_run_wait_unreachable_job_read_is_a_deploy_error_not_a_crash(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, read_error: Exception
     ) -> None:
-        # The watch retries transport errors with backoff, then re-raises the
-        # URLError; it must surface as a deploy_* error with the job locator.
+        # The watch retries transport errors with backoff, then re-raises them;
+        # they must surface as a deploy_* error pointing at the accepted job.
+        # A TimeoutError from the read is not the --timeout deadline (on
+        # Python 3.11+ it is the same class as concurrent.futures.TimeoutError).
         monkeypatch.setattr("time.sleep", lambda _s: None)
-        svc = _install(monkeypatch, job_read_error=urllib.error.URLError("connection reset"))
+        svc = _install(monkeypatch, job_read_error=read_error)
         rc, env = _invoke(
             ["--json", "run", "--workflow", _wf(tmp_path), "--where", "deployment:dep-demo-001", "--wait"]
         )
@@ -499,9 +515,9 @@ class TestDeploymentRunWait:
         assert env["where"] is None
         err = env["error"]
         assert err["code"] == "deploy_server_error", err
-        assert err["details"]["deployment_id"] == "dep-demo-001"
-        assert err["details"]["prompt_id"] == "job-1"
-        assert err["details"]["requested_target"] == "deployment:dep-demo-001"
+        assert "could not reach the deployment host" in err["message"], err
+        assert "timeout" not in err["details"], err
+        _assert_watch_lost(err)
         posts = [c for c in svc["calls"] if c["method"] == "POST" and c["url"].endswith("/api/v2/jobs")]
         assert len(posts) == 1
 
@@ -585,6 +601,8 @@ class TestDeploymentHost401:
         assert rc == 1, env
         assert env["where"] is None
         assert env["error"]["code"] == "deploy_not_signed_in", env["error"]
+        if command == "run --wait":
+            _assert_watch_lost(env["error"])
         assert sign_in["refreshes"] == 0
         reads = _job_reads(svc["calls"])
         assert len(reads) == 1, [c["url"] for c in svc["calls"]]
