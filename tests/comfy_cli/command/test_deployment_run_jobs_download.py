@@ -1,4 +1,4 @@
-"""PR 3 (AUO-5): deployment-targeted `run`, `jobs status/wait` and `download`.
+"""Deployment-targeted `run`, `jobs status/wait` and `download`.
 
 All services are faked at the HTTP opener, so each test proves which hosts
 were called, that a bearer token reached comfy-deploy, comfy-builder and the

@@ -3233,7 +3233,7 @@ def _stamp_where(
             renderer.where = None
             return "deployment"
         # `jobs ls`, `jobs watch`, and `jobs cancel` with a deployment target
-        # are deferred to the remaining Support-commands slice (AUO-16).
+        # are deferred to the remaining Support-commands slice.
         where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
     label = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     renderer.where = label
