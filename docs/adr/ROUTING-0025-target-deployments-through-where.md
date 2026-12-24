@@ -61,8 +61,15 @@ ComfyUI instance when a deployment cannot serve a call.
   naming the deployment.
 - Deployment catalogue reads go through `resilient_load_object_info` using the
   Release catalogue (`GET /v1/releases/{id}/catalog`), preserving raw bytes and
-  key order, caching by Release ID only, and claiming missing nodes only when
-  catalogue coverage is `complete`.
+  key order, caching complete catalogues by Builder authority and Release ID,
+  never by deployment ID (see `release_catalog_cache_paths` in
+  `comfy_cli/cql/loader.py`, scoping by Builder authority so staging and
+  production Release namespaces cannot collide on disk), and claiming missing
+  nodes only when catalogue coverage is `complete`. With `partial` or
+  `unavailable` coverage, preflight validation emits a `catalog_incomplete`
+  warning and keeps `valid: true` (`ok: true`, exit `0`) when no observed node
+  fails, so targeted submissions continue to gateway admission and runtime
+  validation rather than failing on unproven missing-node claims.
 
 ## Alternatives considered
 

@@ -164,6 +164,8 @@ def _install_mock_services(
     catalog_status: int = 200,
     catalog_bytes: bytes = _RELEASE_CATALOG_BYTES,
     catalog_complete: bool = True,
+    assets_status: int = 200,
+    assets_rows: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     dep = deployment or {
         "id": "dep-demo-001",
@@ -187,6 +189,17 @@ def _install_mock_services(
                 catalog_bytes,
                 headers={"X-Catalog-Complete": "true" if catalog_complete else "false"},
             )
+        if "/api/assets" in url:
+            if assets_status >= 400:
+                raise urllib.error.HTTPError(
+                    url,
+                    assets_status,
+                    f"HTTP {assets_status}",
+                    Message(),
+                    io.BytesIO(b'{"error":"store unavailable"}'),
+                )
+            payload = {"assets": assets_rows or [], "has_more": False}
+            return _FakeHTTPResponse(json.dumps(payload).encode("utf-8"))
         raise AssertionError(f"unexpected network call: {url}")
 
     monkeypatch.setattr("comfy_cli.http._AUTHED_OPENER", _FakeOpener(_fake_open))
@@ -539,3 +552,217 @@ class TestDeploymentWorkflowValidationAndCheck:
         assert result.exit_code == 0, result.output
         assert "deployment dep-demo-001" in result.output
         assert "Comfy Cloud" not in result.output
+
+    def test_nodes_path_withholds_exact_exhaustiveness_when_deployment_coverage_incomplete(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_mock_services(
+            monkeypatch,
+            deployment={
+                "id": "dep-demo-001",
+                "status": "ready",
+                "releaseId": "rel-404-path",
+                "endpointUrl": "https://dep-demo-001.run.comfy.app",
+            },
+            catalog_status=404,
+        )
+        rc, env = _invoke_json(["--json", "nodes", "path", "MODEL", "IMAGE", "--where", "deployment:dep-demo-001"])
+        assert rc == 0, env
+        assert env["data"]["mode"] == "exact"
+        assert env["data"]["exact"] is False
+        assert env["data"]["count"] == 0
+        assert env["data"]["catalog"] == {"release_id": "rel-404-path", "coverage": "unavailable"}
+        _validate_envelope_and_command_schema(env, "comfy nodes path")
+
+    def test_staging_deployment_store_lookup_binds_to_staging_cloud_when_cloud_url_unset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("COMFY_CLOUD_BASE_URL", raising=False)
+        monkeypatch.setenv("COMFY_DEPLOY_URL", "https://stagingplatformapi.comfy.org/deploy")
+        calls = _install_mock_services(
+            monkeypatch,
+            deployment={
+                "id": "dep-stg-store",
+                "status": "ready",
+                "releaseId": "rel-stg-store",
+                "endpointUrl": "https://dep-stg-store.stg.run.comfy.app",
+                "readsWorkspaceModelStore": True,
+            },
+            assets_rows=[{"name": "stg_store_model.safetensors", "tags": ["models"], "size": 1024}],
+        )
+        wf = tmp_path / "stg_store_wf.json"
+        wf.write_text(
+            json.dumps(
+                {
+                    "1": {
+                        "class_type": "CheckpointLoaderSimple",
+                        "inputs": {"ckpt_name": "stg_store_model.safetensors"},
+                    },
+                    "2": {
+                        "class_type": "KSampler",
+                        "inputs": {"model": ["1", 0], "z_prompt_tag": "ok", "seed": 7, "a_steps": 10},
+                    },
+                    "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0], "filename_prefix": "out"}},
+                }
+            )
+        )
+        rc_val, env_val = _invoke_json(
+            ["--json", "validate", "--workflow", str(wf), "--where", "deployment:dep-stg-store"]
+        )
+        assert rc_val == 0, env_val
+        assert env_val["data"]["valid"] is True
+        rc_chk, env_chk = _invoke_json(["--json", "workflow", "check", str(wf), "--where", "deployment:dep-stg-store"])
+        assert rc_chk == 0, env_chk
+        assert env_chk["data"]["blocking"] == []
+        assert env_chk["data"]["models"][0]["status"] == "present"
+        assert env_chk["data"]["models"][0]["source"] == "yours"
+        assert env_chk["data"]["verdict"] == "covered_needs_check"
+        asset_calls = [u for u in calls if "/api/assets" in u]
+        assert len(asset_calls) == 2
+        assert all(u.startswith("https://stagingcloud.comfy.org/api/assets?") for u in asset_calls)
+        assert all("https://cloud.comfy.org" not in u for u in calls)
+
+    def test_exact_ready_added_model_preserved_when_optional_store_lookup_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_mock_services(
+            monkeypatch,
+            deployment={
+                "id": "dep-demo-001",
+                "status": "ready",
+                "releaseId": "rel-added-fallback",
+                "endpointUrl": "https://dep-demo-001.run.comfy.app",
+                "addedModels": [
+                    {
+                        "filename": "confirmed_ready.safetensors",
+                        "status": "ready",
+                        "sizeBytes": 2048,
+                    }
+                ],
+                "readsWorkspaceModelStore": True,
+            },
+            assets_status=502,
+        )
+        exact_wf = tmp_path / "exact_ready.json"
+        exact_wf.write_text(
+            json.dumps(
+                {
+                    "1": {
+                        "class_type": "CheckpointLoaderSimple",
+                        "inputs": {"ckpt_name": "confirmed_ready.safetensors"},
+                    },
+                    "2": {
+                        "class_type": "KSampler",
+                        "inputs": {"model": ["1", 0], "z_prompt_tag": "ok", "seed": 7, "a_steps": 10},
+                    },
+                    "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0], "filename_prefix": "out"}},
+                }
+            )
+        )
+        rc_val, env_val = _invoke_json(
+            ["--json", "validate", "--workflow", str(exact_wf), "--where", "deployment:dep-demo-001"]
+        )
+        assert rc_val == 0, env_val
+        assert env_val["data"]["valid"] is True
+
+        rc_chk, env_chk = _invoke_json(
+            ["--json", "workflow", "check", str(exact_wf), "--where", "deployment:dep-demo-001"]
+        )
+        assert rc_chk == 0, env_chk
+        assert env_chk["data"]["blocking"] == []
+        assert env_chk["data"]["models"][0]["status"] == "present"
+        assert env_chk["data"]["models"][0]["source"] == "yours"
+        assert env_chk["data"]["verdict"] == "covered_needs_check"
+
+        # A model whose availability depends on the failing workspace store still fails both commands.
+        store_dependent_wf = tmp_path / "store_dependent.json"
+        store_dependent_wf.write_text(
+            json.dumps(
+                {
+                    "1": {
+                        "class_type": "CheckpointLoaderSimple",
+                        "inputs": {"ckpt_name": "needs_store.safetensors"},
+                    },
+                    "2": {
+                        "class_type": "KSampler",
+                        "inputs": {"model": ["1", 0], "z_prompt_tag": "ok", "seed": 7, "a_steps": 10},
+                    },
+                    "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0], "filename_prefix": "out"}},
+                }
+            )
+        )
+        rc_val_fail, env_val_fail = _invoke_json(
+            ["--json", "validate", "--workflow", str(store_dependent_wf), "--where", "deployment:dep-demo-001"]
+        )
+        assert rc_val_fail == 1, env_val_fail
+        assert env_val_fail["data"]["valid"] is False
+
+        rc_chk_fail, env_chk_fail = _invoke_json(
+            ["--json", "workflow", "check", str(store_dependent_wf), "--where", "deployment:dep-demo-001"]
+        )
+        assert rc_chk_fail == 1, env_chk_fail
+        assert env_chk_fail["ok"] is False
+
+    def test_workflow_check_qualifies_covered_with_remaps_when_partial_catalog_leaves_node_unverified(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        catalog_with_subdir_model = json.dumps(
+            {
+                "CheckpointLoaderSimple": {
+                    "input": {
+                        "required": {
+                            "ckpt_name": [["sub/base_v1.safetensors"]],
+                        }
+                    },
+                    "output": ["MODEL"],
+                    "output_is_list": [False],
+                    "output_name": ["MODEL"],
+                    "name": "CheckpointLoaderSimple",
+                    "category": "loaders",
+                    "output_node": False,
+                },
+            }
+        ).encode("utf-8")
+        _install_mock_services(
+            monkeypatch,
+            deployment={
+                "id": "dep-demo-001",
+                "status": "ready",
+                "releaseId": "rel-remap-partial",
+                "endpointUrl": "https://dep-demo-001.run.comfy.app",
+            },
+            catalog_bytes=catalog_with_subdir_model,
+            catalog_complete=False,
+        )
+        remap_plus_unlisted_wf = tmp_path / "remap_plus_unlisted.json"
+        remap_plus_unlisted_wf.write_text(
+            json.dumps(
+                {
+                    "1": {
+                        "class_type": "CheckpointLoaderSimple",
+                        "inputs": {"ckpt_name": "base_v1.safetensors"},
+                    },
+                    "2": {
+                        "class_type": "UnlistedCustomOutput",
+                        "inputs": {"model": ["1", 0]},
+                    },
+                }
+            )
+        )
+        rc, env = _invoke_json(
+            ["--json", "workflow", "check", str(remap_plus_unlisted_wf), "--where", "deployment:dep-demo-001"]
+        )
+        assert rc == 0, env
+        assert env["data"]["verdict"] == "covered_needs_check"
+        assert env["data"]["models"][0]["status"] == "remap"
+        assert env["data"]["models"][0]["cloud_value"] == "sub/base_v1.safetensors"
+        _validate_envelope_and_command_schema(env, "comfy workflow check")
+
+        pretty = CliRunner().invoke(
+            cmdline.app,
+            ["--no-json", "workflow", "check", str(remap_plus_unlisted_wf), "--where", "deployment:dep-demo-001"],
+            env={"NO_COLOR": "1", "COMFY_OUTPUT": "pretty", "AI_AGENT": ""},
+        )
+        assert pretty.exit_code == 0, pretty.output
+        assert "remap node 1: base_v1.safetensors -> sub/base_v1.safetensors" in pretty.output
+        assert "Release catalogue coverage is partial" in pretty.output

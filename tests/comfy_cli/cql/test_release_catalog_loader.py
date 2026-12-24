@@ -519,3 +519,28 @@ class TestLoadDeploymentCatalog:
         fourth = load_deployment_catalog("dep-upgrade")
         assert fourth.coverage == "complete"
         assert len([u for u in calls if "rel-upgrade" in u]) == 3
+
+    def test_invalid_utf8_metadata_falls_back_to_cache_miss_and_refetches(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        raw_path, meta_path = release_catalog_cache_paths("https://platformapi.comfy.org/builder", "rel-corrupt-meta")
+        raw_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_path.write_bytes(_RAW_CATALOG_BYTES)
+        meta_path.write_bytes(b"\xff\xfeinvalid-utf8")
+
+        calls = self._route_http(
+            monkeypatch,
+            deployments={
+                "dep-meta": {
+                    "id": "dep-meta",
+                    "status": "ready",
+                    "releaseId": "rel-corrupt-meta",
+                    "endpointUrl": "https://dep-meta.run.comfy.app",
+                }
+            },
+            catalogs={"rel-corrupt-meta": [(200, _RAW_CATALOG_BYTES, {"X-Catalog-Complete": "true"})]},
+        )
+        res = load_deployment_catalog("dep-meta")
+        assert res.coverage == "complete"
+        assert any("rel-corrupt-meta" in u for u in calls)
+        assert json.loads(meta_path.read_text(encoding="utf-8"))["complete"] is True

@@ -211,30 +211,112 @@ def _cloud_file(target, cloud_value: str, warnings: list[dict]) -> tuple[int | N
     return (size if isinstance(size, int) else None), (hashes.pop() if len(hashes) == 1 else None)
 
 
-def _deployment_own_models(renderer, deployment: dict[str, Any]):
-    from comfy_cli import cloud_own_models
+def _deployment_own_models(renderer, *, decision: Any, dep_catalog: Any):
+    import http.client
+    import urllib.error
 
+    from comfy_cli import cloud_own_models
+    from comfy_cli import where as where_module
+    from comfy_cli.command._cloud_errors import handle_cloud_http_error
+    from comfy_cli.command.cloud_http import ResponseUnparseable
+    from comfy_cli.deploy_api_errors import DeployAPIError
+
+    deployment = dep_catalog.deployment
     added = cloud_own_models.ready_added_model_rows(deployment)
+    exact_added = {row["name"] for row in added if isinstance(row.get("name"), str)}
     reads_store = deployment.get("readsWorkspaceModelStore") is True
-    store_lookup = None
+    store_target = None
+    store_failures: dict[str, tuple[Any, Any]] = {}
 
     def lookup(name: str) -> list[dict[str, Any]]:
-        nonlocal store_lookup
+        nonlocal store_target
         matched = [row for row in added if name in row["name"]]
         if not reads_store:
             return matched
-        if store_lookup is None:
-            from comfy_cli.target import resolve_target
+        try:
+            if store_target is None:
+                store_target = cloud_own_models.deployment_store_target(
+                    decision.deployment_id or "unattested",
+                    dep_catalog.endpoint_origin,
+                    allow_clear=False,
+                )
+            store_rows = _fetch_model_assets(store_target, name, include_public=False)
+        except DeployAPIError as e:
 
-            store_target = resolve_target(where="cloud", allow_clear=False)
-            store_lookup = _own_models(renderer, store_target)
+            def _raise_deploy_err(exc: DeployAPIError = e) -> None:
+                where_module.emit_deployment_preflight_error(
+                    renderer,
+                    exc,
+                    decision=decision,
+                    command="workflow check",
+                    catalog_result=dep_catalog,
+                )
+                raise typer.Exit(code=1) from exc
+
+            store_failures[name] = (_raise_deploy_err, None)
+            return matched
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError, http.client.HTTPException) as e:
+
+            def _raise_http_err(exc: Exception = e, model_name: str = name) -> None:
+                raise handle_cloud_http_error(
+                    renderer,
+                    exc,
+                    operation="model lookup",
+                    not_found_code="cloud_http_error",
+                    not_found_message="Comfy Cloud has no model list at /api/assets",
+                    not_found_hint="check the Cloud base URL with `comfy cloud status`",
+                    id_label="model",
+                    resource_id=model_name,
+                    is_cloud=True,
+                ) from exc
+
+            store_failures[name] = (_raise_http_err, e if isinstance(e, urllib.error.HTTPError) else None)
+            return matched
+        except (ResponseUnparseable, ValueError) as e:
+
+            def _raise_parse_err(exc: Exception = e, model_name: str = name) -> None:
+                renderer.error(
+                    code="cloud_http_error",
+                    message=f"unexpected response from /api/assets while looking up {model_name!r}: {exc}",
+                    hint="check whether a proxy or captive portal is intercepting the request",
+                    details={"operation": "model lookup", "model": model_name},
+                )
+                raise typer.Exit(code=1) from exc
+
+            store_failures[name] = (_raise_parse_err, None)
+            return matched
+
         seen = {row.get("name") for row in matched}
-        for row in store_lookup(name):
+        for row in store_rows:
             if row.get("name") not in seen:
                 matched.append(row)
         return matched
 
-    return lookup
+    def check_store_failures(uses: dict[str, Any], object_info: dict[str, Any]) -> None:
+        if not store_failures:
+            return
+        from comfy_cli.workflow_coverage import _basename, combo_choices
+
+        try:
+            for use in uses.get("models", ()):
+                class_type = use.get("class_type")
+                value = use.get("value")
+                if not isinstance(class_type, str) or not isinstance(value, str) or class_type not in object_info:
+                    continue
+                choices = combo_choices(object_info[class_type], use.get("widget"))
+                basename = _basename(value)
+                if any(_basename(c) == basename for c in choices):
+                    continue
+                if value not in exact_added and basename in store_failures:
+                    fail_fn, _ = store_failures.pop(basename)
+                    fail_fn()
+        finally:
+            for _, closer in store_failures.values():
+                if closer is not None:
+                    closer.close()
+            store_failures.clear()
+
+    return lookup, check_store_failures
 
 
 def _load_check_target(
@@ -243,7 +325,7 @@ def _load_check_target(
     decision: Any,
     where: str | None,
     stale: dict[str, str],
-) -> tuple[dict[str, Any], Any, Any, Any]:
+) -> tuple[dict[str, Any], Any, Any, Any, Any]:
     from comfy_cli import where as where_module
     from comfy_cli.comfy_client import CloudProjectRefused
     from comfy_cli.command._cloud_errors import cloud_project_refused_error
@@ -266,11 +348,17 @@ def _load_check_target(
                 catalog_result=last_deployment_catalog(),
             )
             raise typer.Exit(code=1) from e
+        own_lookup, check_store_failures = _deployment_own_models(
+            renderer,
+            decision=decision,
+            dep_catalog=dep_catalog,
+        )
         return (
             dep_catalog.object_info,
             None,
-            _deployment_own_models(renderer, dep_catalog.deployment),
+            own_lookup,
             dep_catalog,
+            check_store_failures,
         )
 
     target = cloud_target_or_local_error(where, renderer, command="workflow check")
@@ -300,7 +388,7 @@ def _load_check_target(
             hint="check `comfy cloud status`, then run the check again",
         )
         raise typer.Exit(code=1) from e
-    return (object_info, target, _own_models(renderer, target), None)
+    return (object_info, target, _own_models(renderer, target), None, None)
 
 
 def _deployment_target_label(payload: dict[str, Any]) -> str | None:
@@ -311,6 +399,25 @@ def _deployment_target_label(payload: dict[str, Any]) -> str | None:
     if isinstance(dep_id, str) and dep_id and dep_id != "unattested":
         return f"deployment {dep_id}"
     return requested
+
+
+def _deployment_needs_check_summary(
+    target_label: str,
+    *,
+    remaps: list[dict[str, Any]],
+    unproven: list[dict[str, Any]],
+    catalog: Any,
+) -> str:
+    coverage = catalog.get("coverage") if isinstance(catalog, dict) else None
+    incomplete = coverage is not None and coverage != "complete"
+    remap_clause = f" once {_plural(len(remaps), 'model', 'is')} pointed at the deployment's copies" if remaps else ""
+    reasons: list[str] = []
+    if unproven:
+        reasons.append(f"{_plural(len(unproven), 'model', 'is')} not proven the same file as the deployment's copy")
+    if incomplete or not reasons:
+        reasons.append(f"Release catalogue coverage is {coverage or 'partial'}")
+    prefix = "Nothing is proven missing" if incomplete else "Nothing is missing"
+    return f"{prefix} on {target_label}{remap_clause}, but {' and '.join(reasons)}."
 
 
 def _print_summary(renderer, payload: dict[str, Any]) -> None:
@@ -325,12 +432,11 @@ def _print_summary(renderer, payload: dict[str, Any]) -> None:
             "covered_with_remaps": (
                 f"Runs on {target_label} once {_plural(len(remaps), 'model', 'is')} pointed at the deployment's copies."
             ),
-            "covered_needs_check": (
-                f"Nothing is missing on {target_label}, but {_plural(len(unproven), 'model', 'is')} "
-                "not proven the same file as the deployment's copy."
-                if unproven
-                else f"Nothing is proven missing on {target_label}, "
-                f"but Release catalogue coverage is {catalog.get('coverage') if isinstance(catalog, dict) else 'partial'}."
+            "covered_needs_check": _deployment_needs_check_summary(
+                target_label,
+                remaps=remaps,
+                unproven=unproven,
+                catalog=catalog,
             ),
             "needs_build": f"Cannot run on {target_label} as it is: {_plural(len(payload['blocking']), 'item')} below.",
         }
@@ -439,7 +545,7 @@ def check_cmd(
         raise typer.Exit(code=1)
 
     stale: dict[str, str] = {}
-    object_info, target, own_lookup, dep_catalog = _load_check_target(
+    object_info, target, own_lookup, dep_catalog, check_store_failures = _load_check_target(
         renderer,
         decision=early_decision,
         where=where,
@@ -457,6 +563,8 @@ def check_cmd(
         )
         raise typer.Exit(code=1) from e
     models = cov.resolve_models(uses, object_info, own_lookup)
+    if check_store_failures is not None:
+        check_store_failures(uses, object_info)
     if dep_catalog is not None and dep_catalog.pending_move:
         for model in models:
             if model["status"] == "missing":
@@ -551,7 +659,7 @@ def check_cmd(
     computed_verdict = cov.verdict(blocked, models)
     if (
         not catalog_complete
-        and computed_verdict == "covered"
+        and computed_verdict in ("covered", "covered_with_remaps")
         and (dep_catalog.coverage == "unavailable" or any(ct not in object_info for ct in uses["nodes"]))
     ):
         computed_verdict = "covered_needs_check"

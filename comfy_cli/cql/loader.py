@@ -213,12 +213,12 @@ def read_release_catalog_cache(
     """Return ``(parsed_object_info, raw_bytes, complete)`` from the Release ID cache, or ``None``."""
     raw_path, meta_path = release_catalog_cache_paths(builder_base_url, release_id)
     try:
-        meta_raw = meta_path.read_text(encoding="utf-8")
+        meta_bytes = meta_path.read_bytes()
         raw_bytes = raw_path.read_bytes()
     except OSError:
         return None
     try:
-        meta = json.loads(meta_raw)
+        meta = json.loads(meta_bytes.decode("utf-8"))
         data = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None

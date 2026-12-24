@@ -1363,6 +1363,12 @@ def path_cmd(
     collapsed = bool(result["collapsed"])
     not_searched = bool(result["not_searched"])
 
+    from comfy_cli.cql.loader import last_deployment_catalog
+
+    active_decision = _ACTIVE_NODES_DECISION.get()
+    dep_catalog = last_deployment_catalog() if active_decision is not None and active_decision.is_deployment else None
+    catalog_complete = dep_catalog is None or dep_catalog.coverage == "complete"
+
     payload = {
         "from": from_type,
         "to": to_type,
@@ -1371,9 +1377,11 @@ def path_cmd(
         # complete, type-constrained answer. Any early stop (max_paths, the
         # internal state budget), a frontier still expanding at max_depth, an
         # intermediate state reached by a second route that was not re-explored,
-        # or a query the walk declined outright means paths may be missing, so
-        # the claim is withheld.
-        "exact": bool(exact and not truncated and not depth_limited and not collapsed and not not_searched),
+        # a query the walk declined outright, or an incomplete deployment
+        # Release catalogue means paths may be missing, so the claim is withheld.
+        "exact": bool(
+            exact and catalog_complete and not truncated and not depth_limited and not collapsed and not not_searched
+        ),
         "truncated": truncated,
         "truncated_by": result["truncated_by"],
         "depth_limited": depth_limited,
@@ -1441,6 +1449,11 @@ def path_cmd(
             rprint(f"[dim]Searched to depth {max_depth}; longer paths were not explored.[/dim]")
         elif collapsed:
             rprint("[dim]Equivalent alternate routes were collapsed; this is a sample, not every path.[/dim]")
+        elif not catalog_complete and dep_catalog is not None:
+            rprint(
+                f"[dim]Release catalogue coverage is {sanitize_markup(dep_catalog.coverage)}; "
+                "more paths may exist.[/dim]"
+            )
     _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes path")
 

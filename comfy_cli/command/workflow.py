@@ -3153,7 +3153,11 @@ def _validate_own_models(decision: Any, *, input_path: str | None, dep_catalog: 
     if decision.is_deployment:
         if input_path is not None or dep_catalog is None:
             return None
-        return cloud_own_models.for_deployment(dep_catalog.deployment)
+        return cloud_own_models.for_deployment(
+            dep_catalog.deployment,
+            deployment_id=decision.deployment_id,
+            endpoint_origin=dep_catalog.endpoint_origin,
+        )
     if not cloud_own_models.offline_catalog(input_path) and decision.target is where_module.WhereTarget.CLOUD:
         return cloud_own_models.for_cloud()
     return None
@@ -3520,7 +3524,13 @@ def validate_api_workflow(
                 "is in your Comfy Cloud model library[/dim]"
             )
         if result["valid"]:
-            rprint(f"[bold green]✓[/bold green] workflow is valid ({len(wf_data)} nodes)")
+            if dep_catalog is not None and dep_catalog.coverage != "complete":
+                rprint(
+                    f"[yellow]⚠[/yellow] no preflight errors found ({len(wf_data)} nodes; "
+                    f"Release catalogue coverage is {escape(str(dep_catalog.coverage))})"
+                )
+            else:
+                rprint(f"[bold green]✓[/bold green] workflow is valid ({len(wf_data)} nodes)")
             for w in result["warnings"]:
                 rprint(f"  [yellow]⚠[/yellow] {escape(str(w.get('message', '')))}")
         else:
