@@ -142,7 +142,6 @@ class TestPermanentRefuseCommands:
 
         rc, env = _invoke_json(argv, env=extra_env)
         assert rc == 1
-        expected_reason = "not_yet_supported" if source_kind in {"project", "config"} else None
         _assert_refusal_envelope(
             env,
             code="where_unsupported",
@@ -150,49 +149,45 @@ class TestPermanentRefuseCommands:
             target="deployment:dep-demo-001",
             source=expected_source,
             supported=["local", "cloud"],
-            reason=expected_reason,
+            reason=None,
         )
 
 
-class TestSupportRowGroupRefusals:
-    """Every Support row group in the CLI design refuses with `not_yet_supported` until implemented."""
+@pytest.mark.parametrize("command", ["setup", "set-default", "project"])
+def test_save_and_resolve_deployment_default(command, monkeypatch, tmp_path):
+    from types import SimpleNamespace
 
-    @pytest.mark.parametrize(
-        ("argv", "use_global_where", "expected_command", "expected_supported"),
-        [
-            # Row 9: Saving a default target
-            (["set-default", "--where", "deployment:dep-demo-001"], False, "set-default", ["local", "cloud"]),
-            (["setup", "--non-interactive", "--where", "deployment:dep-demo-001"], False, "setup", ["local", "cloud"]),
-            (["project", "init", "--where", "deployment:dep-demo-001"], False, "project init", ["local", "cloud"]),
-        ],
-        ids=lambda val: "-".join(val[:3]) if isinstance(val, list) else None,
-    )
-    def test_support_command_refuses_with_not_yet_supported_and_zero_requests(
-        self,
-        argv: list[str],
-        use_global_where: bool,
-        expected_command: str,
-        expected_supported: list[str],
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        monkeypatch.chdir(tmp_path)
-        (tmp_path / "wf.json").write_text(json.dumps({"1": {"class_type": "KSampler", "inputs": {}}}))
-        (tmp_path / "ui.json").write_text(json.dumps({"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}))
-        (tmp_path / "m.safetensors").write_bytes(b"weights")
+    from comfy_cli.command import setup
+    from comfy_cli.config_manager import ConfigManager
 
-        full_argv = ["--json", "--where", "deployment:dep-demo-001", *argv] if use_global_where else ["--json", *argv]
-        rc, env = _invoke_json(full_argv)
-        assert rc == 1
-        _assert_refusal_envelope(
-            env,
-            code="where_unsupported",
-            command=expected_command,
-            target="deployment:dep-demo-001",
-            source="global_flag" if use_global_where else "flag",
-            supported=expected_supported,
-            reason="not_yet_supported",
-        )
+    monkeypatch.chdir(tmp_path)
+    config = {}
+    monkeypatch.setattr(ConfigManager(), "set", config.__setitem__)
+    monkeypatch.setattr(ConfigManager(), "get", config.get)
+    target = "deployment:dep-demo-001"
+    if command == "setup":
+        for step in ("_do_project_dir", "_do_preview", "_do_consent"):
+            monkeypatch.setattr(setup, step, lambda *args, **kwargs: None)
+        monkeypatch.setattr(setup, "_auth_api_key_direct", lambda key: True)
+        verified = []
+
+        def load(dep_id):
+            verified.append(dep_id)
+            return SimpleNamespace(coverage="complete")
+
+        monkeypatch.setattr("comfy_cli.cql.loader.load_deployment_catalog", load)
+        rc, env = _invoke_json(["--json", "--where", target, "setup", "-y", "--skip-skills", "--api-key", "test"])
+        assert verified == ["dep-demo-001"]
+    elif command == "project":
+        rc, env = _invoke_json(["--json", "project", "init", "--where", target])
+        assert env["data"]["where_default"] == target
+    else:
+        rc, env = _invoke_json(["--json", "set-default", "--where", target])
+        assert env["data"]["default_where"] == target
+    assert rc == 0, env
+    decision = where_module.resolve_default()
+    assert decision.raw == target
+    assert decision.source == ("project" if command == "project" else "config")
 
 
 class TestReservedInvalidAndHostPortRefusals:

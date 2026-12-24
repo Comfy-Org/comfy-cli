@@ -233,11 +233,13 @@ and the result carries the receipt fields `requested_target`,
 IDs are read from the service's records, never copied from the requested
 string. A submit whose response is lost fails once with
 `deploy_job_submit_unknown` and `job_created: "unknown"`; it is never
-resubmitted. `run`, `jobs status`, `jobs wait`, `download`, every `nodes`
-reader and workflow validation accept a deployment target; other routed
-commands refuse it with `where_unsupported`, commands whose result does
-not depend on the target ignore it, and `--host`/`--port` cannot be
-combined with it. The local/cloud targets emit
+resubmitted. Jobs, transfers, node readers, schema-based edits, validation,
+templates, model folders and captured logs accept deployment targets.
+Library and saved workflow results also include `workspace_id` and
+`account_id`. Save a target with `set-default`, `setup` or `project init`.
+`free` and `system-stats` refuse it with `where_unsupported`. Target-independent
+commands ignore it. Omit `--host` and `--port` when targeting deployments.
+The local/cloud targets emit
 the **same event dialect** and the same envelope framing, but the targets are
 not the same machine and a few things genuinely cannot match. The complete
 list of differences:

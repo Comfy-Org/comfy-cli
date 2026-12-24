@@ -107,7 +107,6 @@ def system_stats_execute(renderer, *, where: str | None = None) -> None:
             decision,
             command="system-stats",
             supported=("local", "cloud"),
-            reason=None,
             message="system-stats reports one machine; a deployment has no single machine",
             hint=f"use `comfy deploy status {decision.deployment_id}` for deployment health",
         )
@@ -149,7 +148,6 @@ def free_execute(
             decision,
             command="free",
             supported=("local", "cloud"),
-            reason=None,
             message="free addresses one machine; a deployment has no single machine",
             hint=f"use `comfy deploy status {decision.deployment_id}` for deployment health",
         )
