@@ -195,31 +195,6 @@ class TestSupportRowGroupRefusals:
                 "workflow reset-doc",
                 ["local", "cloud"],
             ),
-            # Row 6: Models available to the deployment
-            (
-                ["model", "list-folders", "--where", "deployment:dep-demo-001"],
-                False,
-                "model list-folders",
-                ["local", "cloud"],
-            ),
-            (
-                ["model", "list-folder", "loras", "--where", "deployment:dep-demo-001"],
-                False,
-                "model list-folder",
-                ["local", "cloud"],
-            ),
-            (
-                ["models", "list-folders", "--where", "deployment:dep-demo-001"],
-                False,
-                "models list-folders",
-                ["local", "cloud"],
-            ),
-            (
-                ["models", "list-folder", "loras", "--where", "deployment:dep-demo-001"],
-                False,
-                "models list-folder",
-                ["local", "cloud"],
-            ),
             # Row 8: Workspace library and saved workflows
             (["assets", "library", "ls", "--where", "deployment:dep-demo-001"], False, "assets library ls", ["cloud"]),
             (

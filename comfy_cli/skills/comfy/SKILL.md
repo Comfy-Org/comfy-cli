@@ -150,10 +150,16 @@ target. A submit whose answer is lost reports
 charged, so do not submit again until a job check positively confirms
 no job was created.
 
+
 For `run-template`, `generate` and the multi-job `run-cli` demo, put the
 target before the command, e.g. `comfy --where deployment:<id> run-template NAME`.
 Deployment generation requires a partner-node mapping (`emit_supported` in
 `generate list`). Check consent before running paid nodes.
+
+Use `comfy models list-folder checkpoints --where deployment:<id>` to see
+Release choices, ready additions, and workspace files when the deployment reads
+that store. Check `catalog.coverage` before concluding a file is absent.
+
 
 `COMFY_WHERE` picks the backend; `COMFY_LOCAL_URL` sets the **local
 address** for every command when it isn't `127.0.0.1:8188` (e.g. a ComfyUI
