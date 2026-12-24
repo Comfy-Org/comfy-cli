@@ -160,19 +160,13 @@ class TestSupportRowGroupRefusals:
     @pytest.mark.parametrize(
         ("argv", "use_global_where", "expected_command", "expected_supported"),
         [
-            # Row 1: Run and jobs
-            (["run", "--workflow", "wf.json", "--where", "deployment:dep-demo-001"], False, "run", ["local", "cloud"]),
+            # Row 1: Run and jobs (`run`, `jobs status`, `jobs wait` support
+            # deployment targets since PR 3 and are covered by
+            # test_deployment_run_jobs_download.py; the rest still refuse.)
             (["run-template", "flux_schnell"], True, "run-template", ["local"]),
             (["run-cli", "--no-pause"], True, "run-cli", ["local"]),
             (["generate", "list"], True, "generate", ["cloud"]),
             (["jobs", "ls", "--where", "deployment:dep-demo-001"], False, "jobs ls", ["local", "cloud"]),
-            (
-                ["jobs", "status", "job-1", "--where", "deployment:dep-demo-001"],
-                False,
-                "jobs status",
-                ["local", "cloud"],
-            ),
-            (["jobs", "wait", "job-1", "--where", "deployment:dep-demo-001"], False, "jobs wait", ["local", "cloud"]),
             (["jobs", "watch", "job-1", "--where", "deployment:dep-demo-001"], False, "jobs watch", ["local", "cloud"]),
             (
                 ["jobs", "cancel", "job-1", "--where", "deployment:dep-demo-001"],
@@ -186,9 +180,9 @@ class TestSupportRowGroupRefusals:
                 "_watch _watch-job",
                 ["local", "cloud"],
             ),
-            # Row 2: Inputs and outputs
+            # Row 2: Inputs and outputs (`download` supports deployment targets
+            # since PR 3; `upload`/`assets push` still refuse.)
             (["upload", "in.png", "--where", "deployment:dep-demo-001"], False, "upload", ["local", "cloud"]),
-            (["download", "job-1", "--where", "deployment:dep-demo-001"], False, "download", ["local", "cloud"]),
             (["assets", "push", "--where", "deployment:dep-demo-001"], False, "assets push", ["local", "cloud"]),
             # Row 4: Validation and checks (remaining unimplemented commands)
             (["workflow", "models", "wf.json"], True, "workflow models", ["local"]),

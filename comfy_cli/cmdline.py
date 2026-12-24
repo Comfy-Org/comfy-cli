@@ -1991,7 +1991,7 @@ def run(
         typer.Option(
             "--where",
             show_default=False,
-            help="Routing target: 'local' or 'cloud'.",
+            help="Routing target: 'local', 'cloud', or 'deployment:<id>'.",
         ),
     ] = None,
     api_key: Annotated[
@@ -2097,6 +2097,17 @@ def run(
             ),
         ),
     ] = None,
+    allow_upload: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allow-upload",
+            show_default=False,
+            help=(
+                "Deployment targets only: upload a missing local input file only if its hash is this one "
+                "(a refused run's `details.missing[].hash`). Repeatable. Any other missing file is refused."
+            ),
+        ),
+    ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     # Snapshot kwargs before the body mutates api_key/host/port — analytics should record what user actually supplied.
@@ -2130,14 +2141,11 @@ def run(
         try:
             decision = where_module.resolve(flag=where, config_value=config.get(where_module.CONFIG_KEY_WHERE_DEFAULT))
         except ValueError as e:
-            raise where_module.where_error_exit(e, command="run", supported=("local", "cloud")) from e
+            raise where_module.where_error_exit(e, command="run", supported=("local", "cloud", "deployment")) from e
 
         where_module.refuse_host_port_for_deployment(
-            decision, host=host, port=port, command="run", supported=("local", "cloud")
+            decision, host=host, port=port, command="run", supported=("local", "cloud", "deployment")
         )
-        # Deployment-targeted `run` lands in the third PR of the deployment-targets
-        # wave; refuse cleanly here so a standalone build never falls back to local or cloud.
-        where_module.refuse_deployment_target(decision, command="run", supported=("local", "cloud"))
 
         # The routing target is now known, so every downstream error envelope
         # can carry it. Explicit ``emit(..., where=...)`` calls still win; this
@@ -2147,7 +2155,7 @@ def run(
         # Record the RESOLVED routing target so submission analytics can tell a
         # cloud run from a local one even when --where was defaulted (the raw
         # `where` kwarg is None then). Rides on the execution_success/_error events.
-        _track_props["target"] = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
+        _track_props["target"] = decision.target.value
 
         if client_id is not None and not client_id.strip():
             renderer.error(
@@ -2256,7 +2264,31 @@ def run(
             )
             raise typer.Exit(code=1)
 
-        if decision.target is where_module.WhereTarget.CLOUD:
+        if decision.is_deployment:
+            if client_id:
+                renderer.error(
+                    code="client_id_rejected",
+                    message="--client-id addresses a local ComfyUI socket and has no meaning on a deployment target",
+                    hint="drop --client-id for a deployment target",
+                    details={"reason": "deployment"},
+                )
+                raise typer.Exit(code=1)
+            # No `return`: falling through to the try's `else` fires
+            # `execution_success`, like the cloud branch below.
+            run_inner.execute_deployment(
+                workflow,
+                decision=decision,
+                wait=wait,
+                verbose=verbose,
+                timeout=timeout,
+                notify=effective_notify,
+                print_prompt=print_prompt,
+                preloaded=preloaded,
+                allow_spend=allow_spend,
+                output_node_ids=target_ids,
+                allow_upload=allow_upload,
+            )
+        elif decision.target is where_module.WhereTarget.CLOUD:
             where_module.cloud_preflight_or_exit()
             # Cloud path uses HTTPS + Bearer auth; host/port aren't applicable.
             # NOTE: do NOT `return` here — falling through to the try's `else`
@@ -2505,7 +2537,7 @@ def download(
     ] = None,
     where: Annotated[
         str | None,
-        typer.Option("--where", show_default=False, help="Routing target: 'local' or 'cloud'."),
+        typer.Option("--where", show_default=False, help="Routing target: 'local', 'cloud', or 'deployment:<id>'."),
     ] = None,
     url_only: Annotated[
         bool,
@@ -2522,10 +2554,61 @@ def download(
     try:
         decision = where_module.resolve(flag=where, config_value=config.get(where_module.CONFIG_KEY_WHERE_DEFAULT))
     except ValueError as e:
-        raise where_module.where_error_exit(e, command="download", supported=("local", "cloud")) from e
+        raise where_module.where_error_exit(e, command="download", supported=("local", "cloud", "deployment")) from e
 
-    # Deployment-targeted `download` lands in the third PR of the deployment-targets wave.
-    where_module.refuse_deployment_target(decision, command="download", supported=("local", "cloud"))
+    if decision.is_deployment:
+        renderer.where = None
+        from pathlib import Path as _Path
+
+        from comfy_cli import deployment_target
+        from comfy_cli.deploy_api_errors import DeployAPIError
+        from comfy_cli.deploy_download import OutputDownloadRequest, download_job_outputs
+
+        if not prompt_id:
+            renderer.error(
+                code="download_no_prompt",
+                message="No prompt_id provided",
+                hint="pass a prompt_id argument for the deployment job to download",
+            )
+            raise typer.Exit(code=1)
+        try:
+            context = deployment_target.load_context(decision, renderer=renderer, command="download")
+            job = deployment_target.get_job(context, prompt_id)
+        except DeployAPIError as e:
+            from comfy_cli.cql.loader import last_deployment_catalog
+
+            where_module.emit_deployment_preflight_error(
+                renderer, e, decision=decision, command="download", catalog_result=last_deployment_catalog()
+            )
+            raise typer.Exit(code=1) from e
+        receipt = deployment_target.receipt_fields(decision, context.catalog, job)
+        status, _raw = deployment_target.gateway_status(job)
+        outputs = job.get("outputs") if isinstance(job.get("outputs"), list) else []
+        if url_only:
+            renderer.emit(
+                {"prompt_id": prompt_id, "urls": [o.get("url") for o in outputs if isinstance(o, dict)], **receipt},
+                command="download",
+                where=None,
+            )
+            return
+        if status != "completed":
+            renderer.error(
+                code="download_no_outputs",
+                message=f"Deployment job {prompt_id} is {status}, so it has no outputs to download yet",
+                hint=f"wait for the job with `comfy jobs wait {prompt_id} --where {decision.raw}`",
+                details={"prompt_id": prompt_id, **receipt},
+            )
+            raise typer.Exit(code=1)
+        out = _Path(out_dir or "outputs")
+        downloaded = download_job_outputs(
+            OutputDownloadRequest(tuple(outputs), context.endpoint_origin, context.token, out), renderer
+        )
+        renderer.emit(
+            {"prompt_id": prompt_id, "files": downloaded, "status": "completed", **receipt},
+            command="download",
+            where=None,
+        )
+        return
 
     effective_where = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     # As in `upload`: stamped once routing resolves, so the preflight failure

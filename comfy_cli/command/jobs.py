@@ -1509,12 +1509,15 @@ def status_cmd(
     port: Annotated[int | None, typer.Option()] = None,
     where: Annotated[
         str | None,
-        typer.Option("--where", help="'local' (default) or 'cloud'."),
+        typer.Option("--where", help="'local' (default), 'cloud', or 'deployment:<id>'."),
     ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
-    if _stamp_where(renderer, where, command="jobs status", host=host, port=port) == "cloud":
+    _label = _stamp_where(renderer, where, command="jobs status", host=host, port=port, allow_deployment=True)
+    if _label == "deployment":
+        return _deployment_status(prompt_id, _deployment_decision(where, command="jobs status"))
+    if _label == "cloud":
         return _cloud_status(prompt_id)
 
     with report_usage_error(renderer, command="jobs status"):
@@ -1973,7 +1976,9 @@ def wait_cmd(
     ] = None,
     host: Annotated[str | None, typer.Option()] = None,
     port: Annotated[int | None, typer.Option()] = None,
-    where: Annotated[str | None, typer.Option("--where", help="'local' (default) or 'cloud'.")] = None,
+    where: Annotated[
+        str | None, typer.Option("--where", help="'local' (default), 'cloud', or 'deployment:<id>'.")
+    ] = None,
     poll_interval: Annotated[
         float,
         typer.Option("--poll-interval", help="Seconds between status polls (these are long jobs; don't hammer)."),
@@ -1983,8 +1988,10 @@ def wait_cmd(
     cloud_project: CloudProjectOption = None,
 ):
     renderer = get_renderer()
-    where_label = _stamp_where(renderer, where, command="jobs wait", host=host, port=port)
+    where_label = _stamp_where(renderer, where, command="jobs wait", host=host, port=port, allow_deployment=True)
     cloud = where_label == "cloud"
+    deployment = where_label == "deployment"
+    deployment_decision = _deployment_decision(where, command="jobs wait") if deployment else None
 
     ids = list(prompt_ids or [])
     if wait_all:
@@ -2003,7 +2010,7 @@ def wait_cmd(
     server_up = False
     if cloud:
         cloud_preflight_or_exit()
-    else:
+    elif not deployment:
         with report_usage_error(renderer, command="jobs wait"):
             h, p = _resolve_host_port(host, port)
         server_up = _server_or_error(h, p, raise_on_missing=False)
@@ -2012,6 +2019,9 @@ def wait_cmd(
     deadline = start + timeout
 
     def fetch(pid: str) -> dict | None:
+        if deployment:
+            assert deployment_decision is not None
+            return _deployment_snapshot(pid, deployment_decision)
         return _wait_fetch_snapshot(pid, cloud=cloud, host=h, port=p, server_up=server_up)
 
     if renderer.is_pretty():
@@ -2043,6 +2053,10 @@ def wait_cmd(
             # The --output-node-ids verdict of a targeted cloud job: the row
             # is the whole result of the wait, so it carries the verdict too.
             row["warnings"] = snap["warnings"]
+        if deployment:
+            for key in ("requested_target", "selection_mode", "job_backend", "deployment_id", "release_id", "catalog"):
+                if key in snap:
+                    row[key] = snap[key]
         jobs_list.append(row)
 
     completed = sum(1 for r in jobs_list if r["status"] == "completed")
@@ -2062,8 +2076,17 @@ def wait_cmd(
     if renderer.is_pretty():
         _render_wait_pretty(summary)
 
+    if deployment:
+        summary = {
+            **summary,
+            **{
+                k: jobs_list[0][k]
+                for k in ("requested_target", "selection_mode", "job_backend", "deployment_id", "release_id", "catalog")
+                if jobs_list and k in jobs_list[0]
+            },
+        }
     if failed == 0 and cancelled == 0 and timed_out == 0:
-        renderer.emit(summary, command="jobs wait", where=where_label)
+        renderer.emit(summary, command="jobs wait", where=None if deployment else where_label)
         return
 
     # Literal codes (not a variable) so the error-code registry ratchet can
@@ -3197,21 +3220,65 @@ def _stamp_where(
     command: str = "jobs",
     host: str | None = None,
     port: int | None = None,
+    allow_deployment: bool = False,
 ) -> str:
     """Resolve this invocation's routing target and stamp it on the renderer."""
     from comfy_cli import where as where_module
 
     decision = _resolve_jobs_decision(where, command=command)
-    where_module.refuse_host_port_for_deployment(
-        decision, host=host, port=port, command=command, supported=("local", "cloud")
-    )
-    # Deployment-targeted `jobs status` and `jobs wait` land in the third PR of
-    # the deployment-targets wave; `jobs ls`, `jobs watch`, and `jobs cancel`
-    # are deferred to the remaining Support-commands slice.
-    where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
+    supported = ("local", "cloud", "deployment") if allow_deployment else ("local", "cloud")
+    where_module.refuse_host_port_for_deployment(decision, host=host, port=port, command=command, supported=supported)
+    if decision.is_deployment:
+        if allow_deployment:
+            renderer.where = None
+            return "deployment"
+        # `jobs ls`, `jobs watch`, and `jobs cancel` with a deployment target
+        # are deferred to the remaining Support-commands slice (AUO-16).
+        where_module.refuse_deployment_target(decision, command=command, supported=("local", "cloud"))
     label = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     renderer.where = label
     return label
+
+
+def _deployment_decision(where: str | None, *, command: str):
+    return _resolve_jobs_decision(where, command=command)
+
+
+def _deployment_snapshot(prompt_id: str, decision) -> dict:
+    """One deployment-host job read as a ``jobs status`` snapshot with receipt fields."""
+    from comfy_cli import deployment_target
+    from comfy_cli.deploy_api_errors import DeployAPIError
+
+    renderer = get_renderer()
+    try:
+        context = deployment_target.load_context(decision, renderer=renderer, command="jobs status")
+        job = deployment_target.get_job(context, prompt_id)
+    except DeployAPIError as e:
+        from comfy_cli import where as where_module
+        from comfy_cli.cql.loader import last_deployment_catalog
+
+        where_module.emit_deployment_preflight_error(
+            renderer, e, decision=decision, command="jobs status", catalog_result=last_deployment_catalog()
+        )
+        raise typer.Exit(code=1) from e
+    status, raw = deployment_target.gateway_status(job)
+    outputs = job.get("outputs") if isinstance(job.get("outputs"), list) else []
+    receipt = deployment_target.receipt_fields(decision, context.catalog, job)
+    return {
+        "prompt_id": prompt_id,
+        "status": status,
+        "status_raw": raw,
+        "outputs": outputs,
+        **receipt,
+    }
+
+
+def _deployment_status(prompt_id: str, decision) -> None:
+    renderer = get_renderer()
+    snap = _deployment_snapshot(prompt_id, decision)
+    if renderer.is_pretty():
+        renderer.console().print(f"[bold]{snap['status']}[/bold] job {prompt_id} on deployment {snap['deployment_id']}")
+    renderer.emit(snap, command="jobs status", where=None)
 
 
 def _cloud_job_to_row(j: dict) -> JobRow:
