@@ -168,7 +168,7 @@ The stream always ends with exactly one line of `type: "envelope"`:
 | `ok`      | bool         | `true` on success, `false` on failure                           |
 | `command` | str          | The subcommand (`"run"`)                                        |
 | `version` | str          | comfy-cli version                                               |
-| `where`   | str \| null  | Target this invocation was routed to: `"local"` or `"cloud"`. Set as soon as routing resolves, so client-side failures that never reach that backend still carry it (e.g. `workflow_not_found`). `null` for commands that don't route, and for errors raised *before* routing resolves (e.g. `where_invalid`). |
+| `where`   | str \| null  | Target this invocation was routed to: `"local"` or `"cloud"`. Set as soon as routing resolves, so client-side failures that never reach that backend still carry it (e.g. `workflow_not_found`). `null` for commands that don't route, for errors raised *before* routing resolves (e.g. `where_invalid`), and for every deployment-targeted invocation (`--where deployment:<id>`), which names its target in the receipt fields instead. |
 | `data`    | dict \| null | Result payload on success (see [Success envelope](#success-envelope)) |
 | `error`   | dict \| null | Error object on failure (see [Error object](#error-object))     |
 
@@ -221,9 +221,22 @@ envelope, and the exit-code mapping — is identical on both targets.
 
 ## Per-target differences
 
-`comfy run` has two execution targets — `--where local` (the default: an HTTP
-submit plus a WebSocket session against a ComfyUI server you run) and
-`--where cloud` (an HTTPS submit plus polling against Comfy Cloud). They emit
+`comfy run` has three execution targets — `--where local` (the default: an HTTP
+submit plus a WebSocket session against a ComfyUI server you run),
+`--where cloud` (an HTTPS submit plus polling against Comfy Cloud), and
+`--where deployment:<id>` (a submit to a managed deployment's endpoint,
+preflighted against that deployment's Release catalogue). A deployment is
+not a routing alias: the envelope stays `envelope/1` with `where: null`,
+and the result carries the receipt fields `requested_target`,
+`selection_mode` (`explicit`), `job_backend` (`gateway`), `deployment_id`,
+`release_id`, `prompt_id`, and `catalog` (`{release_id, coverage}`). The
+IDs are read from the service's records, never copied from the requested
+string. A submit whose response is lost fails once with
+`deploy_job_submit_unknown` and `job_created: "unknown"`; it is never
+resubmitted. `run`, `jobs status`, `jobs wait`, `download`, every `nodes`
+reader and workflow validation accept a deployment target; other commands
+refuse it with `where_unsupported`, and `--host`/`--port` cannot be
+combined with it. The local/cloud targets emit
 the **same event dialect** and the same envelope framing, but the targets are
 not the same machine and a few things genuinely cannot match. The complete
 list of differences:

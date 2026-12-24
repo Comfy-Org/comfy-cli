@@ -133,6 +133,17 @@ comfy --json cloud whoami   # signed_in, auth_method, base_url
 If the user is signed in, commands auto-route to cloud — just run them
 without `--where`. Mention routing only when the user asks to switch.
 
+A managed deployment is a third target: `--where deployment:<id>` (also
+via `COMFY_WHERE`). `run`, `jobs status`, `jobs wait`, `download`, every
+`nodes` reader and workflow validation support it; the envelope's `where`
+is `null` and the result carries `requested_target`, `deployment_id`,
+`release_id` and `catalog` receipt fields. Other commands refuse a
+deployment target with `where_unsupported` rather than falling back to
+cloud or local. `--host`/`--port` cannot be combined with a deployment
+target. A submit whose answer is lost reports
+`deploy_job_submit_unknown` once — check the deployment's jobs before
+submitting again; never resubmit blindly.
+
 `COMFY_WHERE` picks the backend; `COMFY_LOCAL_URL` sets the **local
 address** for every command when it isn't `127.0.0.1:8188` (e.g. a ComfyUI
 started outside comfy-cli): `export COMFY_LOCAL_URL=http://127.0.0.1:8189`
