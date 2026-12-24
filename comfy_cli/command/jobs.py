@@ -1936,11 +1936,10 @@ def _wait_loop(prompt_ids, fetch, *, poll_interval: float, deadline: float, rend
     return snapshots, pending
 
 
-def _gather_waitable_ids(cloud: bool) -> list[str]:
-    """Every non-terminal locally-tracked prompt_id whose ``where`` matches routing."""
+def _gather_waitable_ids(cloud: bool, *, host: str | None, port: int | None) -> list[str]:
+    """Every non-terminal tracked prompt_id for the resolved wait target."""
     from comfy_cli import jobs_state
 
-    want = "cloud" if cloud else "local"
     out: list[str] = []
     try:
         paths = sorted(jobs_state.state_dir().glob("*.json"))
@@ -1948,7 +1947,12 @@ def _gather_waitable_ids(cloud: bool) -> list[str]:
         return out
     for path in paths:
         st = jobs_state.read(path.stem)
-        if st is None or st.where != want or st.is_terminal:
+        if st is None or st.is_terminal:
+            continue
+        if cloud:
+            if st.where != "cloud":
+                continue
+        elif host is None or port is None or not _record_answers_for_local_target(st, path.stem, host=host, port=port):
             continue
         out.append(st.prompt_id)
     return out
@@ -2005,9 +2009,14 @@ def wait_cmd(
     where_label = _stamp_where(renderer, where)
     cloud = where_label == "cloud"
 
+    h: str | None = None
+    p: int | None = None
     ids = list(prompt_ids or [])
     if wait_all:
-        ids.extend(_gather_waitable_ids(cloud))
+        if not cloud:
+            with report_usage_error(renderer, command="jobs wait"):
+                h, p = _resolve_host_port(host, port)
+        ids.extend(_gather_waitable_ids(cloud, host=h, port=p))
     ids = list(dict.fromkeys(ids))  # de-dup, preserve order
     if not ids:
         renderer.error(
@@ -2017,14 +2026,13 @@ def wait_cmd(
         )
         raise typer.Exit(code=2)
 
-    h: str | None = None
-    p: int | None = None
     server_up = False
     if cloud:
         cloud_preflight_or_exit()
     else:
-        with report_usage_error(renderer, command="jobs wait"):
-            h, p = _resolve_host_port(host, port)
+        if h is None or p is None:
+            with report_usage_error(renderer, command="jobs wait"):
+                h, p = _resolve_host_port(host, port)
         server_up = _server_or_error(h, p, raise_on_missing=False)
 
     start = time.time()

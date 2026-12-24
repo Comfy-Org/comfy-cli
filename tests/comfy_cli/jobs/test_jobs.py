@@ -3875,6 +3875,67 @@ def test_wait_cmd_any_error_exits_one(monkeypatch):
     assert r.exit_code == 1, r.output
 
 
+def test_wait_cmd_all_discovers_only_jobs_for_the_resolved_local_target(monkeypatch, tmp_path):
+    """`--all --port 8188` must not wait forever on another local server's job."""
+    from typer.testing import CliRunner
+
+    from comfy_cli import jobs_state
+
+    current = jobs_state.new(
+        prompt_id="current-target",
+        client_id="client",
+        workflow="workflow.json",
+        where="local",
+        host="127.0.0.1",
+        port=8188,
+    )
+    other = jobs_state.new(
+        prompt_id="other-target",
+        client_id="client",
+        workflow="workflow.json",
+        where="local",
+        host="127.0.0.1",
+        port=8199,
+    )
+    states = {current.prompt_id: current, other.prompt_id: other}
+    reads = {current.prompt_id: 0, other.prompt_id: 0}
+    for prompt_id in states:
+        (tmp_path / f"{prompt_id}.json").touch()
+
+    def read(prompt_id):
+        reads[prompt_id] += 1
+        state = states[prompt_id]
+        # Discovery sees both records in flight. By the time polling starts,
+        # each watcher has recorded its terminal result.
+        state.status = "running" if reads[prompt_id] == 1 else "completed"
+        return state
+
+    monkeypatch.setattr(jobs_state, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(jobs_state, "read", read)
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: False)
+
+    result = CliRunner().invoke(
+        jobs_mod.app,
+        [
+            "wait",
+            "--all",
+            "--where",
+            "local",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8188",
+            "--poll-interval",
+            "0",
+            "--timeout",
+            "0",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert reads == {"current-target": 2, "other-target": 1}
+
+
 @pytest.mark.parametrize("structured_key", ["error", "execution_error"])
 def test_wait_cmd_error_row_carries_structured_failure(monkeypatch, capsys, structured_key):
     """The wait result must diagnose the failed node without a status call."""
