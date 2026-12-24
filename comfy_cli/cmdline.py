@@ -2653,8 +2653,8 @@ def run_cli(
         typer.Option("--no-cleanup", help="Keep the temporary demo workflow file after the run."),
     ] = False,
 ):
-    # Deployment-targeted `run-cli` is deferred to the remaining Support-commands slice.
-    where_module.refuse_ambient_deployment_target(command="run-cli", supported=("local",))
+    # The demo's children inherit the resolved target, including saved defaults.
+    where_module.ambient_deployment(command="run-cli", supported=("local", "deployment"))
     effective_pause = 0.0 if no_pause else pause_seconds
     raise typer.Exit(
         code=run_cli_inner.execute(pause_seconds=effective_pause, no_cleanup=no_cleanup, show_agent=show_agent)

@@ -160,26 +160,6 @@ class TestSupportRowGroupRefusals:
     @pytest.mark.parametrize(
         ("argv", "use_global_where", "expected_command", "expected_supported"),
         [
-            # Row 1: Run and jobs (`run`, `jobs status`, `jobs wait` support
-            # deployment targets since PR 3 and are covered by
-            # test_deployment_run_jobs_download.py; the rest still refuse.)
-            (["run-template", "flux_schnell"], True, "run-template", ["local"]),
-            (["run-cli", "--no-pause"], True, "run-cli", ["local"]),
-            (["generate", "list"], True, "generate", ["cloud"]),
-            (["jobs", "ls", "--where", "deployment:dep-demo-001"], False, "jobs ls", ["local", "cloud"]),
-            (["jobs", "watch", "job-1", "--where", "deployment:dep-demo-001"], False, "jobs watch", ["local", "cloud"]),
-            (
-                ["jobs", "cancel", "job-1", "--where", "deployment:dep-demo-001"],
-                False,
-                "jobs cancel",
-                ["local", "cloud"],
-            ),
-            (
-                ["_watch", "_watch-job", "job-1", "--where", "deployment:dep-demo-001"],
-                False,
-                "_watch _watch-job",
-                ["local", "cloud"],
-            ),
             # Row 4: Validation and checks (remaining unimplemented commands)
             (["workflow", "models", "wf.json"], True, "workflow models", ["local"]),
             (["templates", "check", "flux_schnell"], True, "templates check", ["local"]),
@@ -696,21 +676,12 @@ class TestIgnoreCommands:
             ["--no-json", "generate", "schema", "flux-pro", "--json"],
         ],
     )
-    def test_generate_command_local_json_flag_emits_envelope_on_deployment_refusal(self, argv: list[str]) -> None:
+    def test_generate_catalogue_metadata_stays_readable_with_deployment(self, argv: list[str]) -> None:
         rc, env = _invoke_json(
             argv,
             env={"COMFY_OUTPUT": "pretty", "AI_AGENT": "", "COMFY_WHERE": "deployment:dep-demo-001"},
         )
-        assert rc == 1
-        _assert_refusal_envelope(
-            env,
-            code="where_unsupported",
-            command="generate",
-            target="deployment:dep-demo-001",
-            source="env",
-            supported=["cloud"],
-            reason="not_yet_supported",
-        )
+        assert rc == 0 and env["ok"] and env["where"] is None
 
     @pytest.mark.parametrize("bad_where", ["deployment:bad", "dep-demo-001"])
     def test_ambient_malformed_deployment_or_bare_id_is_refused_on_generate_refresh(

@@ -249,8 +249,7 @@ def register_with(parent: typer.Typer) -> None:
         if _tail_requests_json(ctx.args):
             renderer.force_json()
         try:
-            # Deployment-targeted `generate` is deferred to the remaining Support-commands slice.
-            where_module.refuse_ambient_deployment_target(command="generate", supported=("cloud",))
+            decision = where_module.ambient_deployment(command="generate", supported=("cloud", "deployment"))
         finally:
             if not renderer._envelope_emitted:
                 renderer.mode = prev_mode
@@ -277,6 +276,27 @@ def register_with(parent: typer.Typer) -> None:
         if target == "refresh":
             tracking.track_event("generate:refresh")
             return _refresh()
+        if decision and target in {"upload", "resume"}:
+            try:
+                remaining, meta = _separate_meta_flags(extra)
+            except schema.SchemaError as exc:
+                _fail(code="generate_bad_args", message=str(exc))
+                raise typer.Exit(1) from exc
+            renderer = _renderer_for(meta)
+            if target == "upload" and remaining:
+                from comfy_cli.command.transfer import execute_upload
+                from comfy_cli.deployment_target import load_context
+
+                execute_upload(
+                    remaining, deployment=load_context(decision, renderer=renderer, command="generate upload")
+                )
+                return
+            if target == "resume" and len(remaining) >= 2:
+                from comfy_cli.command.jobs import watch_cmd
+
+                return watch_cmd(remaining[1], where=decision.raw)
+            renderer.error(code="generate_bad_args", message="Expected upload <file> or resume <model> <job_id>")
+            raise typer.Exit(1)
         if target == "upload":
             tracking.track_event("generate:upload")
             return _upload(extra)
@@ -292,6 +312,10 @@ def register_with(parent: typer.Typer) -> None:
             consent_action = extra[0] if extra and not extra[0].startswith("-") else None
             tracking.track_event("generate:consent", {"action": consent_action})
             return _consent(extra)
+        if decision:
+            if _tail_requests_json(extra):
+                renderer.force_json()
+            return _generate(target, extra, deployment=decision)
         _generate(target, extra)
 
 
@@ -529,7 +553,21 @@ def _consent(extra_args: list[str]) -> None:
         rprint("[dim]Persist always-proceed with `comfy generate consent always`.[/dim]")
 
 
-def _generate(model: str, extra_args: list[str]) -> None:
+def _emit_graph(deployment, renderer):
+    if deployment:
+        from comfy_cli.cql.engine import Graph
+        from comfy_cli.deployment_target import load_context
+
+        context = load_context(deployment, renderer=renderer, command="generate")
+        graph = Graph.from_object_info(context.catalog.object_info)
+        graph._try_default_annotations()
+        return graph
+    from comfy_cli.command.workflow import _get_graph
+
+    return _get_graph(None, None, None)
+
+
+def _generate(model: str, extra_args: list[str], *, deployment=None) -> None:
     # --help short-circuits before tracking — it's a help-display action, not an execution attempt.
     # If the model is unknown, fall through so the tracking path records the schema error.
     asks_help = any(a in {"--help", "-h"} for a in extra_args)
@@ -628,7 +666,6 @@ def _generate(model: str, extra_args: list[str]) -> None:
                     # `templates fetch --emit-ops`. The graph loads through the
                     # same resilient path every workflow edit verb uses
                     # (COMFY_OBJECT_INFO_FILE honored, cache fallback).
-                    from comfy_cli.command.workflow import _get_graph
 
                     actor = meta.get("actor") if isinstance(meta.get("actor"), str) else "cli"
                     try:
@@ -642,7 +679,7 @@ def _generate(model: str, extra_args: list[str]) -> None:
                             kind="schema",
                         )
                     try:
-                        graph = _get_graph(None, None, None)
+                        graph = _emit_graph(deployment, renderer)
                     except typer.Exit as e:
                         # _get_graph already rendered cql_no_graph; only the
                         # generate:error record is owed here, or generate:start
@@ -748,6 +785,35 @@ def _generate(model: str, extra_args: list[str]) -> None:
         except SpendNotConfirmed as e:
             _track_error("consent", e)
             raise typer.Exit(code=1) from e
+
+        if deployment:
+            from comfy_cli.command.run import execute_deployment
+
+            name = str(gen_props["model_alias"] or ep.id)
+            try:
+                graph = emit.build_workflow(name, values, output_prefix=str(meta.get("output-prefix", "generate")))
+            except emit.EmitError as exc:
+                _bail(_track_error, exc, code="emit_workflow_unsupported_model", message=str(exc), kind="schema")
+            try:
+                timeout = int(meta.get("timeout", "300"))
+            except ValueError as exc:
+                _bail(
+                    _track_error,
+                    exc,
+                    code="generate_timeout_invalid",
+                    message="Expected an integer timeout",
+                    kind="schema",
+                )
+            return execute_deployment(
+                None,
+                decision=deployment,
+                preloaded=(graph, name, False, False),
+                wait=not do_async,
+                allow_spend=True,
+                timeout=timeout,
+                output_dir=download or "outputs",
+                api_key=meta.get("api-key"),
+            )
 
         try:
             api_key = client.resolve_api_key(meta.get("api-key") if isinstance(meta.get("api-key"), str) else None)
