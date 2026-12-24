@@ -751,9 +751,11 @@ def delete_nodes_cmd(
     ops: list[dict] = []
     try:
         targets = [int(raw) if raw.lstrip("-").isdigit() else raw for raw in map(str.strip, nodes)]
-        workflow_ops.preflight_targets(workflow, graph, *targets)
+        targets = workflow_ops.preflight_targets(workflow, graph, *targets)
         for node_id in targets:
-            workflow, op = workflow_ops.delete_node(workflow, graph, node_id, actor=actor, base_version=base_version)
+            workflow, op = workflow_ops.delete_resolved_node(
+                workflow, graph, node_id, actor=actor, base_version=base_version
+            )
             ops.append(op)
     except node_address.AmbiguousNodeAddress as e:
         _emit_edit_error(renderer, e, hint="", message_prefix="batch failed: ")

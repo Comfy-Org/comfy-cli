@@ -3253,6 +3253,11 @@ def delete_node(
     exist (see :func:`_enrich_resolution_error`)."""
     _refuse_ambiguous(workflow, node_id)
     node_id = _template_id(workflow, node_id, graph)
+    return delete_resolved_node(workflow, graph, node_id, actor=actor, base_version=base_version)
+
+
+def delete_resolved_node(workflow: dict, graph, node_id: Any, *, actor: str, base_version: int) -> tuple[dict, dict]:
+    """Delete a preflighted target without expanding a now-missing literal again."""
     try:
         return _delete_node_impl(workflow, graph, node_id, actor=actor, base_version=base_version)
     except ValueError as e:
@@ -3832,10 +3837,41 @@ def _split_ref_slot(spec_val: str, aliases: dict[str, Any]) -> tuple[Any, Any]:
     return resolve_ref(node_part, aliases), slot
 
 
-def preflight_targets(workflow: dict, graph, *targets: Any) -> None:
+def preflight_targets(workflow: dict, graph, *targets: Any, widget_spec: dict | None = None) -> tuple:
     """Check literal and expanded targets before earlier edits can erase a collision."""
     _refuse_ambiguous(workflow, *targets)
-    _template_ids(workflow, graph, *targets)
+    resolved = _template_ids(workflow, graph, *targets)
+    for target in targets:
+        matches = inserted_candidates(workflow, target)
+        if not matches:
+            continue
+        literal = _find_by_str(workflow, str(target)) is not None
+        if literal and widget_spec is None:
+            continue
+        try:
+            if len(matches) > 1:
+                raise node_address.AmbiguousNodeAddress(str(target), [[match] for match in matches])
+            _refuse_ambiguous(workflow, matches[0])
+        except node_address.AmbiguousNodeAddress as collision:
+            if not literal or widget_spec is None:
+                raise
+            # Only probe when a retry would be ambiguous. Use the real
+            # widget validation on a copy so valid literal writes still win.
+            try:
+                _set_widget_impl(
+                    copy.deepcopy(workflow),
+                    graph,
+                    target,
+                    widget_spec["widget"],
+                    widget_spec["value"],
+                    actor="cli",
+                    base_version=0,
+                )
+            except (NoteTextNotWritable, node_address.AmbiguousNodeAddress):
+                raise
+            except ValueError:
+                raise collision from None
+    return resolved
 
 
 def _original_targets(spec: dict, aliases: set[str]):
@@ -3903,6 +3939,7 @@ def apply_specs(
     ops: list[dict] = []
     replaced: dict[tuple, bool] = {}
     input_targets: set[str] = set()
+    pinned_deletes: dict[int, Any] = {}
     try:
         if workflow.get("nodes"):
             declared: set[str] = set()
@@ -3912,7 +3949,12 @@ def apply_specs(
                 if spec.get("op") == "add_node" and isinstance(spec.get("as"), str):
                     declared.add(spec["as"])
                 if targets := list(_original_targets(spec, declared)):
-                    preflight_targets(workflow, graph, *targets)
+                    widget_spec = (
+                        spec if spec.get("op") == "set_widget" and "widget" in spec and "value" in spec else None
+                    )
+                    resolved = preflight_targets(workflow, graph, *targets, widget_spec=widget_spec)
+                    if spec.get("op") == "delete_node" and "node" in spec:
+                        pinned_deletes[i] = resolved[0]
         for i, spec in enumerate(specs):
             if not isinstance(spec, dict) or "op" not in spec:
                 raise ValueError(f"spec #{i} must be an object with an 'op' field")
@@ -4003,9 +4045,14 @@ def apply_specs(
                         base_version=base_version,
                     )
                 elif kind == "delete_node":
-                    workflow, op = delete_node(
-                        workflow, graph, resolve_ref(spec["node"], aliases), actor=actor, base_version=base_version
-                    )
+                    if i in pinned_deletes:
+                        workflow, op = delete_resolved_node(
+                            workflow, graph, pinned_deletes[i], actor=actor, base_version=base_version
+                        )
+                    else:
+                        workflow, op = delete_node(
+                            workflow, graph, resolve_ref(spec["node"], aliases), actor=actor, base_version=base_version
+                        )
                 elif kind == "define_subgraph":
                     workflow, op = define_subgraph(
                         workflow,

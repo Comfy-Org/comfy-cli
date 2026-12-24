@@ -411,3 +411,70 @@ def test_apply_preserves_original_ambiguity(later, tmp_path, capsys):
     assert env["error"]["code"] == "workflow_node_address_ambiguous"
     assert env["error"]["details"]["failed"]["index"] == 1
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_delete_cannot_choose_between_inserts_after_removing_one(apply, tmp_path, capsys):
+    first, second = ("insert:A:root:node:57", "insert:B:root:node:57")
+    path = _write(tmp_path, _workflow([_encode(first, "a"), _encode(second, "b")], []))
+    before = path.read_bytes()
+    args = ["delete-nodes", str(path), first, "57"]
+    if apply:
+        ops = tmp_path / "ops.json"
+        ops.write_text(json.dumps([{"op": "delete_node", "node": n} for n in (first, 57)]))
+        args = ["apply", str(path), "--ops", str(ops), "--ack", "summary"]
+    env = _run(args, capsys)
+    assert env["error"]["code"] == "workflow_node_address_ambiguous"
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("owns_text", [False, True])
+def test_widget_retry_checks_original_insert_collision(owns_text, tmp_path, capsys):
+    literal = _encode(27, "literal") if owns_text else {"id": 27, "type": "KSampler", "widgets_values": []}
+    wf = _workflow(
+        [literal, _instance("insert:op"), _encode("insert:op:root:node:27", "root")],
+        [_encode("root:node:27", "inside")],
+    )
+    path = _write(tmp_path, wf)
+    before = path.read_bytes()
+    ops = tmp_path / "ops.json"
+    ops.write_text(
+        json.dumps(
+            [
+                {"op": "delete_node", "node": "insert:op"},
+                {"op": "set_widget", "node": 27, "widget": "text", "value": "changed"},
+            ]
+        )
+    )
+    env = _run(["apply", str(path), "--ops", str(ops), "--ack", "summary"], capsys)
+    if owns_text:
+        assert env["ok"]
+        assert [n["widgets_values"] for n in json.loads(path.read_bytes())["nodes"]] == [["changed"], ["root"]]
+    else:
+        assert env["error"]["code"] == "workflow_node_address_ambiguous"
+        assert path.read_bytes() == before
+
+
+def test_preflight_allows_sequential_creation():
+    wf, _, aliases = workflow_ops.apply_specs(
+        _workflow([_encode(5, "existing")], []),
+        _graph(),
+        [
+            {"op": "add_node", "class_type": "CLIPTextEncode", "as": "new"},
+            {"op": "set_widget", "node": "$new", "widget": "text", "value": "created"},
+        ],
+    )
+    assert next(n for n in wf["nodes"] if n["id"] == aliases["new"])["widgets_values"] == ["created"]
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_repeated_literal_delete_never_falls_through_to_insert(apply, tmp_path, capsys):
+    path = _write(tmp_path, _workflow([_encode(57, "literal"), _encode("insert:B:root:node:57", "b")], []))
+    before = path.read_bytes()
+    args = ["delete-nodes", str(path), "57", "57"]
+    if apply:
+        ops = tmp_path / "ops.json"
+        ops.write_text(json.dumps([{"op": "delete_node", "node": 57}] * 2))
+        args = ["apply", str(path), "--ops", str(ops), "--ack", "summary"]
+    assert not _run(args, capsys)["ok"]
+    assert path.read_bytes() == before
