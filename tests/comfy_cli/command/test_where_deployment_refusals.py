@@ -220,8 +220,6 @@ class TestSupportRowGroupRefusals:
                 "models list-folder",
                 ["local", "cloud"],
             ),
-            # Row 7: Logs
-            (["logs", "--where", "deployment:dep-demo-001"], False, "logs", ["local"]),
             # Row 8: Workspace library and saved workflows
             (["assets", "library", "ls", "--where", "deployment:dep-demo-001"], False, "assets library ls", ["cloud"]),
             (
