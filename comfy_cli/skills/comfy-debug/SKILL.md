@@ -46,6 +46,9 @@ comfy --json run --workflow same_workflow.json --where cloud   # just resubmit â
 ```
 If several jobs from one batch died together with this code, resubmit them all; one retry each is normally enough.
 
+### `deploy_job_submit_unknown` (deployment target only)
+A `comfy run --where deployment:<id>` submit whose response was lost. The job may already be queued and charged; the CLI never resubmits on its own. Check the deployment's jobs first (`comfy --json jobs status <id> --where deployment:<id>` once you have a candidate ID, or the platform dashboard's Activity list), and only submit again after confirming no job was created.
+
 ### `workflow_not_api_format`
 UI-format workflows are converted to API format **client-side** using object_info (no server conversion endpoint exists). If conversion fails with `conversion_error`, re-export via `File > Export (API)` in ComfyUI; if object_info can't be fetched (`cql_no_graph`), retry (it's fetched live â€” check cloud sign-in/connection) or start a local server.
 
