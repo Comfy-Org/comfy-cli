@@ -493,6 +493,35 @@
                 "widgets_values": [
                   "interior spelling"
                 ]
+              },
+              {
+                "id": 3,
+                "type": "CLIPTextEncode",
+                "inputs": [
+                  {
+                    "name": "clip",
+                    "type": "CLIP",
+                    "link": null
+                  },
+                  {
+                    "name": "text",
+                    "type": "STRING",
+                    "widget": {
+                      "name": "text"
+                    },
+                    "link": null
+                  }
+                ],
+                "outputs": [
+                  {
+                    "name": "CONDITIONING",
+                    "type": "CONDITIONING",
+                    "links": []
+                  }
+                ],
+                "widgets_values": [
+                  "sibling interior"
+                ]
               }
             ],
             "links": []
@@ -902,7 +931,11 @@
       "workflow": "collision",
       "address": "70:3",
       "expect": {
-        "resolves": false
+        "segments": [
+          "70",
+          "3"
+        ],
+        "format": "70:3"
       }
     }
   ]
