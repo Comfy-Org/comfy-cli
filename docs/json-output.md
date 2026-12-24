@@ -1308,3 +1308,51 @@ Transport errors still retry and exit 1 when the retry limit is reached.
 Release list and show pass through the received states. Older responses without
 a stopped count keep their existing behavior. Authentication loss, transport
 recovery and unknown-status errors retain their existing results.
+
+## Discovery commands
+
+These read commands find a Build, a release or a deployment by name and return
+the id a run takes. They need no Build folder, each returns `envelope/1`, and
+each row carries namespaced ids beside the raw ones: `build: "build:<id>"`,
+`release: "release:<id>"`, `deployment: "deployment:<id>"`, and on deployments
+`target`, the value `--where` takes. Commands that take an id also accept its
+namespaced form (`--id build:<id>`, `release:<id>`, `--deployment deployment:<id>`).
+
+| Command | Adds |
+|---|---|
+| `build ls` | `--name` (exact, case kept; every Build holding it), `--limit`, `--cursor` |
+| `build release ls` | `--limit`, `--cursor`; `--id` takes a Build id with no folder |
+| `build release show <release>` | `release` and `build` fields |
+| `build release logs <release>` | `--target` is optional (the builder picks one); `--tail N` returns only the last N lines, at most 64 KiB, with `tail: {lines, omittedLines}` |
+| `build release catalog <release>` | New. Node classes in the release's catalogue whose class or display name contains `--query` (any case), in the catalogue's order, `--limit`/`--cursor` bounded, with `total` and `coverage` |
+| `deploy ls` | `--build` (an exact Build name or an id), `--name` (exact), `--cursor` |
+| `deploy show` | `name`, `build`/`buildName`, `release`, `pendingMove` (the `pendingUpdate` it waits on, or `null`) and `target`, beside the raw record |
+
+**Paging.** With `--limit` or `--cursor` (and always on `deploy ls` and
+`build release catalog`), the payload carries `nextCursor` and `complete`.
+Pass `nextCursor` back as `--cursor`, with the same flags, to read on; it
+resumes exactly where the last call stopped, mid-page included. Without
+those flags, `build ls` and `build release ls` still read every page and
+carry neither field.
+
+**Name searches.** A name search returns every exact match and never picks
+one. The service's own name filter is used where it has one (the builder's
+on `/v1/builds`; comfy-deploy's within a Build), and every returned name is
+checked again, so a service that ignores the filter still yields only exact
+matches. A search reads at most 10 pages of 100 rows; when it stops before
+the listing ends, `complete` is `false` and `nextCursor` continues it. Without
+`--build` or a Build folder, `deploy ls --name` searches the workspace's
+deployments, and each row's `build` comes from the builder's release labels
+(`null` where the builder cannot say). `deploy ls --build <name>` lists one
+Build; when several Builds hold that name it refuses with
+`deploy_ambiguous_build` (`details.buildIds`), unless `--name` is given, when
+it searches all of them (`scope: "builds"`, no `nextCursor`).
+
+**Catalogue coverage.** `build release catalog` reads
+`GET /v1/releases/{id}/catalog` through the same loader as deployment
+targets, cached by release id. `coverage` is `complete` when the builder
+served the whole catalogue (a class it lacks is missing from the release),
+`partial` when it served a partial one (`X-Catalog-Complete: false`; a class
+it lists is present, nothing is proven missing), and `unavailable` when none
+could be read (the release has none, or the builder failed after one retry):
+`nodes` is then empty and proves nothing.

@@ -309,58 +309,32 @@ def _resolve_deployment_builder_url(
     )
 
 
-def _fetch_release_catalog(
-    builder_url: str,
-    deployment_id: str,
-    release_id: str,
+def fetch_release_catalog(
+    builder_client: Any, builder_url: str, release_id: str
 ) -> tuple[dict[str, Any], bytes | None, bool | None]:
-    from comfy_cli.builder_api import BuilderAuthError, BuilderClient, BuilderCredentialRefused
-    from comfy_cli.deploy_api_errors import DeployAPIError
+    """Read one Release's catalogue under the Catalogue evidence rules.
+
+    Returns ``(object_info, raw_bytes, complete)``. ``complete`` is ``True``
+    for a whole catalogue (served from the Release-ID cache when held),
+    ``False`` for a partial one (``X-Catalog-Complete: false``), and ``None``
+    when none could be read: the Release has no catalogue, or builder failed
+    after one bounded retry. A 401 or 403 is the caller's to report, so its
+    ``HTTPError`` propagates unread.
+    """
     from comfy_cli.http import ResponseTooLarge
 
     cached = read_release_catalog_cache(builder_url, release_id)
     if cached is not None:
         return cached
 
-    try:
-        builder_client = BuilderClient.from_credentials(builder_url)
-    except BuilderAuthError as exc:
-        raise DeployAPIError(
-            "deploy_not_signed_in",
-            str(exc),
-            status=401,
-            details={"deployment_id": deployment_id, "release_id": release_id},
-        ) from exc
-
     for attempt in range(2):
         try:
             resp = builder_client.get_release_catalog(release_id, partial=True)
-        except BuilderCredentialRefused as exc:
-            exc.close()
-            raise DeployAPIError(
-                "deploy_not_signed_in",
-                "the builder refused the credential (401)",
-                status=401,
-                hint=exc.hint,
-                details={"deployment_id": deployment_id, "release_id": release_id},
-            ) from exc
         except urllib.error.HTTPError as exc:
             code = exc.code
+            if code in (401, 403):
+                raise
             exc.close()
-            if code == 401:
-                raise DeployAPIError(
-                    "deploy_not_signed_in",
-                    "the builder refused the credential (401)",
-                    status=401,
-                    details={"deployment_id": deployment_id, "release_id": release_id},
-                ) from exc
-            if code == 403:
-                raise DeployAPIError(
-                    "deploy_forbidden",
-                    f"missing access to release catalogue for {release_id}",
-                    status=403,
-                    details={"deployment_id": deployment_id, "release_id": release_id, "status": 403},
-                ) from exc
             if code == 404 or (400 <= code < 500 and code != 429):
                 return ({}, None, None)
             if attempt == 0:
@@ -384,6 +358,57 @@ def _fetch_release_catalog(
         return (parsed, resp.raw_bytes, resp.complete)
 
     return ({}, None, None)
+
+
+def _fetch_release_catalog(
+    builder_url: str,
+    deployment_id: str,
+    release_id: str,
+) -> tuple[dict[str, Any], bytes | None, bool | None]:
+    from comfy_cli.builder_api import BuilderAuthError, BuilderClient, BuilderCredentialRefused
+    from comfy_cli.deploy_api_errors import DeployAPIError
+
+    cached = read_release_catalog_cache(builder_url, release_id)
+    if cached is not None:
+        return cached
+
+    try:
+        builder_client = BuilderClient.from_credentials(builder_url)
+    except BuilderAuthError as exc:
+        raise DeployAPIError(
+            "deploy_not_signed_in",
+            str(exc),
+            status=401,
+            details={"deployment_id": deployment_id, "release_id": release_id},
+        ) from exc
+
+    try:
+        return fetch_release_catalog(builder_client, builder_url, release_id)
+    except BuilderCredentialRefused as exc:
+        exc.close()
+        raise DeployAPIError(
+            "deploy_not_signed_in",
+            "the builder refused the credential (401)",
+            status=401,
+            hint=exc.hint,
+            details={"deployment_id": deployment_id, "release_id": release_id},
+        ) from exc
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        if code == 401:
+            raise DeployAPIError(
+                "deploy_not_signed_in",
+                "the builder refused the credential (401)",
+                status=401,
+                details={"deployment_id": deployment_id, "release_id": release_id},
+            ) from exc
+        raise DeployAPIError(
+            "deploy_forbidden",
+            f"missing access to release catalogue for {release_id}",
+            status=403,
+            details={"deployment_id": deployment_id, "release_id": release_id, "status": 403},
+        ) from exc
 
 
 def load_deployment_catalog(

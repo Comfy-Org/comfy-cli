@@ -39,7 +39,11 @@ class BuilderPaginationError(requests.RequestException):
 
 
 def cursor_pages(
-    fetch: Callable[[str | None], dict], listing: str, before_page: Callable[[], None] | None = None
+    fetch: Callable[[str | None], dict],
+    listing: str,
+    before_page: Callable[[], None] | None = None,
+    *,
+    start: str | None = None,
 ) -> Iterator[dict]:
     """Yield every page of a builder cursor listing, or refuse to keep asking.
 
@@ -53,9 +57,10 @@ def cursor_pages(
     was collected so far: a short listing presented as complete is the silent
     truncation this pagination was added to fix. ``before_page`` runs before each
     page and stops the walk by raising; ``fetch`` also runs it before a sign-in retry.
+    ``start`` is the cursor of the first page, for a read that continues one.
     """
-    cursor: str | None = None
-    seen: set[str] = set()
+    cursor: str | None = start
+    seen: set[str] = set() if start is None else {start}
     for _ in range(_MAX_LIST_PAGES):
         if before_page is not None:
             before_page()

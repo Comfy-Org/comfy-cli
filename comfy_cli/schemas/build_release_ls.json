@@ -8,6 +8,12 @@
   "additionalProperties": true,
   "properties": {
     "buildId": {"type": "string"},
+    "build": {"type": "string", "pattern": "^build:.+", "description": "The Build, as build:<id>."},
+    "nextCursor": {
+      "type": ["string", "null"],
+      "description": "Present with --limit or --cursor: pass as `--cursor` to read on; null when nothing follows."
+    },
+    "complete": {"type": "boolean", "description": "Present with --limit or --cursor: false when more releases may follow."},
     "releases": {
       "type": "array",
       "description": "Deprecated alias of `releases`, always the same rows. Emitted for one release so pinned scripts keep parsing; prefer `releases`.",
@@ -16,6 +22,8 @@
         "additionalProperties": true,
         "properties": {
           "id": {"type": "string"},
+          "release": {"type": "string", "pattern": "^release:.+", "description": "The release, as release:<id>."},
+          "build": {"type": "string", "pattern": "^build:.+", "description": "Its Build, as build:<id>."},
           "status": {"type": "string"}
         }
       }
