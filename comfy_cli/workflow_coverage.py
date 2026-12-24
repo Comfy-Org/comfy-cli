@@ -537,6 +537,17 @@ _FOLDER_BY_CLASS = {
 }
 
 
+def catalog_model_folders(object_info: Mapping[str, Any]) -> dict[str, set[str]]:
+    """Model filenames exposed by loader dropdowns, grouped by ComfyUI directory."""
+    folders: dict[str, set[str]] = {}
+    for cls, info in object_info.items():
+        for widget, options in _dropdowns(info).items():
+            folder = _FOLDER_BY_INPUT.get(widget) or _FOLDER_BY_CLASS.get(cls)
+            if folder:
+                folders.setdefault(folder, set()).update(name for name in options if is_model_value(name))
+    return folders
+
+
 def _note_entries(workflow: Mapping[str, Any]) -> Iterator[tuple[str | None, dict[str, Any]]]:
     """Every download note an editor save carries, with the node it sits on (``None`` for
     the top-level ``models[]``), as the ComfyUI templates write them."""

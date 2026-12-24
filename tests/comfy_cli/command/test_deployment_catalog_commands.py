@@ -876,3 +876,36 @@ def test_logs_tail_uses_captured_deployment_log(monkeypatch):
     assert env["data"]["deployment_id"] == "dep-demo-001"
     assert env["data"]["lines"] == ["last\n"]
     assert not env["data"]["truncated"]
+
+
+@pytest.mark.parametrize("alias", ["model", "models"])
+def test_folder_union_is_scoped_and_deduplicated(monkeypatch, alias):
+    dep = {
+        "id": "dep-demo-001",
+        "status": "ready",
+        "releaseId": "rel-12",
+        "endpointUrl": "https://dep-demo-001.run.comfy.app",
+        "readsWorkspaceModelStore": True,
+        "addedModels": [
+            {"type": "checkpoints", "filename": "added.safetensors", "status": "ready"},
+            {"type": "checkpoints", "filename": "pending.safetensors", "status": "pending"},
+        ],
+    }
+    _install_mock_services(
+        monkeypatch,
+        deployment=dep,
+        assets_rows=[
+            {"name": name, "tags": ["models", "checkpoints"]} for name in ("added.safetensors", "workspace.safetensors")
+        ],
+    )
+    prefix = ["--json", "--where", "deployment:dep-demo-001", alias]
+    rc, env = _invoke_json([*prefix, "list-folders"])
+    assert rc == 0 and env["where"] is None
+    assert "checkpoints" in [r["name"] for r in env["data"]["folders"]]
+    rc, env = _invoke_json([*prefix, "list-folder", "checkpoints"])
+    assert rc == 0 and env["data"]["catalog"]["coverage"] == "complete"
+    assert [f["name"] for f in env["data"]["files"]] == [
+        "added.safetensors",
+        "sealed_base.safetensors",
+        "workspace.safetensors",
+    ]
