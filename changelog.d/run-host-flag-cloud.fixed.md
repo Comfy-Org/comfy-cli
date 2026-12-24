@@ -1,0 +1,1 @@
+- `comfy run` now refuses `--host`/`--port` when the run resolves to Comfy Cloud, with the same `host_flag_cloud` error as `upload` and `models search`. Previously the flags were ignored and the run was submitted, and billed, on Cloud. The error details of all three commands now mask any `user:password@` in `--host`.

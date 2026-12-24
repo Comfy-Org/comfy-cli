@@ -133,6 +133,8 @@ ENUM_INLINE_MAX = 12
 ENUM_SUGGEST_MAX = 5
 
 _FULL_ENUM_OPTIONS: ContextVar[bool] = ContextVar("comfy_full_enum_options", default=False)
+_CLOUD_ASSET_RECEIPTS: ContextVar[list[dict[str, Any]] | None] = ContextVar("comfy_cloud_asset_receipts", default=None)
+_CLOUD_ASSET_HITS: ContextVar[list[Any] | None] = ContextVar("comfy_cloud_asset_hits", default=None)
 
 
 @contextmanager
@@ -144,6 +146,18 @@ def full_enum_options(enabled: bool = True) -> Iterator[None]:
         yield
     finally:
         _FULL_ENUM_OPTIONS.reset(token)
+
+
+@contextmanager
+def record_cloud_model_assets() -> Iterator[list[dict[str, Any]]]:
+    """Within this block, collect ``{node_id, class_type, field, value}`` rows for
+    values accepted via :meth:`Port.is_cloud_model_asset` without repeating the lookup."""
+    receipts: list[dict[str, Any]] = []
+    token = _CLOUD_ASSET_RECEIPTS.set(receipts)
+    try:
+        yield receipts
+    finally:
+        _CLOUD_ASSET_RECEIPTS.reset(token)
 
 
 def enum_option_fields(options: list, closest: list | None = None) -> dict[str, Any]:
@@ -332,6 +346,11 @@ class Port:
     # in the spec's ``options`` blocks and is NOT recoverable from the parsed
     # fields above. Output ports carry ``None``.
     raw_spec: Any = None
+    # Values admitted into this input by :meth:`Graph.admit_combo_value`: models the
+    # workspace's Comfy Cloud library holds, which the catalog does not list. They
+    # are options here only because a value naming one was admitted, so basename
+    # normalization never rewrites another value to one of them.
+    admitted_values: list[Any] = field(default_factory=list, compare=False)
 
     @property
     def is_socketless(self) -> bool:
@@ -780,7 +799,8 @@ class Port:
             return None
         opts = [str(e) for e in self.enum_values]
         s = str(value)
-        if s in opts:
+        admitted = {str(v) for v in self.admitted_values}
+        if s in opts or s in admitted:
             return None
         base = s.rsplit("/", 1)[-1].lower()
         matches = [o for o in opts if o.rsplit("/", 1)[-1].lower() == base]
@@ -1039,10 +1059,23 @@ class Port:
             if isinstance(value, float) and value.is_integer():
                 candidates.add(str(int(value)))
             enum_str = {str(e) for e in self.enum_values}
+            admitted_str = {str(v) for v in self.admitted_values}
+            cloud_asset = False
             if (
                 not (candidates & enum_str)
+                and not (candidates & admitted_str)
                 and not self._numeric_combo_member(value)
-                and not self.is_cloud_model_asset(value)
+            ):
+                cloud_asset = self.is_cloud_model_asset(value)
+                if cloud_asset:
+                    hits = _CLOUD_ASSET_HITS.get()
+                    if hits is not None:
+                        hits.append(value)
+            if (
+                not (candidates & enum_str)
+                and not (candidates & admitted_str)
+                and not self._numeric_combo_member(value)
+                and not cloud_asset
             ):
                 suggestions = self.suggest_combo(value, limit=ENUM_SUGGEST_MAX)
                 best = self.best_combo_match(value)
@@ -1068,7 +1101,7 @@ class Port:
                     warning["message"] += f" ({best!r} is the only option starting {lead!r})"
                 self._note_precision_sibling(warning, value)
                 warnings.append(warning)
-        elif self.type == "COMBO" and self.enum_declared:
+        elif self.type == "COMBO" and self.enum_declared and str(value) not in {str(v) for v in self.admitted_values}:
             # The server declared this field's choices and shipped NONE of them:
             # the folder backing it is empty — no models (or inputs) installed.
             # An empty option list is STRONGER evidence the value is unavailable
@@ -2009,9 +2042,10 @@ class Graph:
         port = next((p for p in m.inputs if p.name == input_name), None) if m is not None else None
         if port is None or port.type != "COMBO":
             return False
-        if value not in port.enum_values:
-            # A new list: the old one can be the catalog payload's own.
-            port.enum_values = [*port.enum_values, value]
+        if value not in port.enum_values and value not in port.admitted_values:
+            # Keep admitted uploads separate from enum_values so they never become
+            # a fresh node's default or a normalization target for another value.
+            port.admitted_values = [*port.admitted_values, value]
         return True
 
     def all_nodes(self) -> list[Morphism]:
@@ -3522,7 +3556,19 @@ def _validate_catalog_value(
     """
     errors: list[dict] = []
     warnings: list[dict] = []
-    for w in port.validate_catalog(value):
+    receipts = _CLOUD_ASSET_RECEIPTS.get()
+    if receipts is not None:
+        hits: list[Any] = []
+        token = _CLOUD_ASSET_HITS.set(hits)
+        try:
+            findings = port.validate_catalog(value)
+        finally:
+            _CLOUD_ASSET_HITS.reset(token)
+        if hits:
+            receipts.append({"node_id": node_id, "class_type": class_type, "field": input_name, "value": value})
+    else:
+        findings = port.validate_catalog(value)
+    for w in findings:
         if w["code"] == "unknown_enum_value":
             # The closest options and the count, not the whole list (see
             # enum_option_fields): a short list is still carried whole.
