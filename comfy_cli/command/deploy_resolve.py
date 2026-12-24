@@ -453,6 +453,15 @@ class AmbiguousBuildError(DeployResolveError):
         super().__init__(f"{len(build_ids)} Builds are named {build}: {', '.join(build_ids)}")
 
 
+class DeploymentIdInvalidError(DeployResolveError):
+    code = "deploy_bad_request"
+    hint = "pass deployment:<id> with the id `comfy deploy ls` prints (dep-...), or the bare id or name"
+
+    def __init__(self, value: str) -> None:
+        self.details = {"deployment": value}
+        super().__init__(f"{value!r} is not deployment:<id>")
+
+
 def deployment_id_for(
     builder: BuilderReleaseClient,
     deploy: DeploymentListClient,
@@ -473,9 +482,13 @@ def deployment_id_for(
     predates names ignores the filter and answers every deployment. A row
     with no name, from either kind of server, is unnamed.
     """
-    if value.startswith("deployment:") and "/" not in value:
-        # The namespaced id discovery prints, and `--where` takes, is an id.
-        return value[len("deployment:") :]
+    if value.startswith("deployment:"):
+        # The namespaced id discovery prints, and `--where` takes, is an id. It
+        # goes into the URL path unquoted, so only an id-shaped value passes.
+        deployment_id = value[len("deployment:") :]
+        if not deployment_id.startswith(_ID_PREFIXES) or any(char in deployment_id for char in "/?#"):
+            raise DeploymentIdInvalidError(value)
+        return deployment_id
     build, slash, name = value.rpartition("/")
     is_id = name.startswith(_ID_PREFIXES)
     if is_id and not slash:

@@ -656,3 +656,20 @@ def test_deploy_show_without_a_pending_move_reports_none(monkeypatch) -> None:
     # Then
     assert data["pendingMove"] is None and data["name"] is None
     assert data["deployment"] == "deployment:dep-1"
+
+
+@pytest.mark.parametrize(
+    "value", ["deployment:", "deployment:..", "deployment:dep-1?x=1", "deployment:dep-1/x", "deployment:abc"]
+)
+def test_a_namespaced_deployment_that_is_no_id_is_refused_before_any_request(monkeypatch, value: str) -> None:
+    # Given: the id goes into the URL path unquoted, so a blank or path-shaped one must never reach it.
+    builder, deploy = _deploy_world([])
+    _install(monkeypatch, builder, deploy)
+
+    # When
+    code, envelope = _run("deploy", "show", "--deployment", value)
+
+    # Then
+    assert code == 1
+    assert envelope["error"]["code"] == "deploy_bad_request"
+    assert builder.queries == []
