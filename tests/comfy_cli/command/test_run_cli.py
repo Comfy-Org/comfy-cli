@@ -280,3 +280,21 @@ def test_cloud_print_prompt_does_not_submit(monkeypatch, tmp_path):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_deployment_demo_forwards_target_to_submissions_and_job_reads(monkeypatch):
+    from comfy_cli import where
+
+    target = "deployment:dep-demo-001"
+    monkeypatch.setattr(where, "get_global_flag", lambda: target)
+    with patch("comfy_cli.command.run_cli.subprocess.run") as run:
+        run.return_value.returncode = 0
+        run.return_value.stdout = _ok_envelope(prompt_id="pid-1", commands={})
+        run.return_value.stderr = ""
+        assert run_cli.execute(pause_seconds=0, no_cleanup=False, show_agent=True) == 0
+    submissions = [call for call in run.call_args_list if "run" in call.args[0]]
+    assert len(submissions) == 3 + run_cli.FLEET_SIZE
+    assert any("jobs" in call.args[0] for call in run.call_args_list)
+    for call in run.call_args_list:
+        assert call.kwargs["env"]["COMFY_WHERE"] == target
+        assert "--async" not in call.args[0]

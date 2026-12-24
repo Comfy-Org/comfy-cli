@@ -338,12 +338,19 @@ def _state_str(value: Any) -> str | None:
 
 
 def _state_where(value: Any) -> str:
-    """Narrow a state file's ``where`` to the published ``local``/``cloud`` enum.
+    """Validate a state file's routing target.
 
     Missing, empty, or unrecognized (a legacy ``"remote"``) reads as ``local``,
     matching the filter in ``_gather_local_state_files`` — so a row can never be
     scoped as local yet report a ``where`` the schema rejects.
     """
+    if isinstance(value, str) and value.startswith("deployment:"):
+        from comfy_cli.where import parse_target
+
+        try:
+            return parse_target(value)[2]
+        except ValueError:
+            return "local"
     return value if value in ("local", "cloud") else "local"
 
 
@@ -675,7 +682,7 @@ def ls_cmd(
     limit: Annotated[int, typer.Option(help="How many history entries to include.")] = 10,
     where: Annotated[
         str | None,
-        typer.Option("--where", help="'local' (default) or 'cloud'. Cloud requires `comfy cloud login`."),
+        typer.Option("--where", help="'local', 'cloud', or 'deployment:<id>'."),
     ] = None,
     local_only: Annotated[
         bool,
@@ -2131,7 +2138,7 @@ def cancel_cmd(
     port: Annotated[int | None, typer.Option()] = None,
     where: Annotated[
         str | None,
-        typer.Option("--where", help="'local' (default) or 'cloud'."),
+        typer.Option("--where", help="'local', 'cloud', or 'deployment:<id>'."),
     ] = None,
     cloud_project: CloudProjectOption = None,
 ):
@@ -2915,15 +2922,15 @@ def watch_cmd(
     ] = 30,
     where: Annotated[
         str | None,
-        typer.Option("--where", help="'local' (WebSocket) or 'cloud' (HTTP polling)."),
+        typer.Option("--where", help="'local' (WebSocket), 'cloud' or 'deployment:<id>' (HTTP polling)."),
     ] = None,
     poll_interval: Annotated[
         float,
-        typer.Option("--poll-interval", help="Cloud-only: seconds between status polls."),
+        typer.Option("--poll-interval", help="Cloud or deployment: seconds between status polls."),
     ] = 1.5,
     max_wait: Annotated[
         float,
-        typer.Option("--max-wait", help="Cloud-only: give up after this many seconds total."),
+        typer.Option("--max-wait", help="Cloud or deployment: give up after this many seconds total."),
     ] = 600.0,
     client_id: Annotated[
         str | None,
@@ -3260,15 +3267,14 @@ def _deployment_decision(where: str | None, *, command: str):
 
 
 def _deployment_snapshot(prompt_id: str, decision, *, cancel=False, context=None) -> dict:
-    """One deployment-host job read as a ``jobs status`` snapshot with receipt fields."""
+    """Read or cancel a gateway job and return its snapshot with receipt fields."""
     from comfy_cli import deployment_target
     from comfy_cli.deploy_api_errors import DeployAPIError
 
     renderer = get_renderer()
+    command = "jobs cancel" if cancel else renderer.command or "jobs status"
     try:
-        context = context or deployment_target.load_context(
-            decision, renderer=renderer, command="jobs cancel" if cancel else "jobs status"
-        )
+        context = context or deployment_target.load_context(decision, renderer=renderer, command=command)
         operation = deployment_target.cancel_job if cancel else deployment_target.get_job
         job = operation(context, prompt_id)
     except DeployAPIError as e:
@@ -3276,7 +3282,7 @@ def _deployment_snapshot(prompt_id: str, decision, *, cancel=False, context=None
         from comfy_cli.cql.loader import last_deployment_catalog
 
         where_module.emit_deployment_preflight_error(
-            renderer, e, decision=decision, command="jobs status", catalog_result=last_deployment_catalog()
+            renderer, e, decision=decision, command=command, catalog_result=last_deployment_catalog()
         )
         raise typer.Exit(code=1) from e
     status, raw = deployment_target.gateway_status(job)

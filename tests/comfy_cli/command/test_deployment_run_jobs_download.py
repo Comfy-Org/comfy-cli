@@ -686,3 +686,15 @@ def test_background_watcher_records_gateway_state(monkeypatch, tmp_path):
     result = CliRunner().invoke(cmdline.app, ["_watch", "_watch-job", "job-1", "--where", where, "--no-notify"])
     assert result.exit_code == 0, result.exception
     assert jobs_state.read("job-1").status == "completed"
+    rc, env = _invoke(["jobs", "ls", "--local-only", "--where", where])
+    assert rc == 0 and env["data"]["jobs"][0]["where"] == where
+
+
+@pytest.mark.parametrize("release", ["prior-release", None])
+def test_deployment_ls_reports_job_release_not_current_release(monkeypatch, release):
+    state = _install(monkeypatch)
+    del state["job"]["release_id"]
+    state["job"]["release_ref"] = release
+    rc, env = _invoke(["jobs", "ls", "--where", "deployment:dep-demo-001"])
+    assert rc == 0
+    assert env["data"]["jobs"][0]["release_id"] == (release or "unattested")

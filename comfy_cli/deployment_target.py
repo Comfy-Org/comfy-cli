@@ -126,9 +126,9 @@ def receipt_fields(
     deployment_id = job.get("deployment_id") or job.get("deploymentId")
     if not isinstance(deployment_id, str) or not deployment_id:
         deployment_id = where_module.attested_deployment_id(catalog)
-    release_id = job.get("release_id") or job.get("releaseId")
+    release_id = job.get("release_id") or job.get("releaseId") or job.get("release_ref")
     if not isinstance(release_id, str) or not release_id:
-        release_id = catalog.release_id if catalog is not None else None
+        release_id = catalog.release_id if not job and catalog is not None else None
     prompt_id = job.get("id")
     return {
         "requested_target": decision.raw,
@@ -174,7 +174,9 @@ def cancel_job(context: DeploymentContext, prompt_id: str) -> dict[str, Any]:
 def list_jobs(context: DeploymentContext, limit: int) -> list[dict[str, Any]]:
     page = _jobs_request(context, limit=limit)
     jobs = page.get("jobs")
-    if not isinstance(jobs, list) or not all(isinstance(job, dict) and job.get("id") for job in jobs):
+    if not isinstance(jobs, list) or not all(
+        isinstance(job, dict) and isinstance(job.get("id"), str) and job["id"] for job in jobs
+    ):
         raise DeployAPIError("deploy_server_error", "the deployment host returned an invalid jobs page")
     return jobs
 
