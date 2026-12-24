@@ -2504,7 +2504,7 @@ def run_template_cmd(
         ),
     ] = False,
 ):
-    """Fetch a gallery template, fill its parameterized inputs, and run it on local ComfyUI.
+    """Fetch a gallery template, fill its parameterized inputs, and run it locally or on a deployment selected by global --where.
 
     OSS templates need their referenced models installed locally first
     (`comfy model download`); missing models surface through the normal run
@@ -2520,8 +2520,14 @@ def run_template_cmd(
     renderer = get_renderer()
     if json_output:
         renderer.force_stream()
-    # Deployment-targeted `run-template` is deferred to the remaining Support-commands slice.
-    where_module.refuse_ambient_deployment_target(command="run-template", supported=("local",), host=host, port=port)
+    decision = where_module.ambient_deployment(
+        command="run-template", supported=("local", "deployment"), host=host, port=port
+    )
+    context = None
+    if decision:
+        from comfy_cli.deployment_target import load_context
+
+        context = load_context(decision, renderer=renderer, command="run-template")
 
     # -- Parse --param pairs up front so syntax errors fail before any I/O.
     overrides: dict[str, Any] = {}
@@ -2589,40 +2595,43 @@ def run_template_cmd(
         )
         raise typer.Exit(code=1) from e
 
-    # -- Resolve host/port through the shared resolver, exactly like `comfy
-    # run`'s local branch (cmdline.py). This validates the host (rejecting
-    # URL-injection characters), brackets IPv6 literals, and honors
-    # config.background — behavior the old hand-rolled block lacked.
-    from comfy_cli.host_port import parse_host_port_arg, report_usage_error, resolve_host_port
+    if context:
+        object_info = context.catalog.object_info
+    else:
+        # -- Resolve host/port through the shared resolver, exactly like `comfy
+        # run`'s local branch (cmdline.py). This validates the host (rejecting
+        # URL-injection characters), brackets IPv6 literals, and honors
+        # config.background — behavior the old hand-rolled block lacked.
+        from comfy_cli.host_port import parse_host_port_arg, report_usage_error, resolve_host_port
 
-    # ``report_usage_error``: a rejected ``--host``/``--port`` raises
-    # ``typer.BadParameter``, which click renders as a stderr usage panel and
-    # exit 2 — with nothing on stdout. Emit the terminating envelope first so
-    # JSON/NDJSON consumers still get a parseable final line (exit stays 2).
-    with report_usage_error(renderer):
-        if host:
-            host, parsed_port = parse_host_port_arg(host)
-            # ``port is None``, not ``not port``: a typed ``--port`` always wins over
-            # one embedded in ``--host h:p``, including ``--port 0``, which
-            # ``resolve_host_port`` then rejects as out of range instead of silently
-            # running against the embedded port.
-            if port is None and parsed_port is not None:
-                port = parsed_port
-        host, port = resolve_host_port(host, port)
+        # ``report_usage_error``: a rejected ``--host``/``--port`` raises
+        # ``typer.BadParameter``, which click renders as a stderr usage panel and
+        # exit 2 — with nothing on stdout. Emit the terminating envelope first so
+        # JSON/NDJSON consumers still get a parseable final line (exit stays 2).
+        with report_usage_error(renderer):
+            if host:
+                host, parsed_port = parse_host_port_arg(host)
+                # ``port is None``, not ``not port``: a typed ``--port`` always wins over
+                # one embedded in ``--host h:p``, including ``--port 0``, which
+                # ``resolve_host_port`` then rejects as out of range instead of silently
+                # running against the embedded port.
+                if port is None and parsed_port is not None:
+                    port = parsed_port
+            host, port = resolve_host_port(host, port)
 
-    if not check_comfy_server_running(port, host, timeout=timeout):
-        renderer.error(
-            code="server_not_running",
-            message=f"ComfyUI not running on specified address ({host}:{port})",
-            hint=local_not_running_hint(f"{host}:{port}", launch="run: comfy launch"),
-            details={"host": host, "port": port},
-        )
-        raise typer.Exit(code=1)
+        if not check_comfy_server_running(port, host, timeout=timeout):
+            renderer.error(
+                code="server_not_running",
+                message=f"ComfyUI not running on specified address ({host}:{port})",
+                hint=local_not_running_hint(f"{host}:{port}", launch="run: comfy launch"),
+                details={"host": host, "port": port},
+            )
+            raise typer.Exit(code=1)
 
-    # object_info powers both slot filling and paid-node detection. Fail-open
-    # ({}) keeps template runs working against bare servers — the gallery-index
-    # signals below still gate paid templates in that case.
-    object_info = run_module._fetch_object_info(host, port)
+        # object_info powers both slot filling and paid-node detection. Fail-open
+        # ({}) keeps template runs working against bare servers — the gallery-index
+        # signals below still gate paid templates in that case.
+        object_info = run_module._fetch_object_info(host, port)
 
     # -- Fill parameterized inputs via the CQL slot engine.
     if overrides:
@@ -2676,6 +2685,19 @@ def run_template_cmd(
         object_info=object_info,
         allow_spend=allow_spend,
     )
+
+    if context:
+        return run_module.execute_deployment(
+            None,
+            decision=decision,
+            context=context,
+            preloaded=(workflow, name, isinstance(workflow.get("nodes"), list), False),
+            wait=not async_,
+            verbose=verbose,
+            timeout=timeout,
+            api_key=api_key,
+            allow_spend=consented,
+        )
 
     # -- Hand off to the existing run path (UI→API conversion, partner
     # credential injection, preflight validation, execution, jobs state).

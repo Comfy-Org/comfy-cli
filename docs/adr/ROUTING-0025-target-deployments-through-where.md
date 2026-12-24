@@ -135,10 +135,10 @@ ComfyUI instance when a deployment cannot serve a call.
   3. Deployment `run`, `jobs status`, `jobs wait`, and `download` with gateway
      receipt fields and unknown-outcome submission handling.
   4. User documentation and bundled skills for `--where deployment:<id>`.
-  Remaining routed Support commands (`run`, `jobs *`,
+  Remaining routed Support commands (
   `workflow add-node/set-widget/print/clear/reset-doc/apply/capture/foreach`,
   `workflow list/get/save/delete`, `workflow models`, `models *`, `assets library *`,
-  `templates check/get`, `run-template`, `run-cli`, `generate`, `logs`,
+  `templates check/get`, `logs`,
   `set-default`, `setup`, `project init`, and saved deployment defaults) stay
   explicitly refused with `details.reason = "not_yet_supported"` until their
   wave lands, pinned by

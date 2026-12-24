@@ -623,14 +623,20 @@ def refuse_deployment_target(
     raise typer.Exit(code=1)
 
 
-def refuse_ambient_deployment_target(
+def refuse_ambient_deployment_target(*, command: str, supported=("local", "cloud"), host=None, port=None) -> None:
+    decision = ambient_deployment(command=command, supported=supported, host=host, port=port)
+    if decision:
+        refuse_deployment_target(decision, command=command, supported=supported)
+
+
+def ambient_deployment(
     *,
     command: str,
     supported: Sequence[str] = ("local", "cloud"),
     host: str | None = None,
     port: int | None = None,
-) -> None:
-    """Refuse ambient deployment or reserved targets on a command without its own ``--where`` flag.
+) -> WhereResolution | None:
+    """Resolve ambient deployment targets on a command without its own ``--where`` flag.
 
     Non-deployment malformed values in ``COMFY_WHERE`` or saved config are left
     alone on commands that did not previously route through ``COMFY_WHERE``,
@@ -648,7 +654,8 @@ def refuse_ambient_deployment_target(
         return
     if ambient.is_deployment:
         refuse_host_port_for_deployment(ambient, host=host, port=port, command=command, supported=supported)
-        refuse_deployment_target(ambient, command=command, supported=supported)
+        return ambient
+    return None
 
 
 def _project_where_default() -> str | None:

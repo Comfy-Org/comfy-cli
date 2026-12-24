@@ -26,7 +26,7 @@ import typer
 
 from comfy_cli import where as where_module
 from comfy_cli.deploy_api_errors import DeployAPIError
-from comfy_cli.http import request_json
+from comfy_cli.http import ResponseTooLarge, request_json
 from comfy_cli.target import Target
 
 _GATEWAY_STATUS_MAP = {
@@ -164,15 +164,45 @@ def get_job(context: DeploymentContext, prompt_id: str) -> dict[str, Any]:
     is idempotent, and a sign-in token minted fifteen minutes ago must not
     fail a long wait or download.
     """
-    url = f"{context.endpoint_origin}/api/v2/jobs/{urllib.parse.quote(prompt_id, safe='')}"
+    return _jobs_request(context, prompt_id)
+
+
+def cancel_job(context: DeploymentContext, prompt_id: str) -> dict[str, Any]:
+    return _jobs_request(context, prompt_id, cancel=True)
+
+
+def list_jobs(context: DeploymentContext, limit: int) -> list[dict[str, Any]]:
+    page = _jobs_request(context, limit=limit)
+    jobs = page.get("jobs")
+    if not isinstance(jobs, list) or not all(isinstance(job, dict) and job.get("id") for job in jobs):
+        raise DeployAPIError("deploy_server_error", "the deployment host returned an invalid jobs page")
+    return jobs
+
+
+def _jobs_request(
+    context: DeploymentContext, prompt_id: str = "", *, cancel: bool = False, limit: int | None = None
+) -> dict[str, Any]:
+    url = f"{context.endpoint_origin}/api/v2/jobs"
+    if limit is not None:
+        url += f"?limit={limit}"
+    else:
+        url += "/" + urllib.parse.quote(prompt_id, safe="")
+        if cancel:
+            url += "/cancel"
     for attempt in range(2):
         try:
-            _, parsed = request_json(url, data_target(context), max_bytes=8 * 1024 * 1024)
+            _, parsed = request_json(
+                url, data_target(context), method="POST" if cancel else "GET", max_bytes=8 * 1024 * 1024
+            )
             break
         except urllib.error.HTTPError as e:
             if e.code == 401 and attempt == 0 and context.token.after_rejection():
                 continue
             raise job_http_error(context, prompt_id, e) from e
+        except ResponseTooLarge as e:
+            raise DeployAPIError("deploy_server_error", "the deployment host returned an oversized response") from e
+        except OSError as e:
+            raise job_transport_error(context, prompt_id, e) from e
     else:  # pragma: no cover - the loop always breaks or raises
         raise AssertionError("unreachable job-read state")
     if not isinstance(parsed, dict):
@@ -187,6 +217,8 @@ def get_job(context: DeploymentContext, prompt_id: str) -> dict[str, Any]:
 def job_http_error(context: DeploymentContext, prompt_id: str, e: urllib.error.HTTPError) -> DeployAPIError:
     """The ``deploy_*`` error for an HTTP refusal of a job read on the deployment host."""
     details = {"deployment_id": context.deployment_id, "prompt_id": prompt_id}
+    if e.code == 403:
+        return DeployAPIError("deploy_forbidden", "the deployment host refused access", status=403, details=details)
     if e.code == 404:
         return DeployAPIError(
             "deploy_not_found",

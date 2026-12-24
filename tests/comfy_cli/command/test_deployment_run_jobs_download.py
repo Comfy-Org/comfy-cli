@@ -164,6 +164,10 @@ def _install(
             if submit_status >= 400:
                 raise urllib.error.HTTPError(url, submit_status, "err", Message(), io.BytesIO(b"{}"))
             return _Resp(json.dumps({**job, "status": "queued"}).encode(), status=201)
+        if "/api/v2/jobs?limit=" in url:
+            return _Resp(json.dumps({"jobs": [job]}).encode())
+        if url.endswith("/api/v2/jobs/job-1/cancel"):
+            return _Resp(json.dumps({**job, "status": "canceled"}).encode())
         if "/api/v2/jobs/" in url and "/events" in url:
             return _Resp(b"")
         if "/api/v2/jobs/" in url:
@@ -419,11 +423,11 @@ class TestDeploymentJobsAndDownload:
         assert rc == 0, env
         assert (out / "t_00001.png").read_bytes() == b"PNGDATA"
 
-    def test_jobs_ls_still_refuses_until_auo_16(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_jobs_ls_with_flag(self, monkeypatch):
         _install(monkeypatch)
         rc, env = _invoke(["--json", "jobs", "ls", "--where", "deployment:dep-demo-001"])
-        assert rc == 1
-        assert env["error"]["code"] == "where_unsupported"
+        assert rc == 0
+        assert env["data"]["jobs"][0]["prompt_id"] == "job-1"
 
 
 class TestDeploymentRunWait:
@@ -634,3 +638,51 @@ def test_deployment_upload_and_push(monkeypatch, tmp_path):
         assert mint["auth"] == "Bearer bearer-token-1"
     lock = json.loads(Path(".comfy/assets.lock.json").read_text())["assets"]["input.png"]
     assert lock["where"] == target and lock["asset_id"] == "a-1"
+
+
+@pytest.mark.parametrize(
+    ("args", "suffix", "method", "status"),
+    [
+        (["ls"], "?limit=10", "GET", "completed"),
+        (["watch", "job-1"], "/job-1", "GET", "completed"),
+        (["cancel", "job-1"], "/job-1/cancel", "POST", "cancelled"),
+    ],
+)
+def test_gateway_jobs(monkeypatch, args, suffix, method, status):
+    state = _install(monkeypatch)
+    rc, env = _invoke(["--where", "deployment:dep-demo-001", "jobs", *args])
+    assert rc == 0 and env["where"] is None
+    data = env["data"]
+    row = data["jobs"][0] if args[0] == "ls" else data
+    assert row["status"] == status and row["release_id"] == "rel-12"
+    assert state["calls"][-1]["url"] == "https://dep-demo-001.run.comfy.app/api/v2/jobs" + suffix
+    assert state["calls"][-1]["method"] == method
+
+
+@pytest.mark.parametrize("entry", ["run-template", "generate"])
+def test_template_and_generate_send_gateway_workflow(monkeypatch, entry):
+    state = _install(monkeypatch)
+    monkeypatch.setattr(
+        "comfy_cli.command.templates._load_gallery", lambda *a, **kw: [{"templates": [{"name": "demo"}]}]
+    )
+    monkeypatch.setattr("comfy_cli.command.templates._fetch_template_workflow", lambda name: json.dumps(_WORKFLOW))
+    monkeypatch.setattr("comfy_cli.command.generate.emit.build_workflow", lambda *a, **kw: _WORKFLOW)
+    args = (
+        ["run-template", "demo"] if entry == "run-template" else ["generate", "flux-pro", "--prompt", "test", "--yes"]
+    )
+    rc, env = _invoke(["--where", "deployment:dep-demo-001", *args, "--async"])
+    assert rc == 0, env
+    assert env["data"]["prompt_id"] == "job-1" and env["where"] is None
+    assert state["calls"][-1]["url"] == "https://dep-demo-001.run.comfy.app/api/v2/jobs"
+
+
+def test_background_watcher_records_gateway_state(monkeypatch, tmp_path):
+    from comfy_cli import jobs_state
+
+    _install(monkeypatch)
+    monkeypatch.setattr(jobs_state, "state_dir", lambda: tmp_path)
+    where = "deployment:dep-demo-001"
+    jobs_state.write(jobs_state.new("job-1", client_id=None, workflow="test", where=where))
+    result = CliRunner().invoke(cmdline.app, ["_watch", "_watch-job", "job-1", "--where", where, "--no-notify"])
+    assert result.exit_code == 0, result.exception
+    assert jobs_state.read("job-1").status == "completed"
