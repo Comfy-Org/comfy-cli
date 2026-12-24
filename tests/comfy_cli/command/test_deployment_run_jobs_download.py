@@ -156,6 +156,10 @@ def _install(
             return _Resp(json.dumps(dep).encode())
         if "/v1/releases/" in url and "/catalog" in url:
             return _Resp(_CATALOG, headers={"X-Catalog-Complete": "true" if catalog_complete else "false"})
+        if "/api/v2/assets/by-hash/" in url:
+            return _Resp(b"")
+        if url.endswith("/api/v2/assets/from-hash"):
+            return _Resp(b'{"id":"a-1","file_path":"input.png"}')
         if url.endswith("/api/v2/jobs") and req.get_method() == "POST":
             if submit_status >= 400:
                 raise urllib.error.HTTPError(url, submit_status, "err", Message(), io.BytesIO(b"{}"))
@@ -610,3 +614,23 @@ class TestDeploymentHost401:
             (c["url"], c["auth"]) for c in svc["calls"]
         ]
         _assert_bearer_on_all_hosts(svc["calls"], "bearer-token-1")
+
+
+def test_deployment_upload_and_push(monkeypatch, tmp_path):
+    state = _install(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    Path("comfy.yaml").write_text("schema: project/1\n")
+    Path("assets").mkdir()
+    Path("assets/input.png").write_bytes(b"test")
+    target = "deployment:dep-demo-001"
+    for args, field in [(["upload", "assets/input.png"], "uploads"), (["assets", "push"], "pushed")]:
+        rc, env = _invoke([*args, "--where", target])
+        assert rc == 0 and env["where"] is None
+        assert env["data"]["requested_target"] == target
+        assert env["data"][field][0]["asset_id"] == "a-1"
+        probe, mint = state["calls"][-2:]
+        assert probe["method"] == "HEAD"
+        assert mint["url"] == "https://dep-demo-001.run.comfy.app/api/v2/assets/from-hash"
+        assert mint["auth"] == "Bearer bearer-token-1"
+    lock = json.loads(Path(".comfy/assets.lock.json").read_text())["assets"]["input.png"]
+    assert lock["where"] == target and lock["asset_id"] == "a-1"

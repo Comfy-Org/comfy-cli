@@ -136,7 +136,7 @@ without `--where`. Mention routing only when the user asks to switch.
 A managed deployment is a third target: `--where deployment:<id>` (also
 via `COMFY_WHERE`). Find the id from a name with
 `comfy --json deploy ls --name <name> [--build <build name or id>]`: every
-exact match comes back with its Build and a ready `target`. `run`, `jobs status`, `jobs wait`, `download`, every
+exact match comes back with its Build and a ready `target`. `run`, `jobs status`, `jobs wait`, `download`, `upload`, `assets push`, every
 `nodes` reader and workflow validation support it; the envelope's `where`
 is `null`. Job results carry the full receipt (`requested_target`,
 `selection_mode`, `job_backend`, `deployment_id`, `release_id`,

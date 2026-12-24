@@ -201,7 +201,7 @@ def assets_push_cmd(
         typer.Option(
             "--where",
             show_default=False,
-            help="Push target (local|cloud). Omitted: the usual chain — env, project default, config, auto.",
+            help="Push target (local|cloud|deployment:<id>). Omitted: the usual chain — env, project default, config, auto.",
         ),
     ] = None,
     force: Annotated[
@@ -211,7 +211,7 @@ def assets_push_cmd(
 ):
     """Sync ``assets/`` to the resolved target's input directory.
 
-    Uploads go through the server's ``/upload/image`` HTTP API only — the CLI
+    Uploads use ``/api/v2/assets`` on deployments and ``/upload/image`` elsewhere — the CLI
     never writes into a ComfyUI install's folders. Each pushed file is
     recorded in ``.comfy/assets.lock.json`` with its sha256 and the
     server-returned name; a file whose lock entry matches (same sha256 AND
@@ -230,10 +230,6 @@ def assets_push_cmd(
         early_decision = None
     except ValueError:
         early_decision = None
-    if early_decision is not None and early_decision.is_deployment:
-        # Deployment-targeted `assets push` is deferred to the remaining Support-commands slice.
-        where_module.refuse_deployment_target(early_decision, command="assets push", supported=("local", "cloud"))
-
     project = find_project()
     if project is None:
         renderer.error(
@@ -243,16 +239,26 @@ def assets_push_cmd(
         )
         raise typer.Exit(code=1)
 
-    try:
-        target = resolve_target(where=where)
-    except ValueError as e:
-        renderer.error(code="invalid_argument", message=str(e))
-        raise typer.Exit(code=1) from e
-    where_kind = target.kind
-    # Routing resolved — stamp it so the upload failures below name the backend
-    # this push targeted. The `project_not_found` and `invalid_argument` errors
-    # above precede the decision and stay `where: null`.
-    renderer.where = where_kind
+    deployment = None
+    receipt = {}
+    if early_decision and early_decision.is_deployment:
+        from comfy_cli.command.transfer import upload_deployment_input
+        from comfy_cli.deployment_target import load_context
+
+        renderer.where = None
+        deployment = load_context(early_decision, renderer=renderer, command="assets push")
+        where_kind = early_decision.raw
+        where_module.attach_deployment_target_fields(
+            receipt, decision=early_decision, catalog_result=deployment.catalog
+        )
+    else:
+        try:
+            target = resolve_target(where=where)
+        except ValueError as e:
+            renderer.error(code="invalid_argument", message=str(e))
+            raise typer.Exit(code=1) from e
+        where_kind = target.kind
+        renderer.where = where_kind
 
     assets_dir = project.root / "assets"
     lock_path = project.root / ".comfy" / "assets.lock.json"
@@ -273,7 +279,10 @@ def assets_push_cmd(
             current.append(name)
             continue
         try:
-            result = _upload_file(path, target, overwrite=True)
+            if deployment:
+                result = upload_deployment_input(path, deployment, command="assets push")
+            else:
+                result = _upload_file(path, target, overwrite=True)
         except urllib.error.HTTPError as e:
             renderer.error(
                 code="upload_failed",
@@ -293,7 +302,10 @@ def assets_push_cmd(
             "pushed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "where": where_kind,
         }
-        pushed.append({"name": name, "sha256": sha, "cloud_name": cloud_name, "size": size})
+        entry = {"name": name, "sha256": sha, "cloud_name": cloud_name, "size": size}
+        if deployment:
+            entry["asset_id"] = lock_assets[name]["asset_id"] = result["asset_id"]
+        pushed.append(entry)
 
     if pushed:
         _write_assets_lock(lock_path, lock_assets)
@@ -304,6 +316,7 @@ def assets_push_cmd(
         rprint(f"[dim]{len(pushed)} pushed, {skipped} skipped ({where_kind}) → {lock_path}[/dim]")
     renderer.emit(
         {
+            **receipt,
             "pushed": pushed,
             "current": current,
             "skipped": skipped,
