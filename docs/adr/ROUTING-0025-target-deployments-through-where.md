@@ -7,8 +7,10 @@ Date: 2026-12-23
 Accepted
 
 Relation: Builds on ADR-AUTOMATION-0003, ADR-AUTHENTICATION-0007, and
-ADR-RUN-CONSENT-0022. The `envelope/1` output dialect, append-only error-code
-registry, session-refresh recovery, and spend-approval gates remain unchanged.
+ADR-RUN-CONSENT-0022; relates to ADR-COVERAGE-0010 (Proposed, non-binding) for
+name-based model matching and coverage classification. The `envelope/1` output
+dialect, append-only error-code registry, session-refresh recovery, and
+spend-approval gates remain unchanged.
 
 ## Context
 
@@ -61,8 +63,27 @@ ComfyUI instance when a deployment cannot serve a call.
   naming the deployment.
 - Deployment catalogue reads go through `resilient_load_object_info` using the
   Release catalogue (`GET /v1/releases/{id}/catalog`), preserving raw bytes and
-  key order, caching by Release ID only, and claiming missing nodes only when
-  catalogue coverage is `complete`.
+  key order (with `cql/engine.py` `_ordered_names` preserving insertion order
+  when `input_order` is absent so positional inputs match `workflow_to_api`
+  across all targets), caching complete catalogues by Builder authority and
+  Release ID, never by deployment ID (see `release_catalog_cache_paths` in
+  `comfy_cli/cql/loader.py`, scoping by Builder authority so staging and
+  production Release namespaces cannot collide on disk), and claiming missing
+  nodes only when catalogue coverage is `complete`. With `partial` or
+  `unavailable` coverage, preflight validation emits a `catalog_incomplete`
+  warning, drops `unknown_class_type` findings (plus pending-move
+  `unknown_enum_value` and `no_options_available` model-input errors, since live
+  traffic during a move may reach the incoming Release's model set), checks
+  omitted classes against the bundled static partner-node list for credit-spend
+  screening, and keeps `valid: true` (`ok: true`, exit `0`) when no observed
+  node fails so targeted submissions continue to gateway admission and runtime
+  validation rather than failing on unproven missing-node claims.
+- Deployment model presence combines ready `addedModels` entries on the
+  deployment record with the environment-bound workspace `/api/assets` model
+  store when `readsWorkspaceModelStore` is `true`, matching by model filename
+  (consistent with Cloud's `/api/assets` model library), preserving confirmed
+  exact `addedModels` filename matches if the optional store lookup fails, and
+  failing closed when a model's availability depends on a failed store lookup.
 
 ## Alternatives considered
 
@@ -108,21 +129,20 @@ ComfyUI instance when a deployment cannot serve a call.
   over hostname-mode gateway endpoints and are refused at origin validation.
 - Implementation lands in four separately safe waves:
   1. Target parsing, reserved-form and unsupported-command refusals, Ignore
-     command bypass, and environment-keyed origin validation (this wave; routed
-     Support commands and saved defaults `defaults.where` / `where_default`
-     currently emit `where_unsupported` with `details.reason =
-     "not_yet_supported"`, pinned by
-     `tests/comfy_cli/command/test_where_deployment_refusals.py`).
+     command bypass, and environment-keyed origin validation (landed).
   2. Release catalogue source in `resilient_load_object_info`, `nodes` readers,
-     `validate`, `workflow validate`, and `workflow check`.
+     `validate`, `workflow validate`, and `workflow check` (this wave).
   3. Deployment `run`, `jobs status`, `jobs wait`, and `download` with gateway
      receipt fields and unknown-outcome submission handling.
   4. User documentation and bundled skills for `--where deployment:<id>`.
-  Remaining routed Support commands (`jobs ls`, `jobs watch`, `jobs cancel`,
-  `upload`, `workflow list/get/save/delete`, `models *`, `assets *`,
-  `templates *`, `run-template`, `generate`, `logs`, `setup`, `project init`,
-  and saved deployment defaults) stay explicitly refused with
-  `details.reason = "not_yet_supported"` until their follow-up wave lands.
+  Remaining routed Support commands (`run`, `jobs *`, `download`, `upload`,
+  `workflow add-node/set-widget/print/clear/reset-doc/apply/capture/foreach`,
+  `workflow list/get/save/delete`, `workflow models`, `models *`, `assets *`,
+  `templates check/get`, `run-template`, `run-cli`, `generate`, `logs`,
+  `set-default`, `setup`, `project init`, and saved deployment defaults) stay
+  explicitly refused with `details.reason = "not_yet_supported"` until their
+  wave lands, pinned by
+  `tests/comfy_cli/command/test_where_deployment_refusals.py`.
   Target-independent calls (`workflow clear` and `workflow reset-doc` without
   an explicit `--where` flag, `set-default` calls that do not persist
   `--where`, and interactive `setup` without `--where`) ignore ambient
@@ -132,13 +152,20 @@ ComfyUI instance when a deployment cannot serve a call.
 
 `tests/comfy_cli/auth/test_where.py`,
 `tests/comfy_cli/command/test_where_deployment_refusals.py`,
-`tests/comfy_cli/command/test_deploy_download.py`, and
+`tests/comfy_cli/command/test_deploy_download.py`,
+`tests/comfy_cli/cql/test_release_catalog_loader.py`,
+`tests/comfy_cli/command/test_deployment_catalog_commands.py`, and
 `tests/comfy_cli/output/test_error_code_registry.py` pin target parsing,
-precedence, refusal details, Ignore-command behaviour, and environment-keyed
-origin validation.
+precedence, refusal details, Ignore-command behaviour, environment-keyed
+origin validation, Release catalogue loading and caching, and deployment-targeted
+`nodes` and workflow-validation commands.
 
 ## Revisit triggers
 
 - A third published Cloud environment with managed deployment hosts is added.
 - Named deployment targets (`deployment:<build>/<name>`) or `workspace-default`
   are promoted from reserved forms to active target syntax.
+- Deployment runtime model loading restricts `addedModels` resolution to a
+  single per-entry model subfolder rather than matching across ready filenames,
+  or Builder guarantees synchronous `complete` catalogues for every `ready`
+  Release.

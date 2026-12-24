@@ -23,6 +23,12 @@ def _no_network_and_clean_where(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     def _forbidden(*args: Any, **kwargs: Any):
         pytest.fail(f"unexpected network request during refusal/ignore test: args={args!r}")
 
+    class _ForbiddenOpener:
+        def open(self, *args: Any, **kwargs: Any) -> Any:
+            _forbidden(*args, **kwargs)
+
+    monkeypatch.setattr("comfy_cli.http._AUTHED_OPENER", _ForbiddenOpener())
+    monkeypatch.setattr("comfy_cli.http._PLAIN_OPENER", _ForbiddenOpener())
     monkeypatch.setattr(urllib.request, "urlopen", _forbidden)
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", _forbidden)
     where_module.set_global_flag(None)
@@ -184,70 +190,7 @@ class TestSupportRowGroupRefusals:
             (["upload", "in.png", "--where", "deployment:dep-demo-001"], False, "upload", ["local", "cloud"]),
             (["download", "job-1", "--where", "deployment:dep-demo-001"], False, "download", ["local", "cloud"]),
             (["assets", "push", "--where", "deployment:dep-demo-001"], False, "assets push", ["local", "cloud"]),
-            # Row 3: Node catalogue
-            (["nodes", "ls", "--where", "deployment:dep-demo-001"], False, "nodes ls", ["local", "cloud"]),
-            (
-                ["nodes", "show", "KSampler", "--where", "deployment:dep-demo-001"],
-                False,
-                "nodes show",
-                ["local", "cloud"],
-            ),
-            (
-                ["nodes", "search", "sampler", "--where", "deployment:dep-demo-001"],
-                False,
-                "nodes search",
-                ["local", "cloud"],
-            ),
-            (
-                ["nodes", "categories", "--where", "deployment:dep-demo-001"],
-                False,
-                "nodes categories",
-                ["local", "cloud"],
-            ),
-            (["nodes", "types", "--where", "deployment:dep-demo-001"], False, "nodes types", ["local", "cloud"]),
-            (
-                ["nodes", "path", "MODEL", "IMAGE", "--where", "deployment:dep-demo-001"],
-                False,
-                "nodes path",
-                ["local", "cloud"],
-            ),
-            (
-                ["nodes", "upstream", "KSampler", "--where", "deployment:dep-demo-001"],
-                False,
-                "nodes upstream",
-                ["local", "cloud"],
-            ),
-            (
-                ["nodes", "downstream", "KSampler", "--where", "deployment:dep-demo-001"],
-                False,
-                "nodes downstream",
-                ["local", "cloud"],
-            ),
-            (
-                ["nodes", "widget-catalog", "--where", "deployment:dep-demo-001"],
-                False,
-                "nodes widget-catalog",
-                ["local", "cloud"],
-            ),
-            # Row 4: Validation and checks
-            (
-                ["workflow", "validate", "--workflow", "wf.json", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow validate",
-                ["local", "cloud"],
-            ),
-            (
-                ["validate", "--workflow", "wf.json", "--where", "deployment:dep-demo-001"],
-                False,
-                "validate",
-                ["local", "cloud"],
-            ),
-            (
-                ["workflow", "check", "wf.json", "--where", "deployment:dep-demo-001"],
-                False,
-                "workflow check",
-                ["cloud"],
-            ),
+            # Row 4: Validation and checks (remaining unimplemented commands)
             (["workflow", "models", "wf.json"], True, "workflow models", ["local"]),
             (["templates", "check", "flux_schnell"], True, "templates check", ["local"]),
             (["templates", "get", "--where", "name=flux"], True, "templates get", ["local", "cloud"]),

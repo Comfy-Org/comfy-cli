@@ -1641,14 +1641,14 @@ def _is_scalar_choice(v: Any) -> bool:
 
 
 def _ordered_names(raw: dict, order: list[str] | None) -> list[str]:
-    """Return input names in declared order, falling back to alphabetical."""
+    """Return input names in declared ``input_order``, falling back to raw dict key order."""
     seen: set[str] = set()
     out: list[str] = []
     for name in order or []:
         if name in raw and name not in seen:
             out.append(name)
             seen.add(name)
-    for name in sorted(raw.keys()):
+    for name in raw:
         if name not in seen:
             out.append(name)
     return out

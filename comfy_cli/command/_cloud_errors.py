@@ -501,6 +501,7 @@ def handle_cloud_http_error(
     id_label: str,
     resource_id: str | None = None,
     not_found_details: dict | None = None,
+    extra_details: dict | None = None,
     is_cloud: bool,
 ) -> typer.Exit:
     """Map a cloud HTTP/URL failure to a structured error envelope.
@@ -519,9 +520,10 @@ def handle_cloud_http_error(
         resource_id: the id being operated on, or ``None`` for id-less
             operations (e.g. ``list``).
         not_found_details: extra ``details`` keys for the 404 envelope only.
+        extra_details: extra ``details`` keys merged into every error branch.
         is_cloud: False for a local target, whose errors are never project refusals.
     """
-    id_detail = {id_label: resource_id}
+    id_detail = {**(extra_details or {}), id_label: resource_id}
     project_error = None
     if isinstance(e, urllib.error.HTTPError):
         project_error, e = peek_project_refusal(
@@ -566,5 +568,6 @@ def handle_cloud_http_error(
             code="cloud_http_error",
             message=f"{operation} failed: {e}",
             hint="check network / `comfy cloud whoami`",
+            details={"operation": operation, **id_detail} if extra_details else None,
         )
     return typer.Exit(code=1)
