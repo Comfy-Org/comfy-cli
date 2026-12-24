@@ -251,8 +251,10 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
 
         renderer.where = None
         return load_context(decision, renderer=renderer, command=effective_command)
-    # Workspace model search and show are routed separately.
-    where_module.refuse_deployment_target(decision, command=effective_command, supported=supported)
+    if decision.is_deployment:
+        from comfy_cli.command.cloud_http import deployment_workspace
+
+        return deployment_workspace(decision, renderer, command=effective_command)
 
     effective_where = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     # Routing is decided, so every error envelope from here down can name the

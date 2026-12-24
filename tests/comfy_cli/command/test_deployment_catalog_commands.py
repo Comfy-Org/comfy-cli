@@ -195,6 +195,12 @@ def _install_mock_services(
                 catalog_bytes,
                 headers={"X-Catalog-Complete": "true" if catalog_complete else "false"},
             )
+        if url.endswith("/api/workspaces/current"):
+            return _FakeHTTPResponse(b'{"id":"w-demo"}')
+        if url.endswith("/api/user"):
+            return _FakeHTTPResponse(b'{"id":"account-1"}')
+        if "/api/workflows?" in url:
+            return _FakeHTTPResponse(b'{"data":[],"total":0}')
         if "/api/assets" in url:
             if assets_status >= 400:
                 raise urllib.error.HTTPError(
@@ -208,6 +214,8 @@ def _install_mock_services(
             return _FakeHTTPResponse(json.dumps(payload).encode("utf-8"))
         raise AssertionError(f"unexpected network call: {url}")
 
+    # Library requests use a cached opener whose instance may already have a bound open method.
+    monkeypatch.setattr("comfy_cli.command.cloud_http._follow_opener", lambda: _FakeOpener(_fake_open))
     monkeypatch.setattr("comfy_cli.http._AUTHED_OPENER", _FakeOpener(_fake_open))
     monkeypatch.setattr("comfy_cli.http._PLAIN_OPENER", _FakeOpener(_fake_open))
     monkeypatch.setattr(urllib.request, "urlopen", _fake_open)
@@ -973,3 +981,33 @@ def test_edit_uses_release_widget_order(monkeypatch, tmp_path):
     )
     assert rc == 0, env
     assert json.loads(wf.read_text())["nodes"][0]["widgets_values"] == [512, 128, 1, 0]
+
+
+@pytest.mark.parametrize(
+    "args", [["assets", "library", "ls"], ["workflow", "list"], ["model", "search"], ["models", "search"]]
+)
+def test_workspace_commands_name_authenticated_scope(monkeypatch, args):
+    calls = _install_mock_services(monkeypatch)
+    rc, env = _invoke_json(["--json", "--where", "deployment:dep-demo-001", *args])
+    assert rc == 0, env
+    assert env["where"] is None
+    assert env["data"]["workspace_id"] == "w-demo"
+    assert env["data"]["account_id"] == "account-1"
+    assert env["data"]["deployment_id"] == "dep-demo-001"
+    assert calls[-1].startswith("https://cloud.comfy.org/api/")
+
+
+def test_workspace_mismatch_stops_before_delete(monkeypatch):
+    calls = _install_mock_services(
+        monkeypatch,
+        deployment={
+            "id": "dep-demo-001",
+            "workspaceId": "w-other",
+            "status": "ready",
+            "releaseId": "rel-12",
+            "endpointUrl": "https://dep-demo-001.run.comfy.app",
+        },
+    )
+    rc, env = _invoke_json(["--json", "--where", "deployment:dep-demo-001", "workflow", "delete", "workflow-1"])
+    assert rc == 1 and env["error"]["code"] == "deploy_forbidden", env
+    assert calls[-1].endswith("/workspaces/current")

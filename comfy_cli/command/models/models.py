@@ -695,18 +695,15 @@ def request_civitai_model_api(model_id: int, version_id: int = None, headers: di
     raise ValueError(f"Version ID {version_id} not found for model ID {model_id}")
 
 
-def _download_routes_to_cloud(where: str | None, *, host: str | None = None, port: int | None = None) -> bool:
-    """Whether `model download --where` names cloud. Omitted means local unless an ambient target names a deployment."""
+def _download_cloud_target(where: str | None, *, host: str | None = None, port: int | None = None) -> str | None:
+    """Keep the local default unless an explicit cloud flag or a deployment selects the library."""
     from comfy_cli import where as where_module
 
     if where is None:
-        where_module.refuse_ambient_deployment_target(
-            command="model download",
-            supported=("local", "cloud"),
-            host=host,
-            port=port,
+        decision = where_module.ambient_deployment(
+            command="model download", supported=("local", "cloud", "deployment"), host=host, port=port
         )
-        return False
+        return decision.raw if decision else None
 
     try:
         decision = where_module.resolve(flag=where)
@@ -744,9 +741,7 @@ def _download_routes_to_cloud(where: str | None, *, host: str | None = None, por
         where_module.refuse_host_port_for_deployment(
             decision, host=host, port=port, command="model download", supported=("local", "cloud")
         )
-        # Deployment-targeted `model download` is deferred to the remaining Support-commands slice.
-        where_module.refuse_deployment_target(decision, command="model download", supported=("local", "cloud"))
-    return decision.target is where_module.WhereTarget.CLOUD
+    return None if decision.target is where_module.WhereTarget.LOCAL else decision.raw
 
 
 def _lookup_address(host: str | None, port: int | None) -> tuple[str | None, int | None]:
@@ -795,12 +790,12 @@ def _local_type_destination(kind: str, host: str | None, port: int | None) -> st
     return _default_destination(kind, "", host, port)
 
 
-def _import_to_cloud(url: str, folder: str | None, *, local_only: dict[str, Any]) -> None:
+def _import_to_cloud(url: str, folder: str | None, *, where: str, local_only: dict[str, Any]) -> None:
     """`model download --where cloud`: import ``url`` into the Comfy Cloud model library."""
     from comfy_cli.command.assets_library import run_import
 
     renderer = get_renderer()
-    renderer.where = "cloud"
+    renderer.where = "cloud" if where == "cloud" else None
     given = [name for name, value in local_only.items() if value is not None]
     if given:
         raise _download_failure(
@@ -818,7 +813,7 @@ def _import_to_cloud(url: str, folder: str | None, *, local_only: dict[str, Any]
             details={"reason": "missing_type", "url": _scrub_url(url)},
         )
     url = _huggingface_blob_to_resolve(url.strip())
-    run_import(url, folder, shown_url=_scrub_url(url), command="model download")
+    run_import(url, folder, shown_url=_scrub_url(url), command="model download", where=where)
 
 
 @app.command(
@@ -925,10 +920,12 @@ def download(
     in-flight scan, the destination claim, foreground vs `--background`) is
     keyed on the resolved destination, so it is settled first.
     """
-    if _download_routes_to_cloud(where, host=host, port=port):
+    cloud_target = _download_cloud_target(where, host=host, port=port)
+    if cloud_target:
         _import_to_cloud(
             url,
             folder,
+            where=cloud_target,
             local_only={
                 "--relative-path": relative_path,
                 "--filename": filename,
