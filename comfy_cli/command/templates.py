@@ -33,9 +33,12 @@ from typing import Annotated, Any
 
 import typer
 
-from comfy_cli import knowledge, tracking, workflow_ops
+from comfy_cli import knowledge, node_address, tracking, workflow_ops
+from comfy_cli.caller import stream_is_tty
+from comfy_cli.detach import popen_detached
 from comfy_cli.file_utils import atomic_write_bytes, cache_dir
 from comfy_cli.http import ResponseTooLarge, plain_urlopen, read_capped
+from comfy_cli.local_hints import local_not_running_hint, local_unreachable_hint
 from comfy_cli.output import get_renderer, rprint
 
 app = typer.Typer(no_args_is_help=True, help="Browse the Comfy workflow-template gallery.")
@@ -380,16 +383,10 @@ def _spawn_background_refresh() -> bool:
         cwd=_refresh_cwd(),
         env=child_env,
     )
-    if sys.platform == "win32":
-        # start_new_session maps to setsid and is silently ignored on Windows;
-        # use the native flags so the child is truly detached from the parent's
-        # console/process group and survives console-close / Ctrl-C.
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-    else:
-        kwargs["start_new_session"] = True
-
     try:
-        subprocess.Popen(argv, **kwargs)
+        # New session on POSIX; native detach (+ job breakaway) flags on Windows
+        # so the child survives console-close / Ctrl-C / a parent Job Object.
+        popen_detached(argv, **kwargs)
     except OSError:
         # Couldn't spawn the refresher (no fork available, exec denied, …). We
         # already served the stale cache, so degrade silently rather than
@@ -1344,8 +1341,30 @@ def get_cmd(
     resolves the same filter predicates and, when exactly ONE template matches,
     returns its workflow in the same envelope `fetch` uses.
     """
+    from comfy_cli import where as where_module
+
     renderer = get_renderer()
-    filters = _parse_get_filters(renderer, list(where or []))
+    # Keep --where key=value as filters. A standalone deployment token is a route.
+    terms = []
+    decision = None
+    for value in where or ():
+        if "=" not in value and value.lower().startswith(("deployment:", "dep-", "dep_")):
+            route = where_module.resolve_default_or_exit(value, command="templates get")
+            if decision and decision.raw != route.raw:
+                renderer.error(code="where_invalid", message="conflicting --where deployment targets")
+                raise typer.Exit(1)
+            decision = route
+        else:
+            if "=" not in value:
+                try:
+                    where_module.parse_target(value, source="flag")
+                except where_module.WhereUnsupportedError as exc:
+                    raise where_module.where_error_exit(exc, command="templates get") from exc
+                except ValueError:
+                    pass
+            terms.append(value)
+    decision = decision or where_module.ambient_deployment(command="templates get")
+    filters = _parse_get_filters(renderer, terms)
 
     try:
         cats = _load_gallery(gallery_path, refresh=refresh)
@@ -1429,6 +1448,9 @@ def get_cmd(
         "node_count": _workflow_node_count(wf),
         "workflow": wf,
     }
+    if decision:
+        check = _deployment_template_check(renderer, decision, match, wf)
+        payload.update(check)
     if renderer.is_pretty():
         # Pipeable, exactly like `fetch` with no --out.
         import sys
@@ -1731,7 +1753,7 @@ def _match_local_models(
         raise TemplateCheckError(
             "server_not_running",
             f"local ComfyUI server is unreachable, cannot check installed models: {e}",
-            hint="run `comfy launch` to start a local server",
+            hint=local_unreachable_hint(e, target.base_url),
         ) from e
 
     for req in required:
@@ -1894,6 +1916,7 @@ def _check_template(
     listings: dict[str, list[str] | None],
     *,
     graph: Any = None,
+    requirements: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Phase-1 runnable verdict for ONE template — the core shared by ``check``
     and ``ls --runnable``.
@@ -1914,7 +1937,7 @@ def _check_template(
     warning, exactly as the single-template ``check`` does.
     """
     name = row.get("name") or ""
-    required = _collect_model_requirements(wf)
+    required = requirements if requirements is not None else _collect_model_requirements(wf)
     node_types = _collect_node_class_types(wf)
 
     # API dependence: index heuristic, upgraded by object_info when a graph is
@@ -1985,6 +2008,54 @@ def _check_template(
         "custom_nodes_required": custom_nodes_required,
         "warnings": warnings,
     }
+
+
+def _deployment_template_check(renderer, decision, row, wf):
+    from comfy_cli import where, workflow_coverage
+    from comfy_cli.command.models.search import deployment_model_folders
+    from comfy_cli.cql.engine import Graph
+    from comfy_cli.deployment_target import load_context
+    from comfy_cli.workflow_to_api import WorkflowConversionError
+
+    context = load_context(decision, renderer=renderer, command=renderer.command)
+    catalog = context.catalog
+    graph = Graph.from_object_info(catalog.object_info)
+    try:
+        uses = workflow_coverage.find_uses(wf, catalog.object_info)
+    except (ValueError, WorkflowConversionError) as exc:
+        renderer.error(
+            code="workflow_conversion_failed",
+            message=str(exc),
+            details=where.deployment_preflight_details(decision, catalog_result=catalog),
+        )
+        raise typer.Exit(1) from exc
+    from comfy_cli.command.workflow_models import release_model_files
+
+    required = _collect_model_requirements(wf)
+    seen = {(req["directory"], _basename(req["name"])) for req in required}
+    workflow_coverage.add_sources(uses["models"], wf, None)
+    for model in uses["models"]:
+        key = (model["folder"], model["filename"])
+        if model["folder"] and key not in seen:
+            seen.add(key)
+            required.append({"directory": model["folder"], "name": model["value"], "url": model["url"] or ""})
+    folders = deployment_model_folders(context, renderer) if required else {}
+    if required:
+        for folder, files in release_model_files(catalog, renderer, decision).items():
+            folders.setdefault(folder, set()).update(files)
+    listings = {req["directory"]: sorted(folders.get(req["directory"], ())) for req in required}
+    payload = _check_template(row, wf, listings, graph=graph, requirements=required)
+    if catalog.coverage != "complete":
+        payload["models"]["missing"] = []
+        payload["verdict"] = "unknown"
+        payload["warnings"] = ["The Release catalogue cannot prove missing nodes or models."]
+    else:
+        missing = sorted(set(uses["nodes"]) - catalog.object_info.keys())
+        payload["nodes_missing"] = missing
+        if missing:
+            payload["verdict"] = "unknown"
+            payload["warnings"].append("Absent from the Release catalogue: " + ", ".join(missing))
+    return where.attach_deployment_target_fields(payload, decision=decision, catalog_result=catalog)
 
 
 def _unknown_verdict(row: dict[str, Any], reason: str) -> dict[str, Any]:
@@ -2059,7 +2130,7 @@ def _batch_check_rows(
             renderer.error(
                 code="server_not_running",
                 message=f"local ComfyUI server is unreachable, cannot check installed models: {e}",
-                hint="run `comfy launch` to start a local server, or use --local-only for an index-only filter",
+                hint=local_unreachable_hint(e, target.base_url) + ", or use --local-only for an index-only filter",
             )
             raise typer.Exit(code=1) from e
 
@@ -2110,7 +2181,10 @@ def check_cmd(
         typer.Option("--refresh", help="Re-fetch the gallery index AND the template workflow before checking."),
     ] = False,
 ):
+    from comfy_cli import where as where_module
+
     renderer = get_renderer()
+    decision = where_module.ambient_deployment(command="templates check", supported=("local", "deployment"))
 
     # 1-2. Resolve the name against the gallery index (same affordance as `fetch`)
     #      and read the per-template workflow JSON from cache or fetch it.
@@ -2119,6 +2193,15 @@ def check_cmd(
     except TemplateCheckError as e:
         renderer.error(code=e.code, message=e.message, hint=e.hint, details=e.details)
         raise typer.Exit(code=1) from e
+
+    if decision:
+        payload = _deployment_template_check(renderer, decision, match, wf)
+        if renderer.is_pretty():
+            renderer.info(f"{name}: {payload['verdict']} on {decision.raw}")
+            for warning in payload["warnings"]:
+                renderer.warn(warning)
+        renderer.emit(payload, command="templates check")
+        return
 
     # 3. Model requirements (top-level + subgraph walk) and node class types.
     required = _collect_model_requirements(wf)
@@ -2304,12 +2387,12 @@ def _enforce_spend_gate(
     row: dict[str, Any],
     object_info: dict,
     allow_spend: bool,
-) -> None:
+) -> bool:
     """Consent interlock before submitting a template that spends Comfy credits.
 
-    Returns None when the run may proceed (no paid signals, --allow-spend, or
-    an interactive yes); raises typer.Exit(1) otherwise. Behavior is the
-    spend gate moved verbatim out of run_template_cmd.
+    Returns whether consent was given (--allow-spend or an interactive yes);
+    False means no paid signal was seen, so nothing was consented to. Raises
+    typer.Exit(1) when consent is withheld.
     """
     import sys
 
@@ -2323,7 +2406,7 @@ def _enforce_spend_gate(
             "partner_nodes": paid_nodes,
             "gallery_signals": gallery_signals,
         }
-        if renderer.is_pretty() and sys.stdin and sys.stdin.isatty():
+        if renderer.is_pretty() and stream_is_tty(getattr(sys, "stdin", None)):
             rprint(
                 f"[yellow]⚠ Template [bold]{escape(name)}[/bold] uses partner-API nodes that spend Comfy credits.[/yellow]"
             )
@@ -2338,6 +2421,7 @@ def _enforce_spend_gate(
                     details=evidence,
                 )
                 raise typer.Exit(code=1)
+            return True
         else:
             renderer.error(
                 code="spend_consent_required",
@@ -2349,16 +2433,18 @@ def _enforce_spend_gate(
                 details=evidence,
             )
             raise typer.Exit(code=1)
+    return allow_spend
 
 
 def _resolve_param_addresses(
     renderer,
     overrides: dict[str, Any],
     slots: list[dict],
+    workflow: dict,
 ) -> dict[str, Any]:
     """Map ``--param KEY=VALUE`` keys onto slot addresses.
 
-    KEY may be a full slot address (``6.text``, ``62/34.text``) or a bare slot
+    KEY may be a full slot address (``6.text``, ``62:34.text``) or a bare slot
     name (``prompt``) when exactly one slot carries that name. Ambiguous or
     unknown keys error with the candidate list so agents can self-correct.
     """
@@ -2376,6 +2462,12 @@ def _resolve_param_addresses(
         if key in addresses:
             resolved[key] = value
             continue
+        target, dot, widget = key.partition(".")
+        if dot and "/" in target and (segments := node_address.resolved_segments(workflow, target)):
+            canonical = f"{node_address.format_execution_id(segments)}.{widget}"
+            if canonical in addresses:
+                resolved[canonical] = value
+                continue
         candidates = by_name.get(key.lower(), [])
         if len(candidates) == 1:
             resolved[candidates[0]] = value
@@ -2479,7 +2571,7 @@ def run_template_cmd(
         ),
     ] = False,
 ):
-    """Fetch a gallery template, fill its parameterized inputs, and run it on local ComfyUI.
+    """Fetch a gallery template, fill its parameterized inputs, and run it locally or on a deployment selected by global --where.
 
     OSS templates need their referenced models installed locally first
     (`comfy model download`); missing models surface through the normal run
@@ -2488,12 +2580,21 @@ def run_template_cmd(
     """
     import tempfile
 
+    from comfy_cli import where as where_module
     from comfy_cli.command import run as run_module
     from comfy_cli.env_checker import check_comfy_server_running
 
     renderer = get_renderer()
     if json_output:
         renderer.force_stream()
+    decision = where_module.ambient_deployment(
+        command="run-template", supported=("local", "deployment"), host=host, port=port
+    )
+    context = None
+    if decision:
+        from comfy_cli.deployment_target import load_context
+
+        context = load_context(decision, renderer=renderer, command="run-template")
 
     # -- Parse --param pairs up front so syntax errors fail before any I/O.
     overrides: dict[str, Any] = {}
@@ -2561,40 +2662,43 @@ def run_template_cmd(
         )
         raise typer.Exit(code=1) from e
 
-    # -- Resolve host/port through the shared resolver, exactly like `comfy
-    # run`'s local branch (cmdline.py). This validates the host (rejecting
-    # URL-injection characters), brackets IPv6 literals, and honors
-    # config.background — behavior the old hand-rolled block lacked.
-    from comfy_cli.host_port import parse_host_port_arg, report_usage_error, resolve_host_port
+    if context:
+        object_info = context.catalog.object_info
+    else:
+        # -- Resolve host/port through the shared resolver, exactly like `comfy
+        # run`'s local branch (cmdline.py). This validates the host (rejecting
+        # URL-injection characters), brackets IPv6 literals, and honors
+        # config.background — behavior the old hand-rolled block lacked.
+        from comfy_cli.host_port import parse_host_port_arg, report_usage_error, resolve_host_port
 
-    # ``report_usage_error``: a rejected ``--host``/``--port`` raises
-    # ``typer.BadParameter``, which click renders as a stderr usage panel and
-    # exit 2 — with nothing on stdout. Emit the terminating envelope first so
-    # JSON/NDJSON consumers still get a parseable final line (exit stays 2).
-    with report_usage_error(renderer):
-        if host:
-            host, parsed_port = parse_host_port_arg(host)
-            # ``port is None``, not ``not port``: a typed ``--port`` always wins over
-            # one embedded in ``--host h:p``, including ``--port 0``, which
-            # ``resolve_host_port`` then rejects as out of range instead of silently
-            # running against the embedded port.
-            if port is None and parsed_port is not None:
-                port = parsed_port
-        host, port = resolve_host_port(host, port)
+        # ``report_usage_error``: a rejected ``--host``/``--port`` raises
+        # ``typer.BadParameter``, which click renders as a stderr usage panel and
+        # exit 2 — with nothing on stdout. Emit the terminating envelope first so
+        # JSON/NDJSON consumers still get a parseable final line (exit stays 2).
+        with report_usage_error(renderer):
+            if host:
+                host, parsed_port = parse_host_port_arg(host)
+                # ``port is None``, not ``not port``: a typed ``--port`` always wins over
+                # one embedded in ``--host h:p``, including ``--port 0``, which
+                # ``resolve_host_port`` then rejects as out of range instead of silently
+                # running against the embedded port.
+                if port is None and parsed_port is not None:
+                    port = parsed_port
+            host, port = resolve_host_port(host, port)
 
-    if not check_comfy_server_running(port, host, timeout=timeout):
-        renderer.error(
-            code="server_not_running",
-            message=f"ComfyUI not running on specified address ({host}:{port})",
-            hint="run: comfy launch",
-            details={"host": host, "port": port},
-        )
-        raise typer.Exit(code=1)
+        if not check_comfy_server_running(port, host, timeout=timeout):
+            renderer.error(
+                code="server_not_running",
+                message=f"ComfyUI not running on specified address ({host}:{port})",
+                hint=local_not_running_hint(f"{host}:{port}", launch="run: comfy launch"),
+                details={"host": host, "port": port},
+            )
+            raise typer.Exit(code=1)
 
-    # object_info powers both slot filling and paid-node detection. Fail-open
-    # ({}) keeps template runs working against bare servers — the gallery-index
-    # signals below still gate paid templates in that case.
-    object_info = run_module._fetch_object_info(host, port)
+        # object_info powers both slot filling and paid-node detection. Fail-open
+        # ({}) keeps template runs working against bare servers — the gallery-index
+        # signals below still gate paid templates in that case.
+        object_info = run_module._fetch_object_info(host, port)
 
     # -- Fill parameterized inputs via the CQL slot engine.
     if overrides:
@@ -2621,9 +2725,12 @@ def run_template_cmd(
         except (ValueError, KeyError) as e:
             renderer.error(code="workflow_slot_invalid", message=f"Could not extract slots: {e}")
             raise typer.Exit(code=1) from e
-        resolved = _resolve_param_addresses(renderer, overrides, schema.get("slots") or [])
         try:
+            resolved = _resolve_param_addresses(renderer, overrides, schema.get("slots") or [], workflow)
             workflow, warnings = graph.apply_slots(workflow, resolved)
+        except node_address.AmbiguousNodeAddress as e:
+            renderer.error(code=e.code, message=str(e), details=e.details)
+            raise typer.Exit(code=1) from e
         except ValueError as e:
             renderer.error(
                 code="workflow_slot_invalid",
@@ -2640,7 +2747,7 @@ def run_template_cmd(
 
     # -- Spend gate: partner-API nodes spend Comfy credits. Require
     # explicit consent before submitting anything that would burn them.
-    _enforce_spend_gate(
+    consented = _enforce_spend_gate(
         renderer,
         name=name,
         workflow=workflow,
@@ -2648,6 +2755,19 @@ def run_template_cmd(
         object_info=object_info,
         allow_spend=allow_spend,
     )
+
+    if context:
+        return run_module.execute_deployment(
+            None,
+            decision=decision,
+            context=context,
+            preloaded=(workflow, name, isinstance(workflow.get("nodes"), list), False),
+            wait=not async_,
+            verbose=verbose,
+            timeout=timeout,
+            api_key=api_key,
+            allow_spend=consented,
+        )
 
     # -- Hand off to the existing run path (UI→API conversion, partner
     # credential injection, preflight validation, execution, jobs state).
@@ -2664,11 +2784,12 @@ def run_template_cmd(
             verbose=verbose,
             timeout=timeout,
             api_key=api_key,
-            # run-template's own spend gate (above) has already consented (or
-            # found no paid nodes), so forward consent to avoid a second gate in
-            # execute(). run-template's gate is strictly stronger — it
-            # also inspects gallery signals — and has already run.
-            allow_spend=True,
+            # Forward only consent the gate above actually got, so an
+            # interactive yes is not asked twice. When it saw no paid signal,
+            # execute() gates again on its own catalog fetch: a class that
+            # fetch reveals (a node registered between the two reads, or an
+            # empty first catalog) still needs consent.
+            allow_spend=consented,
         )
     finally:
         try:

@@ -36,6 +36,40 @@ def _reset_renderer_singleton():
 
 
 @pytest.fixture(autouse=True)
+def _restore_workspace_manager_flags(_isolate_config_path):
+    """Restore the WorkspaceManager singleton's per-invocation flags after every test.
+
+    A CliRunner test that passes ``--skip-prompt`` (or ``--workspace``,
+    ``--here``, ``--recent``) sets them on the process-wide singleton, and
+    without this a later test inherits them. One test passed in CI only
+    because an earlier test had left ``skip_prompting`` on, and stopped at an
+    interactive prompt when run on its own (#1288).
+
+    The singleton cache entry is restored too. ``cmdline`` and the command
+    modules bind ``workspace_manager = WorkspaceManager()`` at import, so a
+    test that calls ``reset_singleton_for_testing(WorkspaceManager)`` would
+    otherwise leave later tests snapshotting a new instance while the CLI keeps
+    writing flags into the original one.
+
+    Depends on ``_isolate_config_path`` so that constructing the manager here
+    can never build ``ConfigManager`` against the developer's real config dir.
+    """
+    from comfy_cli.utils import _SINGLETON_CACHES
+    from comfy_cli.workspace_manager import WorkspaceManager
+
+    manager = WorkspaceManager()
+    cache = _SINGLETON_CACHES[WorkspaceManager]
+    saved_cache = dict(cache)
+    names = ("specified_workspace", "use_here", "use_recent", "skip_prompting", "_flags_set", "_resolved")
+    saved = {name: getattr(manager, name) for name in names}
+    yield
+    cache.clear()
+    cache.update(saved_cache)
+    for name, value in saved.items():
+        setattr(manager, name, value)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_ambient_api_keys(monkeypatch):
     """Clear the API keys a developer or CI shell may export.
 
@@ -49,6 +83,23 @@ def _isolate_ambient_api_keys(monkeypatch):
     # turn every signed-in test into a token one.
     monkeypatch.delenv("COMFY_CLOUD_AUTH_TOKEN", raising=False)
     monkeypatch.delenv("COMFY_BUILDER_TOKEN", raising=False)
+    monkeypatch.delenv("COMFY_PARTNER_NODE_TOKEN", raising=False)
+    # A selected cloud project would add a header to every cloud request.
+    monkeypatch.delenv("COMFY_CLOUD_PROJECT_ID", raising=False)
+    monkeypatch.setattr("comfy_cli.cloud_project._flag_value", None)
+    # A download state directory left in the shell would move every test's
+    # `.comfy-downloads` out of its tmp workspace.
+    monkeypatch.delenv("COMFY_DOWNLOAD_STATE_DIR", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _assume_comfyui_installed(monkeypatch):
+    """Treat the workspace as holding a ComfyUI install.
+
+    Tests that assert the plain launch hint should be independent of the
+    runner's files. Tests of workspace-specific hints restore the real probe.
+    """
+    monkeypatch.setattr("comfy_cli.local_hints._install_hint", lambda _launch: None)
 
 
 @pytest.fixture(autouse=True)
@@ -82,7 +133,11 @@ def _isolate_config_path(tmp_path, monkeypatch):
     # entrypoint writes `setup_nudged` into it, which then breaks the
     # onboarding tests' "fresh config" premise hundreds of tests later.
     reset_singleton_for_testing(ConfigManager)
+    from comfy_cli import tracking
+
+    tracking._invocation_consent = None
     yield fake_root
+    tracking._invocation_consent = None
     reset_singleton_for_testing(ConfigManager)
 
 

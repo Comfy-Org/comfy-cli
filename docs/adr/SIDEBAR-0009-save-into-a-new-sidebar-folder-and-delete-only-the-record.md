@@ -80,6 +80,43 @@ Decision above stands as written.
   replace links the record only when Cloud's link resolver answers it with the
   replaced file (ADR-SIDEBAR-0013, "A replaced file").
 
+### Save into one shared folder (`--folder`)
+
+Amended 2026-12-08. The Agent saves a recovery copy before a
+large delete, and a new folder per save left the sidebar full of one-file
+folders. The amendment is accepted on merge of the pull request that makes it,
+after its review; until then the Decision above stands as written.
+
+- `--folder <name>` writes `workflows/<folder>/<name>.json` into that one
+  folder, which may already exist and hold other files. The folder is never
+  checked for emptiness; the folder name is made one safe segment as `--name`
+  is.
+- Nothing is replaced. The write is `overwrite=false`, and a file name is used
+  only when no live record is named `<folder>/<name>`. A taken name, or a 409,
+  moves on to `<name> (2).json`, up to 20. If all are taken the save fails with
+  `workflow_name_unavailable` and writes nothing. When Cloud's record search
+  gives no answer for a name, that name is skipped too, and the error then
+  carries `details.inconclusive_lookups` and says to retry rather than rename.
+- The folder name is never clipped or invented: a `--folder` that is empty once
+  made one safe segment, or longer than 100 characters, is refused. A file name
+  longer than 100 characters is clipped from the middle, so the timestamp at
+  the end of a recovery copy's name survives.
+- Known limit: the record check and the write are two requests, and
+  `overwrite=false` guards only the file. A record named `<folder>/<name>` made
+  by another client between them would gain this file as a new version. The
+  window is one round trip; closing it needs a server-side guard on the record
+  name. A shared folder with many writers makes it easier to hit than a new
+  folder per save.
+- `--folder` is redacted from telemetry: unlike the model-folder IDs other
+  commands take, it is free text that can name a customer or project.
+- `--folder` is refused with `--replace` and on a local save. When the save
+  falls back to a record (flag off, or an API-format workflow) it adds the
+  `folder_ignored` warning.
+
+Rejected: making the shared folder the default for every save. A person saving
+from a terminal still gets a new folder named after the workflow, which is what
+this ADR decided; only a caller that asks for a folder shares one.
+
 ## Alternatives considered
 
 - Keep the record-only save. Rejected because the saved workflow never shows in
@@ -120,6 +157,7 @@ Decision above stands as written.
 `tests/comfy_cli/command/test_workflow_saved.py` pins each rule:
 `TestSaveFlagOffKeepsTheRecordSave` the flag-off and failed-read paths,
 `TestSaveToSidebarFolder` the `overwrite=false` write and the free-folder rule,
+`TestSaveIntoASharedFolder` the shared-folder write and its name rule,
 `TestSaveReplace` the read-before-write, the sha256 guard and the refusals of
 `--replace`, and `TestDeleteKeepsTheSidebarFile` the record-only delete and the
 warning rule.

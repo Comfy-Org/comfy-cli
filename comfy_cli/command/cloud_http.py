@@ -9,6 +9,7 @@ underscore-prefixed privates across module boundaries.
 
 from __future__ import annotations
 
+import functools
 import json
 
 import typer
@@ -17,11 +18,75 @@ import typer
 _MAX_BODY_BYTES = 64 * 1024 * 1024
 
 
-def cloud_target_or_local_error(where: str | None, renderer):
-    """Resolve a cloud Target, or emit ``cloud_only_command`` for a non-cloud target."""
+def deployment_workspace(decision, renderer, *, command: str):
+    """Use the authenticated workspace that resolved the deployment, never a local fallback."""
+    import http.client
+
+    from comfy_cli import where
+    from comfy_cli.cloud_own_models import deployment_store_target
+    from comfy_cli.deploy_api_errors import DeployAPIError
+    from comfy_cli.deployment_target import load_context
+
+    renderer.where = None
+    context = load_context(decision, renderer=renderer, command=command)
+    receipt = where.attach_deployment_target_fields(
+        renderer.deployment_receipt, decision=decision, catalog_result=context.catalog
+    )
+    try:
+        target = deployment_store_target(context.deployment_id, context.endpoint_origin)
+        # A sign-in may have changed while the deployment was being resolved.
+        if (
+            not (target.api_key or target.auth_token)
+            or (target.api_key or target.auth_token) != context.token.current()
+        ):
+            raise DeployAPIError(
+                "deploy_forbidden",
+                "The Cloud credential changed during deployment lookup. Retry with the same account.",
+            )
+
+        def identity(*parts):
+            _, body = http_request(target.url(*parts), target, strict_json=True, follow_redirects=False)
+            value = body.get("id") if isinstance(body, dict) else None
+            if not isinstance(value, str) or not value.strip():
+                raise DeployAPIError("deploy_server_error", "Cloud did not identify the account or workspace.")
+            return value
+
+        workspace_id = identity("workspaces", "current")
+        dep = context.catalog.deployment
+        expected = dep.get("workspaceId") or dep.get("workspace_id")
+        if expected and expected != workspace_id:
+            raise DeployAPIError("deploy_forbidden", "This deployment belongs to another workspace.")
+        account_id = identity("user")
+    except DeployAPIError as exc:
+        where.emit_deployment_preflight_error(
+            renderer, exc, decision=decision, command=command, catalog_result=context.catalog
+        )
+        raise typer.Exit(1) from exc
+    except (OSError, http.client.HTTPException, ResponseUnparseable) as exc:
+        status = getattr(exc, "code", None)
+        renderer.error(
+            code="deploy_forbidden" if status == 403 else "cloud_http_error",
+            message="Could not verify the deployment workspace and Cloud account.",
+            details={"status": status},
+        )
+        raise typer.Exit(1) from exc
+    receipt.update(workspace_id=workspace_id, account_id=account_id)
+    if renderer.is_pretty():
+        from comfy_cli.output.sanitize import sanitize_markup
+
+        renderer.info(f"Workspace {sanitize_markup(workspace_id)} · Cloud account {sanitize_markup(account_id)}")
+    return target
+
+
+def cloud_target_or_local_error(where: str | None, renderer, *, command: str = ""):
+    """Resolve a cloud or deployment workspace Target, or ``cloud_only_command`` for local."""
+    from comfy_cli import where as where_module
     from comfy_cli.target import resolve_target
 
-    target = resolve_target(where=where)
+    decision = where_module.resolve_default_or_exit(where, command=command, supported=("cloud",))
+    if decision.is_deployment:
+        return deployment_workspace(decision, renderer, command=command)
+    target = resolve_target(where=decision.raw)
     if not target.is_cloud:
         renderer.error(
             code="cloud_only_command",
@@ -39,14 +104,41 @@ def _authed_request(
     loosely to keep urllib out of the module's top-level imports."""
     import urllib.request
 
+    from comfy_cli.http import target_auth_headers
+
     req = urllib.request.Request(url, data=data, method=method)
-    if target.api_key:
-        req.add_header("X-API-Key", target.api_key)
-    elif target.auth_token:
-        req.add_header("Authorization", f"Bearer {target.auth_token}")
+    # Unredirected: urllib copies only ``req.headers`` onto a followed redirect;
+    # ``_SameOriginRedirectHandler`` puts them back only on a same-origin hop.
+    for name, value in target_auth_headers(target).items():
+        req.add_unredirected_header(name, value)
     if content_type:
         req.add_header("Content-Type", content_type)
     return req
+
+
+_REDIRECT_LIMIT = 5
+_AUTH_HEADER_NAMES = frozenset({"authorization", "x-api-key", "x-comfy-project-id"})
+
+
+@functools.cache
+def _follow_opener():
+    """An http(s)-only opener whose redirects keep auth and the cloud project only within the origin."""
+    import urllib.request
+
+    from comfy_cli.http import build_http_only_opener, same_origin
+
+    class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+        max_redirections = _REDIRECT_LIMIT
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if new_req is not None and same_origin(newurl, req.full_url):
+                for name, value in req.unredirected_hdrs.items():
+                    if name.lower() in _AUTH_HEADER_NAMES:
+                        new_req.add_unredirected_header(name, value)
+            return new_req
+
+    return build_http_only_opener(_SameOriginRedirectHandler())
 
 
 class ResponseUnparseable(Exception):
@@ -83,19 +175,19 @@ def http_request(
     A body longer than ``_MAX_BODY_BYTES``, chunked or not, is never parsed; it
     gets the decode-failure outcome, since the bytes read are not the whole answer.
 
-    The default opener follows a redirect with the credential header copied onto
-    it, whatever host it points at. ``follow_redirects=False`` sends the request
-    through the shared no-redirect opener instead: a 30x raises ``HTTPError``, and
-    a credential goes only to an https or loopback URL.
+    The default opener follows a redirect, keeping the credential and the cloud
+    project header only while it stays on the same scheme, host and port.
+    ``follow_redirects=False`` sends the request through the shared no-redirect
+    opener instead: a 30x raises ``HTTPError``, and a credential goes only to an
+    https or loopback URL.
     """
     import http.client
-    import urllib.request
 
     data = json.dumps(body).encode("utf-8") if body is not None else None
     ct = "application/json" if data is not None else None
     req = _authed_request(url, target, method=method, data=data, content_type=ct)
     if follow_redirects:
-        opener = urllib.request.urlopen
+        opener = _follow_opener().open
     else:
         from comfy_cli.http import assert_safe_url, no_redirect_urlopen
 
@@ -143,7 +235,9 @@ def http_request(
         return status, None
 
 
-def handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | None = None) -> typer.Exit:
+def handle_cloud_http_error(
+    renderer, e, *, operation: str, is_cloud: bool, workflow_id: str | None = None
+) -> typer.Exit:
     """Map HTTP failures to envelope codes. Returns an Exit to ``raise from``."""
     import http.client
     import urllib.error
@@ -158,11 +252,24 @@ def handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | N
         else:
             # Best effort: a server that drops the connection partway through its
             # error body must not keep the status from being classified.
+            from comfy_cli.command._cloud_errors import _MAX_SCOPE_BODY_BYTES
+
             try:
-                body = (e.read() or b"")[:1000].decode("utf-8", "replace")
+                raw = e.read(_MAX_SCOPE_BODY_BYTES) or b""
             except (http.client.HTTPException, OSError):
-                body = ""
-        if e.code == 404:
+                raw = b""
+            scope_body, body = raw.decode("utf-8", "replace"), raw[:1000].decode("utf-8", "replace")
+        from comfy_cli.command._cloud_errors import project_refusal_error
+
+        project_error = project_refusal_error(
+            e.code,
+            scope_body,
+            {"status": e.code, "operation": operation},
+            is_cloud=is_cloud,
+        )
+        if project_error is not None:
+            renderer.error(**project_error)
+        elif e.code == 404:
             renderer.error(
                 code="workflow_not_found",
                 message=f"no saved workflow with id {workflow_id!r}"
@@ -197,6 +304,7 @@ def handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | N
                 message=f"HTTP {e.code} during {operation}",
                 hint="check `details.body` for the server's message",
                 details={"status": e.code, "body": body, "operation": operation},
+                is_cloud=is_cloud,
             )
     else:
         renderer.error(

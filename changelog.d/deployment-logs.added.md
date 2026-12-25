@@ -1,0 +1,1 @@
+- Read a deployment’s captured ComfyUI log with `comfy logs --where deployment:<id> --tail 100`.

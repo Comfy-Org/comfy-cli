@@ -6,8 +6,9 @@ paths used to exit 0 with no envelope (file-exists, HF-unauthorized), which the
 local MCP's `plain_ok` synthesizer turned into a synthesized *success* for a
 download that never happened.
 
-The success path is deliberately unchanged (prints + exit 0, no envelope) — that
-same synthesizer depends on exit-0-no-envelope meaning success.
+A foreground success ends in exactly one `ok: true` envelope too
+(ADR-AUTOMATION-0003). The local MCP's `_run_comfy` fast path prefers a real
+envelope over its exit-0 synthesizer, so it reads the same success either way.
 """
 
 from __future__ import annotations
@@ -16,13 +17,16 @@ import io
 import json
 import shutil
 import sys
+from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
+import jsonschema
 import pytest
 import typer.testing
 
 from comfy_cli import constants
+from comfy_cli.command.models import models
 from comfy_cli.command.models.models import app
 from comfy_cli.file_utils import DownloadException
 from comfy_cli.output.renderer import (
@@ -307,15 +311,20 @@ def test_civitai_version_without_primary_file_emits_download_failed(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# the success path is unchanged: no envelope, exit 0
+# the success path ends in one ok envelope, exit 0
 # --------------------------------------------------------------------------- #
 
 
-def test_direct_url_success_still_emits_no_envelope(tmp_path):
+def test_direct_url_success_emits_one_ok_envelope(tmp_path):
     """A plain (non-CivitAI, non-Hugging-Face) file URL is a SUPPORTED source —
-    it must still download, and must still leave stdout empty on success so the
-    MCP's exit-0-no-envelope success synthesizer keeps working."""
-    with patch("comfy_cli.command.models.models.download_file") as mock_dl:
+    it must still download, and a foreground success must end in exactly one
+    `ok: true` envelope naming where the file landed, not an empty stdout."""
+
+    def fake_download(url, local_filepath, *args, **kwargs):
+        local_filepath.parent.mkdir(parents=True, exist_ok=True)
+        local_filepath.write_bytes(b"x" * 7)
+
+    with patch("comfy_cli.command.models.models.download_file", side_effect=fake_download) as mock_dl:
         result = _invoke(
             ["--url", "https://example.com/model.bin", "--relative-path", ".", "--filename", "model.bin"],
             get_workspace={"return_value": tmp_path},
@@ -323,8 +332,44 @@ def test_direct_url_success_still_emits_no_envelope(tmp_path):
 
     assert result.exit_code == 0, result.output
     assert mock_dl.called, "a direct file URL must still be downloaded"
-    assert _stdout().strip() == "", f"success path must keep stdout clean, got: {_stdout()!r}"
+    env = _envelope()
+    assert env["schema"] == "envelope/1"
+    assert env["ok"] is True
+    assert env["command"] == "model download"
+    assert env["data"]["status"] == "completed"
+    assert env["data"]["dest"] == str((tmp_path / "." / "model.bin").absolute())
+    assert env["data"]["total_bytes"] == 7
+    assert env["data"]["download_id"], "the foreground claim record id is returned"
+    # The published schema must accept exactly this payload (and only the foreground variant).
+    schema_path = Path(models.__file__).resolve().parents[2] / "schemas" / "download.json"
+    jsonschema.validate(env["data"], json.loads(schema_path.read_text()))
     assert "Done in" in _HUMAN.getvalue(), "the human-facing log still goes to stderr"
+    assert "Done in" not in _stdout()
+
+
+def test_success_envelope_omits_id_when_terminal_record_did_not_land(tmp_path):
+    """`_persist_record` never raises. If the terminal `completed` write failed, the
+    stored record still says `downloading` and reconciles to `failed` once this
+    process exits, so the envelope must not hand out an id that contradicts it."""
+
+    def fake_download(url, local_filepath, *args, **kwargs):
+        local_filepath.parent.mkdir(parents=True, exist_ok=True)
+        local_filepath.write_bytes(b"y" * 3)
+
+    with (
+        patch("comfy_cli.command.models.models.download_file", side_effect=fake_download),
+        patch("comfy_cli.command.models.models._persist_record", return_value=False),
+    ):
+        result = _invoke(
+            ["--url", "https://example.com/model.bin", "--relative-path", ".", "--filename", "model.bin"],
+            get_workspace={"return_value": tmp_path},
+        )
+
+    assert result.exit_code == 0, result.output
+    env = _envelope()
+    assert env["ok"] is True
+    assert env["data"]["download_id"] is None
+    assert env["data"]["total_bytes"] == 3
 
 
 # --------------------------------------------------------------------------- #
@@ -811,6 +856,8 @@ def test_hf_resolve_url_under_a_repo_named_blob_is_not_rewritten(tmp_path):
         [
             "--url",
             "https://huggingface.co/org/blob/resolve/main/model.safetensors",
+            "--relative-path",
+            ".",
             "--filename",
             "model.safetensors",
         ],

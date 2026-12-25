@@ -44,6 +44,14 @@ from comfy_cli.command import assets_library
 from comfy_cli.output.renderer import OutputMode, Renderer, reset_renderer_for_testing, set_renderer
 
 
+def _patch_open(monkeypatch, fake):
+    """Serve ``fake`` for both plain ``urlopen`` and ``cloud_http.http_request``'s redirect-following opener."""
+    from comfy_cli.command import cloud_http
+
+    monkeypatch.setattr("urllib.request.urlopen", fake)
+    monkeypatch.setattr(cloud_http._follow_opener(), "open", fake)
+
+
 @pytest.fixture(autouse=True)
 def reset_singleton(monkeypatch, tmp_path):
     from comfy_cli import constants
@@ -137,7 +145,7 @@ def _patch_urlopen(monkeypatch: pytest.MonkeyPatch, outcome):
             raise outcome
         return _Resp()
 
-    monkeypatch.setattr("urllib.request.urlopen", _fake)
+    _patch_open(monkeypatch, _fake)
     return calls
 
 
@@ -167,7 +175,7 @@ def _patch_urlopen_raw(monkeypatch: pytest.MonkeyPatch, raw: bytes, status: int 
         calls.append({"url": req.full_url, "method": req.get_method(), "body": req.data})
         return _Resp()
 
-    monkeypatch.setattr("urllib.request.urlopen", _fake)
+    _patch_open(monkeypatch, _fake)
     return calls
 
 
@@ -498,7 +506,7 @@ class TestHttpRequestRejectsEveryUnparseableBody:
             def read(self, n=None):
                 return b'{"assets": []}'
 
-        monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: _Resp())
+        _patch_open(monkeypatch, lambda req, timeout=None: _Resp())
 
         def _boom(_raw):
             raise exc
@@ -642,7 +650,7 @@ def _route_urlopen(monkeypatch: pytest.MonkeyPatch, *, ensure_outcome, library):
             raise outcome
         return _Resp(outcome if "/from-hash" in req.full_url else {"assets": outcome})
 
-    monkeypatch.setattr("urllib.request.urlopen", _fake)
+    _patch_open(monkeypatch, _fake)
     return calls
 
 
@@ -771,7 +779,7 @@ class TestSuggestionRequestIsShortLived:
             timeouts["listing"] = timeout
             raise TimeoutError("stalled")
 
-        monkeypatch.setattr("urllib.request.urlopen", _fake)
+        _patch_open(monkeypatch, _fake)
         env = _run(["ensure", "--hash", _GARBLED, "--where", "cloud"], capsys)
 
         assert env["error"]["code"] == "asset_not_found"
@@ -934,7 +942,7 @@ def _upload(
     app: Any = None,
 ) -> tuple[dict, int, _Cloud, _Storage, str]:
     cloud, storage = cloud or _Cloud(routes), storage or _Storage(puts)
-    monkeypatch.setattr("urllib.request.urlopen", cloud)
+    _patch_open(monkeypatch, cloud)
     monkeypatch.setattr("requests.put", storage)
     r = Renderer.resolve(
         is_stdout_tty=False, env={}, caller=Caller(kind="user", agentic=False, source_env=None), json_flag=True
@@ -1598,7 +1606,7 @@ class TestBodiesCutShort:
     def test_a_body_cut_short_of_its_content_length_raises_incomplete_read(self, cloud_target, monkeypatch):
         from comfy_cli.command import cloud_http
 
-        monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: _wire(b'{"assets": [', declared=40))
+        _patch_open(monkeypatch, lambda req, timeout=None: _wire(b'{"assets": [', declared=40))
         with pytest.raises(http.client.IncompleteRead) as caught:
             cloud_http.http_request(cloud_target.url("assets"), cloud_target, strict_json=True)
         assert caught.value.partial == b'{"assets": [' and caught.value.expected == 28
@@ -1607,7 +1615,7 @@ class TestBodiesCutShort:
         from comfy_cli.command import cloud_http
 
         monkeypatch.setattr(cloud_http, "_MAX_BODY_BYTES", 8)
-        monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: _wire(b'{"assets": []}'))
+        _patch_open(monkeypatch, lambda req, timeout=None: _wire(b'{"assets": []}'))
         with pytest.raises(cloud_http.ResponseUnparseable):
             cloud_http.http_request(cloud_target.url("assets"), cloud_target, strict_json=True)
 
@@ -1617,7 +1625,7 @@ class TestBodiesCutShort:
 
         # The first 8 bytes are a valid JSON object plus whitespace; the rest is not.
         monkeypatch.setattr(cloud_http, "_MAX_BODY_BYTES", 8)
-        monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: _wire(b'{}      , "assets": [1]}'))
+        _patch_open(monkeypatch, lambda req, timeout=None: _wire(b'{}      , "assets": [1]}'))
         if strict:
             with pytest.raises(cloud_http.ResponseUnparseable):
                 cloud_http.http_request(cloud_target.url("assets"), cloud_target, strict_json=True)
@@ -1630,7 +1638,7 @@ class TestBodiesCutShort:
         # No Content-Length: only reading past the cap shows the body is longer.
         body = b'{}      , "assets": [1]}'
         monkeypatch.setattr(cloud_http, "_MAX_BODY_BYTES", 8)
-        monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: _wire(body, chunked=len(body)))
+        _patch_open(monkeypatch, lambda req, timeout=None: _wire(body, chunked=len(body)))
         with pytest.raises(cloud_http.ResponseUnparseable):
             cloud_http.http_request(cloud_target.url("assets"), cloud_target, strict_json=True)
 
@@ -1638,7 +1646,7 @@ class TestBodiesCutShort:
         "cut", [pytest.param({"declared": 40}, id="content-length"), pytest.param({"chunked": 40}, id="chunked")]
     )
     def test_a_listing_cut_short_is_cloud_http_error_not_a_crash(self, cloud_target, monkeypatch, capsys, cut):
-        monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: _wire(b'{"assets": [', **cut))
+        _patch_open(monkeypatch, lambda req, timeout=None: _wire(b'{"assets": [', **cut))
         env, rc = _run_with_rc(["ls", "--where", "cloud"], capsys)
 
         assert rc == 1 and env["error"]["code"] == "cloud_http_error"
@@ -1647,7 +1655,7 @@ class TestBodiesCutShort:
         "cut", [pytest.param({"declared": 40}, id="content-length"), pytest.param({"chunked": 40}, id="chunked")]
     )
     def test_an_ensure_answer_cut_short_is_cloud_http_error_not_a_crash(self, cloud_target, monkeypatch, capsys, cut):
-        monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: _wire(b'{"id": "asse', **cut))
+        _patch_open(monkeypatch, lambda req, timeout=None: _wire(b'{"id": "asse', **cut))
         env, rc = _run_with_rc(["ensure", "--hash", "a" * 64, "--where", "cloud"], capsys)
 
         assert rc == 1 and env["error"]["code"] == "cloud_http_error"
@@ -1819,7 +1827,7 @@ class TestUploadFileErrors:
 
         monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "removed-ca-bundle.pem"))
         cloud, storage = _Cloud(_resume_routes() if resumable else dict(_UPLOAD_ROUTES)), _RealPut([])
-        monkeypatch.setattr("urllib.request.urlopen", cloud)
+        _patch_open(monkeypatch, cloud)
         monkeypatch.setattr("requests.put", storage)
         result = CliRunner().invoke(
             root_app,
@@ -2472,7 +2480,7 @@ class TestResumableCommands:
         # CliRunner converts KeyboardInterrupt to an exit; the session has already been saved.
         monkeypatch.setattr("requests.put", bucket)
         cloud = _Cloud(_resume_routes())
-        monkeypatch.setattr("urllib.request.urlopen", cloud)
+        _patch_open(monkeypatch, cloud)
         from comfy_cli.command.models import models
 
         result = CliRunner().invoke(models.app if model else assets_library.app, ["upload", *args, "--where", "cloud"])
@@ -2924,7 +2932,7 @@ def test_storing_task_is_reported_before_waiting(cloud_target, monkeypatch, mode
 
     from comfy_cli.command.models import models
 
-    monkeypatch.setattr("urllib.request.urlopen", _Cloud(_resume_routes()))
+    _patch_open(monkeypatch, _Cloud(_resume_routes()))
     monkeypatch.setattr("requests.put", _ResumableBucket())
 
     def interrupted(*args, **kw):
@@ -2958,7 +2966,7 @@ def test_closed_progress_pipe_still_polls_and_verifies(cloud_target, monkeypatch
     if mismatch:
         routes[("GET", "/api/tasks/task-1")] = {**_DONE, "result": {**_DONE["result"], "hash": "b" * 64}}
     cloud = _Cloud(routes)
-    monkeypatch.setattr("urllib.request.urlopen", cloud)
+    _patch_open(monkeypatch, cloud)
     monkeypatch.setattr("requests.put", _ResumableBucket())
     refused = []
     original_event = Renderer.progress_event
@@ -3237,7 +3245,7 @@ def test_real_pretty_output_failure_preserves_polling_and_hash_check(
 
     monkeypatch.setattr(assets_library, "_stored_asset", stored)
     cloud = _Cloud(routes)
-    monkeypatch.setattr("urllib.request.urlopen", cloud)
+    _patch_open(monkeypatch, cloud)
     monkeypatch.setattr("requests.put", _ResumableBucket())
     set_renderer(renderer)
     result = CliRunner().invoke(
@@ -3364,7 +3372,7 @@ class _TimedCloud(_Cloud):
 
 def _run_upload_directly(monkeypatch, routes: dict, storage) -> _Cloud:
     cloud = _Cloud(routes)
-    monkeypatch.setattr("urllib.request.urlopen", cloud)
+    _patch_open(monkeypatch, cloud)
     monkeypatch.setattr("requests.put", storage)
     r = Renderer.resolve(
         is_stdout_tty=False, env={}, caller=Caller(kind="user", agentic=False, source_env=None), json_flag=True
@@ -3523,7 +3531,7 @@ class TestUploadAnalytics:
             sent.append((urllib.parse.urlsplit(req.full_url).path, req.get_header("Authorization")))
             return cloud(req, timeout)
 
-        monkeypatch.setattr("urllib.request.urlopen", urlopen)
+        _patch_open(monkeypatch, urlopen)
         with pytest.raises(KeyboardInterrupt):
             assets_library.run_upload(
                 model_file, "loras", where="cloud", dry_run=False, command="assets library upload"

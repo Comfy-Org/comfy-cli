@@ -22,7 +22,7 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-from comfy_cli import workflow_ops
+from comfy_cli import layout, workflow_ops
 from comfy_cli.caller import Caller
 from comfy_cli.command import workflow as workflow_cmd
 from comfy_cli.command import workflow_edit
@@ -935,15 +935,15 @@ class TestSetWidgetSubgraph:
         assert _instance(wf)["widgets_values"] == ["old prompt", 424242, 20]
 
     def test_nested_interior_address_is_redirected_to_the_host(self, patched_graph, tmp_path, capsys):
-        """`57/27.text` (the nested form the skill documents) is the widget a
+        """`57:27.text` (the nested form the skill documents) is the widget a
         legacy promotion owns: the write is redirected to the host, like the
         interior address of any linked promotion."""
         path = _write(tmp_path, _subgraph_workflow())
-        env = _run(["set-widget", str(path), "57/27.text", "a nested cat"], capsys)
+        env = _run(["set-widget", str(path), "57:27.text", "a nested cat"], capsys)
         assert env["ok"] is True, env
         op = env["data"]["op"]
         assert op["node_id"] == 57 and op["widget"] == "text"
-        assert op["redirected_from"] == "57/27.text"
+        assert op["redirected_from"] == "57:27.text"
         assert "path" not in op
         wf = json.loads(path.read_text())
         assert _instance(wf)["widgets_values"][0] == "a nested cat"
@@ -952,7 +952,7 @@ class TestSetWidgetSubgraph:
     def test_flattened_colon_address_is_redirected_to_the_host(self, patched_graph, tmp_path, capsys):
         """`57:27.text` — the FLATTENED id namespace `validate` and server
         node_errors report after UI→API lowering (workflow_to_api composes inner
-        ids as `<outer>:<inner>`) — is accepted as an alias for `57/27.text`.
+        ids as `<outer>:<inner>`) — is accepted as an alias for `57:27.text`.
         Without this, an agent that copies a node id out of a validate error gets
         `node 57:27 not found in workflow` from the very tool that should fix it."""
         path = _write(tmp_path, _subgraph_workflow())
@@ -960,12 +960,12 @@ class TestSetWidgetSubgraph:
         assert env["ok"] is True, env
         op = env["data"]["op"]
         assert op["node_id"] == 57 and op["widget"] == "text"
-        assert op["redirected_from"] == "57/27.text"
+        assert op["redirected_from"] == "57:27.text"
         wf = json.loads(path.read_text())
         assert _instance(wf)["widgets_values"][0] == "a flattened cat"
 
     def test_flattened_colon_converges_with_nested_form(self):
-        """`57:27.text` and `57/27.text` resolve to the SAME CRDT write target."""
+        """`57/27.text` and `57:27.text` resolve to the SAME CRDT write target."""
         wf = _subgraph_workflow()
         _, colon = workflow_ops.set_widget(copy.deepcopy(wf), _graph(), "57:27", "text", "A")
         _, nested = workflow_ops.set_widget(copy.deepcopy(wf), _graph(), "57/27", "text", "B")
@@ -979,12 +979,12 @@ class TestSetWidgetSubgraph:
         assert "interior node 99 not found" in env["error"]["message"]
 
     def test_flat_and_nested_share_a_conflict_target(self):
-        """Flat `57.text` and nested `57/27.text` land on the same host value,
+        """Flat `57.text` and nested `57:27.text` land on the same host value,
         so their ops must resolve to the SAME CRDT write target (they
         converge — one does not silently clobber the other undetected)."""
         wf = _subgraph_workflow()
         _, flat = workflow_ops.set_widget(copy.deepcopy(wf), _graph(), 57, "text", "A")
-        _, nested = workflow_ops.set_widget(copy.deepcopy(wf), _graph(), "57/27", "text", "B")
+        _, nested = workflow_ops.set_widget(copy.deepcopy(wf), _graph(), "57:27", "text", "B")
         assert workflow_ops._write_target(flat) == workflow_ops._write_target(nested) == ("widget", "57", "text")
         assert workflow_ops.detect_conflict(flat, nested) is True  # different values, same target
 
@@ -1012,7 +1012,7 @@ class TestSetWidgetSubgraph:
         addrs = [a for a in by_addr if a.startswith("57.")]
         assert addrs, slots_env  # the instance's promoted inputs are advertised flat
         assert by_addr["57.text"]["current_value"] == "old prompt"
-        assert "57/27.text" not in by_addr  # the interior behind a promotion is not advertised
+        assert "57:27.text" not in by_addr  # the interior behind a promotion is not advertised
         for addr in ("57.text", "57.seed", "57.steps"):
             assert addr in addrs
             env = _run(["set-widget", str(path), addr, "3" if addr != "57.text" else "x"], capsys)
@@ -1380,7 +1380,7 @@ class TestDelete:
         # A nested address into a graph with no such subgraph/interior node fails
         # cleanly (the top-level workflow here has no subgraph instance 10).
         path = _write(tmp_path, _base_workflow())
-        env = _run(["set-widget", str(path), "10/9.prompt", "x"], capsys)
+        env = _run(["set-widget", str(path), "10:9.prompt", "x"], capsys)
         assert env["ok"] is False
         assert env["error"]["code"] == "workflow_edit_invalid"
 
@@ -1567,6 +1567,88 @@ class TestLsNodes:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("command", ["add-node", "apply"])
+@pytest.mark.parametrize("parked", [None, [-8000, 0], [0, 20000]], ids=["control", "far-left", "far-below"])
+def test_unwired_turns_follow_addition_order(command, parked, patched_graph, tmp_path, capsys, monkeypatch):
+    workflow = {
+        "nodes": [{"id": i + 1, "type": "Note", "pos": [i * 450, 0], "size": [300, 260]} for i in range(5)],
+        "links": [],
+        "last_node_id": 5,
+        "last_link_id": 0,
+    }
+    if parked is not None:
+        workflow["nodes"].insert(0, {"id": 6, "type": "Note", "pos": parked, "size": [210, 100]})
+        workflow["last_node_id"] = 6
+    path = _write(tmp_path, workflow)
+    draws = iter(range(9_000, 8_982, -1))
+    monkeypatch.setattr(workflow_ops.random, "getrandbits", lambda bits: next(draws))
+    if command == "apply":
+        ops_path = tmp_path / "ops.json"
+        ops_path.write_text(
+            json.dumps(
+                [
+                    {"op": "add_node", "class_type": "CheckpointLoaderSimple", "as": "loader"},
+                    {"op": "add_node", "class_type": "CLIPTextEncode", "as": "encoder"},
+                    {"op": "connect", "from": "loader.CLIP", "to": "encoder.clip"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        args = ["apply", str(path), "--ops", str(ops_path)]
+    else:
+        args = ["add-node", str(path), "CheckpointLoaderSimple"]
+
+    turns = []
+    for _ in range(6):
+        result = _run(args, capsys)
+        assert result["ok"], result
+        saved = json.loads(path.read_text())
+        old_nodes = workflow["nodes"]
+        assert saved["nodes"][: len(old_nodes)] == old_nodes
+        turns.append(saved["nodes"][len(old_nodes)]["pos"])
+        workflow = saved
+
+    # Follow the previous piece across each row, then wrap when the batch no longer fits.
+    if command == "apply":
+        assert turns == [[0, 330], [830, 330], [0, 636], [830, 636], [0, 942], [830, 942]]
+    else:
+        assert turns == [[x, 330] for x in range(0, 2100, 350)]
+
+
+def test_unwired_batch_clears_a_dense_column(patched_graph, tmp_path, capsys):
+    workflow = {
+        "nodes": [{"id": i + 1, "type": "Note", "pos": [290, 50 + 300 * i], "size": [700, 270]} for i in range(1001)]
+        + [{"id": 1002, "type": "Note", "pos": [0, 0], "size": [210, 10]}],
+        "links": [],
+        "last_node_id": 1002,
+        "last_link_id": 0,
+    }
+    path = _write(tmp_path, workflow)
+    ops_path = tmp_path / "ops.json"
+    ops_path.write_text(
+        json.dumps(
+            [
+                {"op": "add_node", "class_type": "CheckpointLoaderSimple", "as": "loader"},
+                {"op": "add_node", "class_type": "CLIPTextEncode", "as": "encoder"},
+                {"op": "connect", "from": "loader.CLIP", "to": "encoder.clip"},
+                {"op": "add_node", "class_type": "Note", "at": [290, 300360]},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    result = _run(["apply", str(path), "--ops", str(ops_path)], capsys)
+    assert result["ok"], result
+    saved = json.loads(path.read_text())["nodes"]
+    assert saved[:1002] == workflow["nodes"]
+    loader, encoder, pinned = saved[1002:]
+    assert pinned["pos"] == [290, 300360]
+    assert loader["pos"][0] == 290
+    assert encoder["pos"][0] - loader["pos"][0] == 350
+    assert encoder["pos"][1] == loader["pos"][1]
+    assert loader["pos"][1] - 30 >= pinned["pos"][1] + pinned["size"][1] + 10
+
+
 class TestApplyBatch:
     def _empty(self, tmp_path):
         return _write(tmp_path, {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0})
@@ -1703,6 +1785,53 @@ class TestApplyBatch:
         positions = [tuple(n["pos"]) for n in wf["nodes"]]
         assert len(set(positions)) == len(positions)
         assert (0, 0) not in positions
+
+    def test_apply_specs_unwired_placement_does_not_depend_on_id_order(self, monkeypatch):
+        """PR #1220 review (KishoreBot): ``mint_id`` is random, so the highest id is not
+        the newest node. Six unwired two-node turns must land in the same places whether
+        the minted ids ascend or descend; with descending ids turn 1 holds the maximum
+        forever, and an id-keyed anchor stacked every later turn under it."""
+
+        def turns(ids):
+            it = iter(ids)
+            monkeypatch.setattr(workflow_ops, "mint_id", lambda: next(it))
+            wf: dict = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
+            for _ in range(6):
+                specs = [
+                    {"op": "add_node", "class_type": "KSampler", "as": "a"},
+                    {"op": "add_node", "class_type": "KSampler", "as": "b"},
+                ]
+                wf, _, _ = workflow_ops.apply_specs(wf, _graph(), specs)
+            return wf["nodes"]
+
+        up = turns(range(2**52, 2**53, 7919))
+        down = turns(range(2**53, 2**52, -7919))
+        assert [n["id"] for n in down] == sorted((n["id"] for n in down), reverse=True)
+        assert [n["pos"] for n in down] == [n["pos"] for n in up]
+        assert len({tuple(n["pos"]) for n in down}) == len(down)
+
+    def test_apply_specs_unwired_batches_wrap_into_rows(self):
+        """#1225: two unconnected nodes per turn used to stack in a column, and the next
+        turn anchored on the lower one, so six turns stepped diagonally. A batch with no
+        wiring now sits in a row, and repeated turns wrap at the row width."""
+        wf: dict = {"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}
+        for _ in range(6):
+            specs = [
+                {"op": "add_node", "class_type": "KSampler", "as": "a"},
+                {"op": "add_node", "class_type": "KSampler", "as": "b"},
+            ]
+            wf, _, _ = workflow_ops.apply_specs(wf, _graph(), specs)
+        nodes = wf["nodes"]
+        # Each batch's two nodes share a row.
+        for i in range(0, len(nodes), 2):
+            assert nodes[i]["pos"][1] == nodes[i + 1]["pos"][1]
+            assert nodes[i]["pos"][0] < nodes[i + 1]["pos"][0]
+        left = min(n["pos"][0] for n in nodes)
+        right = max(n["pos"][0] + n["size"][0] for n in nodes)
+        assert right - left <= layout._WRAP_W
+        assert len({n["pos"][1] for n in nodes}) >= 2  # wrapped, not one ribbon
+        rects = [layout.occupied(n["pos"], n["size"]) for n in nodes]
+        assert not any(layout._overlaps(a, b, 0) for i, a in enumerate(rects) for b in rects[i + 1 :])
 
     def test_apply_specs_preserves_typed_catalog_refusal(self):
         workflow = _base_workflow()
@@ -2086,7 +2215,7 @@ class TestCapture:
 # ---------------------------------------------------------------------------
 # capture ↔ apply agreement on UI-only nodes (review finding 1):
 # capture must not emit ops apply refuses — one MarkdownNote in the source
-# used to discard the whole atomic batch (114/306 official templates).
+# used to discard the whole atomic batch (114:306 official templates).
 # ---------------------------------------------------------------------------
 
 
@@ -3066,8 +3195,8 @@ class TestOpModel:
         ops = self._ops()
         g = _graph()
         base = _two_instance_subgraph_workflow()
-        _, op_a = ops.set_widget(copy.deepcopy(base), g, "57/27", "text", "A", actor="a")
-        _, op_b = ops.set_widget(copy.deepcopy(base), g, "58/27", "text", "B", actor="b")
+        _, op_a = ops.set_widget(copy.deepcopy(base), g, "57:27", "text", "A", actor="a")
+        _, op_b = ops.set_widget(copy.deepcopy(base), g, "58:27", "text", "B", actor="b")
         replica1 = ops.apply_op(ops.apply_op(copy.deepcopy(base), op_a, g), op_b, g)
         replica2 = ops.apply_op(ops.apply_op(copy.deepcopy(base), op_a, g), op_b, g)
         # deterministic fork ids => two independent replays are identical.

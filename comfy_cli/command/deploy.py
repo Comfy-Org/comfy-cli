@@ -213,11 +213,36 @@ def ls_cmd(
     workspace: Annotated[bool, typer.Option("--workspace", help="List every Build's deployments.")] = False,
     status: Annotated[str | None, typer.Option("--status", help="Filter by deployment status server-side.")] = None,
     limit: Annotated[int, typer.Option("--limit", min=1, max=100, help="Maximum visible deployments.")] = 20,
+    build: Annotated[
+        str | None,
+        typer.Option(
+            "--build",
+            help="Only this Build's deployments: its exact name (every Build holding it) or its id (or build:<id>). "
+            "No Build folder is needed.",
+        ),
+    ] = None,
+    name: Annotated[
+        str | None,
+        typer.Option(
+            "--name",
+            help="Only deployments with exactly this name. Without --build or a Build folder it searches the "
+            "workspace, at most 10 pages, and says when the result is partial.",
+        ),
+    ] = None,
+    cursor: Annotated[
+        str | None,
+        typer.Option("--cursor", help="Continue from the nextCursor a previous call returned, with the same flags."),
+    ] = None,
 ) -> None:
-    _deploy_ls.run_ls(_deploy_ls.ListRequest(path, include_deleted, workspace, status, limit))
+    _deploy_ls.run_ls(
+        _deploy_ls.ListRequest(path, include_deleted, workspace, status, limit, build=build, name=name, cursor=cursor)
+    )
 
 
-@app.command("show", help="Show one deployment's raw control-plane record.")
+@app.command(
+    "show",
+    help="Show one deployment's raw control-plane record, with its Build, pending move and run target beside it.",
+)
 @tracking.track_command("deploy")
 def show_cmd(path: DeployPath = None, deployment_id: DeploymentOption = None) -> None:
     _deploy_read.run_show(_deploy_read.ReadRequest(path, deployment_id))

@@ -361,6 +361,16 @@ def test_consented_handoff_forwards_allow_spend_so_run_does_not_regate(
     assert run_spy.calls[0]["allow_spend"] is True
 
 
+def test_no_paid_signal_does_not_forward_consent(app, gallery_file, template_body, server_up, run_spy):
+    # The gate saw no paid node in its catalog, so nothing was consented to.
+    # execute() fetches the catalog again; if that read reveals a paid class
+    # (registered between the two fetches), its own gate must still fire.
+    _force_json_renderer()
+    result = CliRunner().invoke(app, ["run-template", "--gallery", gallery_file, "image_local_sd", *HOSTPORT])
+    assert result.exit_code == 0, result.output
+    assert run_spy.calls[0]["allow_spend"] is False
+
+
 def test_interactive_decline_blocks_without_submitting(
     app, gallery_file, template_body, server_up, run_spy, monkeypatch
 ):
@@ -473,7 +483,7 @@ class TestEnforceSpendGate:
                 object_info=OBJECT_INFO,
                 allow_spend=True,
             )
-            is None
+            is True
         )
 
     def test_non_interactive_hard_fail(self, capsys):
@@ -513,7 +523,7 @@ class TestEnforceSpendGate:
         assert "declined" in out
 
     def test_interactive_accept_proceeds(self, monkeypatch):
-        # Pretty + tty + a "yes" at the prompt → run proceeds (returns None).
+        # Pretty + tty + a "yes" at the prompt → run proceeds and reports consent.
         # This branch had no coverage anywhere previously.
         renderer = _force_pretty_renderer()
         monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
@@ -527,7 +537,7 @@ class TestEnforceSpendGate:
                 object_info=OBJECT_INFO,
                 allow_spend=False,
             )
-            is None
+            is True
         )
 
     def test_no_paid_signals_never_prompts(self, monkeypatch):
@@ -548,7 +558,7 @@ class TestEnforceSpendGate:
                 object_info=OBJECT_INFO,
                 allow_spend=False,
             )
-            is None
+            is False
         )
 
     def test_gallery_signals_only(self, capsys):
@@ -573,7 +583,7 @@ class TestEnforceSpendGate:
     def test_bracket_name_does_not_crash_prompt(self, monkeypatch):
         # A template name containing Rich markup (e.g. "[test]") must be escaped
         # before hitting rprint, or the interactive warning raises MarkupError
-        # and crashes the consent prompt. Accept path → returns None cleanly.
+        # and crashes the consent prompt. Accept path → returns True cleanly.
         renderer = _force_pretty_renderer()
         monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
         monkeypatch.setattr("typer.confirm", lambda *a, **k: True)
@@ -586,7 +596,7 @@ class TestEnforceSpendGate:
                 object_info=OBJECT_INFO,
                 allow_spend=False,
             )
-            is None
+            is True
         )
 
     def test_none_stdin_falls_through_to_hard_fail(self, capsys, monkeypatch):
@@ -595,6 +605,27 @@ class TestEnforceSpendGate:
         # hard-fail branch instead of crashing.
         renderer = _force_pretty_renderer()
         monkeypatch.setattr("sys.stdin", None, raising=False)
+        with pytest.raises(typer.Exit) as exc:
+            templates_cmd._enforce_spend_gate(
+                renderer,
+                name="api_flux2",
+                workflow=_PAID_WORKFLOW,
+                row=_OSS_ROW,
+                object_info=OBJECT_INFO,
+                allow_spend=False,
+            )
+        assert exc.value.exit_code == 1
+
+    def test_closed_stdin_falls_through_to_hard_fail(self, monkeypatch):
+        # A closed file object stays truthy, so a bare `sys.stdin.isatty()`
+        # raises ValueError here. The gate must fail closed like `comfy run`'s
+        # does, not crash on the path that decides whether credits are spent.
+        import io
+
+        renderer = _force_pretty_renderer()
+        closed = io.StringIO()
+        closed.close()
+        monkeypatch.setattr("sys.stdin", closed, raising=False)
         with pytest.raises(typer.Exit) as exc:
             templates_cmd._enforce_spend_gate(
                 renderer,
@@ -629,3 +660,39 @@ def test_bad_port_terminates_the_stream_with_an_envelope(app, gallery_file, temp
     assert env["error"]["code"] == "host_port_invalid"
     probe.assert_not_called()
     assert run_spy.calls == []
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_execution_id_param(app, gallery_file, template_body, server_up, run_spy, collision):
+    from test_execution_id_addresses import _encode, _instance, _workflow
+
+    _force_json_renderer()
+    wf = _workflow([_instance(70)], [_encode(1, "inside")])
+    if collision:
+        wf["nodes"].append(_encode("70:1", "root"))
+    template_body(wf)
+    param = "70:1.text=x" if collision else "70/1.text=x"
+    result = CliRunner().invoke(
+        app, ["run-template", "--gallery", gallery_file, "image_local_sd", "--param", param, *HOSTPORT]
+    )
+    if collision:
+        error = _envelope(result.stdout)["error"]
+        assert error["code"] == "workflow_node_address_ambiguous"
+        assert error["details"]["paths"] == [["70", "1"], ["70:1"]]
+        assert not run_spy.calls
+    else:
+        assert result.exit_code == 0, result.output
+        assert run_spy.calls[0]["workflow"]["definitions"]["subgraphs"][0]["nodes"][0]["widgets_values"] == ["x"]
+
+
+def test_missing_legacy_path_cannot_select_literal_slot(app, gallery_file, template_body, server_up, run_spy):
+    from test_execution_id_addresses import _encode, _workflow
+
+    _force_json_renderer()
+    template_body(_workflow([_encode("70:1", "root")], []))
+    result = CliRunner().invoke(
+        app, ["run-template", "--gallery", gallery_file, "image_local_sd", "--param", "70/1.text=x", *HOSTPORT]
+    )
+    assert result.exit_code != 0
+    assert _envelope(result.stdout)["error"]["code"] == "workflow_slot_invalid"
+    assert not run_spy.calls

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "comfy node check-compatibility",
+  "description": "Independent verdicts for the custom node pack in the working directory. `local_validation` is the publishing validator's metadata and security-rule check; `cloud_compatibility` is the Cloud RouteGuard scan of the same bytes and is advisory to Local installation. `unknown` means a check was unavailable or incomplete, never a pass. Diagnostics go to stderr; this payload carries no source, paths, or package identifiers.",
+  "type": "object",
+  "required": ["local_validation", "cloud_compatibility", "cloud_check"],
+  "properties": {
+    "local_validation": { "enum": ["passed", "failed", "unknown"] },
+    "cloud_compatibility": { "enum": ["passed", "failed", "unknown"] },
+    "cloud_check": { "const": "routeguard", "description": "Which Cloud check produced cloud_compatibility." }
+  }
+}

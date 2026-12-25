@@ -4,12 +4,14 @@ import logging
 import ntpath
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Annotated, Any
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit, urlunsplit
 
@@ -21,6 +23,7 @@ from comfy_cli.command.models import search as models_search_command
 from comfy_cli.command.models import upload as models_upload_command
 from comfy_cli.config_manager import ConfigManager
 from comfy_cli.constants import DEFAULT_COMFY_MODEL_PATH
+from comfy_cli.detach import popen_detached
 from comfy_cli.file_utils import (
     DownloadCancelled,
     DownloadException,
@@ -48,6 +51,11 @@ _MAX_FOLDER_PATHS_BYTES = 1 << 20
 # :func:`_folder_paths_within_deadline`.
 _FOLDER_PATHS_SOCKET_TIMEOUT_S = 2.0
 _FOLDER_PATHS_DEADLINE_S = 3.0
+
+# A local `--type`: one models folder name as ComfyUI keys them (checkpoints,
+# text_encoders, upscale_models). Same rule `workflow models` applies to a folder
+# taken from a workflow's download notes.
+_MODEL_KIND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 _CIVITAI_SUBDOMAIN_SUFFIXES = tuple(f".{h}" for h in constants.CIVITAI_ALLOWED_HOSTS)
 
@@ -112,7 +120,7 @@ def _usable_model_folder(folder: object) -> str | None:
     return normalized if os.path.isdir(normalized) else None
 
 
-def _folder_paths_body() -> dict | list | None:
+def _folder_paths_body(host: str | None = None, port: int | None = None) -> dict | list | None:
     """``/internal/folder_paths`` from the ComfyUI on this machine, or None.
 
     The Target is built with :func:`target.local_target` rather than resolved
@@ -121,6 +129,10 @@ def _folder_paths_body() -> dict | list | None:
     whenever a session, ``COMFY_WHERE`` or ``where_default`` says cloud — which
     both skips the server we meant to ask and spends a credential refresh (and,
     on a fatal refresh, the stored session) on a Target that is then discarded.
+
+    ``host``/``port`` name the server to ask (``model download --host/--port``);
+    unset, the usual precedence picks it (``COMFY_LOCAL_URL``, the recorded
+    background server, the default). A non-loopback answer is never asked for.
     """
     from comfy_cli.cql._net import is_loopback_host
     from comfy_cli.env_checker import _unbracket_host
@@ -131,7 +143,7 @@ def _folder_paths_body() -> dict | list | None:
     # `resolve_host_port` brackets IPv6 literals for URL use; `local_target`
     # re-brackets idempotently and `Target.host` is documented as the raw
     # literal, so the bare form is what goes in.
-    host, port = resolve_host_port(None, None)
+    host, port = resolve_host_port(host, port)
     bare_host = _unbracket_host(host)
     if not is_loopback_host(bare_host):
         return None
@@ -145,7 +157,7 @@ def _folder_paths_body() -> dict | list | None:
     return body
 
 
-def _probe_server_model_folder(kind: str) -> str | None:
+def _probe_server_model_folder(kind: str, host: str | None = None, port: int | None = None) -> str | None:
     """Ask the local ComfyUI for its ``kind`` folder and check it. Blocking.
 
     The server lists its default folder for a kind first, so only the first entry
@@ -153,13 +165,13 @@ def _probe_server_model_folder(kind: str) -> str | None:
     the strength of existing locally is how a container path with a familiar name
     gets picked over the workspace.
     """
-    body = _folder_paths_body()
+    body = _folder_paths_body(host, port)
     folders = body.get(kind) if isinstance(body, dict) else None
     first = folders[0] if isinstance(folders, list) and folders else None
     return _usable_model_folder(first)
 
 
-def _server_model_folder_within_deadline(kind: str) -> str | None:
+def _server_model_folder_within_deadline(kind: str, host: str | None = None, port: int | None = None) -> str | None:
     """:func:`_probe_server_model_folder` under a wall-clock cap, or None.
 
     ``request_json``'s ``timeout`` is urllib's *per-socket-operation* inactivity
@@ -184,7 +196,7 @@ def _server_model_folder_within_deadline(kind: str) -> str | None:
 
     def run() -> None:
         try:
-            answered.append(_probe_server_model_folder(kind))
+            answered.append(_probe_server_model_folder(kind, host, port))
         except Exception as e:  # noqa: BLE001 - optional lookup; the workspace path still works
             failed.append(e)
 
@@ -200,7 +212,7 @@ def _server_model_folder_within_deadline(kind: str) -> str | None:
     return answered[0]
 
 
-def _server_model_folder(kind: str) -> str | None:
+def _server_model_folder(kind: str, host: str | None = None, port: int | None = None) -> str | None:
     """The folder the local ComfyUI saves ``kind`` to by default, or None if it won't say.
 
     Comfy Desktop keeps models in a shared library set by `--extra-model-paths-config`,
@@ -220,15 +232,20 @@ def _server_model_folder(kind: str) -> str | None:
     if workspace_manager.workspace_type is WorkspaceType.SPECIFIED:
         logger.debug("--workspace was given explicitly; not asking a local server where to save")
         return None
-    return _server_model_folder_within_deadline(kind)
+    return _server_model_folder_within_deadline(kind, host, port)
 
 
-def _default_destination(model_path: str, basemodel: str) -> str:
-    """Where a typed download goes when the caller gave no `--relative-path`."""
-    folder = _server_model_folder(model_path)
+def _default_destination(model_path: str, basemodel: str, host: str | None = None, port: int | None = None) -> str:
+    """Where a typed download goes when the caller gave no `--relative-path`.
+
+    ``basemodel`` empty (a local ``--type`` download) means the kind's folder
+    itself, with no base-model subfolder.
+    """
+    sub = (basemodel,) if basemodel else ()
+    folder = _server_model_folder(model_path, host, port)
     if folder is None:
-        return os.path.join(DEFAULT_COMFY_MODEL_PATH, model_path, basemodel)
-    destination = os.path.join(folder, basemodel)
+        return os.path.join(DEFAULT_COMFY_MODEL_PATH, model_path, *sub)
+    destination = os.path.join(folder, *sub)
     # `sanitize_markup`, not `escape`: the folder is server-supplied text, so it
     # needs the control-character strip as well as the markup escape — `escape`
     # alone leaves an ANSI/OSC sequence intact to repaint the terminal and spoof
@@ -371,23 +388,20 @@ def _resolve_civitai_source(fetch, url: str):
     return resolved
 
 
-# Hugging Face's own hosts. `hf.co` is HF's documented short domain and redirects
-# to `huggingface.co`; `huggingface.com` was already accepted here. Matched on
-# `hostname` rather than `netloc` on purpose: `netloc` keeps the port and any
-# userinfo and is not lowercased, so `huggingface.co:443`, `HuggingFace.co` and
+# Hugging Face's own hosts, each registrable domain plus its `www.` spelling.
+# `hf.co` is HF's documented short domain and redirects to `huggingface.co`;
+# `huggingface.com` was already accepted here. Matched on `hostname` rather than
+# `netloc` on purpose: `netloc` keeps the port and any userinfo and is not
+# lowercased, so `huggingface.co:443`, `HuggingFace.co` and
 # `user@huggingface.co` all compare unequal to the literal while naming the same
 # host. One set, read by both recognizers, so "on Hugging Face" cannot mean two
 # different things two lines apart.
-HUGGINGFACE_HOSTS = frozenset(
-    {
-        "huggingface.co",
-        "www.huggingface.co",
-        "huggingface.com",
-        "www.huggingface.com",
-        "hf.co",
-        "www.hf.co",
-    }
-)
+#
+# DERIVED from `constants.HF_BASE_HOSTS`, not restated: that is the same tuple
+# the bearer-token gate reads, and writing it out twice is what let the
+# recognizer and the token gate disagree about a trailing-dot FQDN. See the
+# comment on `HF_BASE_HOSTS` and `test_hf_host_sets_agree`.
+HUGGINGFACE_HOSTS = frozenset(host for base in constants.HF_BASE_HOSTS for host in (base, f"www.{base}"))
 
 # The path segments after which Hugging Face serves file BYTES rather than a web
 # page: `/<marker>/<branch>/<path>`. `resolve` and `blob` are what
@@ -681,7 +695,131 @@ def request_civitai_model_api(model_id: int, version_id: int = None, headers: di
     raise ValueError(f"Version ID {version_id} not found for model ID {model_id}")
 
 
-@app.command(help="Download model file from url")
+def _download_cloud_target(where: str | None, *, host: str | None = None, port: int | None = None) -> str | None:
+    """Keep the local default unless an explicit cloud flag or a deployment selects the library."""
+    from comfy_cli import where as where_module
+
+    if where is None:
+        decision = where_module.ambient_deployment(
+            command="model download", supported=("local", "cloud", "deployment"), host=host, port=port
+        )
+        return decision.raw if decision else None
+
+    try:
+        decision = where_module.resolve(flag=where)
+    except where_module.WhereUnsupportedError as exc:
+        raise where_module.where_error_exit(exc, command="model download", supported=("local", "cloud")) from exc
+    except where_module.WhereInvalidError as exc:
+        if "targets" in exc.details:
+            raise where_module.where_error_exit(exc, command="model download", supported=("local", "cloud")) from exc
+        raise _download_failure(
+            code="where_invalid",
+            message=str(exc),
+            hint="use --where local or --where cloud",
+            details=where_module.refusal_details(
+                command="model download",
+                target=where.strip() or where,
+                source="flag",
+                supported=("local", "cloud"),
+                extra={"where": where},
+            ),
+        ) from None
+    except ValueError as e:
+        raise _download_failure(
+            code="where_invalid",
+            message=str(e),
+            hint="use --where local or --where cloud",
+            details=where_module.refusal_details(
+                command="model download",
+                target=where.strip() or where,
+                source="flag",
+                supported=("local", "cloud"),
+                extra={"where": where},
+            ),
+        ) from None
+    if decision.is_deployment:
+        where_module.refuse_host_port_for_deployment(
+            decision, host=host, port=port, command="model download", supported=("local", "cloud")
+        )
+    return None if decision.target is where_module.WhereTarget.LOCAL else decision.raw
+
+
+def _lookup_address(host: str | None, port: int | None) -> tuple[str | None, int | None]:
+    """Split and validate an explicit ``--host``/``--port`` before the folder lookup.
+
+    The lookup itself fails open onto the workspace folder, so a typo here
+    (``--port 99999``, ``--host ""``) would otherwise be swallowed inside it and
+    the file would land somewhere the caller did not ask for. ``--host`` takes
+    ``host:port`` like the run verbs; an explicit ``--port`` wins over the
+    embedded one.
+    """
+    from comfy_cli.host_port import parse_host_port_arg, resolve_host_port
+
+    try:
+        if host is not None:
+            host, embedded = parse_host_port_arg(host)
+            if port is None:
+                port = embedded
+        resolve_host_port(host, port)
+    except typer.BadParameter as e:
+        raise _download_failure(
+            code="invalid_argument",
+            message=f"invalid --host/--port: {e.message}",
+            hint="pass --host <host> (or host:port) and --port <1-65535>",
+            details={"options": ["--host", "--port"]},
+        ) from None
+    return host, port
+
+
+def _local_type_destination(kind: str, host: str | None, port: int | None) -> str:
+    """Where a local ``--type <kind>`` download goes: the running ComfyUI's folder, else the workspace's.
+
+    ``kind`` names one models folder (``loras``, ``upscale_models``), never a
+    path: it is the server's folder key, and a workflow's download notes (third
+    party content) are where agents get it, so a separator, ``..`` or an
+    absolute path is refused rather than joined.
+    """
+    kind = kind.strip()
+    if not _MODEL_KIND_RE.fullmatch(kind) or ".." in kind:
+        raise _download_failure(
+            code="invalid_argument",
+            message=f"--type must be one models folder name, like loras or checkpoints: {kind!r}",
+            hint="pass the folder name alone; name an exact path with --relative-path instead",
+            details={"option": "--type", "value": kind},
+        )
+    return _default_destination(kind, "", host, port)
+
+
+def _import_to_cloud(url: str, folder: str | None, *, where: str, local_only: dict[str, Any]) -> None:
+    """`model download --where cloud`: import ``url`` into the Comfy Cloud model library."""
+    from comfy_cli.command.assets_library import run_import
+
+    renderer = get_renderer()
+    renderer.where = "cloud" if where == "cloud" else None
+    given = [name for name, value in local_only.items() if value is not None]
+    if given:
+        raise _download_failure(
+            code="model_download_option_conflict",
+            message=f"{', '.join(given)} {'applies' if len(given) == 1 else 'apply'} only to a local download; "
+            "Comfy Cloud names and stores the file itself.",
+            hint="drop " + ", ".join(given) + ", or pass --where local",
+            details={"options": given, "where": "cloud"},
+        )
+    if not folder or not folder.strip():
+        raise _download_failure(
+            code="model_import_invalid",
+            message="--where cloud needs --type, the model folder to import into (e.g. loras, checkpoints).",
+            hint="`comfy model list-folders --where cloud` lists the folders",
+            details={"reason": "missing_type", "url": _scrub_url(url)},
+        )
+    url = _huggingface_blob_to_resolve(url.strip())
+    run_import(url, folder, shown_url=_scrub_url(url), command="model download", where=where)
+
+
+@app.command(
+    help="Download model file from url. With --where cloud, import a Hugging Face or CivitAI model into your "
+    "Comfy Cloud model library instead (needs --type)."
+)
 @tracking.track_command("model")
 def download(
     _ctx: typer.Context,
@@ -689,6 +827,40 @@ def download(
         str,
         typer.Option(help="The URL from which to download the model.", show_default=False),
     ],
+    where: Annotated[
+        str | None,
+        typer.Option(
+            "--where",
+            show_default=False,
+            help="'local' (default) downloads into the local ComfyUI models folder; 'cloud' imports the model "
+            "into your Comfy Cloud model library, server side. Only this flag selects cloud: COMFY_WHERE and "
+            "the saved default do not.",
+        ),
+    ] = None,
+    folder: Annotated[
+        str | None,
+        typer.Option(
+            "--type",
+            show_default=False,
+            help="The model folder (e.g. loras, checkpoints, vae). With --where cloud: the folder to import into; "
+            "`comfy model list-folders --where cloud` lists them. Locally: save into the folder the running "
+            "ComfyUI scans for that type (Comfy Desktop's library, extra_model_paths), else "
+            "<workspace>/models/<type>. Not with --relative-path.",
+        ),
+    ] = None,
+    host: Annotated[
+        str | None,
+        typer.Option(
+            "--host",
+            show_default=False,
+            help="Local download only: the ComfyUI asked where --type (or a typed CivitAI/Hugging Face download) "
+            "saves, as host or host:port. Default: COMFY_LOCAL_URL, the background server, 127.0.0.1:8188.",
+        ),
+    ] = None,
+    port: Annotated[
+        int | None,
+        typer.Option("--port", show_default=False, help="Local download only: that ComfyUI's port."),
+    ] = None,
     relative_path: Annotated[
         str | None,
         typer.Option(
@@ -748,8 +920,40 @@ def download(
     in-flight scan, the destination claim, foreground vs `--background`) is
     keyed on the resolved destination, so it is settled first.
     """
+    cloud_target = _download_cloud_target(where, host=host, port=port)
+    if cloud_target:
+        _import_to_cloud(
+            url,
+            folder,
+            where=cloud_target,
+            local_only={
+                "--relative-path": relative_path,
+                "--filename": filename,
+                "--set-civitai-api-token": set_civitai_api_token,
+                "--set-hf-api-token": set_hf_api_token,
+                "--downloader": downloader,
+                "--background": background or None,
+                "--host": host,
+                "--port": port,
+            },
+        )
+        return
+    if folder is not None and relative_path is not None:
+        raise _download_failure(
+            code="model_download_option_conflict",
+            message="--type and --relative-path both name where the file goes; pass one.",
+            hint="drop --relative-path to save where the running ComfyUI scans for that type, "
+            "or drop --type to name the folder exactly",
+            details={"options": ["--type", "--relative-path"], "where": "local"},
+        )
+
+    if host is not None or port is not None:
+        host, port = _lookup_address(host, port)
+
     if relative_path is not None:
         relative_path = os.path.expanduser(relative_path)
+    elif folder is not None:
+        relative_path = _local_type_destination(folder, host, port)
 
     local_filename = None
     headers = None
@@ -793,7 +997,7 @@ def download(
             if model_path is None:
                 model_path = ui.prompt_input("Enter model type path (e.g. loras, checkpoints, ...)", default="")
 
-            relative_path = _default_destination(model_path, basemodel)
+            relative_path = _default_destination(model_path, basemodel, host, port)
     elif is_civitai_api_url:
         local_filename, url, model_type, basemodel = _resolve_civitai_source(
             lambda: request_civitai_model_version_api(version_id, headers), url
@@ -806,7 +1010,7 @@ def download(
             if model_path is None:
                 model_path = ui.prompt_input("Enter model type path (e.g. loras, checkpoints, ...)", default="")
 
-            relative_path = _default_destination(model_path, basemodel)
+            relative_path = _default_destination(model_path, basemodel, host, port)
     elif is_huggingface_url:
         model_id = "/".join(url.split("/")[-2:])
 
@@ -815,7 +1019,7 @@ def download(
         if relative_path is None:
             model_path = ui.prompt_input("Enter model type path (e.g. loras, checkpoints, ...)", default="")
             basemodel = ui.prompt_input("Enter base model (e.g. SD1.5, SDXL, ...)", default="")
-            relative_path = _default_destination(model_path, basemodel)
+            relative_path = _default_destination(model_path, basemodel, host, port)
     elif is_huggingface_page_url(url):
         # A Hugging Face PAGE, not a file. This has to refuse BEFORE the generic
         # branch below, because that branch's "treat it as a direct file URL" is
@@ -966,6 +1170,8 @@ def download(
     # submitter and worker reads, and a SIGKILL drops it with us.
     claim = _claim_foreground(url=url, dest=local_filepath, downloader=resolved_downloader)
     claim_lock: download_state.ClaimLock | None = None
+    completed_size: int | None = None
+    record_persisted = False
     if claim is not None:
         # Withdraws our record and raises the refusal if we lost — before the
         # `try` below, so its `finally` never stamps a terminal status onto a
@@ -998,7 +1204,12 @@ def download(
                     # change and is tracked separately; what's new here is that the
                     # failure now ends in an envelope instead of a traceback.
                     python = resolve_workspace_python(str(get_workspace()))
-                    subprocess.check_call([python, "-m", "pip", "install", "huggingface_hub"])
+                    # In --json/--ndjson mode stdout carries only the envelope, so
+                    # pip's progress output is dropped there (its errors still go
+                    # to stderr). DEVNULL, not fd 2: a detached caller may have no
+                    # stderr, and that must not fail the install.
+                    pip_stdout = None if get_renderer().is_pretty() else subprocess.DEVNULL
+                    subprocess.check_call([python, "-m", "pip", "install", "huggingface_hub"], stdout=pip_stdout)
                     import huggingface_hub
                 except Exception as e:
                     raise _download_failure(
@@ -1129,6 +1340,10 @@ def download(
             claim.error = getattr(e, "comfy_error_message", None) or str(e) or type(e).__name__
         raise
     else:
+        # Stat the final file here, while this run still holds the destination
+        # claim: after the release below, another run may write the same path.
+        with contextlib.suppress(OSError):
+            completed_size = os.stat(local_filepath).st_size
         if claim is not None:
             claim.status = "completed"
             # Best-effort, and only on the success path where the file is final:
@@ -1142,7 +1357,7 @@ def download(
         # `download_state.reconcile` already handles: a record whose pid and
         # pid_create_time no longer match a live process demotes to `failed`, so a
         # hard-killed foreground run self-clears just like a dead worker.
-        _persist_record(claim)
+        record_persisted = _persist_record(claim)
         # Released *after* the terminal status lands, never before: a competitor
         # that takes the lock the instant we drop it reads our id from the
         # payload, and a still-`downloading` record younger than the startup
@@ -1155,6 +1370,25 @@ def download(
 
     elapsed = time.monotonic() - start_time
     print(f"Done in {_format_elapsed(elapsed)}")
+    # The terminal success envelope ADR-AUTOMATION-0003 requires. Emitted only
+    # after the `finally` above has persisted the record and released the claim,
+    # so a caller that reads it can immediately start another download into the
+    # same destination. Pretty mode: a no-op (the `Done in` line is the result).
+    #
+    # `download_id` is offered only when the terminal record actually landed: a
+    # record left at `downloading` reconciles to `failed` once this process
+    # exits, so an id pointing at it would contradict the `completed` here.
+    get_renderer().emit(
+        {
+            "download_id": claim.id if claim is not None and record_persisted else None,
+            "dest": str(pathlib.Path(local_filepath).absolute()),
+            "total_bytes": completed_size,
+            "status": "completed",
+            "elapsed_seconds": round(elapsed, 3),
+        },
+        command="model download",
+        changed=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1179,9 +1413,23 @@ def _hf_headers() -> dict | None:
 
 
 def _host_allowed(url: str, hosts: tuple[str, ...]) -> bool:
-    """True when ``url``'s host is one of ``hosts`` or a subdomain of one."""
+    """True when ``url``'s host is one of ``hosts`` or a subdomain of one.
+
+    The trailing dot is stripped, exactly as :func:`is_huggingface_host` strips
+    it: ``huggingface.co.`` is the fully-qualified spelling of
+    ``huggingface.co`` and resolves to it, so leaving it in made the two
+    predicates disagree about one real URL. The consequence was not a refusal a
+    user could read -- it was a ``--background`` transfer that dropped the
+    ``Authorization`` header the foreground had already established was
+    required, and then failed unauthorized against a repo the token could read.
+
+    Stripping it cannot widen the match to a lookalike domain: the dot is
+    removed from the END of the host, and both tests below it are anchored
+    there (equality, or a ``.<host>`` suffix), so ``huggingface.co.evil.example``
+    is refused before and after.
+    """
     try:
-        host = (urlparse(url).hostname or "").lower()
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
     except ValueError:
         return False
     if not host:
@@ -1221,28 +1469,20 @@ def _spawn_download_worker(state_file: pathlib.Path, log_file: pathlib.Path) -> 
     stdin is /dev/null and stdout/stderr are *appended* to the download's log so
     a crashed worker leaves a trace. POSIX gets its own session (so the worker
     outlives the terminal and `download-cancel` can signal one process group);
-    Windows gets DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP for the equivalent.
+    Windows gets CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP for the equivalent,
+    plus CREATE_BREAKAWAY_FROM_JOB so a parent Job Object closing doesn't take
+    the worker down with it (see :mod:`comfy_cli.detach`).
     """
     argv = [sys.executable, "-m", "comfy_cli", "model", "_download-worker", "--state", str(state_file)]
 
-    kwargs: dict = {}
-    if sys.platform == "win32":
-        # Not module-level attributes on POSIX, hence the getattr lookups.
-        detached = getattr(subprocess, "DETACHED_PROCESS", 0)
-        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        kwargs["creationflags"] = detached | new_group
-    else:
-        kwargs["start_new_session"] = True
-
     logfh = open(log_file, "ab")
     try:
-        proc = subprocess.Popen(
+        proc = popen_detached(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=logfh,
             stderr=subprocess.STDOUT,
             close_fds=True,
-            **kwargs,
         )
     finally:
         logfh.close()
@@ -1286,7 +1526,10 @@ def _submit_background_download(
         renderer.error(
             code="download_state_unwritable",
             message=f"Could not create the background download state: {e}",
-            hint=f"check that {workspace} is writable, or run without --background",
+            hint=(
+                f"check that {download_state.state_base(workspace).parent} is writable, set "
+                f"{download_state.STATE_DIR_ENV} to a writable absolute directory, or run without --background"
+            ),
         )
         raise typer.Exit(code=1) from e
 
@@ -1384,6 +1627,67 @@ def _submit_background_download(
     )
 
 
+def _source_kind(url: str) -> str:
+    """Which host family a download came from, for telemetry: never the URL itself."""
+    try:
+        if _host_allowed(url, constants.HF_ALLOWED_HOSTS):
+            return "huggingface"
+        if _host_allowed(url, constants.CIVITAI_ALLOWED_HOSTS):
+            return "civitai"
+    except Exception:  # noqa: BLE001 — a malformed URL is just "other"
+        pass
+    return "other"
+
+
+_KNOWN_DOWNLOADERS = frozenset({"httpx", "aria2"})
+
+
+def _track_download_result(
+    state: download_state.DownloadState,
+    *,
+    seconds: float | None,
+    completed_bytes: int | None = None,
+    reason: str | None = None,
+    error_type: str | None = None,
+) -> None:
+    """Send ``model:download_finished`` once a background transfer reaches a terminal status.
+
+    `model download --background` returns as soon as the worker is spawned, so its
+    ``command_finished`` row says only that the submit worked; and
+    ``download-status`` reports the status without telemetry seeing it. This event
+    is where the transfer's result is recorded. Who sends it:
+
+    - the worker, for ``completed`` and ``failed`` (including ``claim_lost``);
+    - ``download-cancel``, for ``cancelled``. Cancel writes the sentinel and then
+      SIGTERMs the worker, which usually dies before it could report, so the
+      worker never reports a cancel and the cancel command always does: one
+      event per cancel, whichever side wins the race.
+
+    Not covered: a worker that dies on its own (``reconcile`` later marks it
+    ``failed`` without telemetry), and a worker killed between the final rename
+    and persisting ``completed``.
+
+    Only the status, the host family, the downloader (from a fixed set), sizes,
+    duration and an exception class name go out: never the URL, the destination
+    or the error message (either can carry a path or a token). Telemetry must
+    never change how a download ends, so any failure here is swallowed.
+    """
+    props: dict[str, Any] = {
+        "status": state.status,
+        "source": _source_kind(state.url),
+        "downloader": state.downloader if state.downloader in _KNOWN_DOWNLOADERS else "other",
+        "seconds": None if seconds is None else round(seconds, 3),
+        "completed_bytes": state.completed_bytes if completed_bytes is None else completed_bytes,
+        "total_bytes": state.total_bytes,
+    }
+    if reason is not None:
+        props["reason"] = reason
+    if error_type is not None:
+        props["error_type"] = error_type
+    with contextlib.suppress(Exception):
+        tracking.track_event("model:download_finished", props)
+
+
 @app.command("_download-worker", hidden=True)
 def _download_worker(
     state_file: Annotated[str, typer.Option("--state", help="Path to the download state file.")],
@@ -1393,6 +1697,7 @@ def _download_worker(
     Hidden: agents address downloads through `comfy model download-status` /
     `downloads` / `download-cancel`, never by invoking this directly.
     """
+    started = time.monotonic()
     path = pathlib.Path(state_file)
     state = download_state.read_path(path)
     if state is None:
@@ -1488,6 +1793,8 @@ def _download_worker(
             state.error = None
             with contextlib.suppress(OSError):
                 download_state.write_path(path, state)
+        # No telemetry here: a cancel is reported by `download-cancel` itself
+        # (see `_track_download_result`).
         # This is the `download-cancel`-before-the-worker-starts path: cancel
         # itself never touches the claim, the worker boots, sees the sentinel and
         # releases it here on the way out.
@@ -1505,8 +1812,10 @@ def _download_worker(
         state.error = "another download claimed this destination first"
         with contextlib.suppress(OSError):
             download_state.write_path(path, state)
+        _track_download_result(state, seconds=time.monotonic() - started, reason="claim_lost")
         raise typer.Exit(code=1)
 
+    result: dict[str, str] | None = None
     try:
         state.pid = os.getpid()
         state.pid_create_time = download_state.process_create_time(os.getpid())
@@ -1566,6 +1875,7 @@ def _download_worker(
             state.error = _friendly_network_error(e) if isinstance(e, Exception) else f"{type(e).__name__}"
             with contextlib.suppress(OSError):
                 download_state.write_path(path, state)
+            result = {"error_type": type(e).__name__}
             raise typer.Exit(code=1) from None
 
         # A transfer that beat the cancel to the finish line stays `completed` and
@@ -1583,8 +1893,14 @@ def _download_worker(
             state.total_bytes = state.completed_bytes
         with contextlib.suppress(OSError):
             download_state.write_path(path, state)
+        result = {}
     finally:
         release()
+        # After `release()`: the terminal status is already on disk, and the
+        # first event lazily starts the providers, which must not hold the
+        # destination claim against an immediate resubmit.
+        if result is not None:
+            _track_download_result(state, seconds=time.monotonic() - started, **result)
 
 
 def _render_download_rows(rows: list[dict]) -> None:
@@ -1635,8 +1951,25 @@ def _reconciled(state: download_state.DownloadState) -> tuple[download_state.Dow
     fresh = download_state.reconcile(state)
     changed = fresh.status != state.status
     if changed:
+        workspace = get_workspace()
+        # Compare on write: `state` may have been loaded before its worker wrote
+        # `completed` and exited, and reconciling that stale copy against the
+        # now-dead pid says `failed`. Writing it would erase a finished download's
+        # record. If the file moved on since we loaded it, its newer record is
+        # the one to report, and the correction is not ours to persist.
+        # A record that is gone or unreadable now is not rewritten either: that
+        # would resurrect a record something else removed.
+        try:
+            current = download_state.read(workspace, state.id)
+        except (OSError, ValueError):
+            current = None
+        if current is None:
+            return fresh, changed
+        if current.to_dict() != state.to_dict():
+            fresh = download_state.reconcile(current)
+            return fresh, fresh.status != state.status
         with contextlib.suppress(OSError, ValueError):
-            download_state.write(get_workspace(), fresh)
+            download_state.write(workspace, fresh)
     return fresh, changed
 
 
@@ -1769,7 +2102,14 @@ def _in_flight_failure(
     the selected workspace, so the hint has to select the competitor's.
     """
     kind = "foreground" if competitor.is_foreground else "background"
-    comfy = f'comfy --workspace "{workspace}"' if workspace is not None else "comfy"
+    if workspace is None:
+        comfy = "comfy"
+    elif download_state.state_override() is not None:
+        # `--workspace` does not move the lookup while our own override is set,
+        # so select the holder's state parent through the same variable.
+        comfy = f'{download_state.STATE_DIR_ENV}="{workspace}" comfy'
+    else:
+        comfy = f'comfy --workspace "{workspace}"'
     stop = (
         "interrupt it with Ctrl-C in the terminal running it"
         if competitor.is_foreground
@@ -1796,7 +2136,7 @@ def _holder_workspace(payload: dict | None) -> pathlib.Path | None:
     if payload is None:
         return None
     try:
-        own = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        own = download_state.state_base(pathlib.Path(get_workspace()))
         record_file = download_state.claim_holder_state_file(payload, own)
     except (OSError, ValueError, KeyError):
         return None
@@ -1819,7 +2159,7 @@ def _dest_claim_path(dest: pathlib.Path) -> pathlib.Path | None:
     bookkeeping, and the caller degrades to the advisory guard.
     """
     try:
-        state_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        state_dir = download_state.state_base(pathlib.Path(get_workspace()))
         key = _dest_key(dest)
     except (OSError, ValueError):
         return None
@@ -1916,7 +2256,7 @@ def _holder_record_or_none(payload: dict | None) -> download_state.DownloadState
     to stop it. Not reconciled, as before: wording a refusal rewrites nothing.
     """
     try:
-        default_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        default_dir = download_state.state_base(pathlib.Path(get_workspace()))
         holder, _ = _claim_holder(payload, default_dir)
     except (OSError, ValueError):
         return None
@@ -1955,7 +2295,7 @@ def _spawn_gap_holder(holder_id: str, payload: dict | None = None) -> Any:
     if payload is None:
         payload = {"download_id": holder_id}
     try:
-        default_dir = pathlib.Path(get_workspace()) / download_state.STATE_DIRNAME
+        default_dir = download_state.state_base(pathlib.Path(get_workspace()))
     except (OSError, ValueError):
         return None
     record, record_file = _claim_holder(payload, default_dir)
@@ -2409,8 +2749,8 @@ def _claim_foreground(url: str, dest: pathlib.Path, downloader: str) -> download
     return state
 
 
-def _persist_record(state: download_state.DownloadState | None) -> None:
-    """Write a download record to disk. Never raises.
+def _persist_record(state: download_state.DownloadState | None) -> bool:
+    """Write a download record to disk. Never raises; returns whether it landed.
 
     Kind-agnostic, and named that way because it is: the foreground path uses it
     for both the progress writes and the terminal one, and the background
@@ -2419,9 +2759,12 @@ def _persist_record(state: download_state.DownloadState | None) -> None:
     because a record could not be updated.
     """
     if state is None:
-        return
-    with contextlib.suppress(OSError, ValueError):
+        return False
+    try:
         download_state.write(get_workspace(), state)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _foreground_progress(state: download_state.DownloadState) -> Callable[[int, int | None], None]:
@@ -2623,6 +2966,12 @@ def download_cancel(
     # from the response headers — and that total is the only thing that tells a
     # finished file from a partial one.
     state = download_state.read(workspace, download_id) or state
+    # Whether this cancel is the one that ends the download. A worker that
+    # finished or failed in the race already reported that; a foreground record
+    # has no worker telemetry contract at all. `cancelled` here is the worker
+    # acknowledging *this* invocation's sentinel (a record cancelled earlier
+    # returned above), and the worker never reports a cancel, so it is ours.
+    report_cancel = not state.is_foreground and state.status not in ("completed", "failed")
 
     removed = False
     partial = pathlib.Path(state.dest)
@@ -2667,11 +3016,21 @@ def download_cancel(
                 removed = True
         state.status = "cancelled"
         state.error = None if stopped else "worker may still be running; partial file left in place"
+        progress = state.completed_bytes
         if removed:
             state.completed_bytes = 0
 
     with contextlib.suppress(OSError, ValueError):
         download_state.write(workspace, state)
+
+    if report_cancel and not finished:
+        started_at = download_state._parse_iso(state.started_at)
+        _track_download_result(
+            state,
+            seconds=(datetime.now(timezone.utc) - started_at).total_seconds() if started_at else None,
+            completed_bytes=progress,
+            reason="cancelled",
+        )
 
     payload = download_state.status_payload(state)
     if finished:

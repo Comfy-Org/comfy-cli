@@ -139,6 +139,16 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "pass a different `--name`",
     ),
     ErrorCode(
+        "workflow_name_unavailable",
+        "`comfy workflow save --folder <folder>` on Comfy Cloud writes `<name>.json` into that one "
+        "Workflows-sidebar folder, then `<name> (2).json` and so on. Every candidate was already a file there or "
+        "matched the name of an existing workflow record the file would have been merged into, so nothing was "
+        "saved and nothing was replaced. `details` carries `folder`, `name` and `tries`; "
+        "`details.inconclusive_lookups`, when present, counts names skipped because Cloud's workflow search gave no "
+        "answer, and then a retry is the fix rather than a new name.",
+        "pass a different `--name`",
+    ),
+    ErrorCode(
         "workflow_replace_missing",
         "`comfy workflow save --replace <filename>` on Comfy Cloud read the Workflows-sidebar file it names "
         "and Cloud has no such file, so nothing was written (`--replace` only overwrites a file that exists; "
@@ -355,8 +365,17 @@ REGISTRY: tuple[ErrorCode, ...] = (
     # --- routing / cloud / auth ---------------------------------------------
     ErrorCode(
         "where_invalid",
-        "`--where` value was neither `local` nor `cloud`.",
-        "use `--where local` or `--where cloud`",
+        "`--where` value was malformed (not `local`, `cloud`, or `deployment:<id>`), was a bare deployment ID "
+        "without `deployment:`, or gave two different targets in one call.",
+        "use `--where local`, `--where cloud`, or `--where deployment:<id>`",
+    ),
+    ErrorCode(
+        "where_unsupported",
+        "The `--where` target uses a reserved form (`details.reason` is `reserved` and `details.form` names it), "
+        "or names a target this command cannot serve (`details.command`, `details.source`, "
+        "and `details.supported`). Nothing ran and no network request was made.",
+        "use one of `details.supported` (such as `--where local` or `--where cloud`), or use `comfy deploy` for "
+        "deployment management",
     ),
     ErrorCode(
         "host_port_invalid",
@@ -428,6 +447,31 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "check `details.body` for the server's message",
     ),
     ErrorCode(
+        "cloud_project_refused",
+        "Comfy Cloud refused the cloud project the request named (`--cloud-project`, "
+        "`COMFY_CLOUD_PROJECT_ID` or `comfy cloud project use`). `details.cloud_project` is the id sent and "
+        "`details.reason` the server's code: `not_found` (no such project, or you cannot see it), "
+        "`permission_denied` (your project role does not allow this), `project_frozen` (the project takes no "
+        "changes), `project_id_invalid` (malformed id) or `projects_not_available` (Projects is off for the "
+        "workspace, on routes that require Projects; elsewhere Cloud ignores the selection). The refused request "
+        "had no effect, but a refusal while following a submitted job leaves that job's outcome unknown: restore "
+        "access to the project, then check the job with `comfy jobs status <prompt_id> --where cloud "
+        "--cloud-project <id>` instead of submitting again.",
+        "check the project id and your access. If a job was already submitted, keep the project: restore access, "
+        "then check it with `comfy jobs status <prompt_id> --where cloud --cloud-project <id>`. Otherwise, to use "
+        "the workspace's default project, drop `--cloud-project`, unset `COMFY_CLOUD_PROJECT_ID` or run "
+        "`comfy cloud project clear`",
+    ),
+    ErrorCode(
+        "cloud_project_management_refused",
+        "Comfy Cloud refused a `comfy cloud project` list, create or member request. `details.reason` is the "
+        "server's code: `projects_not_available` (Projects is off for the workspace), `permission_denied` "
+        "(`details.permission` names the missing permission when sent), `project_frozen`, `not_found`, "
+        "`project_name_taken`, `project_limit_reached`, `not_workspace_member` (`details.user_ids`) or "
+        "`invalid_request` (`details.fields` names the fields). Nothing changed.",
+        "follow the hint for `details.reason`; `comfy cloud project list` shows the projects and quota",
+    ),
+    ErrorCode(
         "cloud_rate_limited",
         "Comfy Cloud only: the cloud API throttled the request (HTTP 429). Throttling is not a verdict "
         "on the request, so do not edit it; `details.retry_after` carries the server's Retry-After seconds "
@@ -444,6 +488,17 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "the workflow; nothing was queued. `details.status` is the HTTP status, `details.reason` the "
         "server's refusal type when it sent one, and `details.body` its message.",
         "do not retry or edit the workflow: tell the user the server's message; running it needs a plan that allows it",
+    ),
+    ErrorCode(
+        "cloud_api_key_not_allowed",
+        "Comfy Cloud only: the cloud refused an API-key request because the account is on the free tier "
+        "(HTTP 403 `FREE_TIER_NOT_ALLOWED`). The workflow is not the problem and a signed-in session on the same "
+        "account can still use the free allowance. On submit nothing was queued; while polling the job was "
+        "already submitted and this refusal does not establish its outcome. `details.status` is 403, "
+        "`details.reason` is `FREE_TIER_NOT_ALLOWED`; on submit `details.body` is the server's message, "
+        "while polling read it from `message`.",
+        "do not retry or edit the workflow: sign in with `comfy cloud login` instead of the API key (unset "
+        "COMFY_CLOUD_API_KEY if it is set, since it outranks a sign-in), or move the workspace to a paid plan",
     ),
     ErrorCode(
         "cloud_billing_unavailable",
@@ -831,7 +886,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "A `workflow validate` finding: a link row of a canvas workflow reads an output slot its source node "
         "does not have, or targets an input slot its node does not have while an input that could take the "
         "value sits empty. The UI→API lowering drops such a row, so the value it was drawn to carry reaches "
-        "nothing. `node_id` addresses the target (`70/2011` inside a subgraph).",
+        "nothing. `node_id` addresses the target (`70:2011` inside a subgraph).",
         "re-wire it with the `connect` the hint names (it works between two nodes inside one subgraph too) — "
         "don't retype the value the link was meant to carry",
     ),
@@ -868,6 +923,14 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "unknown class_type, missing node, bad slot/widget name, or malformed address.",
         "run `comfy workflow print <file>` to see every node, edge and widget value with its id in one read "
         "(`comfy workflow slots <file>` for exact `<node_id>.<input>` addresses, `comfy nodes search` for class names)",
+    ),
+    ErrorCode(
+        "workflow_node_address_ambiguous",
+        "A node address reads more than one way in this workflow: the text spells both a root node's own id and "
+        "an interior node under a host (`70:1` is root node `70:1` and interior `1` of instance `70`). "
+        "Nothing was changed. `details.paths` carries the competing readings as segment arrays.",
+        "rename one of the two nodes in the ComfyUI editor, or address the interior node from a host whose id "
+        "does not collide — `comfy workflow ls-nodes <file>` lists both",
     ),
     ErrorCode(
         "unknown_enum_value",
@@ -1219,6 +1282,39 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "environment variable",
     ),
     ErrorCode(
+        "model_download_option_conflict",
+        "`comfy model download` was given an option that does not apply to its `--where`: a local-only option "
+        "(`--relative-path`, `--filename`, `--downloader`, `--background`, `--set-civitai-api-token`, "
+        "`--set-hf-api-token`) with `--where cloud`, or `--type` without it. `details.options` names them. "
+        "Nothing was downloaded or imported.",
+        "drop the options named, or pick the other `--where`",
+    ),
+    ErrorCode(
+        "model_import_invalid",
+        "`comfy model download --where cloud` refused the import before asking Comfy Cloud to start it: "
+        "`details.reason` is missing_type (no `--type`), unsupported_model_type (`details.valid_types` lists "
+        "the folders), insecure_url (not https) or unsupported_source (not huggingface.co, civitai.com or "
+        "civitai.red). Nothing was imported.",
+        "fix the url or `--type` named in the message",
+    ),
+    ErrorCode(
+        "model_import_refused",
+        "Comfy Cloud refused to import the model; nothing was imported. `details.server_code` is its code: "
+        "PRIVATE_MODELS_DISABLED (the workspace is not eligible: model imports need an active Creator, Pro, Team or "
+        "Enterprise plan on the workspace, and an operator can also disable them), "
+        "MODEL_STORAGE_LIMIT_REACHED (the workspace's model storage is full; every plan has the same cap), or "
+        "a 400 for a url Comfy Cloud cannot download (the message is the server's).",
+        "for PRIVATE_MODELS_DISABLED ask whoever manages the workspace's plan (Settings > Plan & Credits); "
+        "for MODEL_STORAGE_LIMIT_REACHED "
+        "delete unused models in the Model Library; otherwise act on the message, do not retry unchanged",
+    ),
+    ErrorCode(
+        "model_import_failed",
+        "Comfy Cloud accepted the import but its download task failed or was cancelled (`details.task_id`, "
+        "`details.status`); the message carries the task's error. Nothing was added to the library.",
+        "check that the url points at the model file, or try another copy of the model",
+    ),
+    ErrorCode(
         "download_no_outputs",
         "The job has no output files: still running, failed, text output only, or nothing new saved (details.job_status says which when known).",
         "running: wait for the job to complete; completed or failed: check `comfy jobs status <prompt_id>` — waiting will not help",
@@ -1243,8 +1339,9 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ),
     ErrorCode(
         "download_state_unwritable",
-        "The `<workspace>/.comfy-downloads` state directory could not be written.",
-        "check the workspace is writable, or run without --background",
+        "The `.comfy-downloads` state directory (in the workspace, or under `COMFY_DOWNLOAD_STATE_DIR`) could not be written.",
+        "check the workspace is writable, set COMFY_DOWNLOAD_STATE_DIR to a writable absolute directory, "
+        "or run without --background",
     ),
     ErrorCode(
         "download_worker_spawn_failed",
@@ -1396,6 +1493,25 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "normalized — signals become 128+N, and 2 becomes 1 so it can't be confused with a "
         "CLI usage error).",
         "read the cm-cli output above for the failing pack, then re-run `comfy update all`",
+    ),
+    # --- ComfyUI install (`comfy install`) ------------------------------------
+    ErrorCode(
+        "install_target_not_git_repo",
+        "`comfy install` found the target workspace directory already present but it is not a git "
+        "repository (e.g. a leftover or unrelated folder), so nothing was cloned or installed. "
+        "`details.path` is the directory.",
+        "choose another --workspace, or remove/rename the existing folder and re-run `comfy install`",
+    ),
+    ErrorCode(
+        "install_target_not_comfyui",
+        "A nightly `comfy install` (no `--version`) found that the target workspace directory is a git "
+        "repository but not a recognized ComfyUI checkout, so it stopped before installing anything into "
+        "it. `details.path` is the directory and `details.remotes` its git remote URLs. "
+        "`details.cloned_by_this_run` tells the two cases apart: false means the directory was already "
+        "there and is untouched; true means this run cloned it from an unrecognized `--url` and left the "
+        "clone in place. A versioned install does not raise this code: it accepts any git repository as "
+        "the target and checks the requested tag out in it.",
+        "choose another --workspace, or remove/rename the existing folder and re-run `comfy install`",
     ),
     ErrorCode(
         "update_cli_failed",
@@ -2001,7 +2117,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "deploy_endpoint_unknown",
         "The control plane returned a null or untrusted deployment `endpointUrl`, or a data-plane follow-up/output "
         "link named an origin outside the configured exact-origin allowlists. No data-plane credential is attached.",
-        "check COMFY_DEPLOY_HOST_SUFFIXES or COMFY_DEPLOY_STORAGE_ORIGINS, then retry with a trusted platform origin",
+        "check COMFY_CLOUD_BASE_URL, COMFY_DEPLOY_HOST_SUFFIXES, or COMFY_DEPLOY_STORAGE_ORIGINS, then retry with a trusted platform origin",
     ),
     # --- deploy data plane ---------------------------------------------------
     ErrorCode(
@@ -2074,6 +2190,11 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "deploy_idempotency_reuse",
         "The v2 data plane rejected a previously used single-use idempotency key and did not execute the duplicate request.",
         "do not retry the duplicate invocation automatically",
+    ),
+    ErrorCode(
+        "deploy_endpoint_unreachable",
+        "A job submission failed before reaching the deployment's data plane (connection refused, DNS failure, or a proxy refused the tunnel), so no job was created.",
+        "check the network path to the endpoint host in details.host (a proxy or firewall must allow it), then submit again",
     ),
     ErrorCode(
         "deploy_job_submit_unknown",
@@ -2168,7 +2289,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ErrorCode(
         "deploy_model_remove_needs_confirm",
         "`comfy deploy models rm` was run without `--yes` in a non-interactive context. Removing deletes the file "
-        "from the deployment's disk, so it is refused without consent; `details.deploymentId` and "
+        "from the deployment's disk, or, where the deployment uses its workspace's model storage, takes it off the "
+        "deployment and leaves it there, so it is refused without consent; `details.deploymentId` and "
         "`details.modelId` name what it would remove and `details.question` carries the question.",
         "pass `--yes` to remove the file",
     ),
@@ -2185,6 +2307,197 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "`details.candidate_ids` lists up to five sorted canonical ids; these are suggestions only.",
         "try one of `details.close_matches`, or ask which of `details.candidate_ids` is intended and retry "
         "`comfy knowledge resolve <exact-id>`",
+    ),
+    ErrorCode(
+        "knowledge_unknown_playbook",
+        "`comfy knowledge playbook` found no sliced playbook with that name. `details.playbooks` lists the names "
+        "that have slices.",
+        "use one of `details.playbooks`",
+    ),
+    ErrorCode(
+        "knowledge_unknown_slice",
+        "`comfy knowledge playbook --slice` named a slice the playbook does not have. `details.slices` lists its "
+        "slice ids.",
+        "use one of `details.slices`",
+    ),
+    # --- storage daemon credentials (`comfy storage daemon-credential`) -------
+    ErrorCode(
+        "storage_not_signed_in",
+        "No Cloud token was found (COMFY_CLOUD_AUTH_TOKEN, else the `comfy cloud login` sign-in), or Asset "
+        "Manager refused the one sent with HTTP 401 `invalid_token`, after one refresh of a stored sign-in. A "
+        "workspace API key is never sent. Nothing changed.",
+        "if COMFY_CLOUD_AUTH_TOKEN is set, replace or unset it, since it is sent first; otherwise run "
+        "`comfy cloud login` against the environment COMFY_ASSET_MANAGER_URL names, then retry",
+    ),
+    ErrorCode(
+        "storage_not_permitted",
+        "Asset Manager answered HTTP 403 `not_permitted`: the token's person is not on the environment's list of "
+        "Comfy's admins, is not signed in to Comfy's workspace, or the token is not from `comfy cloud login` "
+        "(another client's token is refused). On a grant route only the last applies. Nothing changed.",
+        "if COMFY_CLOUD_AUTH_TOKEN is set, replace or unset it, since it is sent first; otherwise sign in with "
+        "`comfy cloud login` as one of Comfy's admins, in Comfy's workspace",
+    ),
+    ErrorCode(
+        "storage_credential_not_found",
+        "Asset Manager answered HTTP 404 `missing`: Comfy holds no storage daemon credential with that id.",
+        "check the id with `comfy storage daemon-credential ls`",
+    ),
+    ErrorCode(
+        "storage_endpoint_not_found",
+        "The URL answered HTTP 404 naming no credential, storage location or grant, so Asset Manager's admin API is "
+        "not served there. "
+        "Production's platform API, the default, does not serve it yet.",
+        "for dev, set COMFY_ASSET_MANAGER_URL=https://testplatformapi.comfy.org/asset-manager",
+    ),
+    ErrorCode(
+        "storage_invalid_credential_id",
+        "`comfy storage daemon-credential revoke` was given an empty id or one holding a dot, which Asset Manager "
+        "never issues; a dot usually means a secret was pasted. Nothing was sent, and the id is not echoed.",
+        "pass the credential id `comfy storage daemon-credential ls` shows",
+    ),
+    ErrorCode(
+        "storage_unavailable",
+        "Asset Manager answered HTTP 503 `unavailable`: it could not check the token yet and nothing changed, or, "
+        "for a revoke, the credential is revoked but claims begun before it were still running 10 seconds later; "
+        "or, for a location test, the replica already waited on 8 tests and queued nothing, or it stopped while "
+        "the test ran; or, for a registration, no principal could be made, so the location stays pending with no "
+        "principal until the same registration succeeds.",
+        "run the same command again",
+    ),
+    ErrorCode(
+        "storage_bad_request",
+        "Asset Manager answered HTTP 400 `invalid_request` to a request this CLI built.",
+        "report the message as a comfy-cli bug",
+    ),
+    ErrorCode(
+        "storage_server_error",
+        "An Asset Manager admin request failed in transport, answered another HTTP 5xx or status, or answered in "
+        "a shape this CLI cannot read. An issue is never sent again, so one that failed this way may have issued "
+        "a credential nobody holds.",
+        "check network access and COMFY_ASSET_MANAGER_URL; after a failed issue, run "
+        "`comfy storage daemon-credential ls`: a credential issued at the failed attempt's time with no last "
+        "poll may be the lost one; the list is shared, so confirm no other admin issued it before revoking it, "
+        "then issue again",
+    ),
+    ErrorCode(
+        "storage_insecure_url",
+        "COMFY_ASSET_MANAGER_URL is neither https nor loopback, so no token was sent to it.",
+        "set COMFY_ASSET_MANAGER_URL to an https:// URL, or unset it for production's",
+    ),
+    ErrorCode(
+        "storage_secret_file_exists",
+        "`comfy storage daemon-credential issue --secret-file` named a path that already exists, so nothing was "
+        "issued; an existing file could hold a running storage daemon's secret.",
+        "name a new file",
+    ),
+    ErrorCode(
+        "storage_secret_file_unwritable",
+        "The --secret-file could not be created, so nothing was issued; or the credential was issued and its "
+        "secret could not be written, in which case `details.credential_id` names it and no copy of the secret "
+        "is left.",
+        "fix the path; where `details.credential_id` is set, revoke that credential and issue another",
+    ),
+    ErrorCode(
+        "storage_revoke_needs_confirm",
+        "`comfy storage daemon-credential revoke` needs confirmation, and nothing could answer the prompt. "
+        "Nothing was revoked.",
+        "pass --yes to revoke without prompting",
+    ),
+    # --- storage locations (`comfy storage location`) -----------------------
+    ErrorCode(
+        "storage_location_not_found",
+        "Asset Manager answered HTTP 404 `missing`: Comfy holds no storage location with that id. Nothing was queued.",
+        "check the id with `comfy storage location ls`",
+    ),
+    ErrorCode(
+        "storage_location_removed",
+        "Asset Manager answered HTTP 404 `storage_location_removed` to a test: the location is removed, which is "
+        "final, so it takes no test. Nothing was queued.",
+        "test a location `comfy storage location ls` shows in another state",
+    ),
+    ErrorCode(
+        "storage_location_unavailable",
+        "Asset Manager answered HTTP 503 `storage_location_unavailable` to a test: no storage daemon's result came "
+        "within 30 seconds of queueing it, so the outcome is unknown and the location's state is unchanged. A test "
+        "no daemon took within 30 seconds expires; a result reported later is still recorded.",
+        "check that Comfy's storage daemons are polling (`comfy storage daemon-credential ls` shows each "
+        "credential's last poll), then run the test again",
+    ),
+    ErrorCode(
+        "storage_location_test_failed",
+        "A storage location's test ran and its outcome was not `succeeded`. `details.result` holds Asset Manager's "
+        "whole answer: the outcome, the failed step (write, read or delete) where one failed, the error the "
+        "storage answered, any warnings and the location's state after it.",
+        "fix what `details.result.error` names: at `details.result.failed_step` where one is named, most often the "
+        "IAM binding the bucket's owner adds for the location's principal; where none is, the test ran no step, as "
+        "for a location with no principal; where neither is, check `comfy storage location show`. Then run "
+        "`comfy storage location test` again",
+    ),
+    # --- storage location grants (`comfy storage grant`) --------------------
+    ErrorCode(
+        "storage_grant_not_found",
+        "Asset Manager answered HTTP 404 `missing` on a grant route: no grant has that id, or you administer neither "
+        "side of it, which Asset Manager answers the same way. Comfy's admins administer Comfy's side and the "
+        "person a grant is to the other; only that person may accept it. Nothing changed.",
+        "check the id `comfy storage grant offer` printed, and that you signed in as one of Comfy's admins or as the "
+        "person the grant is to, in the workspace its scope names; a person administering neither side of this "
+        "grant gets this answer for it",
+    ),
+    ErrorCode(
+        "storage_invalid_scope",
+        "Asset Manager answered HTTP 400 `invalid_scope` to an offer: the scope is neither workspace:<id> nor "
+        "user:<id>@workspace:<id>. Nothing was offered.",
+        "pass --scope workspace:<id> or --scope user:<id>@workspace:<id>",
+    ),
+    ErrorCode(
+        "storage_implicit_grant",
+        "Asset Manager answered HTTP 409 `implicit_grant` to an offer: the location is Comfy's own bucket, which a "
+        "workspace holding no grant of it already uploads to, and an offer would end that use until the workspace "
+        "accepted it. Nothing was offered.",
+        "the workspace needs no grant to upload to Comfy's bucket; to offer it to one person there, pass "
+        "--scope user:<id>@workspace:<id>",
+    ),
+    ErrorCode(
+        "storage_grant_revoked",
+        "Asset Manager answered HTTP 409 `revoked` to an accept: the grant is revoked, and only a new offer restores "
+        "it. Nothing changed.",
+        "ask one of Comfy's admins to offer the location to the scope again, then accept the grant that offer prints",
+    ),
+    ErrorCode(
+        "storage_grant_revoke_needs_confirm",
+        "`comfy storage grant revoke` needs confirmation, and nothing could answer the prompt. The grant was read "
+        "but not revoked.",
+        "pass --yes to revoke without prompting",
+    ),
+    # --- registering and removing storage locations -------------------------
+    ErrorCode(
+        "storage_invalid_location",
+        "Asset Manager answered HTTP 400 `invalid_request` to a registration: the id or the bucket is not one it "
+        "registers, as its message says. Nothing changed.",
+        "fix the id or bucket the message names, then register again",
+    ),
+    ErrorCode(
+        "storage_location_id_taken",
+        "Asset Manager answered HTTP 409 `id_taken` to a registration: another location holds the id or held it and "
+        "was removed, the location at the id names another bucket, or the id is one of Comfy's own stores. An id "
+        "is never given again. Nothing changed.",
+        "register under a new id; `comfy storage location show <id>` reads a location that holds the id",
+    ),
+    ErrorCode(
+        "storage_location_in_use",
+        "Asset Manager answered HTTP 409 `in_use` to a removal: something still uses the location. Details hold the "
+        "counts of its asset rows, deleted ones included, its waiting or leased upload commands, the workspaces "
+        "whose default it is and its accepted grants, each stopping at 1000, and whether it is Comfy's bucket's "
+        "location. Nothing changed.",
+        "no comfy-cli command lowers the assets or defaults count, and Comfy's bucket's location, comfy_bucket "
+        "true, is never removed, so revoke nothing for those; where only grants or commands are counted, revoke its "
+        "accepted grants with `comfy storage grant revoke`, wait for its upload commands to end, then run the remove "
+        "again",
+    ),
+    ErrorCode(
+        "storage_remove_needs_confirm",
+        "`comfy storage location remove` needs confirmation, and nothing could answer the prompt. Nothing was sent.",
+        "pass --yes to remove without prompting",
     ),
 )
 

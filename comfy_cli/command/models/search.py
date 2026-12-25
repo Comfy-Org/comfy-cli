@@ -40,6 +40,7 @@ import typer
 from comfy_cli import knowledge, tracking
 from comfy_cli.deprecation import add_deprecated_alias
 from comfy_cli.http import ResponseTooLarge
+from comfy_cli.local_hints import LAUNCH_HINT, local_http_error_hint, local_unreachable_hint
 from comfy_cli.output import get_renderer, rprint
 from comfy_cli.output.sanitize import sanitize_markup
 
@@ -186,6 +187,7 @@ def _emit_http_error(e: urllib.error.HTTPError, *, renderer, target, message: st
 # module stays free of a `cmdline` import cycle.
 _WHERE_SOURCE_PHRASES = {
     "flag": "targeting cloud via --where cloud",
+    "global_flag": "targeting cloud via --where cloud",
     "env": "targeting cloud via the COMFY_WHERE environment variable",
     "project": "targeting cloud via this project's configured default",
     "config": "targeting cloud via your saved `where_default` setting",
@@ -222,7 +224,9 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
     # the usage-error, ``where_invalid`` and ``host_flag_cloud`` rejections
     # and the verb's own downstream errors — names the same ``command`` as
     # the verb's success envelope rather than the renderer's group default.
-    renderer.command = command
+    effective_command = where_module.active_command_name(command)
+    renderer.command = effective_command
+    supported = ("cloud",) if effective_command.endswith(" show") else ("local", "cloud")
 
     # Validate the flags before resolving anything: the host lands verbatim in
     # ``http://{host}:{port}/...``, so a URL-special or control character is a
@@ -233,26 +237,24 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
     with report_usage_error(renderer):
         if host is not None:
             host = validate_host(host)
-            # ``validate_host`` only proves the host *can* be IDNA-encoded; it
-            # hands back the Unicode form. ``urllib`` copies the URL authority
-            # into the ``Host`` header, which ``http.client`` encodes as
-            # Latin-1, so ``--host 例え.test`` would raise an uncaught
-            # ``UnicodeEncodeError`` before connecting. Forward the ASCII
-            # (punycode) form instead; IP literals are already ASCII. IDNA's
-            # NFKC step can fold characters into ones ``validate_host`` rejects
-            # (fullwidth ``％`` becomes ``%``, so ``localhost％0d％0a`` turns into
-            # a percent-encoded CRLF), so validate the converted form too.
             if not host.isascii():
                 host = validate_host(host.encode("idna").decode("ascii"))
         if port is not None and not (1 <= port <= 65535):
             raise typer.BadParameter(f"invalid port: {port} is out of range (1-65535)")
 
-    # ``resolve_default_or_exit`` reads the persisted ``where_default``
-    # defensively (a broken config drops to the next precedence source, as
-    # ``resolve_target`` did before these flags existed) and turns a bad
-    # --where / COMFY_WHERE / project / config value into a ``where_invalid``
-    # envelope whose hint names all of those sources.
-    decision = where_module.resolve_default_or_exit(flag=where)
+    decision = where_module.resolve_default_or_exit(flag=where, command=effective_command, supported=supported)
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command=effective_command, supported=supported
+    )
+    if decision.is_deployment and command in ("models list-folder", "models list-folders"):
+        from comfy_cli.deployment_target import load_context
+
+        renderer.where = None
+        return load_context(decision, renderer=renderer, command=effective_command)
+    if decision.is_deployment:
+        from comfy_cli.command.cloud_http import deployment_workspace
+
+        return deployment_workspace(decision, renderer, command=effective_command)
 
     effective_where = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     # Routing is decided, so every error envelope from here down can name the
@@ -268,6 +270,8 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
         # so name the source rather than accusing the user of a flag they may
         # never have typed.
         source = _WHERE_SOURCE_PHRASES.get(decision.source, f"resolved to cloud by {decision.source}")
+        from comfy_cli.local_address import _redact_host_value
+
         renderer.error(
             code="host_flag_cloud",
             message=f"--host/--port target a local ComfyUI server, but this run is {source}",
@@ -275,7 +279,12 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
                 "pass --where local to aim at a local server; to reach a different cloud address "
                 "set COMFY_CLOUD_BASE_URL or run `comfy cloud set-base-url`"
             ),
-            details={"host": host, "port": port, "where": effective_where, "where_source": decision.source},
+            details={
+                "host": _redact_host_value(host) if host is not None else None,
+                "port": port,
+                "where": effective_where,
+                "where_source": decision.source,
+            },
         )
         raise typer.Exit(code=1)
 
@@ -287,6 +296,73 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
 # ---------------------------------------------------------------------------
 # list-folders / list-folder — runtime introspection
 # ---------------------------------------------------------------------------
+
+
+def deployment_model_folders(context, renderer) -> dict[str, set[str]]:
+    """Combine sealed model choices with ready additions and the enabled workspace store."""
+    import http.client
+
+    from comfy_cli import where
+    from comfy_cli.cloud_own_models import deployment_store_target
+    from comfy_cli.command.cloud_http import ResponseUnparseable
+    from comfy_cli.command.workflow_check import _fetch_model_assets
+    from comfy_cli.deploy_api_errors import DeployAPIError
+    from comfy_cli.workflow_coverage import catalog_model_folders
+
+    folders = catalog_model_folders(context.catalog.object_info)
+    deployment = context.catalog.deployment
+    for item in deployment.get("addedModels") or []:
+        if isinstance(item, dict) and item.get("status") == "ready":
+            folder = item.get("type") or item.get("folder")
+            name = item.get("filename")
+            if isinstance(folder, str) and isinstance(name, str):
+                folders.setdefault(folder, set()).add(name)
+    if deployment.get("readsWorkspaceModelStore") is True:
+        try:
+            store = deployment_store_target(context.deployment_id, context.endpoint_origin)
+            rows = _fetch_model_assets(store, "", include_public=False)
+        except DeployAPIError as exc:
+            where.emit_deployment_preflight_error(
+                renderer, exc, decision=context.decision, catalog_result=context.catalog
+            )
+            raise typer.Exit(1) from exc
+        except (OSError, ValueError, http.client.HTTPException, ResponseUnparseable, ResponseTooLarge) as exc:
+            renderer.error(
+                code="cloud_http_error",
+                message="Could not list the deployment workspace model library.",
+                details=where.deployment_preflight_details(context.decision, catalog_result=context.catalog),
+            )
+            raise typer.Exit(1) from exc
+        for asset in rows:
+            row = _asset_to_row(asset)
+            if row["name"] and "missing" not in asset["tags"]:
+                folders.setdefault(row["type"], set()).add(row["name"])
+    return folders
+
+
+def _list_deployment(context, renderer, *, folder=None, limit=None):
+    from comfy_cli.where import attach_deployment_target_fields
+
+    folders = deployment_model_folders(context, renderer)
+    payload = attach_deployment_target_fields(
+        {"mode": "deployment"}, decision=context.decision, catalog_result=context.catalog
+    )
+    if folder is None:
+        names = sorted(folders)
+        payload.update(count=len(names), folders=[{"name": name, "subfolders": []} for name in names])
+    else:
+        names = sorted(folders.get(folder, ()))
+        total = len(names)
+        if limit is not None:
+            names = names[: max(0, limit)]
+        payload.update(
+            folder=folder, total=total, shown=len(names), files=[{"name": name, "pathIndex": 0} for name in names]
+        )
+    if renderer.is_pretty():
+        for name in names:
+            renderer.console().print(sanitize_markup(name))
+        renderer.info(f"{len(names)} on {context.decision.raw} (catalogue: {context.catalog.coverage})")
+    renderer.emit(payload, command=renderer.command)
 
 
 @app.command(
@@ -311,7 +387,11 @@ def list_folders_cmd(
     ] = None,
 ):
     renderer = get_renderer()
+    from comfy_cli.deployment_target import DeploymentContext
+
     target = _resolve_and_stamp(renderer, where, command="models list-folders", host=host, port=port)
+    if isinstance(target, DeploymentContext):
+        return _list_deployment(target, renderer)
     url = target.url(*_models_path_parts(target))
 
     try:
@@ -324,7 +404,7 @@ def list_folders_cmd(
             message=f"HTTP {e.code} from {url}",
             hint="run `comfy cloud whoami` to verify auth"
             if target.is_cloud
-            else "run `comfy launch` to start a local server",
+            else local_http_error_hint(target.base_url),
         )
     except (urllib.error.URLError, OSError, json.JSONDecodeError, ResponseTooLarge) as e:
         renderer.error(
@@ -395,7 +475,11 @@ def list_folder_cmd(
 ):
     renderer = get_renderer()
     _reject_unsafe_path_segment(folder, kind="folder", renderer=renderer)
+    from comfy_cli.deployment_target import DeploymentContext
+
     target = _resolve_and_stamp(renderer, where, command="models list-folder", host=host, port=port)
+    if isinstance(target, DeploymentContext):
+        return _list_deployment(target, renderer, folder=folder, limit=limit)
     # Percent-encoded for the same reason `_local_folder_matches` does it: the
     # relaxed validation above admits spaces, `?`/`#`, and non-ASCII, none of
     # which may be allowed to alter the request. Error payloads below carry the
@@ -423,7 +507,7 @@ def list_folder_cmd(
             renderer.error(
                 code="server_not_running",
                 message=f"HTTP {e.code} fetching {url}",
-                hint="run `comfy launch` to start a local server",
+                hint=local_http_error_hint(target.base_url),
                 details={"status": e.code, "folder": folder},
             )
         raise typer.Exit(code=1) from e
@@ -806,6 +890,25 @@ def _local_search(
     return all_matches[:limit], len(all_matches)
 
 
+def _local_search_failure_hint(e: BaseException, target, *, mcp_caller: bool) -> str:
+    """Hint for a failed local models search. No auth is involved locally.
+
+    Only a refused connection on this machine means "start a server here"; a
+    refused remote host, a timeout or a non-model-list answer each need a
+    different fix, and none of them is `comfy launch`.
+    """
+    if isinstance(e, (json.JSONDecodeError, ResponseTooLarge)):
+        return f"{target.base_url} answered, but not with a model list; check `--host`/`--port` or COMFY_LOCAL_URL points at ComfyUI"
+    if mcp_caller:
+        launch = LAUNCH_HINT
+    else:
+        launch = (
+            "run `comfy launch` to start a local server, or search Comfy Cloud with "
+            "`--where cloud` (drop `--host`/`--port`)"
+        )
+    return local_unreachable_hint(e, target.base_url, launch=launch)
+
+
 @app.command(
     "search",
     help=(
@@ -854,6 +957,7 @@ def search_cmd(
         int | None,
         typer.Option(help="Server port (defaults to COMFY_LOCAL_URL or 8188). Local targets only."),
     ] = None,
+    ctx: typer.Context = None,
 ):
     renderer = get_renderer()
     if type_ is not None:
@@ -874,13 +978,23 @@ def search_cmd(
             renderer=renderer,
             target=target,
             message=f"HTTP {e.code} during models search",
-            hint="check auth (`comfy cloud whoami`) or network",
+            hint="check auth (`comfy cloud whoami`) or network"
+            if target.is_cloud
+            else "the local server answered with an error; check `--type` names a folder from `comfy models list-folders`",
         )
     except (urllib.error.URLError, OSError, json.JSONDecodeError, ResponseTooLarge) as e:
+        hint = "check connectivity / auth"
+        if not target.is_cloud:
+            # comfy-mcp's search tool cannot pass --where, so the Cloud clause is
+            # noise there. Key on the caller comfy-mcp declares, not on
+            # COMFY_WHERE: a shell user may pin local too and can still switch.
+            from comfy_cli.caller import detect_caller
+
+            hint = _local_search_failure_hint(e, target, mcp_caller=detect_caller().kind == "comfy-mcp")
         renderer.error(
             code="cloud_http_error" if target.is_cloud else "server_not_running",
             message=f"models search failed: {e}",
-            hint="check connectivity / auth",
+            hint=hint,
         )
         raise typer.Exit(code=1) from e
 

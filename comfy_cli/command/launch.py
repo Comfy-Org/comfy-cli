@@ -414,16 +414,21 @@ def launch(
 ):
     resolved_workspace = workspace_manager.workspace_path
 
-    if not resolved_workspace:
+    # The default workspace path resolves even when nothing is installed there (or an
+    # interrupted install left it empty), so a path alone is not an install.
+    if not resolved_workspace or not os.path.isfile(os.path.join(resolved_workspace, "main.py")):
+        message = "ComfyUI is not available."
+        if resolved_workspace:
+            message = f"ComfyUI is not available: no main.py in {resolved_workspace}"
         print(
-            "\nComfyUI is not available.\nTo install ComfyUI, you can run:\n\n\tcomfy install\n\n",
+            f"\n{escape(message)}\nTo install ComfyUI, you can run:\n\n\tcomfy install\n\n",
             file=sys.stderr,
         )
         renderer = get_renderer()
         if renderer.is_json():
             renderer.error(
                 code="not_in_workspace",
-                message="ComfyUI is not available.",
+                message=message,
                 hint="run `comfy install`, or pass `--workspace`",
                 command="launch",
             )
@@ -439,10 +444,23 @@ def launch(
 
     print(f"\nLaunching ComfyUI from: {resolved_workspace}\n")
 
+    try:
+        os.chdir(resolved_workspace)
+    except OSError as e:
+        message = f"Cannot enter the ComfyUI directory: {e}"
+        print(f"\n{escape(message)}\n", file=sys.stderr)
+        renderer = get_renderer()
+        if renderer.is_json():
+            renderer.error(
+                code="launch_failed",
+                message=message,
+                hint="check the directory's permissions, or pass `--workspace`",
+                command="launch",
+            )
+        raise typer.Exit(code=1) from e
+
     # Update the recent workspace
     workspace_manager.set_recent_workspace(resolved_workspace)
-
-    os.chdir(resolved_workspace)
     python = resolve_workspace_python(resolved_workspace)
 
     # Inject manager flags based on config mode
@@ -947,6 +965,40 @@ def _served_log_port(path: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _deployment_logs(renderer, decision, tail):
+    from comfy_cli import where
+    from comfy_cli.command.deploy_types import server_shape_error
+    from comfy_cli.deploy_api_errors import DeployAPIError
+    from comfy_cli.deployment_target import load_context
+
+    renderer.where = None
+    context = load_context(decision, renderer=renderer, command="logs")
+    try:
+        record = context.deploy_client.get_deployment_logs(context.deployment_id)
+        log = record.get("comfyuiLog")
+        if record.get("deploymentId") != context.deployment_id or not isinstance(log, str):
+            raise server_shape_error("invalid deployment log or deployment ID")
+    except DeployAPIError as exc:
+        where.emit_deployment_preflight_error(renderer, exc, decision=decision, catalog_result=context.catalog)
+        raise typer.Exit(1) from exc
+    lines = log.splitlines(keepends=True)[-tail:] if tail > 0 else []
+    text = "".join(lines)
+    if renderer.is_pretty():
+        _replay_log(renderer, text)
+    bounded = _bounded_log(lines)
+    payload = {
+        "lines": bounded.splitlines(keepends=True),
+        "source": "deployment",
+        "truncated": text != bounded,
+        "mtime": record.get("capturedAt"),
+        "size": len(log.encode("utf-8")),
+        "path": None,
+        "port_mismatch": False,
+    }
+    where.attach_deployment_target_fields(payload, decision=decision, catalog_result=context.catalog)
+    renderer.emit(payload, command="logs")
+
+
 def logs(tail: int = 200, where: str | None = None, port: int | None = None):
     """Print the tail of a captured ComfyUI log.
 
@@ -970,6 +1022,8 @@ def logs(tail: int = 200, where: str | None = None, port: int | None = None):
     # cloud creds configured shouldn't force a --where local on every invocation.
     try:
         resolution = where_mod.resolve_default(flag=where)
+    except where_mod.WhereUnsupportedError as e:
+        raise where_mod.where_error_exit(e, command="logs", supported=("local", "deployment")) from e
     except ValueError as e:
         renderer.error(
             code="where_invalid",
@@ -978,6 +1032,11 @@ def logs(tail: int = 200, where: str | None = None, port: int | None = None):
             command="logs",
         )
         raise typer.Exit(code=1)
+    if resolution.is_deployment:
+        where_mod.refuse_host_port_for_deployment(
+            resolution, port=port, command="logs", supported=("local", "deployment")
+        )
+        return _deployment_logs(renderer, resolution, tail)
     if resolution.target is not where_mod.WhereTarget.LOCAL and resolution.source != "auto":
         renderer.error(
             code="where_invalid",
@@ -1067,21 +1126,7 @@ def logs(tail: int = 200, where: str | None = None, port: int | None = None):
                 f"{escape(log_path)}, ComfyUI-Manager's unsuffixed log, which does not "
                 f"record which port it served.[/bold yellow]"
             )
-        # Raw stream write so ComfyUI log text (which can contain '[...]') isn't
-        # reinterpreted as Rich markup; sanitize_terminal_stream strips the escape
-        # sequences a terminal would act on (CSI-non-SGR/OSC/DCS/stray C0) while
-        # keeping SGR colour, tab/newline/CR — so legitimate logs render unchanged.
-        replayed = sanitize_terminal_stream("".join(lines))
-        # Keeping SGR means a log line that never resets — or opens \x1b[8m
-        # (conceal) — styles every line replayed after it, and then whatever the
-        # user types next. close_open_sgr closes each line the log left open.
-        # Only for a TTY: there is no terminal state to protect behind
-        # `comfy logs > file` or `| grep`, and adding resets there would put
-        # bytes in the output that the source file never contained.
-        stream = renderer.pretty_stream
-        if stream_is_tty(stream):
-            replayed = close_open_sgr(replayed)
-        stream.write(replayed)
+        _replay_log(renderer, "".join(lines))
 
     renderer.emit(
         {
@@ -1096,3 +1141,21 @@ def logs(tail: int = 200, where: str | None = None, port: int | None = None):
         command="logs",
         where="local",
     )
+
+
+def _replay_log(renderer, text):
+    # Raw stream write so ComfyUI log text (which can contain '[...]') isn't
+    # reinterpreted as Rich markup; sanitize_terminal_stream strips the escape
+    # sequences a terminal would act on (CSI-non-SGR/OSC/DCS/stray C0) while
+    # keeping SGR colour, tab/newline/CR — so legitimate logs render unchanged.
+    replayed = sanitize_terminal_stream(text)
+    # Keeping SGR means a log line that never resets — or opens \x1b[8m
+    # (conceal) — styles every line replayed after it, and then whatever the
+    # user types next. close_open_sgr closes each line the log left open.
+    # Only for a TTY: there is no terminal state to protect behind
+    # `comfy logs > file` or `| grep`, and adding resets there would put
+    # bytes in the output that the source file never contained.
+    stream = renderer.pretty_stream
+    if stream_is_tty(stream):
+        replayed = close_open_sgr(replayed)
+    stream.write(replayed)

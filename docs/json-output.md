@@ -168,7 +168,7 @@ The stream always ends with exactly one line of `type: "envelope"`:
 | `ok`      | bool         | `true` on success, `false` on failure                           |
 | `command` | str          | The subcommand (`"run"`)                                        |
 | `version` | str          | comfy-cli version                                               |
-| `where`   | str \| null  | Target this invocation was routed to: `"local"` or `"cloud"`. Set as soon as routing resolves, so client-side failures that never reach that backend still carry it (e.g. `workflow_not_found`). `null` for commands that don't route, and for errors raised *before* routing resolves (e.g. `where_invalid`). |
+| `where`   | str \| null  | Target this invocation was routed to: `"local"` or `"cloud"`. Set as soon as routing resolves, so client-side failures that never reach that backend still carry it (e.g. `workflow_not_found`). `null` for commands that don't route, for errors raised *before* routing resolves (e.g. `where_invalid`), and for every deployment-targeted invocation (`--where deployment:<id>`), which names its target in the receipt fields instead. |
 | `data`    | dict \| null | Result payload on success (see [Success envelope](#success-envelope)) |
 | `error`   | dict \| null | Error object on failure (see [Error object](#error-object))     |
 
@@ -221,9 +221,25 @@ envelope, and the exit-code mapping — is identical on both targets.
 
 ## Per-target differences
 
-`comfy run` has two execution targets — `--where local` (the default: an HTTP
-submit plus a WebSocket session against a ComfyUI server you run) and
-`--where cloud` (an HTTPS submit plus polling against Comfy Cloud). They emit
+`comfy run` has three execution targets — `--where local` (the default: an HTTP
+submit plus a WebSocket session against a ComfyUI server you run),
+`--where cloud` (an HTTPS submit plus polling against Comfy Cloud), and
+`--where deployment:<id>` (a submit to a managed deployment's endpoint,
+preflighted against that deployment's Release catalogue). A deployment is
+not a routing alias: the envelope stays `envelope/1` with `where: null`,
+and the result carries the receipt fields `requested_target`,
+`selection_mode` (`explicit`), `job_backend` (`gateway`), `deployment_id`,
+`release_id`, `prompt_id`, and `catalog` (`{release_id, coverage}`). The
+IDs are read from the service's records, never copied from the requested
+string. A submit whose response is lost fails once with
+`deploy_job_submit_unknown` and `job_created: "unknown"`; it is never
+resubmitted. Jobs, transfers, node readers, schema-based edits, validation,
+templates, model folders and captured logs accept deployment targets.
+Library and saved workflow results also include `workspace_id` and
+`account_id`. Save a target with `set-default`, `setup` or `project init`.
+`free` and `system-stats` refuse it with `where_unsupported`. Target-independent
+commands ignore it. Omit `--host` and `--port` when targeting deployments.
+The local/cloud targets emit
 the **same event dialect** and the same envelope framing, but the targets are
 not the same machine and a few things genuinely cannot match. The complete
 list of differences:
@@ -254,6 +270,9 @@ the `--print-prompt` and `--no-wait` stream shapes.
 | `cloud_http_error`   | The cloud API returned a non-2xx response on submit or while polling | `status` (int), `body` (str) on submit; `status`, `prompt_id` while polling | 1 |
 | `cloud_rate_limited` | The cloud API throttled the request (HTTP 429) on submit or while polling. Throttling is not a verdict on the workflow, but it does not by itself prove the submit had no effect, and the CLI never repeats a submit on its own. On submit, wait, then check `comfy jobs ls --where cloud` for the job before re-running; while polling, the job was already submitted, so follow it with `comfy jobs watch <prompt_id> --where cloud` instead of re-running (the job record is left non-terminal). Cloud only: a local server's 429 is `client_error` | same as `cloud_http_error`, plus `retry_after` (seconds) when the server sent `Retry-After` | 1 |
 | `cloud_payment_required` | The cloud refused the request because the account's plan does not allow it (HTTP 402, or a legacy HTTP 429 whose body type is a plan refusal: free generations used up, subscription required, a partner node or model that needs a paid plan). Not throttling and not a workflow problem; nothing was queued, so do not retry or edit the workflow. A full queue stays `cloud_rate_limited` | `status` (402 or 429), `body` (str), `reason` (the server's refusal type, when it sent one) | 1 |
+| `cloud_api_key_not_allowed` | The cloud refused an API-key request because the account is on the free tier (HTTP 403 `FREE_TIER_NOT_ALLOWED`). Not a workflow problem: sign in with `comfy cloud login` instead of the key (unset `COMFY_CLOUD_API_KEY` if it is set, since it outranks a sign-in) to use the free allowance, or move to a paid plan. On submit nothing was queued; while polling the job was already submitted and the refusal does not establish its outcome, so check `comfy jobs status <prompt_id> --where cloud` after signing in | `status` (403), `reason` (`FREE_TIER_NOT_ALLOWED`); `body` (str) on submit only (while polling the server message is in `message`); `prompt_id` while polling | 1 |
+| `cloud_project_refused` | Comfy Cloud refused the cloud project the request named (`--cloud-project`, `COMFY_CLOUD_PROJECT_ID` or `comfy cloud project use`): unknown or not visible to you, not allowed for your project role, frozen, malformed, or Projects is off for the workspace (only on routes that require Projects; elsewhere Cloud ignores the selection). A refusal while following a submitted job leaves that job's outcome unknown: restore access to the project, then check the job with `comfy jobs status <prompt_id> --where cloud --cloud-project <id>` instead of submitting again. Fix the id or drop the selection to use the default project | `cloud_project` (the id sent), `reason` (the server's code), `status` | 1 |
+| `cloud_project_management_refused` | Comfy Cloud refused a `comfy cloud project` list, create or member request (preview: available to workspaces with Projects enabled). `reason` is the server's code: `projects_not_available`, `permission_denied`, `project_frozen`, `not_found`, `project_name_taken`, `project_limit_reached`, `not_workspace_member` or `invalid_request`. Nothing changed | `status`, `reason`, `operation`; `permission` for `permission_denied`, `user_ids` for `not_workspace_member` and `fields` for `invalid_request` when the server sends them | 1 |
 | `cloud_timeout`      | The cloud job produced no progress for `--timeout` seconds          | `prompt_id` (str)               | 1 |
 | `cql_no_graph`       | A UI-format workflow needs the cloud `object_info` snapshot to be lowered to API format, and it could not be loaded — run `comfy nodes refresh --where cloud` | — | 1 |
 
@@ -778,6 +797,7 @@ it and emits a single envelope (no event stream). On a valid workflow `ok` is
 | `spends_credits`       | bool          | `true` iff `partner_nodes` is non-empty — a convenience flag for "will this workflow spend Comfy credits?" |
 | `converted_from_ui`    | bool          | Present and `true` only when the input was a UI export that was lowered to API format before validating |
 | `converted_node_count` | number        | Present only alongside `converted_from_ui`: node count of the converted graph                    |
+| `library_models`       | array of dict | Present only on `--where cloud` (no `--input`) when the workspace's Comfy Cloud model library holds a model value Cloud's dropdown lacks: one `{node_id, class_type, field, value}` per input, accepted rather than reported as `unknown_enum_value`. Cloud's dropdowns never list a workspace's uploads, yet Cloud runs them |
 
 `partner_nodes` / `spends_credits` are **informational only** — they never
 change validate's exit code (validate stays advisory; the credit-spend gate
@@ -984,8 +1004,9 @@ removed. Read a code inside `data.warnings[]` as a warning either way.
 | Where | Field | Meaning |
 | ----- | ----- | ------- |
 | `unknown_enum_value` finding (the `set-widget` error's `details`, `validate` findings) | `best_match` (str, optional) | The ONE option sharing the rejected value's leading token (`'16:9 (Landscape)'` → `'16:9 (Widescreen)'`). It is also first in `did_you_mean`. It is never auto-applied, and is absent for filenames and ambiguous tokens |
-| `unknown_enum_value` / `no_options_available` (the `set-widget --where cloud` error's `details`) | `library` (str, optional) | What the workspace's Comfy Cloud model library said about a refused model file value: no upload by that name, the upload's name when it sits under another folder, several uploads that fit, or that the library could not be read. Also leads the hint. A value the library holds is not refused at all, since Cloud's dropdowns never list a workspace's uploads |
+| `unknown_enum_value` / `no_options_available` (the `set-widget` / `apply` error's `details` on `--where cloud`) | `library` (str, optional) | What the workspace's Comfy Cloud model library said about a refused model file value: no upload by that name, the upload's name when it sits under another folder, several uploads that fit, or that the library could not be read. Also leads the hint (`foreach` puts it in its `workflow_edit_invalid` hint). A value the library holds is not refused at all, since Cloud's dropdowns never list a workspace's uploads |
 | `unknown_dynamic_sub_input` warning (`set-slot`) | `revealed_by` (array of str, optional) | The options of the dynamic combo that reveal the requested sub-widget (`model.prompt_expansion_mode` → `["MiniMax H3 Max", "MiniMax H3 Max Turbo"]`). Set the selector to one of them first |
+| `workflow_node_address_ambiguous` error (`set-widget` / `set-node-field` / `connect` / `disconnect` / `delete-node` / `delete-nodes` / `apply` / `foreach`, and `slots --node`) | `node` (str), `paths` (array of arrays of str), `interpretations` (array of str) | The address text reads more than one way in this workflow — a root node whose id is literally `70:1` alongside interior node `1` of instance `70`. `paths` carries each reading as the node ids it walks through, `interpretations` the same readings in prose. No delimiter or precedence rule can separate them, so nothing was changed (in an atomic batch either); rename one of the two nodes. An id that merely CONTAINS `:` or `/` resolves as one segment and is not affected |
 | `workflow ls-nodes` rows | `ui_only` (true, optional) | A frontend-only node (Reroute, Note, MarkdownNote, PrimitiveNode, GetNode, SetNode). It is readable on the canvas but cannot be added with `add-node` or shown with `nodes show` |
 | `workflow ls-nodes` rows | `subgraph` (true, optional) | A subgraph instance: its `type` is the definition uuid, not a node class |
 
@@ -1290,3 +1311,51 @@ Transport errors still retry and exit 1 when the retry limit is reached.
 Release list and show pass through the received states. Older responses without
 a stopped count keep their existing behavior. Authentication loss, transport
 recovery and unknown-status errors retain their existing results.
+
+## Discovery commands
+
+These read commands find a Build, a release or a deployment by name and return
+the id a run takes. They need no Build folder, each returns `envelope/1`, and
+each row carries namespaced ids beside the raw ones: `build: "build:<id>"`,
+`release: "release:<id>"`, `deployment: "deployment:<id>"`, and on deployments
+`target`, the value `--where` takes. Commands that take an id also accept its
+namespaced form (`--id build:<id>`, `release:<id>`, `--deployment deployment:<id>`).
+
+| Command | Adds |
+|---|---|
+| `build ls` | `--name` (exact, case kept; every Build holding it), `--limit`, `--cursor` |
+| `build release ls` | `--limit`, `--cursor`; `--id` takes a Build id with no folder |
+| `build release show <release>` | `release` and `build` fields |
+| `build release logs <release>` | `--target` is optional (the builder picks one); `--tail N` returns only the last N lines, at most 64 KiB, with `tail: {lines, omittedLines}` |
+| `build release catalog <release>` | New. Node classes in the release's catalogue whose class or display name contains `--query` (any case), in the catalogue's order, `--limit`/`--cursor` bounded, with `total` and `coverage` |
+| `deploy ls` | `--build` (an exact Build name or an id), `--name` (exact), `--cursor` |
+| `deploy show` | `name`, `build`/`buildName`, `release`, `pendingMove` (the `pendingUpdate` it waits on, or `null`) and `target`, beside the raw record |
+
+**Paging.** With `--limit` or `--cursor` (and always on `deploy ls` and
+`build release catalog`), the payload carries `nextCursor` and `complete`.
+Pass `nextCursor` back as `--cursor`, with the same flags, to read on; it
+resumes exactly where the last call stopped, mid-page included. Without
+those flags, `build ls` and `build release ls` still read every page and
+carry neither field.
+
+**Name searches.** A name search returns every exact match and never picks
+one. The service's own name filter is used where it has one (the builder's
+on `/v1/builds`; comfy-deploy's within a Build), and every returned name is
+checked again, so a service that ignores the filter still yields only exact
+matches. A search reads at most 10 pages of 100 rows; when it stops before
+the listing ends, `complete` is `false` and `nextCursor` continues it. Without
+`--build` or a Build folder, `deploy ls --name` searches the workspace's
+deployments, and each row's `build` comes from the builder's release labels
+(`null` where the builder cannot say). `deploy ls --build <name>` lists one
+Build; when several Builds hold that name it refuses with
+`deploy_ambiguous_build` (`details.buildIds`), unless `--name` is given, when
+it searches all of them (`scope: "builds"`, no `nextCursor`).
+
+**Catalogue coverage.** `build release catalog` reads
+`GET /v1/releases/{id}/catalog` through the same loader as deployment
+targets, cached by release id. `coverage` is `complete` when the builder
+served the whole catalogue (a class it lacks is missing from the release),
+`partial` when it served a partial one (`X-Catalog-Complete: false`; a class
+it lists is present, nothing is proven missing), and `unavailable` when none
+could be read (the release has none, or the builder failed after one retry):
+`nodes` is then empty and proves nothing.

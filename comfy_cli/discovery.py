@@ -33,6 +33,13 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy cloud logout": "auth",
     "comfy cloud whoami": "auth",
     "comfy cloud status": "cloud_status",
+    "comfy cloud project use": "cloud_project",
+    "comfy cloud project clear": "cloud_project",
+    "comfy cloud project list": "cloud_project_list",
+    "comfy cloud project create": "cloud_project_create",
+    "comfy cloud project members": "cloud_project_members",
+    "comfy cloud project set-role": "cloud_project_member",
+    "comfy cloud project remove-member": "cloud_project_member",
     "comfy build init": "build_init",
     "comfy build push": "build_push",
     "comfy build pull": "build_pull",
@@ -45,6 +52,7 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy build release show": "build_release_show",
     "comfy build release logs": "build_release_logs",
     "comfy build release manifest": "build_release_manifest",
+    "comfy build release catalog": "build_release_catalog",
     "comfy build release delete": "build_release_delete",
     "comfy build validate": "build_validate",
     "comfy build delete": "build_delete",
@@ -74,6 +82,18 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy deploy models add": "deploy_models",
     "comfy deploy models ls": "deploy_models",
     "comfy deploy models rm": "deploy_models",
+    "comfy storage daemon-credential issue": "storage_daemon_credential_issue",
+    "comfy storage daemon-credential ls": "storage_daemon_credential_ls",
+    "comfy storage daemon-credential revoke": "storage_daemon_credential_revoke",
+    "comfy storage location ls": "storage_location_ls",
+    "comfy storage location show": "storage_location_show",
+    "comfy storage location test": "storage_location_test",
+    "comfy storage location register": "storage_location_register",
+    "comfy storage location remove": "storage_location_remove",
+    "comfy storage grant offer": "storage_grant_offer",
+    "comfy storage grant accept": "storage_grant_accept",
+    "comfy storage grant show": "storage_grant_show",
+    "comfy storage grant revoke": "storage_grant_revoke",
     "comfy jobs ls": "jobs",
     "comfy jobs status": "jobs",
     "comfy jobs watch": "jobs",
@@ -136,6 +156,8 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy workflow fragment validate": "workflow",
     # Comfy Cloud coverage: its own payload (verdict, blocking[], models[]).
     "comfy workflow check": "workflow_check",
+    # Local model coverage: missing[] with each file's folder and download link.
+    "comfy workflow models": "workflow_models",
     # the local comfy agent's approvals
     "comfy agent permissions": "agent",
     "comfy agent allow": "agent",
@@ -188,6 +210,7 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy knowledge resolve": "knowledge",
     "comfy knowledge pick": "knowledge",
     "comfy knowledge authoring": "knowledge",
+    "comfy knowledge playbook": "knowledge",
     # template gallery
     "comfy templates ls": "templates",
     "comfy templates show": "templates",
@@ -218,6 +241,8 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy outdated": "outdated",
     # per-pack declared-vs-installed Python dependency report
     "comfy node deps": "node_deps",
+    # independent Local validation and advisory Cloud route verdicts for a staged pack
+    "comfy node check-compatibility": "node_check_compatibility",
     # background server logs
     "comfy logs": "logs",
     # resource management (ComfyUI /system_stats + /free passthrough)

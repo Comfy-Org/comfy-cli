@@ -46,6 +46,9 @@ comfy --json run --workflow same_workflow.json --where cloud   # just resubmit �
 ```
 If several jobs from one batch died together with this code, resubmit them all; one retry each is normally enough.
 
+### `deploy_job_submit_unknown` (deployment target only)
+A `comfy run --where deployment:<id>` submit whose response was lost. The job may already be queued and charged; the CLI never resubmits on its own. Check the deployment's jobs first (`comfy --json jobs status <id> --where deployment:<id>` once you have a candidate ID, or the platform dashboard's Activity list), and only submit again after confirming no job was created.
+
 ### `workflow_not_api_format`
 UI-format workflows are converted to API format **client-side** using object_info (no server conversion endpoint exists). If conversion fails with `conversion_error`, re-export via `File > Export (API)` in ComfyUI; if object_info can't be fetched (`cql_no_graph`), retry (it's fetched live — check cloud sign-in/connection) or start a local server.
 
@@ -79,6 +82,9 @@ Throttling is not a verdict on the workflow, so do not edit it. Wait `details.re
 
 ### `cloud_payment_required` (HTTP 402, or a legacy typed 429, from cloud)
 The cloud refused the submit because the account's plan does not allow the run: free generations used up, a subscription required, or a partner node or model that needs a paid plan (`details.reason`, when the server sent a type). The cloud answers this with HTTP 402; older deployments sent a 429 whose body type is a plan refusal, so `details.status` is 402 or 429. Either way it is not throttling and not a problem with the workflow, and nothing was queued. Do not retry or edit the workflow: tell the user the server's message (`message`, `details.body`).
+
+### `cloud_api_key_not_allowed` (HTTP 403 `FREE_TIER_NOT_ALLOWED`, from cloud)
+The account is on the free tier and the request used an API key, which the free tier does not allow. The workflow is fine and a signed-in session on the same account can still use the free allowance. Do not retry or edit the workflow: sign in with `comfy cloud login` (unset `COMFY_CLOUD_API_KEY` first if it is set, since it outranks a sign-in), or move the workspace to a paid plan. On submit nothing was queued; if it arrived while polling, the job was already submitted, so check `comfy jobs status <prompt_id> --where cloud` after signing in.
 
 ### `cloud_timeout`
 `cloud_timeout` — the run went **silent** for `--timeout` seconds (default 120). `comfy run --timeout` is a per-event-silence deadline on both local and cloud: it resets whenever the job reports progress, so a workflow streaming progress can run indefinitely. Wall-clock limits exist only on `comfy jobs watch --max-wait` (default 600s, cloud). Recovery: re-run with a larger `--timeout`, or submit async and `comfy jobs watch <id>`.
@@ -172,6 +178,7 @@ Pretty mode hides the envelope behind a rendered panel. If the rendered output i
 2. `comfy --json which`              → resolved workspace path + how it was picked
 3. `comfy --json cloud whoami`        → cloud session state + base URL
 4. Server logs:
+   - Deployment: `comfy logs --where deployment:<id> --tail 100` reads the captured ComfyUI log.
    - Local: whatever stdout `comfy launch` was attached to (foreground), or the journal/console for `comfy launch --background`
    - Cloud: check the Comfy Cloud dashboard or server logs
 5. The bundled `comfy` skill — re-read it; the right command for what you're trying to do is almost certainly already documented there.

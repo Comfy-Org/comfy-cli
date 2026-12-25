@@ -52,6 +52,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from comfy_cli import node_address
 from comfy_cli.cql import promoted as _promoted
 from comfy_cli.cql.engine import (
     _UNRESOLVED,
@@ -63,7 +64,7 @@ from comfy_cli.cql.engine import (
     _widgets_as_positional,
     saved_widget_order,
 )
-from comfy_cli.workflow_to_api import is_subgraph_uuid
+from comfy_cli.workflow_to_api import is_subgraph_instance_type
 
 if TYPE_CHECKING:
     from comfy_cli.cql.engine import Graph
@@ -85,7 +86,7 @@ _PROXY_OUT = "-20"
 @dataclass(frozen=True)
 class PrintResult:
     source: str  # full text, lines joined with "\n", trailing newline
-    bindings: dict[str, str] = field(default_factory=dict)  # binding name -> node id as string ("3", "10/7")
+    bindings: dict[str, str] = field(default_factory=dict)  # binding name -> node id as string ("3", "10:7")
     node_count: int = 0  # nodes that got a line (top level + subgraph interiors)
     skipped: list[dict] = field(default_factory=list)  # {"id": str, "type": str, "reason": str}
     warnings: list[str] = field(default_factory=list)
@@ -675,9 +676,29 @@ def _edge_ref(binding: str, src_node: dict, src_type: str, slot: int, ctx: _Rend
     return ref, warning
 
 
+def note_text(node: dict) -> str:
+    """The text of a Note/MarkdownNote, or ``""`` when it has none.
+
+    A note has one widget, saved as ``["text"]`` or, when the save records
+    widgets by name, as an object with one string (``widgets_values`` or
+    ``widgets_values_named``). More than one string is not a shape a note
+    produces, so only a ``text`` key is trusted there.
+    """
+    for key in ("widgets_values", "widgets_values_named"):
+        values = node.get(key)
+        if isinstance(values, list) and values and isinstance(values[0], str):
+            return values[0]
+        if isinstance(values, dict):
+            if isinstance(values.get("text"), str):
+                return values["text"]
+            strings = [v for v in values.values() if isinstance(v, str)]
+            if len(strings) == 1:
+                return strings[0]
+    return ""
+
+
 def _note_comment(node: dict) -> str:
-    widgets = node.get("widgets_values")
-    text = str(widgets[0]) if isinstance(widgets, list) and widgets else ""
+    text = note_text(node)
     first_line = text.split("\n")[0] if text else ""
     non_empty = [ln for ln in text.split("\n") if ln.strip()]
     extra_lines = max(len(non_empty) - 1, 0)
@@ -889,7 +910,7 @@ class _RenderCtx:
     either the top-level workflow (``proxy_in_id``/``addr_prefix`` are
     ``None``) or one subgraph definition's interior (``proxy_in_id`` is
     ``"-10"``, ``addr_prefix`` is this block's own fully-qualified address —
-    e.g. ``"10"`` or ``"10/3"`` for a definition nested inside another)."""
+    e.g. ``"10"`` or ``"10:3"`` for a definition nested inside another)."""
 
     graph: Any
     scope: dict
@@ -903,6 +924,8 @@ class _RenderCtx:
     get_vars: dict[str, str]
     proxy_in_id: str | None = None
     proxy_in_names: dict[int, str] = field(default_factory=dict)
+    # Slot -> the trimmed friendly label a user gave that subgraph input.
+    proxy_in_labels: dict[int, str] = field(default_factory=dict)
     addr_prefix: str | None = None
     # The definition whose interior this context renders (``None`` at top
     # level). A nested subgraph instance registers against it so its own
@@ -918,21 +941,26 @@ class _RenderCtx:
 
     def in_ref(self, slot: Any) -> str:
         """``IN.<name>`` / ``IN["<name>"]`` for one input-proxy slot."""
-        ref = _member_ref("IN", self.proxy_in_name(slot))
+        name = self.proxy_in_name(slot)
+        ref = _member_ref("IN", name)
         rec = _RECORDER.get()
         if rec is not None:
-            rec.ins[ref] = self.proxy_in_name(slot)
+            rec.ins[ref] = name
+            label = self.proxy_in_labels.get(slot)
+            if label and label != name:
+                rec.in_labels[ref] = label
+            else:
+                rec.in_labels.pop(ref, None)
         return ref
 
     def qualify(self, nid: Any) -> str:
-        """This block's fully-qualified address for a bare local node id —
-        identity at the top level, ``"<addr_prefix>/<nid>"`` inside a
-        definition (chaining through every nesting level, matching
+        """This block's execution ID for a bare local node id — identity at the
+        top level, ``"<addr_prefix>:<nid>"`` inside a definition (chaining
+        through every nesting level, matching
         ``workflow_ops._navigate_subgraph_path``). Used for bindings, skipped
         ids, and warning text — NOT for a line's own trailing ``# <id>``
         comment or its annotations, which stay bare inner ids by design."""
-        nid = str(nid)
-        return f"{self.addr_prefix}/{nid}" if self.addr_prefix else nid
+        return node_address.qualify(self.addr_prefix or "", nid)
 
 
 def _resolve_edge_text(src_id: Any, src_slot: Any, name: str, tgt_id: str, ctx: _RenderCtx) -> tuple:
@@ -1013,6 +1041,7 @@ class _NodeRecorder:
         self.record = record
         self.refs: dict[str, dict] = {}
         self.ins: dict[str, str] = {}
+        self.in_labels: dict[str, str] = {}
         self.last_literal: tuple[str, Any] | None = None
 
     def place(self, name: str, text: str) -> None:
@@ -1022,6 +1051,10 @@ class _NodeRecorder:
             r["links"][name] = dict(self.refs[text])
         elif text in self.ins:
             r["promoted"][name] = self.ins[text]
+            if text in self.in_labels:
+                r.setdefault(_PROMOTED_LABELS, {})[name] = self.in_labels[text]
+            elif _PROMOTED_LABELS in r:
+                r[_PROMOTED_LABELS].pop(name, None)
         elif literal is not None and literal[0] == text:
             r["widgets"][name] = literal[1]
         elif text == "None":
@@ -1029,6 +1062,10 @@ class _NodeRecorder:
         else:  # not expected; keep the text rather than drop the argument
             r["widgets"][name] = text
 
+
+# Record-local scratch key: interior widget -> its subgraph input's label.
+# ``_expand_records`` folds it into each ``promoted`` entry and removes it.
+_PROMOTED_LABELS = "_promoted_labels"
 
 _RECORDER: ContextVar[_NodeRecorder | None] = ContextVar("workflow_print_recorder", default=None)
 
@@ -1171,7 +1208,9 @@ def _build_args(
     # dead-end (unlinked Reroute, unpublished SetNode variable) falls through
     # to the static value too — there's nothing better to show.
     live_link_refs: dict[str, str] = {}
-    widget_overrides: dict[str, str] = {}
+    # Register each reference when placing its argument. Different slots can
+    # render as the same reference text while carrying different labels.
+    widget_overrides: dict[str, int] = {}
     for inp in inputs:
         if "widget" not in inp:
             continue
@@ -1202,7 +1241,7 @@ def _build_args(
                     if src_node.get("mode") == 4:  # R12, same marker as the link pass
                         annotations.append(f" {name} via bypassed {rid_s}")
         elif outcome[0] == "in_proxy":
-            widget_overrides[name] = ctx.in_ref(outcome[1])
+            widget_overrides[name] = outcome[1]
         elif outcome[0] == "primitive_no_widget":
             prim_id = outcome[1]
             annotations.append(f" {name} from primitive {prim_id}")
@@ -1287,7 +1326,7 @@ def _build_args(
             if arg_name in live_link_refs:
                 continue  # already printed in the link pass above
             if arg_name in widget_overrides:
-                _place_arg(arg_name, widget_overrides[arg_name], args, extra)
+                _place_arg(arg_name, ctx.in_ref(widget_overrides[arg_name]), args, extra)
                 continue
             if (
                 entry.owner in dynamic_group_names
@@ -1415,6 +1454,7 @@ def _render_subgraph_instance_line(
     mapped_inputs = _promoted._mapped_instance_inputs(ctx.scope, node, sg_def, ctx.live_link_keys)
     mapped_entry_ids = {id(entry) for entry in mapped_inputs.values()}
     rendered: set[str] = set()
+    labels: list[str] = []
 
     def socket_text(iname: str, link_id: Any) -> str:
         link = ctx.link_map.get(_link_key(link_id)) if _is_link_id(link_id) else None
@@ -1428,8 +1468,13 @@ def _render_subgraph_instance_line(
             annotations.append(ann)
         return ref if ref is not None else "None"
 
+    sg_inputs = sg_def.get("inputs") or []
     for pi in _promoted.promoted_inputs(sg_def, state.promoted_defs):
         rendered.add(pi.name)
+        if pi.is_widget:
+            label = _promoted_input_label(sg_inputs, pi.index, pi.name)
+            if label is not None:
+                labels.append(f"{pi.name}={json.dumps(label, ensure_ascii=False)}")
         entry = mapped_inputs.get(pi.index)
         link_id = entry.get("link") if entry is not None else None
         text = None
@@ -1479,7 +1524,29 @@ def _render_subgraph_instance_line(
         line += f" mode={_MODE_LABELS[mode]}"
     for ann in annotations:
         line += ann
+    if labels:
+        # The canvas names; the argument names stay the edit address.
+        line += f" labels: {', '.join(labels)}"
     return line, prim_hits
+
+
+def _promoted_input_label(sg_inputs: list, index: int, name: str) -> str | None:
+    """The name the canvas shows for a promoted widget input, when the user
+    renamed it: the definition input's trimmed ``label``, only when it is a
+    non-blank string that differs from ``name`` (the address edits use). A
+    frontend promotes several ``PrimitiveBoolean``/``PrimitiveInt`` widgets as
+    ``value``, ``value_1``, ``value_2`` and shows them as "Enable LoRA",
+    "Width"; without this the printed line gives a reader only the
+    ``value_<n>`` names. The same rule the ``promoted`` record label follows."""
+    if not 0 <= index < len(sg_inputs) or not isinstance(sg_inputs[index], dict):
+        return None
+    label = sg_inputs[index].get("label")
+    if not isinstance(label, str):
+        return None
+    label = label.strip()
+    if not label or label == name:
+        return None
+    return label
 
 
 def _render_missing_subgraph_line(
@@ -1547,7 +1614,7 @@ def _definition_header(def_id: str, sg_def: dict, state: _State) -> str:
     return (
         f"# subgraph {def_id} {json.dumps(name, ensure_ascii=False)} — "
         f"instances: {', '.join(instances)} "
-        f"(address inner nodes as {first}/<id>; bindings keyed {first}/<name>)"
+        f"(address inner nodes as {first}:<id>; bindings keyed {first}:<name>)"
     )
 
 
@@ -1555,7 +1622,7 @@ def _promoted_header_line(def_id: str, sg_def: dict, state: _State) -> str | Non
     """The line under a definition's header that names its promoted WIDGETS —
     the ``IN.<name>`` references the interior lines below carry. Their values
     live on the instance (``cql.promoted``), so it spells out the address to
-    edit (``57.<name>``) and the one NOT to (``57/<id>.<name>``, the interior
+    edit (``57.<name>``) and the one NOT to (``57:<id>.<name>``, the interior
     widget the host value overrides). ``None`` when nothing is promoted as a
     widget (socket-only inputs are links, not values)."""
     pis = [p for p in _promoted.promoted_inputs(sg_def, state.promoted_defs) if p.is_widget]
@@ -1565,7 +1632,7 @@ def _promoted_header_line(def_id: str, sg_def: dict, state: _State) -> str | Non
     names = ", ".join(_member_ref("IN", p.name) for p in pis)
     return (
         f"#   promoted widgets: {names} — each is the instance's own value: "
-        f"edit {first}.<name>, never {first}/<id>.<name>"
+        f"edit {first}.<name>, never {first}:<id>.<name>"
     )
 
 
@@ -1644,7 +1711,7 @@ class _State:
     ) -> None:
         """``owner_def``/``local_id`` locate the instance relative to whatever
         block it was found in; ``instance_addr`` is the fully-qualified address
-        that block itself rendered under (``"10"`` at top level, ``"10/3"``
+        that block itself rendered under (``"10"`` at top level, ``"10:3"``
         nested one level) and is what interior addressing keys off."""
         self.instance_sites.setdefault(def_id, []).append((owner_def, str(local_id)))
         if def_id not in self.def_seen:
@@ -1656,7 +1723,7 @@ class _State:
     def instance_addresses(self, def_id: str, _seen: frozenset = frozenset()) -> list[str]:
         """Every fully-qualified address ``def_id`` is instantiated at, expanding
         each ancestor definition's own instance list — Outer instantiated at 100
-        and 200, each holding Inner at inner id 5, gives ``100/5`` AND ``200/5``.
+        and 200, each holding Inner at inner id 5, gives ``100:5`` AND ``200:5``.
         ``_seen`` guards a malformed self-referential definition chain."""
         if def_id in _seen:
             return []
@@ -1666,7 +1733,7 @@ class _State:
             if owner_def is None:
                 out.append(local_id)
                 continue
-            out.extend(f"{parent}/{local_id}" for parent in self.instance_addresses(owner_def, seen))
+            out.extend(node_address.qualify(parent, local_id) for parent in self.instance_addresses(owner_def, seen))
         return out
 
 
@@ -1736,7 +1803,7 @@ def _render_one(
     record: dict,
 ) -> str:
     """One node's printed line; ``record`` is its structured record."""
-    if is_subgraph_uuid(t):
+    if is_subgraph_instance_type(t, defs_by_id):
         record["subgraph"] = t
         sg_def = defs_by_id.get(t)
         addr = ctx.qualify(nid)
@@ -1769,7 +1836,7 @@ def _build_bindings(order: list[dict], defs_by_id: dict[str, dict]) -> dict[str,
     for n in order:
         nid = str(n.get("id"))
         t = n.get("type", "")
-        if is_subgraph_uuid(t):
+        if is_subgraph_instance_type(t, defs_by_id):
             name_str = _subgraph_instance_name(n, defs_by_id.get(t), t)
             name = binding_name(name_str, used)
         else:
@@ -1820,9 +1887,11 @@ def _render_definition_block(
     interior_nodes = _normalise_node_inputs(
         [n for n in sg_def.get("nodes") or [] if isinstance(n, dict)],
         state.warnings,
-        lambda nid: f"{first_instance}/{nid}",
+        lambda nid: node_address.qualify(first_instance, nid),
     )
-    interior_nodes = _normalise_node_outputs(interior_nodes, state.warnings, lambda nid: f"{first_instance}/{nid}")
+    interior_nodes = _normalise_node_outputs(
+        interior_nodes, state.warnings, lambda nid: node_address.qualify(first_instance, nid)
+    )
     link_errors: list[str] = []
     link_warnings: list[str] = []
     all_links = _def_links(sg_def, link_errors, link_warnings)
@@ -1948,7 +2017,9 @@ def _render_definition_block(
     reasons.extend(f"subgraph {def_id}: {error}" for error in _validate(interior_nodes, validate_links))
     if reasons:
         raise PrintUnsupported(reasons)
-    broken_warnings, broken, rest = _broken_links(interior_nodes, validate_links, lambda nid: f"{first_instance}/{nid}")
+    broken_warnings, broken, rest = _broken_links(
+        interior_nodes, validate_links, lambda nid: node_address.qualify(first_instance, nid)
+    )
     state.warnings.extend(broken_warnings)
     live_interior_ids = {_link_key(link[0]) for link in rest if _is_link_id(link[0])}
     all_links = {
@@ -1965,7 +2036,7 @@ def _render_definition_block(
         [raw_link_id_by_normalized[lid], oid, oslot, tid, tslot] for lid, (oid, oslot, tid, tslot) in all_links.items()
     ]
     stale_warnings, stale_ids, retargeted, dependency_targets = _stale_input_slot_links(
-        interior_nodes, into_interior, lambda nid: f"{first_instance}/{nid}", _PROXY_IN
+        interior_nodes, into_interior, lambda nid: node_address.qualify(first_instance, nid), _PROXY_IN
     )
     state.warnings.extend(stale_warnings)
     all_links = {lid: link for lid, link in all_links.items() if lid not in stale_ids}
@@ -1996,6 +2067,11 @@ def _render_definition_block(
     order = _toposort(printable, toposort_links)
 
     proxy_in_names = {i: inp.get("name") for i, inp in enumerate(sg_def.get("inputs") or []) if isinstance(inp, dict)}
+    proxy_in_labels = {
+        i: label.strip()
+        for i, inp in enumerate(sg_def.get("inputs") or [])
+        if isinstance(inp, dict) and isinstance(label := inp.get("label"), str)
+    }
     proxy_out_names = {i: o.get("name") for i, o in enumerate(sg_def.get("outputs") or []) if isinstance(o, dict)}
 
     binding_by_id = _build_bindings(order, state.defs_by_id)
@@ -2013,6 +2089,7 @@ def _render_definition_block(
         get_vars=get_vars,
         proxy_in_id=_PROXY_IN,
         proxy_in_names=proxy_in_names,
+        proxy_in_labels=proxy_in_labels,
         addr_prefix=first_instance,
         owner_def=def_id,
         broken_links=broken,
@@ -2052,14 +2129,14 @@ def _render_definition_block(
         oid, oslot = source
         # "OUT", not a pre-qualified label: _resolve_edge_text runs the target
         # through ctx.qualify(), which prefixes this block's own address — so
-        # anything already carrying it comes back doubled ("11/11 OUT").
+        # anything already carrying it comes back doubled ("11:11 OUT").
         ref, _ann, warn = _resolve_edge_text(oid, oslot, out_name, "OUT", ctx)
         if warn:
             state.warnings.append(warn)
         lines.append(f"{_member_ref('OUT', out_name)} = {ref if ref is not None else 'None'}")
 
     for nid, name in binding_by_id.items():
-        state.bindings[f"{first_instance}/{name}"] = f"{first_instance}/{nid}"
+        state.bindings[node_address.qualify(first_instance, name)] = node_address.qualify(first_instance, nid)
 
     return lines, len(printable)
 
@@ -2282,20 +2359,26 @@ def _render_py(workflow: dict, graph: Graph | None) -> PrintResult:
 def _expand_records(state: _State) -> list[dict]:
     """The recorded nodes with the ids the edit commands take: top-level
     records as they are, and a definition's interior once per instance
-    address (``57/3``, and ``100/5/3`` when nested), its link sources and
+    address (``57:3``, and ``100:5:3`` when nested), its link sources and
     ``IN`` references qualified the same way. Every copy is its own dict."""
     import copy as _copy
 
     out = [_copy.deepcopy(r) for r in state.records.get(None, [])]
+    for r in out:
+        r.pop(_PROMOTED_LABELS, None)
     for def_id in state.def_order:
         for addr in sorted(set(state.instance_addresses(def_id)), key=_sort_key):
             for r in state.records.get(def_id, []):
                 c = _copy.deepcopy(r)
-                c["id"] = f"{addr}/{r['id']}"
+                c["id"] = node_address.qualify(addr, r["id"])
                 c["definition"] = def_id
                 for link in c["links"].values():
                     if link is not None:
-                        link["node"] = f"{addr}/{link['node']}"
-                c["promoted"] = {k: {"instance": addr, "widget": v} for k, v in c["promoted"].items()}
+                        link["node"] = node_address.qualify(addr, link["node"])
+                labels = c.pop(_PROMOTED_LABELS, {})
+                c["promoted"] = {
+                    k: {"instance": addr, "widget": v, **({"label": labels[k]} if k in labels else {})}
+                    for k, v in c["promoted"].items()
+                }
                 out.append(c)
     return out

@@ -6050,3 +6050,96 @@ class TestAutogrowSlotPorts:
         assert ports["opts.opt0"].options is ports["opts.opt1"].options
         assert ports["opts.opt0"].name == "opts.opt0"
         assert ports["opts.opt1"].name == "opts.opt1"
+
+
+class TestDefaultInputMigration:
+    """``migrate_default_input`` follows the frontend's ``_migrateDefaultInput``:
+    no effect on a required input (widget), ``forceInput`` on an optional one."""
+
+    OBJECT_INFO = {
+        "Adapter": {
+            "input": {
+                "required": {
+                    "scheduler": [["simple", "karras"], {"defaultInput": True}],
+                    "steps": ["INT", {"default": 20}],
+                },
+                "optional": {
+                    "seed_override": ["INT", {"defaultInput": True}],
+                    "cfg": ["FLOAT", {"default": 8.0}],
+                },
+            },
+            "input_order": {"required": ["scheduler", "steps"], "optional": ["seed_override", "cfg"]},
+            "output": [],
+            "display_name": "Adapter",
+        }
+    }
+
+    def test_migration_copies_only_affected_classes_and_is_idempotent(self):
+        untouched = {"input": {"optional": {"x": ["INT", {"default": 1}]}}}
+        original = {"Adapter": copy.deepcopy(self.OBJECT_INFO["Adapter"]), "Plain": untouched}
+        snapshot = copy.deepcopy(original)
+        migrated = cql_engine.migrate_default_input(original)
+        assert original == snapshot
+        assert migrated["Plain"] is untouched
+        assert migrated["Adapter"]["input"]["optional"]["seed_override"][1] == {
+            "defaultInput": True,
+            "forceInput": True,
+        }
+        assert migrated["Adapter"]["input"]["required"] == snapshot["Adapter"]["input"]["required"]
+        assert cql_engine.migrate_default_input(migrated) is migrated
+        plain = {"Plain": untouched}
+        assert cql_engine.migrate_default_input(plain) is plain
+
+    def test_graph_widget_order_is_unchanged_until_the_doc_host_migrates(self):
+        # Pins the hold documented on ``migrate_default_input``: the catalog
+        # shape the doc host stores must not move in this change.
+        graph = Graph.from_object_info(copy.deepcopy(self.OBJECT_INFO))
+        assert graph.widget_order("Adapter") == ["scheduler", "steps", "seed_override", "cfg"]
+
+
+class TestAdmittedValuesAreNotNormalizationTargets:
+    """A value admitted from the workspace library is an option of the input only
+    because a value named it, so basename normalization never rewrites another
+    value to it; the catalog's own options normalize as before."""
+
+    def _port(self):
+        from comfy_cli.cql.engine import Port
+
+        return Port(
+            name="ckpt_name",
+            type="COMBO",
+            enum_values=["sd_xl_base.safetensors", "sub/model_x.safetensors"],
+        )
+
+    def _admit(self, port, *values):
+        from comfy_cli.cql.engine import Graph
+
+        graph = Graph.from_object_info(
+            {
+                "CheckpointLoaderSimple": {
+                    "input": {"required": {"ckpt_name": [list(port.enum_values), {}]}},
+                    "input_order": {"required": ["ckpt_name"]},
+                    "output": ["MODEL"],
+                    "output_name": ["MODEL"],
+                    "category": "loaders",
+                    "display_name": "Load Checkpoint",
+                    "description": "",
+                    "output_node": False,
+                    "python_module": "nodes",
+                }
+            }
+        )
+        for v in values:
+            assert graph.admit_combo_value("CheckpointLoaderSimple", "ckpt_name", v)
+        return next(p for p in graph.node("CheckpointLoaderSimple").inputs if p.name == "ckpt_name")
+
+    def test_another_upload_with_the_same_basename_is_not_rewritten(self):
+        p = self._admit(self._port(), "team-a/custom.safetensors")
+        assert p.canonical_combo("team-b/custom.safetensors") is None
+        assert p.canonical_combo("TEAM-A/CUSTOM.SAFETENSORS") is None
+
+    def test_catalog_options_still_normalize_beside_an_admitted_value(self):
+        p = self._admit(self._port(), "team-a/custom.safetensors")
+        assert p.canonical_combo("checkpoints/sd_xl_base.safetensors") == "sd_xl_base.safetensors"
+        assert p.canonical_combo("model_x.safetensors") == "sub/model_x.safetensors"
+        assert p.canonical_combo("SD_XL_BASE.SAFETENSORS") == "sd_xl_base.safetensors"

@@ -7,6 +7,8 @@
   "additionalProperties": true,
   "properties": {
     "id": {"type": "string"},
+    "release": {"type": "string", "pattern": "^release:.+", "description": "The release, as release:<id>."},
+    "build": {"type": ["string", "null"], "pattern": "^build:.+", "description": "Its Build, as build:<id>."},
     "status": {"type": "string"},
     "artifactCounts": {"type": "object", "additionalProperties": true}
   }

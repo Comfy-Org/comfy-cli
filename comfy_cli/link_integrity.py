@@ -9,13 +9,16 @@ subgraph that target input slot 6 on nodes with inputs 0-5 used to pass
 validate with 0 errors, leaving the inputs they fed empty.
 
 One finding per broken row, addressed the way the edit surface addresses
-nodes (``70/2011`` inside a subgraph), each carrying the ``connect`` that
+nodes (``70:2011`` inside a subgraph), each carrying the ``connect`` that
 repairs it.
 """
 
 from __future__ import annotations
 
 from typing import Any
+
+from comfy_cli import node_address
+from comfy_cli.layout import AUTHORABLE_VIRTUAL_NODE_TYPES
 
 _PROXY_IN = "-10"
 _PROXY_OUT = "-20"
@@ -50,7 +53,7 @@ def _scope_findings(nodes: list, links: Any, prefix: str | None) -> tuple[list[d
     from comfy_cli.workflow_ops import _input_accepts
 
     def addr(nid: Any) -> str:
-        return f"{prefix}/{nid}" if prefix else str(nid)
+        return node_address.qualify(prefix or "", nid)
 
     errors: list[dict] = []
     warnings: list[dict] = []
@@ -173,14 +176,31 @@ def _scope_findings(nodes: list, links: Any, prefix: str | None) -> tuple[list[d
     return errors, warnings
 
 
-def broken_link_findings(workflow: dict) -> tuple[list[dict], list[dict]]:
+def broken_link_findings(workflow: dict, *, catalog: dict | None = None) -> tuple[list[dict], list[dict]]:
     """``(errors, warnings)`` for every broken link row in a canvas workflow,
     top level and inside each subgraph definition (addressed through its
     first instance, as ``slots``/``set-widget`` address interior nodes)."""
     if not isinstance(workflow, dict):
         return [], []
     nodes = [n for n in workflow.get("nodes") or [] if isinstance(n, dict)]
-    errors, warnings = _scope_findings(nodes, workflow.get("links"), None)
+
+    def collect(scope: list[dict], links: Any, prefix: str | None) -> tuple[list[dict], list[dict]]:
+        errors, warnings = _scope_findings(scope, links, prefix)
+        if catalog and (errors or warnings):
+            # Link findings use editable canvas addresses, even for nodes lost during lowering.
+            classes = {node_address.qualify(prefix or "", node.get("id")): node.get("type") for node in scope}
+            for finding in (*errors, *warnings):
+                name = classes.get(finding["node_id"])
+                if (
+                    isinstance(name, str)
+                    and name
+                    and name not in AUTHORABLE_VIRTUAL_NODE_TYPES
+                    and isinstance(catalog.get(name), dict)
+                ):
+                    finding["class_type"] = name
+        return errors, warnings
+
+    errors, warnings = collect(nodes, workflow.get("links"), None)
 
     defs = (workflow.get("definitions") or {}) if isinstance(workflow.get("definitions"), dict) else {}
     subgraphs = [sg for sg in defs.get("subgraphs") or [] if isinstance(sg, dict) and sg.get("id")]
@@ -192,13 +212,13 @@ def broken_link_findings(workflow: dict) -> tuple[list[dict], list[dict]]:
         for n in scope_nodes:
             def_id = str(n.get("type"))
             if def_id in by_def and def_id not in prefix:
-                prefix[def_id] = f"{scope_prefix}/{n.get('id')}" if scope_prefix else str(n.get("id"))
+                prefix[def_id] = node_address.qualify(scope_prefix or "", n.get("id"))
                 inner = [x for x in by_def[def_id].get("nodes") or [] if isinstance(x, dict)]
                 queue.append((inner, prefix[def_id]))
     for def_id, pfx in prefix.items():
         sg = by_def[def_id]
         inner = [x for x in sg.get("nodes") or [] if isinstance(x, dict)]
-        e, w = _scope_findings(inner, sg.get("links"), pfx)
+        e, w = collect(inner, sg.get("links"), pfx)
         errors.extend(e)
         warnings.extend(w)
     return errors, warnings

@@ -333,6 +333,101 @@ class TestSearch:
         assert names[:1] == [want], names
         assert env["data"]["close_match"] is False, "a real match, not the typo fallback"
 
+    def test_a_query_no_node_matches_in_full_returns_ranked_partial_matches(self, patched_loader, capsys):
+        env = _run(["search", "advanced ksampler for zzfoo"], capsys)
+        data = env["data"]
+        assert data["partial_match"] is True
+        assert data["close_match"] is False
+        assert data["rows"][0]["name"] == "KSamplerAdvanced"
+        assert data["rows"][0]["matched_words"] == ["advanced", "ksampler"]
+        assert "KSampler" not in [r["name"] for r in data["rows"]], "one word of three is under half"
+
+    def test_a_full_match_is_never_marked_partial(self, patched_loader, capsys):
+        env = _run(["search", "vae decode"], capsys)
+        assert env["data"]["partial_match"] is False
+        assert all("matched_words" not in r for r in env["data"]["rows"])
+
+    def test_partial_matches_survive_limit_zero_as_a_count(self, patched_loader, capsys):
+        env = _run(["search", "advanced ksampler zzfoo", "--limit", "0"], capsys)
+        assert env["data"]["rows"] == []
+        assert env["data"]["partial_match"] is True
+        assert env["data"]["total"] >= 1
+
+    def test_a_rare_word_is_enough_when_no_node_has_half_the_query(self, monkeypatch, capsys):
+        from comfy_cli.cql.engine import Graph
+
+        def node(display):
+            return {
+                "input": {"required": {}},
+                "output": ["IMAGE"],
+                "output_name": ["IMAGE"],
+                "category": "image",
+                "display_name": display,
+                "description": "",
+                "output_node": False,
+                "python_module": "nodes",
+            }
+
+        info = {f"VideoThing{i}": node(f"Video Thing {i}") for i in range(200)}
+        info["PoseReader"] = node("OpenPose Reader")
+        monkeypatch.setattr(nodes_cmd, "_get_graph", lambda *a, **kw: Graph.from_object_info(info))
+        env = _run(["search", "openpose skeleton detector video zzfoo"], capsys)
+        assert [r["name"] for r in env["data"]["rows"]] == ["PoseReader"], "the common word brings nothing along"
+
+    @pytest.mark.parametrize(
+        ("token", "text", "same"),
+        [
+            ("ken", "LTXVSetAudioRefTokens", False),
+            ("swap", "StringSwapcase", False),
+            ("openpose", "ConvertOpenPoseKeypoints", True),
+            ("upscaling", "ImageUpscale", True),
+            ("videos", "Load Video", True),
+            ("4k", "Upscale 4K", True),
+            ("texture", "CLIPTextEncode", False),
+            ("upscaler", "ImageUpscale", True),
+        ],
+    )
+    def test_a_partial_match_is_a_word_not_a_substring(self, token, text, same):
+        assert any(nodes_cmd._same_word(token, w) for w in nodes_cmd._partial_words(text)) is same
+
+    def test_separators_in_a_query_word_match_the_joined_name(self, monkeypatch, capsys):
+        from comfy_cli.cql.engine import Graph
+
+        info = {
+            "ConvertOpenPoseKeypoints": {
+                "input": {"required": {}},
+                "output": ["IMAGE"],
+                "output_name": ["IMAGE"],
+                "category": "pose",
+                "display_name": "Convert OpenPose Keypoints",
+                "description": "",
+                "output_node": False,
+                "python_module": "nodes",
+            }
+        }
+        monkeypatch.setattr(nodes_cmd, "_get_graph", lambda *a, **kw: Graph.from_object_info(info))
+        for query in ("openpose zzfoo", "open-pose zzfoo", "Open-Pose zzfoo"):
+            env = _run(["search", query], capsys)
+            assert [r["name"] for r in env["data"]["rows"]] == ["ConvertOpenPoseKeypoints"], query
+            assert env["data"]["rows"][0]["matched_words"] == [query.split()[0]], "reported as the caller wrote it"
+
+    def test_a_longer_word_is_not_matched_by_its_prefix(self, patched_loader, capsys):
+        # Through the command, not the helper: with _same_word's earlier prefix
+        # rule ('text' accepted for 'texture'), CLIPTextEncode is returned here
+        # as a partial match on one word of two.
+        env = _run(["search", "texture zzfoo"], capsys)
+        assert "CLIPTextEncode" not in [r["name"] for r in env["data"]["rows"]]
+        assert env["data"]["partial_match"] is False
+
+    def test_stopwords_alone_match_nothing(self, patched_loader, capsys):
+        env = _run(["search", "i want the zzfoo"], capsys)
+        assert env["data"]["partial_match"] is False
+
+    def test_a_misspelt_two_word_class_name_still_gets_the_name_guess(self, patched_loader, capsys):
+        env = _run(["search", "ksampeler advanced"], capsys)
+        assert env["data"]["close_match"] is True
+        assert env["data"]["rows"][0]["name"] == "KSamplerAdvanced"
+
     def test_a_separator_only_query_stays_a_word_not_a_wildcard(self, patched_loader, capsys):
         env = _run(["search", "-"], capsys)
         assert env["data"]["total"] == 0

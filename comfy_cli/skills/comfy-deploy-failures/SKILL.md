@@ -81,6 +81,7 @@ argument you pass.
 | `deploy_rate_limited` | Queue full or rate limited | Wait for capacity |
 | `deploy_idempotency_reuse` | That idempotency key was already used | The earlier submit landed; say so rather than resubmitting |
 | `deploy_job_submit_unknown` | Submit timed out and the job **may exist** | **Do not auto-resubmit.** The CLI cannot look the job up — ask the user |
+| `deploy_endpoint_unreachable` | Submit never reached the endpoint (connection refused, DNS, or a proxy refused `details.host`) — no job exists | Fix the network path (a local agent: the host must be allowed), then submit again |
 | `deploy_job_failed` | The job ran and failed | Fix the workflow or its inputs |
 | `deploy_job_canceled` | The job was canceled | Resubmit if that was not intended |
 
@@ -107,8 +108,9 @@ the `serving` worker counts and `jobsInQueue` describe only the sample time (`sa
 
 **`deploy_endpoint_unknown` and `deploy_insecure_url` are refusals to trust the
 server, not transport failures.** The CLI only talks to deployment hosts under its
-configured suffixes (`.run.comfy.app` and `.stg.run.comfy.app` by default,
-overridable via `COMFY_DEPLOY_HOST_SUFFIXES`) and downloads outputs only from its
+environment's trusted suffix (`.run.comfy.app` for `https://cloud.comfy.org` and
+`.stg.run.comfy.app` for `https://stagingcloud.comfy.org`, overridable via
+`COMFY_DEPLOY_HOST_SUFFIXES`) and downloads outputs only from its
 configured storage origins. Either code means the control plane handed back a URL
 the client will not follow.
 

@@ -1820,6 +1820,39 @@ class TestExecutePartnerNodePreflight:
         MockCred.assert_called_once_with(partner_node_token=partner_node_token)
         assert MockExec.call_args.kwargs["extra_data"] == {"auth_token_comfy_org": "partner-node-token"}
 
+    @pytest.mark.parametrize(("host", "resolves"), [("127.0.0.1", True), ("10.0.0.5", False)])
+    def test_bundled_list_detection_sends_credential_only_to_loopback(self, tmp_path, host, resolves):
+        """With no catalog, a detection comes from the bundled name list alone.
+        It still gates spend, but must not ship the user's credential to a
+        non-loopback host over plain http."""
+        from comfy_cli.command.run.preflight import _static_partner_class_types
+
+        paid = sorted(_static_partner_class_types())[0]
+        path = tmp_path / "bundled.json"
+        path.write_text(json.dumps({"1": {"class_type": paid, "inputs": {}}}))
+        with (
+            patch("comfy_cli.command.run.check_comfy_server_running", return_value=True),
+            patch("comfy_cli.command.run._fetch_object_info", return_value={}),
+            patch(
+                "comfy_cli.command.run._resolve_partner_credential",
+                return_value=("auth_token_comfy_org", "tok"),
+            ) as MockCred,
+            patch("comfy_cli.command.run.ExecutionProgress"),
+            patch("comfy_cli.command.run.WorkflowExecution") as MockExec,
+        ):
+            mock_exec = MagicMock()
+            mock_exec.borrowed_client_id = False
+            MockExec.return_value = mock_exec
+            mock_exec.outputs = []
+            execute(str(path), host=host, port=8188, wait=True, timeout=30, allow_spend=True)
+
+        assert MockCred.called is resolves
+        extra = MockExec.call_args.kwargs.get("extra_data")
+        if resolves:
+            assert extra == {"auth_token_comfy_org": "tok"}
+        else:
+            assert not extra
+
     def test_non_partner_workflow_skips_preflight(self, workflow_file, monkeypatch):
         """The preflight must not gate ordinary workflows. ``_fetch_object_info``
         is allowed to be skipped when no partner nodes are present (or

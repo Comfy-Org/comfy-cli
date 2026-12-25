@@ -1,0 +1,1 @@
+- Use the deployment’s authenticated Cloud workspace for library assets, model transfers, searches and saved workflows. Results name the workspace and Cloud account.

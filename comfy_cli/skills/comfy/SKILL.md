@@ -133,6 +133,42 @@ comfy --json cloud whoami   # signed_in, auth_method, base_url
 If the user is signed in, commands auto-route to cloud — just run them
 without `--where`. Mention routing only when the user asks to switch.
 
+A managed deployment is a third target: `--where deployment:<id>` (also
+via `COMFY_WHERE`). Persist it with `comfy set-default --where deployment:<id>`
+or `comfy setup --where deployment:<id>`. For one project, use
+`comfy project init --where deployment:<id>` or edit `defaults.where` in
+`comfy.yaml`. Find the id from a name with
+`comfy --json deploy ls --name <name> [--build <build name or id>]`: every
+exact match comes back with its Build and a ready `target`. `run`, `jobs ls/status/wait/watch/cancel`, `download`, `upload`, `assets push`, every
+`nodes` reader, schema-based workflow edits and workflow validation support it; the envelope's `where`
+is `null`. Job results carry the full receipt (`requested_target`,
+`selection_mode`, `job_backend`, `deployment_id`, `release_id`,
+`prompt_id`, `catalog`); catalogue readers carry `requested_target`,
+`deployment_id` and `catalog`. Routed commands that do not support a
+deployment refuse it with `where_unsupported` rather than falling back to
+cloud or local; commands whose result does not depend on the target
+ignore it. `--host`/`--port` cannot be combined with a deployment
+target. A submit whose answer is lost reports
+`deploy_job_submit_unknown` once — the job may already exist and be
+charged, so do not submit again until a job check positively confirms
+no job was created.
+
+For `run-template`, `generate` and the multi-job `run-cli` demo, put the
+target before the command, e.g. `comfy --where deployment:<id> run-template NAME`.
+Deployment generation requires a partner-node mapping (`emit_supported` in
+`generate list`). Check consent before running paid nodes.
+
+Use `comfy models list-folder checkpoints --where deployment:<id>` to see
+Release choices, ready additions, and workspace files when the deployment reads
+that store. Check `catalog.coverage` before concluding a file is absent.
+
+Put `--where deployment:<id>` before `workflow models`, `templates check`
+or `templates get`. The latter still takes `--where name=...` filters.
+
+Deployment-targeted `assets library`, model search, show, upload, download
+and saved workflow commands use the Cloud workspace. The receipt includes
+`workspace_id` and `account_id`. Uploading a model does not change a Release.
+
 `COMFY_WHERE` picks the backend; `COMFY_LOCAL_URL` sets the **local
 address** for every command when it isn't `127.0.0.1:8188` (e.g. a ComfyUI
 started outside comfy-cli): `export COMFY_LOCAL_URL=http://127.0.0.1:8189`
@@ -427,14 +463,14 @@ opaque row), plus a sibling `data.subgraph_nodes[]` for the nodes INSIDE every l
 subgraph instance — the ones `nodes[]` never shows you. Each interior row carries
 `path` / `instance` / `id` / `type` / `title`, and `mode` (`mute` | `bypass`) only
 when the node is disabled, same as the top-level rows. `path` uses the same
-`<instance>/<interior>` addressing as `comfy workflow slots` (nesting with `/`, e.g.
-`10/3/7`), so it composes directly into a slot address. `data.count` stays the
+`<instance>:<interior>` execution ID as `comfy workflow slots` (nesting with `:`,
+e.g. `10:3:7`), so it composes directly into a slot address. `data.count` stays the
 top-level count; `data.subgraph_count` counts the interior rows.
 
 Interior rows are a LISTING, not an execution plan: they include muted and bypassed
 nodes, which is the point — `workflow_to_api` silently drops those, so this is the
 only place a reader sees them. To decide what actually runs, check `mode` on the row
-AND on every ancestor: a live `10/3/7` under a muted `10/3` (or under a disabled
+AND on every ancestor: a live `10:3:7` under a muted `10:3` (or under a disabled
 instance `10`, whose `mode` is on its `nodes[]` row) does not execute. Rarely,
 `data.subgraph_truncated: true` appears — the walk hit its row ceiling (10,000
 interior rows), so the listing is incomplete and `subgraph_count` is a floor;
@@ -531,12 +567,12 @@ comfy --json download --out-dir ./out < run.json                      # pull the
   `comfy workflow delete` deletes a *saved workflow from Comfy Cloud*. Do not confuse them.
 - `add-node` operates on **top-level** nodes only. `connect` (between two
   nodes of the same subgraph) and `delete-node`/`delete-nodes` also accept the
-  interior addresses `workflow print` shows (e.g. `70/22`), but only inside a
+  interior addresses `workflow print` shows (e.g. `70:22`), but only inside a
   subgraph definition used by a single instance; a shared definition is
   refused rather than edited in every instance. `set-widget` additionally
   resolves values **inside a subgraph** directly — use the flat promoted
   address `slots` advertises (e.g. `57.text`) or the nested form
-  (`57/27.text`); no decompose needed.
+  (`57:27.text`); no decompose needed.
 - **`set-node-field` writes one durable, per-node scalar field** — `title`,
   `mode`, `flags.collapsed` or `flags.pinned` — (or `--clear`s it back to
   absent). It needs no catalog — none of those four is a widget — and is the
@@ -743,7 +779,10 @@ file into a new folder in the Cloud Workflows sidebar, named after `--name`
 (`<name> (2)` and so on when the folder has files or a workflow of that name
 exists; a plain save never replaces anything, while `--replace <data.filename>`
 overwrites the file an earlier save made), and `data.url` is a link that opens
-that folder. `data.workflow_id` is still the saved workflow's id. When
+that folder. `--folder <name>` instead writes into that one folder, existing or
+new, so repeated saves (for example backups) share it; a file name already
+taken there becomes `<name> (2)` and nothing is replaced.
+`data.workflow_id` is still the saved workflow's id. When
 `private_saved_file_links_enabled` is also on, the link opens only that
 workflow (`workflowId=<data.workflow_id>`) instead; `data.url_opens` is
 `workflow` or `folder`, and for a folder link `data.folder_link_reason` says
@@ -752,8 +791,8 @@ why (`workflow_links_off`, `record_not_found`, `record_ambiguous`,
 does not resolve to the file); treat a value not listed here as `folder`. Hand back
 `data.url` as returned. The link opens
 Comfy Cloud itself unless `--deployment <id>` names a build. `data.warnings[]`
-may carry `description_ignored`, `workspace_unknown` or
-`workflow_record_unknown`. An API-format workflow keeps the record-only save,
+may carry `description_ignored`, `workspace_unknown`,
+`workflow_record_unknown` or `folder_ignored`. An API-format workflow keeps the record-only save,
 with an `api_format_saved_as_record` warning. `workflow delete <id>` only ever
 deletes the record; with the flag on, when the workflow's sidebar file still
 exists, `data.warnings[]` carries `sidebar_file_kept` with the file's path
@@ -1100,14 +1139,14 @@ workflow JSON — not just templates. Get slot addresses first:
 # 1. Discover addressable slots — addresses are <node_id>.<input>, never titles
 comfy --json workflow slots path.json
 # → lists every slot as <node_id>.<input_name> with current values
-#   subgraph interiors: <instance_id>/<inner_id>.<input>
+#   subgraph interiors: <instance_id>:<inner_id>.<input>
 #   copy addresses verbatim from this output
 #   --node <id> lists one node's slots, subgraph interior included (a
 #   template id like 94 works on an inserted canvas; that node's own rows
 #   carry template_node_id)
 #   a promoted subgraph widget row (<instance_id>.<name>) carries
 #   source_address when its interior widget resolves — the interior widget
-#   it stands for, e.g. 57/28.unet_name (the real widget name, even when
+#   it stands for, e.g. 57:28.unet_name (the real widget name, even when
 #   the promotion is renamed). Optional: a row omits it when its source
 #   does not resolve, when the value comes from an interior PrimitiveNode,
 #   or when the input is a plain legacy proxyWidgets fallback (a legacy
@@ -1282,11 +1321,12 @@ Hard-won lessons per domain. Not a tutorial — a reference card.
 - Output format is FLAC, not MP3
 - For instrumental: set lyrics to empty string `""`
 - Wire both positive AND negative to same TextEncode output when cfg=1.0
-- **Cloud can't load uploaded audio.** `LoadAudio` AND `VHS_LoadAudioUpload`
-  enums are blind to uploads (only ever list `bedroom.mp4`), even though
-  `LoadImage` sees uploaded images. Don't upload→LoadAudio — it wall-fails with
-  no signpost. Generate audio **in-graph** (a TTS / music node) and wire it by
-  connection into the consumer (e.g. KlingAvatar `sound_file`).
+- **Uploaded audio loads on cloud.** `comfy --json upload <file> --where cloud`,
+  then set `LoadAudio`'s `audio` to `data.uploads[0].cloud_name`. Always read
+  that value from the upload response; the server assigns it, so never derive
+  it from the file. When the audio is generated in the same job,
+  still prefer wiring it by connection into the consumer (e.g. KlingAvatar
+  `sound_file`) over a download/upload round trip.
 - **Emotional TTS:** `eleven_multilingual_v2` is a flat reader. For real emotion
   use `eleven_v3` + inline performance tags in the text (`[whispers]`,
   `[voice breaking]`, `[long pause]`) + lower `stability` (~0.30) for swing.
@@ -1354,9 +1394,9 @@ assembled film; if review fails a scene, fix and re-run the graph (the
 extra assembly cost is small next to the video generations). The
 job-boundary alternative (save clips → download → `assets push` →
 LoadVideo in a second graph) is the fallback for a genuine review gate —
-and note its current limit: pushed *images* appear in LoadImage's choices,
-pushed *videos* are not yet catalogued for LoadVideo on cloud, so the
-cross-job video handoff requires local assembly today.
+and it works on cloud: an uploaded video loads by setting `LoadVideo`'s `file`
+input to its `cloud_name`, the same way an uploaded image loads via
+`LoadImage`'s `image`.
 
 Some steps don't belong in a Comfy graph at all — final assembly, format
 conversion, timing/structure analysis of generated media. Comfy outputs are

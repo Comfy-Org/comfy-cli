@@ -100,17 +100,17 @@ def test_promoted_address_writes_the_host_value(graph):
 
 def test_interior_address_of_a_promoted_widget_is_redirected_to_the_host(graph):
     wf = _load("image_z_image_turbo.json")
-    wf, op = workflow_ops.set_widget(wf, graph, "57/13", "width", 768)
+    wf, op = workflow_ops.set_widget(wf, graph, "57:13", "width", 768)
     assert _node(wf, 57)["widgets_values"][1] == 768
     assert _interior(wf, 57, 13)["widgets_values"][0] == 1024
     assert op["node_id"] == 57
     assert op["widget"] == "width"
-    assert op["redirected_from"] == "57/13.width"
+    assert op["redirected_from"] == "57:13.width"
 
 
 def test_unpromoted_interior_widget_still_writes_the_interior(graph):
     wf = _load("image_z_image_turbo.json")
-    wf, op = workflow_ops.set_widget(wf, graph, "57/3", "cfg", 2.0)
+    wf, op = workflow_ops.set_widget(wf, graph, "57:3", "cfg", 2.0)
     assert op["path"] == ["57", "3"]
     assert _interior(wf, 57, 3)["widgets_values"][3] == 2.0
     assert _node(wf, 57)["widgets_values"] == []
@@ -136,7 +136,7 @@ def test_host_write_replays_idempotently_and_targets_one_register(graph):
     wf = _load("image_z_image_turbo.json")
     base = copy.deepcopy(wf)
     wf, op_host = workflow_ops.set_widget(wf, graph, 57, "width", 768)
-    _, op_interior = workflow_ops.set_widget(copy.deepcopy(base), graph, "57/13", "width", 512)
+    _, op_interior = workflow_ops.set_widget(copy.deepcopy(base), graph, "57:13", "width", 512)
     assert workflow_ops._write_target(op_host) == workflow_ops._write_target(op_interior)
     replayed = workflow_ops.apply_op(workflow_ops.apply_op(copy.deepcopy(base), op_host, graph), op_host, graph)
     assert _node(replayed, 57)["widgets_values"][1] == 768
@@ -363,7 +363,7 @@ def test_nested_host_payload_reflects_the_forked_instance(graph):
                 "widgets_values": [],
             }
         )
-    wf, op = workflow_ops.set_widget(wf, graph, "900/7", "width", 640)
+    wf, op = workflow_ops.set_widget(wf, graph, "900:7", "width", 640)
     forked = _node(wf, 900)["type"]
     assert forked != outer_id  # the shared definition was forked for instance 900
     inner = next(
@@ -376,7 +376,7 @@ def test_nested_host_payload_reflects_the_forked_instance(graph):
 
 
 def test_replaying_a_promoted_write_to_a_deleted_nested_host_does_not_leak_a_fork(graph):
-    """A replica builds a ``set_widget`` op against nested host ``900/7`` while
+    """A replica builds a ``set_widget`` op against nested host ``900:7`` while
     node 7 still exists; a peer deletes node 7 first and then replays that op.
     ``_apply_set_widget`` resolved ``instance_path`` with the engine's
     MUTATING ``_resolve_node_path`` before checking the final segment existed
@@ -431,7 +431,7 @@ def test_replaying_a_promoted_write_to_a_deleted_nested_host_does_not_leak_a_for
             }
         )
     # The op a replica minted while node 7 still existed.
-    _, op = workflow_ops.set_widget(copy.deepcopy(wf), graph, "900/7", "width", 640)
+    _, op = workflow_ops.set_widget(copy.deepcopy(wf), graph, "900:7", "width", 640)
 
     # This replica deletes node 7 before the op above arrives for replay.
     outer["nodes"] = []

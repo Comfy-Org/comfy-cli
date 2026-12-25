@@ -30,6 +30,7 @@ comfy build refs build-targets
 comfy build refs model-dirs
 comfy build refs resolve
 comfy build release
+comfy build release catalog
 comfy build release create
 comfy build release delete
 comfy build release logs
@@ -43,6 +44,14 @@ comfy build validate
 comfy cloud
 comfy cloud login
 comfy cloud logout
+comfy cloud project
+comfy cloud project clear
+comfy cloud project create
+comfy cloud project list
+comfy cloud project members
+comfy cloud project remove-member
+comfy cloud project set-role
+comfy cloud project use
 comfy cloud set-base-url
 comfy cloud set-key
 comfy cloud status
@@ -95,6 +104,7 @@ comfy jobs watch
 comfy knowledge
 comfy knowledge authoring
 comfy knowledge pick
+comfy knowledge playbook
 comfy knowledge resolve
 comfy knowledge status
 comfy launch
@@ -131,6 +141,7 @@ comfy node bisect bad
 comfy node bisect good
 comfy node bisect reset
 comfy node bisect start
+comfy node check-compatibility
 comfy node deps
 comfy node deps-in-workflow
 comfy node disable
@@ -195,6 +206,22 @@ comfy skills uninstall
 comfy skills validate
 comfy standalone
 comfy stop
+comfy storage
+comfy storage daemon-credential
+comfy storage daemon-credential issue
+comfy storage daemon-credential ls
+comfy storage daemon-credential revoke
+comfy storage grant
+comfy storage grant accept
+comfy storage grant offer
+comfy storage grant revoke
+comfy storage grant show
+comfy storage location
+comfy storage location ls
+comfy storage location register
+comfy storage location remove
+comfy storage location show
+comfy storage location test
 comfy system-stats
 comfy templates
 comfy templates _refresh-cache	[hidden]
@@ -234,6 +261,7 @@ comfy workflow get
 comfy workflow insert-workflow
 comfy workflow list
 comfy workflow ls-nodes
+comfy workflow models
 comfy workflow notes
 comfy workflow print
 comfy workflow reset-doc

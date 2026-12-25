@@ -3,6 +3,7 @@
     comfy knowledge status [--refresh]
     comfy knowledge resolve <alias-or-id>
     comfy knowledge pick [capability] [--check-local]
+    comfy knowledge playbook <name> [--slice <id>]
 
 Backed by :mod:`comfy_cli.knowledge`. JSON mode is the contract; pretty mode
 is a short courtesy view.
@@ -212,6 +213,58 @@ def authoring_cmd(
         if payload["degraded"]:
             rprint(f"[yellow]degraded:[/yellow] {sanitize_markup(payload['degraded_reason'])}")
     renderer.emit(payload, command="knowledge authoring")
+
+
+@app.command("playbook", help="List a knowledge playbook's slices, or load one with --slice.")
+@tracking.track_command("knowledge")
+def playbook_cmd(
+    playbook: Annotated[str, typer.Argument(metavar="NAME", help="Playbook name, e.g. run-errors.")],
+    slice_id: Annotated[
+        str | None,
+        typer.Option("--slice", help="Slice id to load; omit it to list the playbook's slices."),
+    ] = None,
+):
+    renderer = get_renderer()
+    bundle = _require_bundle(renderer)
+    playbook = playbook.strip()
+    slice_id = None if slice_id is None else slice_id.strip()
+    logged = [(playbook if slice_id is None else f"{playbook} {slice_id}")[: knowledge.MAX_QUERY_CHARS]]
+    rows = bundle.playbook_slices.get(playbook)
+    row = None if rows is None or slice_id is None else next((r for r in rows if r["id"] == slice_id), None)
+    if rows is None or (slice_id is not None and row is None):
+        knowledge.log_query("knowledge playbook", logged, hit_ids=[], zero_hit=True, bundle=bundle)
+        if rows is None:
+            renderer.error(
+                code="knowledge_unknown_playbook",
+                message=f"no sliced playbook is named {playbook!r}",
+                details={"playbooks": sorted(bundle.playbook_slices)},
+            )
+        else:
+            renderer.error(
+                code="knowledge_unknown_slice",
+                message=f"playbook {playbook!r} has no slice {slice_id!r}",
+                details={"slices": [r["id"] for r in rows]},
+            )
+        raise typer.Exit(code=1)
+    hit = f"playbook:{playbook}" if row is None else f"playbook:{playbook}#{row['id']}"
+    knowledge.log_query("knowledge playbook", logged, hit_ids=[hit], zero_hit=False, bundle=bundle)
+    payload: dict[str, Any] = {
+        "playbook": playbook,
+        "bundle_version": bundle.version,
+        "compiled_at": bundle.compiled_at,
+        "stale": bundle.stale,
+    }
+    if row is None:
+        payload["slices"] = [{"id": r["id"], "heading": r["heading"]} for r in rows]
+    else:
+        payload.update(slice_id=row["id"], content=row["content"])
+    if renderer.is_pretty():
+        if row is None:
+            for r in rows:
+                rprint(f"[bold]{sanitize_markup(r['id'])}[/bold]  {sanitize_markup(r['heading'])}")
+        else:
+            rprint(sanitize_markup(row["content"]))
+    renderer.emit(payload, command="knowledge playbook")
 
 
 @app.command("resolve", help="Resolve a model alias or id (e.g. 'Kling 3.0', minimax-h3) to its knowledge row.")

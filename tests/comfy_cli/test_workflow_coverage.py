@@ -403,6 +403,68 @@ def test_add_sources_prefers_the_workflows_download_notes(tmp_path):
     assert by_id["3"]["folder"] is None and by_id["3"]["local_paths"] == []
 
 
+def test_add_sources_keeps_each_nodes_own_note_for_a_shared_file_name():
+    # Two loaders name one file for different folders; each node's own note wins.
+    wf = _ui(
+        _node(
+            1,
+            "VAELoader",
+            ["x.safetensors"],
+            properties={"models": [{"name": "x.safetensors", "url": "https://h/vae/x", "directory": "vae"}]},
+        ),
+        _node(
+            2,
+            "CheckpointLoaderSimple",
+            ["x.safetensors"],
+            properties={"models": [{"name": "x.safetensors", "url": "https://h/ckpt/x", "directory": "checkpoints"}]},
+        ),
+    )
+    rows = cov.resolve_models(_uses(wf), OBJECT_INFO, _no_uploads)
+    cov.add_sources(rows, wf, None)
+    by_id = {r["node_id"]: r for r in rows}
+    assert (by_id["1"]["folder"], by_id["1"]["url"]) == ("vae", "https://h/vae/x")
+    assert (by_id["2"]["folder"], by_id["2"]["url"]) == ("checkpoints", "https://h/ckpt/x")
+
+
+def test_add_sources_picks_the_top_level_note_matching_the_loaders_folder():
+    wf = _ui(
+        _node(1, "VAELoader", ["x.safetensors"]),
+        _node(2, "CheckpointLoaderSimple", ["x.safetensors"]),
+        models=[
+            {"name": "x.safetensors", "url": "https://h/ckpt/x", "directory": "checkpoints"},
+            {"name": "x.safetensors", "url": "https://h/vae/x", "directory": "vae"},
+        ],
+    )
+    rows = cov.resolve_models(_uses(wf), OBJECT_INFO, _no_uploads)
+    cov.add_sources(rows, wf, None)
+    by_id = {r["node_id"]: r for r in rows}
+    assert (by_id["1"]["folder"], by_id["1"]["url"]) == ("vae", "https://h/vae/x")
+    assert (by_id["2"]["folder"], by_id["2"]["url"]) == ("checkpoints", "https://h/ckpt/x")
+
+
+def test_add_sources_offers_no_link_when_conflicting_notes_cannot_be_told_apart():
+    # A custom loader implies no folder, so neither of two disagreeing notes is its own.
+    wf = _ui(
+        _node(1, "OddLoader", ["w.pkl"]),
+        models=[
+            {"name": "w.pkl", "url": "https://h/a/w.pkl", "directory": "a"},
+            {"name": "w.pkl", "url": "https://h/b/w.pkl", "directory": "b"},
+        ],
+    )
+    rows = cov.resolve_models(_uses(wf), OBJECT_INFO, _no_uploads)
+    cov.add_sources(rows, wf, None)
+    assert (rows[0]["folder"], rows[0]["url"]) == (None, None)
+
+
+def test_add_sources_dedupes_identical_notes():
+    # The same note written twice is one note, not a conflict.
+    note = {"name": "w.pkl", "url": "https://h/a/w.pkl", "directory": "a"}
+    wf = _ui(_node(1, "OddLoader", ["w.pkl"]), models=[note, dict(note)])
+    rows = cov.resolve_models(_uses(wf), OBJECT_INFO, _no_uploads)
+    cov.add_sources(rows, wf, None)
+    assert [(r["folder"], r["url"]) for r in rows] == [("a", "https://h/a/w.pkl")]
+
+
 def test_add_sources_uses_the_api_input_name():
     wf = {"1": {"class_type": "Anything", "inputs": {"vae_name": "v.safetensors"}}}
     rows = cov.resolve_models(_uses(wf, {}), {}, _no_uploads)
@@ -532,3 +594,49 @@ def test_apply_remaps_api_sets_the_input():
     assert changed == 1
     assert out["1"]["inputs"] == {"lora_name": "styles/ink.safetensors", "strength_model": 1}
     assert wf["1"]["inputs"]["lora_name"] == "ink.safetensors"
+
+
+def test_find_uses_probe_logs_no_false_named_widget_disagreement(caplog):
+    # The probe conversion swaps each saved file name for a marker in
+    # ``widgets_values`` only. A node that also carries a matching
+    # ``widgets_values_named`` must not make the probe report the marker as a
+    # stale saved value: the real conversion already logged everything true.
+    wf = _ui(
+        _node(1, "CheckpointLoaderSimple", ["sd15.safetensors"], widgets_values_named={"ckpt_name": "sd15.safetensors"})
+    )
+    with caplog.at_level("ERROR", logger="comfy_cli.workflow_to_api"):
+        uses = _uses(wf)
+    assert [(m["value"], m["loc"]) for m in uses["models"]] == [("sd15.safetensors", None)]
+    assert not [r for r in caplog.records if "widgets_values_named" in r.getMessage()]
+
+    [model] = uses["models"]
+    remap = {**model, "status": "remap", "cloud_value": "library/sd15.safetensors"}
+    not_applied = []
+    assert cov.apply_remaps(wf, [remap], not_applied) == (wf, 0)
+    assert not_applied == [remap]
+
+
+def test_find_uses_does_not_assign_another_widgets_location_to_a_named_value():
+    object_info = {
+        "TwoModels": {
+            "input": {
+                "required": {
+                    "left": [["a.safetensors", "b.safetensors"], {}],
+                    "right": [["a.safetensors", "b.safetensors"], {}],
+                },
+            },
+        },
+    }
+    wf = _ui(
+        _node(
+            1,
+            "TwoModels",
+            ["b.safetensors", "a.safetensors"],
+            widgets_values_named={"left": "a.safetensors", "right": "b.safetensors"},
+        )
+    )
+    uses = cov.find_uses(wf, object_info)
+    assert [(m["widget"], m["value"], m["loc"]) for m in uses["models"]] == [
+        ("left", "a.safetensors", None),
+        ("right", "b.safetensors", None),
+    ]
