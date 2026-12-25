@@ -261,23 +261,66 @@ def _typed_error(details: dict) -> tuple[str | None, str | None]:
     )
 
 
+# ``error.reason`` on a plan refusal whose free allowance needs a Google
+# sign-in. Cloud sends it with ``CLOUD_SUBSCRIPTION_REQUIRED`` and the plain
+# "a subscription is required" message, so without it the refusal reads as a
+# paywall to a free-plan user who only needs to sign in with Google.
+GOOGLE_SIGN_IN_REQUIRED = "google_sign_in_required"
+
+
+def _refusal_cause(details: dict) -> str | None:
+    """``error.reason`` from a JSON error body, ``None`` when missing or malformed."""
+    body = details.get("body")
+    if not isinstance(body, str) or not body.strip():
+        return None
+    try:
+        err = json.loads(body).get("error")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(err, dict):
+        return None
+    cause = err.get("reason")
+    return cause if isinstance(cause, str) and cause else None
+
+
 def payment_required_error(
-    operation: str, status: int, reason: str | None, server_message: str | None, details: dict
+    operation: str,
+    status: int,
+    reason: str | None,
+    server_message: str | None,
+    details: dict,
+    cause: str | None = None,
 ) -> dict:
-    """The ``cloud_payment_required`` envelope fields for a plan refusal (402, or a legacy typed 429)."""
+    """The ``cloud_payment_required`` envelope fields for a plan refusal (402, or a legacy typed 429).
+
+    ``cause`` is the body's ``error.reason``. When it is
+    :data:`GOOGLE_SIGN_IN_REQUIRED` the hint names the sign-in, because the
+    server's own message says only that a subscription is required.
+    """
     label = f"HTTP {status}, {reason}" if reason else f"HTTP {status}"
     out_details = {**details, "status": status}
     if reason:
         out_details["reason"] = reason
+    if cause:
+        out_details["cause"] = cause
+    if cause == GOOGLE_SIGN_IN_REQUIRED:
+        hint = (
+            "this is not throttling, so retrying will not help and nothing was queued: the free allowance needs "
+            "a Google sign-in, and this sign-in is not recorded as Google (an older sign-in may not be, even if it "
+            "used Google). Tell the user to run `comfy cloud login` and sign in with Google, or move the workspace "
+            "to a paid plan"
+        )
+    else:
+        hint = (
+            "this is not throttling, so retrying will not help and nothing was queued: tell the user the "
+            "server's message; running this needs a plan that allows it"
+        )
     return {
         "code": "cloud_payment_required",
         "message": (
             f"Comfy Cloud refused the {operation} ({label}): {server_message or 'the account plan does not allow this'}"
         ),
-        "hint": (
-            "this is not throttling, so retrying will not help and nothing was queued: tell the user the "
-            "server's message; running this needs a plan that allows it"
-        ),
+        "hint": hint,
         "details": out_details,
     }
 
@@ -303,8 +346,8 @@ def free_tier_api_key_error(operation: str, server_message: str | None, details:
         ),
         "hint": (
             f"Comfy Cloud refused this {operation} because free-tier accounts cannot use an API key, so retrying "
-            "will not help: sign in with `comfy cloud login` instead of the key (unset COMFY_CLOUD_API_KEY if it is "
-            "set, since it outranks a sign-in) to use the free allowance, or move the workspace to a paid plan"
+            "will not help: sign in with Google through `comfy cloud login` instead of the key (unset COMFY_CLOUD_API_KEY if it "
+            "is set, since it outranks a sign-in) to use the free allowance, or move the workspace to a paid plan"
         ),
         "details": out_details,
     }
@@ -440,8 +483,11 @@ def emit_status_error(
     if scope_error is not None:
         renderer.error(**scope_error)
         return
+    # Read from the whole body, like the scope check: ``run``'s poll carries it
+    # only in ``scope_body`` and its submit truncates ``details.body``.
+    cause = _refusal_cause({"body": scope_body if scope_body is not None else details.get("body")})
     if status == 402:
-        renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details))
+        renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details, cause))
         return
     if status == 403:
         # Same body source as the scope check: ``run``'s poll puts the body only
@@ -457,7 +503,7 @@ def emit_status_error(
         return
     reason, server_message = _typed_error(details)
     if reason in _LEGACY_429_PLAN_REFUSAL_TYPES:
-        renderer.error(**payment_required_error(operation, 429, reason, server_message, details))
+        renderer.error(**payment_required_error(operation, 429, reason, server_message, details, cause))
         return
     renderer.error(**rate_limited_error(operation, retry_after, details, next_step=rate_limited_next_step))
 
