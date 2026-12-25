@@ -463,14 +463,14 @@ opaque row), plus a sibling `data.subgraph_nodes[]` for the nodes INSIDE every l
 subgraph instance — the ones `nodes[]` never shows you. Each interior row carries
 `path` / `instance` / `id` / `type` / `title`, and `mode` (`mute` | `bypass`) only
 when the node is disabled, same as the top-level rows. `path` uses the same
-`<instance>/<interior>` addressing as `comfy workflow slots` (nesting with `/`, e.g.
-`10/3/7`), so it composes directly into a slot address. `data.count` stays the
+`<instance>:<interior>` execution ID as `comfy workflow slots` (nesting with `:`,
+e.g. `10:3:7`), so it composes directly into a slot address. `data.count` stays the
 top-level count; `data.subgraph_count` counts the interior rows.
 
 Interior rows are a LISTING, not an execution plan: they include muted and bypassed
 nodes, which is the point — `workflow_to_api` silently drops those, so this is the
 only place a reader sees them. To decide what actually runs, check `mode` on the row
-AND on every ancestor: a live `10/3/7` under a muted `10/3` (or under a disabled
+AND on every ancestor: a live `10:3:7` under a muted `10:3` (or under a disabled
 instance `10`, whose `mode` is on its `nodes[]` row) does not execute. Rarely,
 `data.subgraph_truncated: true` appears — the walk hit its row ceiling (10,000
 interior rows), so the listing is incomplete and `subgraph_count` is a floor;
@@ -567,12 +567,12 @@ comfy --json download --out-dir ./out < run.json                      # pull the
   `comfy workflow delete` deletes a *saved workflow from Comfy Cloud*. Do not confuse them.
 - `add-node` operates on **top-level** nodes only. `connect` (between two
   nodes of the same subgraph) and `delete-node`/`delete-nodes` also accept the
-  interior addresses `workflow print` shows (e.g. `70/22`), but only inside a
+  interior addresses `workflow print` shows (e.g. `70:22`), but only inside a
   subgraph definition used by a single instance; a shared definition is
   refused rather than edited in every instance. `set-widget` additionally
   resolves values **inside a subgraph** directly — use the flat promoted
   address `slots` advertises (e.g. `57.text`) or the nested form
-  (`57/27.text`); no decompose needed.
+  (`57:27.text`); no decompose needed.
 - **`set-node-field` writes one durable, per-node scalar field** — `title`,
   `mode`, `flags.collapsed` or `flags.pinned` — (or `--clear`s it back to
   absent). It needs no catalog — none of those four is a widget — and is the
@@ -1139,14 +1139,14 @@ workflow JSON — not just templates. Get slot addresses first:
 # 1. Discover addressable slots — addresses are <node_id>.<input>, never titles
 comfy --json workflow slots path.json
 # → lists every slot as <node_id>.<input_name> with current values
-#   subgraph interiors: <instance_id>/<inner_id>.<input>
+#   subgraph interiors: <instance_id>:<inner_id>.<input>
 #   copy addresses verbatim from this output
 #   --node <id> lists one node's slots, subgraph interior included (a
 #   template id like 94 works on an inserted canvas; that node's own rows
 #   carry template_node_id)
 #   a promoted subgraph widget row (<instance_id>.<name>) carries
 #   source_address when its interior widget resolves — the interior widget
-#   it stands for, e.g. 57/28.unet_name (the real widget name, even when
+#   it stands for, e.g. 57:28.unet_name (the real widget name, even when
 #   the promotion is renamed). Optional: a row omits it when its source
 #   does not resolve, when the value comes from an interior PrimitiveNode,
 #   or when the input is a plain legacy proxyWidgets fallback (a legacy

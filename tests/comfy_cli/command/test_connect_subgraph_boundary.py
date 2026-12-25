@@ -1,11 +1,11 @@
 """`workflow connect` must explain a subgraph boundary instead of "not found".
 
-An agent can read `129/93.text` out of `comfy workflow slots` (which advertises
+An agent can read `129:93.text` out of `comfy workflow slots` (which advertises
 interior subgraph addresses precisely so widgets can be slot-edited), then try
 to wire a link into it:
 
-  connect 12.STRING -> 129/93.text
-  => "node 129/93 not found in workflow. Nodes in this workflow: ...
+  connect 12.STRING -> 129:93.text
+  => "node 129:93 not found in workflow. Nodes in this workflow: ...
       Use an id from `comfy workflow slots` / `ls-nodes` — never rebuild it."
 
 The hint told it to consult the exact tool that advertised the address, so it
@@ -55,14 +55,14 @@ def _assert_boundary_error(env: dict) -> dict:
 
 class TestConnectInteriorAddress:
     def test_slash_interior_target_names_the_boundary(self, patched_graph, tmp_path, capsys):
-        """`57/27.text` — the same shape as ``129/93.text`` above."""
+        """`57/27.text` — the same shape as ``129:93.text`` above."""
         env = _connect(tmp_path, capsys, "9.LATENT", "57/27.text")
         err = _assert_boundary_error(env)
         msg = err["message"]
         assert "inside subgraph 57" in msg, msg
         # The actionable alternative: the address IS writable, just not wirable.
         assert "set-widget" in msg, msg
-        assert "57/27" in msg, msg
+        assert "57:27" in msg, msg
 
     def test_colon_interior_target_is_the_same_boundary(self, patched_graph, tmp_path, capsys):
         """`57:27.text` — the flattened namespace validate/node_errors report."""
@@ -72,12 +72,12 @@ class TestConnectInteriorAddress:
 
     def test_interior_source_is_also_guarded(self, patched_graph, tmp_path, capsys):
         """Wiring FROM an interior node out is the same boundary violation."""
-        env = _connect(tmp_path, capsys, "57/3.LATENT", "9.width")
+        env = _connect(tmp_path, capsys, "57:3.LATENT", "9.width")
         err = _assert_boundary_error(env)
         assert "inside subgraph 57" in err["message"], err
 
     def test_unknown_interior_lists_what_the_subgraph_contains(self, patched_graph, tmp_path, capsys):
-        env = _connect(tmp_path, capsys, "9.LATENT", "57/99.text")
+        env = _connect(tmp_path, capsys, "9.LATENT", "57:99.text")
         err = _assert_boundary_error(env)
         msg = err["message"]
         assert "no node 99 inside subgraph 57" in msg, msg
@@ -86,14 +86,14 @@ class TestConnectInteriorAddress:
         assert "3 (KSampler)" in msg, msg
 
     def test_path_under_a_non_subgraph_node_says_so(self, patched_graph, tmp_path, capsys):
-        """`9/27.text` — node 9 exists but is a plain node, not a subgraph."""
-        env = _connect(tmp_path, capsys, "9.LATENT", "9/27.text")
+        """`9:27.text` — node 9 exists but is a plain node, not a subgraph."""
+        env = _connect(tmp_path, capsys, "9.LATENT", "9:27.text")
         err = _assert_boundary_error(env)
         assert "not a subgraph" in err["message"], err
 
     def test_unknown_head_still_gets_the_standard_not_found(self, patched_graph, tmp_path, capsys):
-        """`999/27.text` — nothing to explain; the classic enriched error stays."""
-        env = _connect(tmp_path, capsys, "9.LATENT", "999/27.text")
+        """`999:27.text` — nothing to explain; the classic enriched error stays."""
+        env = _connect(tmp_path, capsys, "9.LATENT", "999:27.text")
         assert env["ok"] is False
         assert "not found in workflow" in env["error"]["message"], env
 

@@ -3065,7 +3065,7 @@ class TestSubgraphExpansion:
         assert result["100:50"]["inputs"]["images"] == ["7", 0]
         assert result["100:51"]["inputs"]["width"] == 768
         [message] = [r.getMessage() for r in caplog.records if "widgets_values_named" in r.getMessage()]
-        assert "Node 100/51 (EmptyLatentImage) widget 'width'" in message
+        assert "Node 100:51 (EmptyLatentImage) widget 'width'" in message
 
 
 class TestAbsentOptionalWidgetsAreNotSynthesized:

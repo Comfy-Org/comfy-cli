@@ -674,7 +674,7 @@ class TestSlotsNestedSubgraph:
         assert env["ok"] is True
         by_addr = {s["address"]: s for s in env["data"]["slots"]}
         # The editable inner prompt of the Gemini node inside instance 10.
-        assert "10/9.prompt" in by_addr, f"missing nested prompt slot; got {sorted(by_addr)[:20]}"
+        assert "10:9.prompt" in by_addr, f"missing nested prompt slot; got {sorted(by_addr)[:20]}"
         # Its ``seed`` is promoted by a legacy ``proxyWidgets`` entry
         # (``['9','seed']``) the definition does not back with a linked input
         # yet. The frontend repairs that into a host widget on load, so the
@@ -683,7 +683,7 @@ class TestSlotsNestedSubgraph:
         # the "layer 2" the host overrides (see cql.promoted, forward migration).
         assert "10.seed" in by_addr
         assert by_addr["10.seed"]["current_value"] == 1
-        assert "10/9.seed" not in by_addr
+        assert "10:9.seed" not in by_addr
 
     def test_nested_addresses_are_instance_scoped(self, patched_subgraph_graph, tmp_path, capsys):
         """Two instances of same-named ('New Subgraph') but DIFFERENT defs must
@@ -700,14 +700,14 @@ class TestSlotsNestedSubgraph:
         addrs = {s["address"] for s in env["data"]["slots"]}
         # instance 10 -> inner node 3 (Batch Prompt Iterator subgraph) -> inner
         # node 8 (RegexReplace): an unpromoted widget two levels down.
-        assert "10/3/8.regex_pattern" in addrs, f"missing doubly-nested slot; got {sorted(addrs)[:30]}"
+        assert "10:3:8.regex_pattern" in addrs, f"missing doubly-nested slot; got {sorted(addrs)[:30]}"
         # Inner node 7's ``value`` is promoted twice up (3.value -> 10.value):
         # the value the frontend runs lives on host 10, so only that address
         # is advertised — the interior copies are the "layer 2" that edits
         # used to land on and the surface overrode.
         assert "10.value" in addrs
-        assert "10/3.value" not in addrs
-        assert "10/3/7.value" not in addrs
+        assert "10:3.value" not in addrs
+        assert "10:3:7.value" not in addrs
 
 
 class TestSetSlotNestedSubgraph:
@@ -719,7 +719,7 @@ class TestSetSlotNestedSubgraph:
         path = _write_workflow(tmp_path, _subgraph_workflow())
         env = _run(["set-slot", str(path), '10/9.prompt="a red fox in snow"'], capsys)
         assert env["ok"] is False, env
-        assert "10/3" in env["error"]["message"]
+        assert "10:3" in env["error"]["message"]
         wf = json.loads(path.read_text())
         assert _interior_node(wf, D33, 9)["widgets_values"][0] == ""
 
@@ -1129,18 +1129,18 @@ class TestSlotsSourceAddress:
         env = _run(["slots", str(path)], capsys)
         by_addr = {s["address"]: s for s in env["data"]["slots"]}
         row = by_addr["57.unet_name"]
-        assert row["source_address"] == "57/28.unet_name"
+        assert row["source_address"] == "57:28.unet_name"
         # Additive only: the editable address and the UUID node_type stay.
         assert row["node_type"] == "f2fdebf6-dfaf-43b6-9eb2-7f70613cfdc1"
-        assert "57/28.unet_name" not in by_addr
+        assert "57:28.unet_name" not in by_addr
         # A labelled promotion still names the interior widget.
-        assert by_addr["57.text"]["source_address"] == "57/27.text"
+        assert by_addr["57.text"]["source_address"] == "57:27.text"
 
     def test_minimax_promoted_loader(self, patched_promoted_graph, tmp_path, capsys):
         path = _write_workflow(tmp_path, _gallery_workflow("audio_minimax_music_3.json"))
         env = _run(["slots", str(path)], capsys)
         by_addr = {s["address"]: s for s in env["data"]["slots"]}
-        assert by_addr["37.unet_name"]["source_address"] == "37/6.unet_name"
+        assert by_addr["37.unet_name"]["source_address"] == "37:6.unet_name"
 
     def test_renamed_promotion_carries_the_real_widget_name(self, patched_promoted_graph, tmp_path, capsys):
         wf = _gallery_workflow("image_z_image_turbo.json")
@@ -1150,7 +1150,7 @@ class TestSlotsSourceAddress:
         env = _run(["slots", str(path)], capsys)
         by_addr = {s["address"]: s for s in env["data"]["slots"]}
         assert "57.unet_name" not in by_addr
-        assert by_addr["57.diffusion_model"]["source_address"] == "57/28.unet_name"
+        assert by_addr["57.diffusion_model"]["source_address"] == "57:28.unet_name"
 
     def test_top_level_row_has_no_source_address(self, patched_promoted_graph, tmp_path, capsys):
         path = _write_workflow(tmp_path, _gallery_workflow("image_z_image_turbo.json"))
@@ -1163,18 +1163,18 @@ class TestSlotsSourceAddress:
         env = _run(["slots", str(path)], capsys)
         by_addr = {s["address"]: s for s in env["data"]["slots"]}
         # 10.value -> inner instance 3's promoted value -> node 7's widget.
-        assert by_addr["10.value"]["source_address"] == "10/3/7.value"
+        assert by_addr["10.value"]["source_address"] == "10:3:7.value"
         # A legacy proxyWidgets promotion the frontend repairs on load.
-        assert by_addr["10.seed"]["source_address"] == "10/9.seed"
+        assert by_addr["10.seed"]["source_address"] == "10:9.seed"
         # Interior rows are not promotions.
-        assert "source_address" not in by_addr["10/9.prompt"]
+        assert "source_address" not in by_addr["10:9.prompt"]
 
     def test_select_projects_source_address(self, patched_promoted_graph, tmp_path, capsys):
         path = _write_workflow(tmp_path, _gallery_workflow("audio_minimax_music_3.json"))
         env = _run(["slots", str(path), "--select", "slots.#.source_address"], capsys)
         assert env["ok"] is True
         # Rows without the key (plain top-level widgets) are dropped, not null.
-        assert "37/6.unet_name" in env["data"]
+        assert "37:6.unet_name" in env["data"]
         assert all(isinstance(a, str) for a in env["data"])
 
     @staticmethod
@@ -1210,7 +1210,7 @@ class TestSlotsSourceAddress:
         path = _write_workflow(tmp_path, self._materialized_loader("SomeCustomUnetLoader"))
         env = _run(["slots", str(path)], capsys)
         row = {s["address"]: s for s in env["data"]["slots"]}["57.unet_name"]
-        assert row["source_address"] == "57/28.unet_name"
+        assert row["source_address"] == "57:28.unet_name"
 
     def test_null_interior_node_does_not_crash_the_chain(self, patched_subgraph_graph, tmp_path, capsys):
         # Every other walk skips a non-dict ``nodes`` entry; the source chain
@@ -1222,16 +1222,16 @@ class TestSlotsSourceAddress:
         env = _run(["slots", str(path)], capsys)
         assert env["ok"] is True
         by_addr = {s["address"]: s for s in env["data"]["slots"]}
-        assert by_addr["10.value"]["source_address"] == "10/3/7.value"
+        assert by_addr["10.value"]["source_address"] == "10:3:7.value"
 
     @pytest.mark.parametrize(
         ("selection", "widget", "expected"),
         [
-            ("seedream 5.0 pro", "model.size_preset", "50/1.model.size_preset"),
+            ("seedream 5.0 pro", "model.size_preset", "50:1.model.size_preset"),
             # max_images exists only on the lite option: the saved pro
             # selection has no such widget, so no dangling address.
             ("seedream 5.0 pro", "model.max_images", None),
-            ("seedream 5.0 lite", "model.max_images", "50/1.model.max_images"),
+            ("seedream 5.0 lite", "model.max_images", "50:1.model.max_images"),
             ("seedream 5.0 pro", "model.bogus", None),
         ],
     )
@@ -1255,7 +1255,7 @@ class TestSlotsSourceAddress:
         [
             # The host's promoted selector runs over the interior's saved
             # "pro", so lite's max_images is the live widget.
-            ("seedream 5.0 lite", False, "50/1.model.max_images"),
+            ("seedream 5.0 lite", False, "50:1.model.max_images"),
             ("seedream 5.0 pro", False, None),
             # A link feeds the selector: its value is only known at run time,
             # so the interior's saved selection (pro) decides.

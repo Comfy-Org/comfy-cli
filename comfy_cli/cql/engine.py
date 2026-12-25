@@ -26,6 +26,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from comfy_cli import node_address
 from comfy_cli.cql._net import is_loopback_host
 from comfy_cli.http import NoRedirectHandler, build_http_only_opener
 
@@ -4702,50 +4703,31 @@ def _load_from_target(*, mode: str = "local", host: str | None = None, port: int
 _MAX_SUBGRAPH_DEPTH = 32
 
 
-# Delimiter that separates subgraph-nesting levels in a slot address. The
-# final ``.`` separates the (possibly nested) node path from the input name.
-# Examples:
+# Delimiter that separates subgraph-nesting levels in a slot address — the
+# frontend's execution-ID separator. The final ``.`` separates the (possibly
+# nested) node path from the input name. Examples:
 #   ``3.seed``          top-level node 3, widget ``seed``
-#   ``10/9.prompt``     subgraph instance 10 → interior node 9, widget ``prompt``
-#   ``10/3/7.value``    instance 10 → interior subgraph node 3 → interior node 7
-# UUID subgraph class_types contain ``-`` but never ``/`` or top-level ``.`` in
-# an instance id. A node id itself CAN contain ``/``: the doc host's
+#   ``10:9.prompt``     subgraph instance 10 → interior node 9, widget ``prompt``
+#   ``10:3:7.value``    instance 10 → interior subgraph node 3 → interior node 7
+# A node id itself CAN contain the separator: the doc host's
 # ``insert_workflow`` remaps an interior node to
 # ``insert:<op>:root/definition:%22<uuid>%22:node:27`` — so split a path with
 # :func:`split_node_path`, which matches segments against real ids, never with
-# a bare ``str.split``.
-_SUBGRAPH_PATH_SEP = "/"
+# a bare ``str.split``. ``comfy_cli.node_address`` owns that grammar (the
+# legacy ``/`` spelling is still accepted on input).
+_SUBGRAPH_PATH_SEP = node_address.EXECUTION_ID_SEP
 _MAX_DEFINITION_ALIAS_MASK_BITS = 8_000_000
 
 
 def split_node_path(workflow: dict, node_path: str) -> list[str]:
-    """Split a ``/``-separated node path into the node ids it walks through.
+    """Resolve a node address to the ids it walks through.
 
-    Each hop takes the LONGEST run of ``/``-parts that is a real node id at that
-    level (top-level nodes first, then the interior of the definition the
-    previous hop instantiates), so an id that contains ``/`` stays one segment.
-    A hop that matches nothing falls back to the plain split for the rest of
-    the path, which leaves the resolvers' own "not found" errors unchanged.
+    Thin alias for :func:`comfy_cli.node_address.split_node_address` — kept so
+    the engine's own call sites read in context. Raises
+    :class:`~comfy_cli.node_address.AmbiguousNodeAddress` when the document
+    supports more than one reading of the text.
     """
-    parts = node_path.split(_SUBGRAPH_PATH_SEP)
-    defs_by_id = _subgraph_defs_by_id(workflow)
-    nodes = workflow.get("nodes") or []
-    segments: list[str] = []
-    i = 0
-    while i < len(parts):
-        ids = {str(n.get("id", "")): n for n in nodes if isinstance(n, dict)}
-        match = next(
-            (j for j in range(len(parts), i, -1) if _SUBGRAPH_PATH_SEP.join(parts[i:j]) in ids),
-            None,
-        )
-        if match is None:
-            return segments + parts[i:]
-        seg = _SUBGRAPH_PATH_SEP.join(parts[i:match])
-        segments.append(seg)
-        sg = defs_by_id.get(str(ids[seg].get("type", "")))
-        nodes = (sg or {}).get("nodes") or []
-        i = match
-    return segments
+    return node_address.split_node_address(workflow, node_path)
 
 
 def _definition_alias_conflicts(
@@ -5847,7 +5829,7 @@ def _expand_widget_entries(
 def _node_widget_slots(node: dict, prefix: str, graph: Graph, warnings: list[dict] | None = None) -> list[dict]:
     """Surface a regular node's widget inputs as slots under ``prefix``.
 
-    ``prefix`` is the addressable node path (``"3"`` at top level, ``"10/9"``
+    ``prefix`` is the addressable node path (``"3"`` at top level, ``"10:9"``
     inside a subgraph). Returns one slot per widget input the schema knows
     about — including a dynamic combo's selector (enum = its option keys) and
     the selected option's ``<name>.<sub>`` sub-inputs. Returns ``[]`` for
@@ -5925,7 +5907,7 @@ def _extract_frontend_slots(workflow: dict, graph: Graph, warnings: list[dict] |
     a node is a *subgraph instance* (its ``type`` is a UUID matching a def under
     ``definitions.subgraphs``) we additionally recurse INTO the definition and
     surface every interior node's widget inputs under a nested, instance-scoped
-    address (``<instanceId>/<interiorId>.<input>``, recursing for deeper
+    address (``<instanceId>:<interiorId>.<input>``, recursing for deeper
     subgraphs). This is what lets an agent slot-edit a fetched gallery template
     whose editable prompt/seed/image live inside an opaque UUID subgraph.
 
@@ -5941,10 +5923,18 @@ def _extract_frontend_slots(workflow: dict, graph: Graph, warnings: list[dict] |
     defs_by_id = _subgraph_defs_by_id(workflow)
     slots: list[dict] = []
     seen_addrs: set[str] = set()
+    checked_duplicates: set[str] = set()
 
     def add(slot: dict) -> None:
         addr = slot["address"]
         if addr in seen_addrs:
+            iid = slot["instance_id"]
+            if warnings is not None and iid not in checked_duplicates:
+                checked_duplicates.add(iid)
+                try:
+                    node_address.split_node_address(workflow, iid)
+                except node_address.AmbiguousNodeAddress as e:
+                    warnings.append({"code": e.code, "message": str(e), "instance_id": iid, "details": e.details})
             return
         seen_addrs.add(addr)
         slots.append(slot)
@@ -5958,7 +5948,7 @@ def _extract_frontend_slots(workflow: dict, graph: Graph, warnings: list[dict] |
             if not isinstance(node, dict):
                 continue
             node_id = str(node.get("id", ""))
-            node_path = f"{prefix}{_SUBGRAPH_PATH_SEP}{node_id}" if prefix else node_id
+            node_path = node_address.qualify(prefix, node_id)
             node_type = node.get("type", "")
             sg = defs_by_id.get(node_type)
             if sg is None:
@@ -5970,9 +5960,9 @@ def _extract_frontend_slots(workflow: dict, graph: Graph, warnings: list[dict] |
             # Subgraph instance. Its promoted widgets are advertised at the
             # instance address (``57.width``) — the value the frontend runs
             # lives on the host (cql.promoted), so the interior widget behind
-            # a promotion is NOT advertised: ``57/13.width`` is exactly the
+            # a promotion is NOT advertised: ``57:13.width`` is exactly the
             # "layer 2" address whose edits the surface overrides. Every
-            # other interior widget is reachable at ``<instance>/<inner>.<w>``
+            # other interior widget is reachable at ``<instance>:<inner>.<w>``
             # (recursing for nested instances). A legacy template whose
             # curated surface comes entirely from ``proxyWidgets`` (nothing
             # linked) keeps its hand-picked view without recursion.
@@ -6131,7 +6121,7 @@ def _promoted_source_address(
     instance: dict | None = None,
     scope: dict | None = None,
 ) -> str | None:
-    """``<instance>/<interior>[/<deeper>…].<widget>`` — the concrete interior
+    """``<instance>:<interior>[:<deeper>…].<widget>`` — the concrete interior
     widget a promoted row stands for, through any nested promotion chain.
     Informational only: the row is still edited at ``<instance>.<name>``.
     ``None`` when the chain does not resolve to a live interior widget: a
@@ -6167,7 +6157,7 @@ def _promoted_source_address(
                 order = graph.widget_order_for_node(class_type, values)
             if widget not in order:
                 return None
-    return f"{_SUBGRAPH_PATH_SEP.join([instance_id, *path])}.{widget}"
+    return f"{node_address.format_execution_id([instance_id, *path])}.{widget}"
 
 
 def _promoted_selector_value(
@@ -7050,7 +7040,7 @@ def _suggest_slots_for_input(workflow: dict, input_name: str, graph: Graph, *, l
 
     Turns an unresolvable address into an actionable correction: an agent that
     named the right widget but the wrong node or separator (e.g.
-    ``285/288.vae_name`` or ``285:288.vae_name`` when the VAELoader is ``285/29``)
+    ``285:288.vae_name`` when the VAELoader is ``285:29``)
     is pointed at the address that actually carries ``vae_name``. Best-effort —
     any extraction failure yields no suggestions rather than masking the error.
     """
@@ -7077,7 +7067,7 @@ def _apply_one_slot(workflow: dict, addr: str, value: Any, graph: Graph) -> list
 
     An LLM that reconstructs an interior address from memory (rather than copying
     it from ``slots``) tends to hit a real *sibling* node — e.g. writing
-    ``285/288.vae_name`` (a CLIPLoader) when the VAELoader is ``285/29``. The
+    ``285:288.vae_name`` (a CLIPLoader) when the VAELoader is ``285:29``. The
     intended widget name is almost always right, so on a not-found failure we
     scan the workflow for the address that actually carries that widget and name
     it in the error. Shape/enum errors (the target resolved fine) pass through
@@ -7085,6 +7075,8 @@ def _apply_one_slot(workflow: dict, addr: str, value: Any, graph: Graph) -> list
     """
     try:
         return _apply_one_slot_impl(workflow, addr, value, graph)
+    except node_address.AmbiguousNodeAddress:
+        raise
     except ValueError as e:
         if "not found" not in str(e):
             raise
@@ -7106,7 +7098,7 @@ def _apply_one_slot_impl(workflow: dict, addr: str, value: Any, graph: Graph) ->
       * ``<id>.<declaredInput>``         — curated subgraph proxy input, routed
                                            through ``proxyWidgets`` to its interior
                                            node (legacy template mode).
-      * ``<instanceId>/<innerId>.<input>`` (and deeper) — a widget on an interior
+      * ``<instanceId>:<innerId>.<input>`` (and deeper) — a widget on an interior
                                            node reached by descending into the
                                            subgraph definition(s).
     """

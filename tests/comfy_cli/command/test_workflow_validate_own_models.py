@@ -158,9 +158,9 @@ def test_cloud_validate_admits_uploads_inside_a_subgraph_by_their_canvas_address
     data = env["data"]
     assert data["converted_from_ui"] is True and data["valid"] is True
     assert {(r["node_id"], r["field"], r["value"]) for r in data["library_models"]} == {
-        ("57/30", "clip_name", "qwen_3_4b.safetensors"),
-        ("57/29", "vae_name", "ae.safetensors"),
-        ("57/28", "unet_name", "z_image_turbo_bf16.safetensors"),
+        ("57:30", "clip_name", "qwen_3_4b.safetensors"),
+        ("57:29", "vae_name", "ae.safetensors"),
+        ("57:28", "unet_name", "z_image_turbo_bf16.safetensors"),
     }
     # The catalog payload itself is not widened: only this command's graph is.
     assert json.dumps(catalog, sort_keys=True) == pristine

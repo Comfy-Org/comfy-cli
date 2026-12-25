@@ -1157,7 +1157,7 @@ def test_resolve_write_uses_last_link_row_and_declared_input_membership():
 
     assert target.kind == "host"
     assert target.widget == "cfg"
-    assert target.redirected_from == "host/inner.value"
+    assert target.redirected_from == "host:inner.value"
 
 
 def _plain_widget_graph() -> Graph:
@@ -1229,7 +1229,7 @@ def test_resolve_write_redirects_a_normalized_empty_boundary_name():
 
     assert target.kind == "host"
     assert target.widget == ""
-    assert target.redirected_from == "host/inner.value"
+    assert target.redirected_from == "host:inner.value"
 
 
 def test_instance_input_normalizes_serialized_names():

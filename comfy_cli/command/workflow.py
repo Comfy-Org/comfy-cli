@@ -29,7 +29,7 @@ from typing import Annotated, Any
 
 import typer
 
-from comfy_cli import tracking
+from comfy_cli import node_address, tracking
 from comfy_cli.cloud_project import CloudProjectOption
 from comfy_cli.file_utils import atomic_write_text
 
@@ -234,7 +234,7 @@ def slots_cmd(
         typer.Option(
             "--node",
             show_default=False,
-            help="Only this node's slots: a node id, a subgraph instance id (with every <id>/<inner> inside it), "
+            help="Only this node's slots: a node id, a subgraph instance id (with every <id>:<inner> inside it), "
             "or the template id of a node `get_template` inserted (57 for insert:<op>:root:node:57).",
         ),
     ] = None,
@@ -336,7 +336,6 @@ def _node_slots_or_exit(renderer, workflow: dict, graph, slots: list, node: str)
     unique inserted node carrying the same template id.
     """
     from comfy_cli import workflow_ops
-    from comfy_cli.cql.engine import split_node_path
 
     if not node:
         renderer.error(
@@ -347,23 +346,42 @@ def _node_slots_or_exit(renderer, workflow: dict, graph, slots: list, node: str)
         )
         raise typer.Exit(code=1)
     node_ref = int(node) if node.lstrip("-").isdigit() else node
-    want = split_node_path(workflow, str(workflow_ops._template_id(workflow, node_ref, graph)))
+    try:
+        want = node_address.split_node_address(workflow, str(workflow_ops._template_id(workflow, node_ref, graph)))
+    except node_address.AmbiguousNodeAddress as e:
+        # A read refuses the undecidable address for the same reason an edit
+        # does: listing one of the two nodes' slots would teach the caller an
+        # address that does not mean what the listing says it means.
+        renderer.error(
+            code=e.code,
+            message=str(e),
+            hint="rename one of the two nodes in the ComfyUI editor, or name the interior node's host instead — "
+            "`comfy workflow ls-nodes <file>` lists both",
+            details={**e.details, "candidates": []},
+        )
+        raise typer.Exit(code=1) from e
     resolution_error = None
     try:
         workflow_ops._navigate_subgraph_path(workflow, want)
     except ValueError as e:
         resolution_error = e
     else:
-        # Compared by path segment: an interior id can itself contain `/`.
-        paths: dict[str, list[str]] = {}
+        # Compared by path segment: an interior id can itself contain a separator.
+        paths: dict[str, list[list[str]]] = {}
         rows = []
         for s in slots:
             iid = s.get("instance_id") if isinstance(s, dict) else None
             if not isinstance(iid, str):
                 continue
             if iid not in paths:
-                paths[iid] = split_node_path(workflow, iid)
-            if paths[iid][: len(want)] == want:
+                try:
+                    paths[iid] = node_address.node_address_interpretations(workflow, iid) or [
+                        node_address.fallback_segments(workflow, iid)
+                    ]
+                except node_address.AmbiguousNodeAddress as e:
+                    renderer.error(code=e.code, message=str(e), details=e.details)
+                    raise typer.Exit(code=1) from e
+            if any(path[: len(want)] == want for path in paths[iid]):
                 rows.append(s)
         return rows
     candidates = workflow_ops.inserted_candidates(workflow, node_ref)
@@ -421,6 +439,19 @@ def set_slot_cmd(
 
     try:
         new_workflow, warnings = graph.apply_slots(workflow, overrides_dict)
+    except node_address.AmbiguousNodeAddress as e:
+        # Its own code, like every other verb's: the TARGET is undecidable, so
+        # "see valid addresses" is the wrong instruction — both spellings are
+        # valid, which is the problem. `apply_slots` works on a copy, so the
+        # file is untouched.
+        renderer.error(
+            code=e.code,
+            message=str(e),
+            hint="rename one of the two nodes in the ComfyUI editor, or address the interior node from a host "
+            "whose id does not collide — `comfy workflow ls-nodes <file>` lists both",
+            details=e.details,
+        )
+        raise typer.Exit(code=1) from e
     except ValueError as e:
         renderer.error(
             code="workflow_slot_invalid",
@@ -2981,17 +3012,15 @@ _UNREACHABLE_CODE = "node_not_reachable_from_output"
 def _collapse_unreachable_warnings(warnings: list[dict], api_workflow: dict) -> list[dict]:
     """Fold more than _UNREACHABLE_PER_NODE_MAX pruned-node warnings into one.
 
-    Runs after node ids were rewritten to editable addresses, so ``node_ids``
-    speaks the same address space as every other finding; the raw API ids ride
-    alongside in ``api_node_ids`` when any id was rewritten.
+    ``node_ids`` are execution IDs, the one address space every finding and
+    every edit command speaks, so they index the lowered workflow directly.
     """
     unreachable = [w for w in warnings if w.get("code") == _UNREACHABLE_CODE]
     if len(unreachable) <= _UNREACHABLE_PER_NODE_MAX:
         return warnings
     node_ids = [str(w.get("node_id")) for w in unreachable]
-    api_ids = [str(w.get("api_node_id", w.get("node_id"))) for w in unreachable]
     by_class: dict[str, int] = {}
-    for api_id in api_ids:
+    for api_id in node_ids:
         node = api_workflow.get(api_id)
         class_type = node.get("class_type") if isinstance(node, dict) else None
         key = str(class_type) if class_type else "unknown"
@@ -3018,8 +3047,6 @@ def _collapse_unreachable_warnings(warnings: list[dict], api_workflow: dict) -> 
     # The singular class belongs to the representative node_id, even in a mixed group.
     if "class_type" in unreachable[0]:
         merged["class_type"] = unreachable[0]["class_type"]
-    if api_ids != node_ids:
-        merged["api_node_ids"] = api_ids
     template_ids = {str(w.get("node_id")): w["template_node_id"] for w in unreachable if "template_node_id" in w}
     if template_ids:
         merged["template_node_ids"] = template_ids
@@ -3380,7 +3407,6 @@ def validate_api_workflow(
                 details=_validate_error_details(None, decision=decision, dep_catalog=dep_catalog),
             )
             raise typer.Exit(code=1)
-        editable_ids = _editable_node_ids(wf_data)
         from comfy_cli.link_integrity import broken_link_findings
 
         # The lowering reads each input's own `link` and never a row's slots,
@@ -3415,41 +3441,11 @@ def validate_api_workflow(
 
     _apply_deployment_coverage_filter(graph, wf_data, result, dep_catalog, own_models=own_models)
 
-    # When the caller handed us a CANVAS graph, they have never seen the
-    # flattened ids the lowering mints for subgraph interiors (`57:3`) — their
-    # edit surface (slots / set-widget) speaks `57/3`. Key every issue by the
-    # editable address so a validate error can be acted on directly; keep the
-    # raw API id alongside for anyone correlating with server node_errors. An
-    # already-API input skips this: its ids address the document as given.
-    if converted_from_ui:
-        for row in library_models:
-            nid = row["node_id"]
-            row["node_id"] = editable_ids.get(nid, nid.replace(":", "/") if ":" in nid else nid)
-        for issue in (*result["errors"], *result["warnings"]):
-            nid = str(issue.get("node_id", ""))
-            editable = editable_ids.get(nid, nid.replace(":", "/") if ":" in nid else nid)
-            if editable != nid:
-                issue["api_node_id"] = nid
-                issue["node_id"] = editable
-                # Every fully-qualified field on the same input must use the
-                # same canvas address, so companion findings can be paired.
-                field = issue.get("field")
-                if isinstance(field, str) and field.startswith(f"{nid}."):
-                    issue["field"] = f"{editable}.{field[len(nid) + 1 :]}"
-                if issue.get("code") == "coercible_type":
-                    # The actionable command must speak the canvas edit
-                    # surface and keep the entire address shell-quoted.
-                    hint = issue.get("hint")
-                    node_data = wf_data.get(nid)
-                    class_type = node_data.get("class_type") if isinstance(node_data, dict) else None
-                    field_prefix = f"{nid}.{class_type}." if isinstance(class_type, str) else ""
-                    input_name = (
-                        field[len(field_prefix) :] if isinstance(field, str) and field.startswith(field_prefix) else ""
-                    )
-                    if isinstance(hint, str) and input_name and "set-widget" in hint:
-                        old_arg = shlex.quote(f"{nid}.{input_name}")
-                        new_arg = shlex.quote(f"{editable}.{input_name}")
-                        issue["hint"] = hint.replace(f" {old_arg} --", f" {new_arg} --")
+    # No re-keying: the id the lowering mints for a subgraph interior (`57:3`)
+    # IS the address the edit surface takes, so a validate finding can be acted
+    # on as it stands. This used to rewrite every id to a `57/3` slash address
+    # and keep the raw one in `api_node_id`, which made the same node carry two
+    # spellings and forced every consumer to know which surface wanted which.
     if link_errors or link_warnings:
         result["errors"].extend(link_errors)
         result["warnings"].extend(link_warnings)
@@ -3620,38 +3616,6 @@ def _invalid_workflow_error(
         "hint": "\n".join(hint_parts),
         "details": details,
     }
-
-
-def _editable_node_ids(ui_workflow: dict) -> dict[str, str]:
-    """Map every API id UI→API lowering mints to the editable address of its node.
-
-    Lowering composes an interior node's id as ``<outer>:<inner>`` (nested:
-    ``<outer>:<mid>:<inner>``); the edit surface speaks ``<outer>/<inner>``. The
-    map is built from the canvas's real ids rather than by rewriting ``:`` —
-    a doc-host-inserted node's own id (``insert:<op>:root:node:13``) already
-    contains ``:`` and must come back verbatim.
-    """
-    from comfy_cli.cql.engine import _MAX_SUBGRAPH_DEPTH, _subgraph_defs_by_id
-
-    defs_by_id = _subgraph_defs_by_id(ui_workflow)
-    out: dict[str, str] = {}
-
-    def walk(nodes: list, api_prefix: str, edit_prefix: str, depth: int) -> None:
-        if depth > _MAX_SUBGRAPH_DEPTH:
-            return
-        for node in nodes:
-            if not isinstance(node, dict):
-                continue
-            nid = str(node.get("id", ""))
-            api_id = f"{api_prefix}:{nid}" if api_prefix else nid
-            edit_id = f"{edit_prefix}/{nid}" if edit_prefix else nid
-            out[api_id] = edit_id
-            sg = defs_by_id.get(str(node.get("type", "")))
-            if sg is not None:
-                walk(sg.get("nodes") or [], api_id, edit_id, depth + 1)
-
-    walk(ui_workflow.get("nodes") or [], "", "", 0)
-    return out
 
 
 @app.command(
