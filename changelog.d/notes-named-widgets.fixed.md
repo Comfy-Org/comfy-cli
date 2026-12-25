@@ -1,1 +1,0 @@
-- `comfy workflow notes` and `comfy workflow print` read a note whose text is saved by widget name; it used to come back empty.

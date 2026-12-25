@@ -15,12 +15,34 @@ history.
 
 ## [Unreleased]
 
+## [1.33.0] - 2026-12-22
+
+[Full notes](https://github.com/Comfy-Org/comfy-cli/releases/tag/v1.33.0) · 22 commits since v1.32.0. Breaking changes are marked **Breaking** under Changed.
+
+### Added
+
+- `workflow apply` takes `agent_note: true` on an `add_node` of a `Note` or `MarkdownNote`, stored as `properties.agent_note`; `comfy workflow notes` reports `agent_note` for each note, so an agent can tell its own notes from a person's.
+- Full search results now include curated model requirements such as per-variant VRAM and reference limits when space permits. Existing results keep their place under the same response size limit.
+- `comfy storage grant offer`, `accept`, `show` and `revoke`: one of Comfy's admins offers a storage location to a workspace or a person with `offer <location id> --scope <scope>`, the person accepts it with `accept <grant id>`, and either side shows or revokes the grant. A revoke reads the grant first and names the location and scope it ends, `--yes` included; without `--yes`, where nothing can answer its prompt, it exits 1 with `storage_grant_revoke_needs_confirm`. Each refusal exits 1 with its own code: `storage_invalid_scope`, `storage_implicit_grant`, `storage_grant_not_found` and `storage_grant_revoked`. The commands sign in and choose their address as `comfy storage daemon-credential` does.
+- `comfy storage location ls`, `show` and `test`, for Comfy's admins: list Comfy's storage locations, show one, and test one, which has one of Comfy's storage daemons write, read and delete an object there. A test waits up to 30 seconds for the daemon's result. One that ran and did not succeed exits 1 with code `storage_location_test_failed`, the whole answer in its details; one no daemon answered within 30 seconds exits 1 with `storage_location_unavailable`. The commands sign in and choose their address as `comfy storage daemon-credential` does.
+- `comfy storage location register <id> --bucket <bucket>` and `comfy storage location remove <id>`: one of Comfy's admins registers a whole Google Cloud Storage bucket as a storage location, pending, and is shown its principal and the `gcloud` command the bucket's owner runs to add its IAM binding, then removes a location nothing uses. A remove warns that removal is final, then asks; `--yes`, or the global `--skip-prompt` from a person at a terminal, answers yes, as for the other storage commands' prompts; from an agent or a pipe it does not. Without either, where nothing can answer its prompt, it exits 1 with `storage_remove_needs_confirm`. Each refusal exits 1 with its own code: `storage_invalid_location`, `storage_location_id_taken` and `storage_location_in_use`, whose details count what still uses the location. `comfy storage location show` prints the binding.
+- `comfy validate` now includes the catalog class of the node identified by `node_id` in `class_type`. For grouped warnings this describes the first node only. Unknown classes are omitted from this field but may appear in diagnostic messages.
+- Warn during validation when a literal LTX or Wan video length silently rounds down in the temporal latent. Show aligned frame counts without changing or blocking the workflow.
+
+### Changed
+
+- **Breaking:** `comfy nodes path --exact` (the default) can return routes in a different order for distinct source and target types. The planner now prioritizes direct non-API converters with one required link before applying the result limit. Save nodes, optional entry points and possible passthroughs keep their original relative order. For example, `VIDEO AUDIO` can offer soundtrack extraction ahead of audio generation. Check the operation before applying a route.
+- When no node has every word of the query, `comfy nodes search` lists up to 10 nodes that match at least half of the words, or a rare one in the name, best first, with `partial_match: true` and each row's `matched_words`. A misspelt class name returns close-name rows with `close_match: true` instead. A query with no qualifying match can still return no rows.
+- **Breaking:** `knowledge pick` and search enrichment now exclude the opposite conversion for explicit directions such as “video to image”. A reversed match can now yield a zero hit or a different capability.
+
 ### Fixed
 
-- Comfy Cloud catalog requests now include the caller's imported models, so
-  catalog-driven widget enumeration and validation can use those model names.
-  Cloud catalog caches are versioned past the narrower response and isolated by
-  project and selected credential; local `/object_info` requests are unchanged.
+- Workflow conversion no longer feeds a bypassed node's incompatible input to the nodes downstream of it. A bypassed `VAEDecode` used to pass its `LATENT` on to an `IMAGE` input, so a switch node handed a latent to `SaveImage`, which failed with `KeyError: 0` on a graph that runs in the UI. When no input of a bypassed node matches its output type, the link now resolves to nothing, as it does in the frontend ([#1350](https://github.com/Comfy-Org/comfy-cli/issues/1350)).
+- `comfy --json model download` without `--background` now ends a successful download with one `ok: true` envelope on stdout (`download_id`, `dest`, `total_bytes`, `status: "completed"`, `elapsed_seconds`), as every other `--json` command does. It used to print only the `Done in …` line to stderr and leave stdout empty.
+- Keep both copies usable after editing a node inside a shared subgraph. Workflow print and UI-to-API conversion now expand the CLI's private copy and preserve its promoted inputs and downstream connections.
+- `comfy workflow notes` and `comfy workflow print` read a note whose text is saved by widget name; it used to come back empty.
+- Video capability search now recognizes paired start and end frames, including in an image-to-video request. The picker and tool suggestions use the same match.
+- Workflow conversion no longer shifts a node's saved values when the save predates a trailing optional widget the node gained later and also promotes a dynamic-combo sub-input. TextGenerate in the Qwen Image 2.1 template used to convert with `seed` set to `0.3` and later values each moved one slot; the saved values now land on their own inputs and the new trailing widget takes its default ([#1152](https://github.com/Comfy-Org/comfy-cli/issues/1152)).
 
 ## [1.32.0] - 2026-12-15
 
@@ -2338,7 +2360,8 @@ from the terminal. Additive and backward-compatible for interactive use.
 [releases page](https://github.com/Comfy-Org/comfy-cli/releases) with
 auto-generated pull-request lists.
 
-[Unreleased]: https://github.com/Comfy-Org/comfy-cli/compare/v1.32.0...HEAD
+[Unreleased]: https://github.com/Comfy-Org/comfy-cli/compare/v1.33.0...HEAD
+[1.33.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.32.0...v1.33.0
 [1.32.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.31.0...v1.32.0
 [1.31.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.30.0...v1.31.0
 [1.30.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.29.0...v1.30.0

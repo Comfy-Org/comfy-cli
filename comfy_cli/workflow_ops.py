@@ -72,7 +72,7 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
-from comfy_cli import layout
+from comfy_cli import layout, node_address
 from comfy_cli.cql.engine import (
     SOCKETED_WIDGET_TYPES,
     DynamicGroupBindingError,
@@ -812,8 +812,8 @@ def _enrich_resolution_error(e: ValueError, workflow: dict, graph, *, widget: An
 
     An LLM editing a graph tends to rebuild an identifier from memory instead of
     copying it from ``comfy workflow slots`` — and a wrong id often lands on a
-    real *sibling* (e.g. ``285/288.vae_name`` hits a CLIPLoader when the VAELoader
-    is ``285/29``), so the edit fails or, worse, silently mis-targets. When the
+    real *sibling* (e.g. ``285:288.vae_name`` hits a CLIPLoader when the VAELoader
+    is ``285:29``), so the edit fails or, worse, silently mis-targets. When the
     widget name is known we scan the workflow for the address that actually
     carries it; otherwise we list the node ids that exist. Shape/enum/type
     errors (the target resolved fine) pass through unchanged.
@@ -1342,6 +1342,23 @@ def add_node(
     return apply_op(workflow, op, graph), op
 
 
+def _refuse_ambiguous(workflow: dict, *targets: Any) -> None:
+    """Refuse a node target this document reads more than one way.
+
+    Runs BEFORE every other resolution step, including the "a literal node
+    really has this id" shortcut the interior resolvers take — that shortcut is
+    exactly the silent precedence guess the execution-ID contract forbids. A
+    root node whose id is the string ``70:1`` and interior node ``1`` under
+    host ``70`` spell the same address; picking either would edit a node the
+    caller did not name. Raising here keeps the document untouched, including
+    mid-batch: nothing has been written yet.
+    """
+    for target in targets:
+        text = str(target)
+        if node_address.contains_separator(text):
+            node_address.split_node_address(workflow, text)
+
+
 def set_widget(
     workflow: dict,
     graph,
@@ -1355,28 +1372,31 @@ def set_widget(
     """Set a widget, enriching a not-found node/widget error with the real
     address that carries ``widget`` so a mistargeted edit self-corrects in one
     step (see :func:`_enrich_resolution_error`)."""
+    _refuse_ambiguous(workflow, node_id)
     try:
         return _set_widget_impl(workflow, graph, node_id, widget, value, actor=actor, base_version=base_version)
-    except NoteTextNotWritable:
+    except (NoteTextNotWritable, node_address.AmbiguousNodeAddress):
         raise
     except ValueError as e:
         bound = _binding_address(workflow, graph, node_id)
         if bound is not None:
+            _refuse_ambiguous(workflow, bound)
             try:
                 return _set_widget_impl(workflow, graph, bound, widget, value, actor=actor, base_version=base_version)
-            except NoteTextNotWritable:
+            except (NoteTextNotWritable, node_address.AmbiguousNodeAddress):
                 raise
             except ValueError:
                 pass
         inserted = _inserted_node_id(workflow, node_id)
         if inserted is not None:
+            _refuse_ambiguous(workflow, inserted)
             # Unambiguous, so a failure past resolution (bad value, unknown
             # widget) is the error to report, not "node 57 not found".
             try:
                 return _set_widget_impl(
                     workflow, graph, inserted, widget, value, actor=actor, base_version=base_version
                 )
-            except NoteTextNotWritable:
+            except (NoteTextNotWritable, node_address.AmbiguousNodeAddress):
                 raise
             except ValueError as e2:
                 raise _enrich_resolution_error(e2, workflow, graph, widget=widget) from e2
@@ -1413,6 +1433,7 @@ def set_dynamic_group_rows(
     from comfy_cli.cql import promoted as _promoted
 
     workflow = copy.deepcopy(workflow)
+    _refuse_ambiguous(workflow, node_id)
     node_id = _template_id(workflow, node_id, graph)
     target = _resolve_widget_write(workflow, graph, node_id, group)
     if target.kind == "top" and target.redirected_from is None:
@@ -1488,7 +1509,7 @@ def set_dynamic_group_rows(
         # A shrink can leave a link on an input it did not match by name.
         if any(f"{group}.{index}.{name}" in linked for name in fields):
             raise ValueError(f"{group}.{index} still has a link from an earlier row; disconnect it first")
-    address = "/".join(segments) if len(segments) > 1 else node_id
+    address = node_address.format_execution_id(segments) if len(segments) > 1 else node_id
     where = segments if len(segments) > 1 else str(node_id)
     stamps = workflow.get("_widget_stamps") or {}
     claimed = [group] + [
@@ -1569,14 +1590,21 @@ def template_node_id(workflow: dict, node_id: Any) -> str | None:
     ``None`` when a literal node ``94`` exists or a second insert carries it.
     """
     m = _INSERTED_TOP_ID_RE.fullmatch(str(node_id))
-    if m is None or _template_id(workflow, m.group(1)) != node_id:
+    if m is None:
+        return None
+    try:
+        resolved = _template_id(workflow, m.group(1))
+    except node_address.AmbiguousNodeAddress:
+        return None  # Do not advertise an unusable template alias.
+    if resolved != node_id:
         return None
     return m.group(1)
 
 
-# A numeric node id or interior path (``57``, ``57/27``) is never a
-# print_workflow binding name, so it skips the render a binding lookup costs.
-_NUMERIC_ADDRESS_RE = re.compile(r"-?\d+(?:/-?\d+)*")
+# A numeric node id or interior execution ID (``57``, ``57:27``, and the
+# legacy ``57/27``) is never a print_workflow binding name, so it skips the
+# render a binding lookup costs.
+_NUMERIC_ADDRESS_RE = re.compile(r"-?\d+(?:[:/]-?\d+)*")
 
 
 def _template_ids(workflow: dict, graph, *node_ids: Any) -> tuple:
@@ -1607,6 +1635,8 @@ def _template_ids(workflow: dict, graph, *node_ids: Any) -> tuple:
             s = node_id.strip()
             if s and not _NUMERIC_ADDRESS_RE.fullmatch(s) and not s.startswith("insert:"):
                 resolved = _binding_address(workflow, graph, node_id)
+        if resolved is not None:
+            _refuse_ambiguous(workflow, resolved)
         out.append(node_id if resolved is None else resolved)
     return tuple(out)
 
@@ -1619,7 +1649,7 @@ def _template_id(workflow: dict, node_id: Any, graph=None) -> Any:
 def _binding_address(workflow: dict, graph, node_id: Any) -> Any:
     """The node address a ``print_workflow`` binding key stands for, or ``None``.
 
-    ``print_workflow`` names every node (``57/clip_text_encode`` → ``57/27``) and
+    ``print_workflow`` names every node (``57:clip_text_encode`` → ``57:27``) and
     callers copy those names back as the node part of an address. Consulted
     only after the literal address failed to resolve, so a real node id always
     wins over a binding that happens to spell it.
@@ -1631,6 +1661,12 @@ def _binding_address(workflow: dict, graph, node_id: Any) -> Any:
     except Exception:  # noqa: BLE001 — a render failure just means "no alias"
         return None
     bound = bindings.get(str(node_id))
+    if bound is None and "/" in str(node_id):
+        host, _, name = str(node_id).rpartition("/")
+        segments = node_address.resolved_segments(workflow, host)
+        if not segments:
+            return None
+        bound = bindings.get(node_address.format_execution_id([*segments, name]))
     if bound is None or bound == str(node_id):
         return None
     return int(bound) if bound.lstrip("-").isdigit() else bound
@@ -1706,6 +1742,12 @@ def _normalize_combo(
     what = "option"
     if canon is None:
         canon = port.canonical_combo(value)
+        if canon is not None:
+            from comfy_cli.cloud_own_models import admit, current_own_models
+
+            own = current_own_models()
+            if own is not None and admit(graph, class_type, port.name, value, own):
+                canon = None
         what = "model"
     if canon is None:
         # '16:9 (Landscape)' / '16:9' → the only option with ratio 16:9.
@@ -1778,9 +1820,9 @@ def _set_widget_impl(
     # (ADR-SUBGRAPH-PROMOTION-0009: the host value wins over the interior default at run time),
     # and when an outside node feeds the promoted input, on THAT node — never
     # on the interior node the legacy ``proxyWidgets`` route pointed at. So a
-    # flat ``57.width``, the interior ``57/13.width`` it backs, and a primitive
+    # flat ``57.width``, the interior ``57:13.width`` it backs, and a primitive
     # wired into ``57.width`` all resolve to the one place the frontend runs.
-    # Unpromoted interior widgets (``57/3.cfg``) still write the definition.
+    # Unpromoted interior widgets (``57:3.cfg``) still write the definition.
     target = _resolve_widget_write(workflow, graph, node_id, widget)
     extra: dict[str, Any] = {}
     if target.redirected_from is not None:
@@ -1852,7 +1894,8 @@ def _set_widget_impl(
             err = port.validate_shape(value)
             if err:
                 raise ValueError(err)
-            warnings = [dict(w, field=f"{'/'.join(target.segments)}.{widget}") for w in port.validate_catalog(value)]
+            address = node_address.format_execution_id(target.segments)
+            warnings = [dict(w, field=f"{address}.{widget}") for w in port.validate_catalog(value)]
             _refuse_fatal(warnings, class_type=inner_type, input_name=port.name)
         if norm_note:
             warnings = [norm_note, *warnings]
@@ -1860,7 +1903,9 @@ def _set_widget_impl(
             "set_widget",
             actor,
             base_version,
-            node_id=instance.get("id") if len(target.segments) == 1 else "/".join(target.segments),
+            node_id=instance.get("id")
+            if len(target.segments) == 1
+            else node_address.format_execution_id(target.segments),
             widget=widget,
             value=value,
             old=None if old is _promoted.UNSET else old,
@@ -1932,7 +1977,7 @@ def _set_widget_impl(
                 inner_type,
                 inner_widget,
                 cur,
-                node_id="/".join(str(s) for s in segments),
+                node_id=node_address.format_execution_id(segments),
                 node=target,
             )
             old = cur[i] if i < len(cur) else None
@@ -2021,17 +2066,18 @@ def _refuse_fatal(warnings: list[dict], *, class_type: str | None = None, input_
 
 def _resolve_widget_write(workflow: dict, graph, node_id: Any, widget: str):
     """Where a set-widget address lands — see ``cql.promoted.resolve_write``.
-    The ``<outer>:<inner>`` alias UI→API lowering mints is accepted like the
-    editable ``<outer>/<inner>`` path."""
-    from comfy_cli.cql import engine as _engine
+
+    The address is an execution ID (``<outer>:<inner>``, nesting further), the
+    same identity ``print``/``slots``/``validate`` emit and the UI→API lowering
+    mints; the legacy ``<outer>/<inner>`` spelling resolves identically.
+    ``node_address`` parses it against the document, so a raw id that itself
+    contains ``:`` stays one segment and a colliding spelling is refused.
+    """
     from comfy_cli.cql import promoted as _promoted
 
     node_str = str(node_id)
-    if _engine._SUBGRAPH_PATH_SEP in node_str:
-        segments = _engine.split_node_path(workflow, node_str)
-    elif ":" in node_str and _find_by_str(workflow, node_str) is None:
-        segments = node_str.split(":")
-    else:
+    segments = node_address.split_node_address(workflow, node_str)
+    if len(segments) == 1:
         if _find(workflow, node_id) is None and _find_by_str(workflow, node_str) is None:
             _require(workflow, node_id)  # canonical not-found error
         segments = [node_str]
@@ -2047,7 +2093,7 @@ def _resolve_widget_write(workflow: dict, graph, node_id: Any, widget: str):
         target = None
     if isinstance(target, dict) and target.get("type") in NOTE_NODE_TYPES:
         if len(segments) > 1:
-            raise NoteTextNotWritable("/".join(segments), target["type"], widget, interior=True)
+            raise NoteTextNotWritable(node_address.format_execution_id(segments), target["type"], widget, interior=True)
         raise NoteTextNotWritable(target.get("id"), target["type"], widget)
     return _promoted.resolve_write(workflow, graph, segments, widget)
 
@@ -2062,8 +2108,12 @@ def _subgraph_write_target(workflow: dict, node_id: Any, widget: str) -> tuple[l
       * FLAT promoted input (``57.text``): ``node_id`` is a subgraph *instance*
         and ``widget`` names one of its promoted proxy inputs; we follow the
         instance's ``proxyWidgets`` to the interior node that backs it.
-      * NESTED interior (``57/27.text``): ``node_id`` already carries the
-        ``<instance>/<inner>`` path; its segments pass straight through.
+      * NESTED interior (``57:27.text``): ``node_id`` already carries the
+        execution ID; its segments pass straight through. This is the one id
+        namespace — the same ``<outer>:<inner>`` the UI→API lowering mints and
+        ``validate`` and server ``node_errors`` carry — so an address copied
+        out of any of them addresses the node it named. The legacy
+        ``<outer>/<inner>`` spelling resolves identically.
 
     Raises ``ValueError`` (with a slots-consistent hint) when the node is a
     subgraph instance but ``widget`` is not one of its promoted inputs.
@@ -2071,16 +2121,12 @@ def _subgraph_write_target(workflow: dict, node_id: Any, widget: str) -> tuple[l
     from comfy_cli.cql import engine as _engine
 
     node_str = str(node_id)
-    # Nested interior form: the interior path is explicit.
-    if _engine._SUBGRAPH_PATH_SEP in node_str:
-        return _engine.split_node_path(workflow, node_str), widget
-    # Flattened composite form ("57:27"): the id namespace UI→API lowering mints
-    # (workflow_to_api composes inner ids as `<outer>:<inner>`), which is what
-    # `validate` output and server node_errors carry. Callers copy those ids
-    # back into edit commands, so accept them as an alias for the editable
-    # `<outer>/<inner>` path — unless a literal node really has that id.
-    if ":" in node_str and _find_by_str(workflow, node_str) is None:
-        return node_str.split(":"), widget
+    # Interior form: the path is explicit, and only the document can say where
+    # its segment boundaries are (a raw id may itself contain a separator).
+    if node_address.contains_separator(node_str) and _find_by_str(workflow, node_str) is None:
+        segments = node_address.split_node_address(workflow, node_str)
+        if len(segments) > 1:
+            return segments, widget
 
     defs_by_id = _engine._subgraph_defs_by_id(workflow)
     if not defs_by_id:
@@ -2103,12 +2149,12 @@ def _subgraph_write_target(workflow: dict, node_id: Any, widget: str) -> tuple[l
     raise ValueError(
         f"promoted input {widget!r} not found on subgraph node {node_id}; "
         f"available: {', '.join(proxied) if proxied else '(none)'} "
-        f"(or address an interior widget directly, e.g. {node_str}/<innerId>.<input>)"
+        f"(or address an interior widget directly, e.g. {node_str}:<innerId>.<input>)"
     )
 
 
 def _navigate_subgraph_path(workflow: dict, segments: list[str]) -> dict:
-    """Read-only walk of a ``/``-separated node path into subgraph definitions.
+    """Read-only walk of resolved node-path segments into subgraph definitions.
 
     Unlike the engine's apply-time resolver this does NOT fork shared definitions
     (a read must not mutate); the forking happens at apply time. Raises
@@ -2161,13 +2207,13 @@ def _subgraph_boundary_error(workflow: dict, node_id: Any) -> ValueError | None:
     """Explain a connect endpoint that addresses a subgraph interior.
 
     ``comfy workflow slots`` deliberately advertises interior addresses
-    (``57/27.text``) so agents can slot-edit inside opaque template subgraphs,
+    (``57:27.text``) so agents can slot-edit inside opaque template subgraphs,
     and set-widget accepts them — but a LINK cannot cross a subgraph boundary,
     so connect never can. Before this guard, such an endpoint fell through to
-    the generic "node 57/27 not found in workflow" + the top-level node
+    the generic "node 57:27 not found in workflow" + the top-level node
     inventory + "use an id from `comfy workflow slots`" — an instruction to
     consult the exact tool that advertised the address, so a caller could
-    repeat the identical connect on an address like ``129/93.text`` until it
+    repeat the identical connect on an address like ``129:93.text`` until it
     gave up. Say what the boundary means and which verb works instead.
 
     Returns ``None`` when the endpoint is not an interior address (including
@@ -2179,13 +2225,10 @@ def _subgraph_boundary_error(workflow: dict, node_id: Any) -> ValueError | None:
     node_str = str(node_id)
     if _find_by_str(workflow, node_str) is not None:
         return None  # a literal node really has this id
-    if _engine._SUBGRAPH_PATH_SEP in node_str:
-        segments = _engine.split_node_path(workflow, node_str)
-    elif ":" in node_str:
-        # The flattened namespace UI→API lowering mints (`<outer>:<inner>`),
-        # accepted everywhere set-widget accepts the `/` form.
-        segments = node_str.split(":")
-    else:
+    if not node_address.contains_separator(node_str):
+        return None
+    segments = node_address.split_node_address(workflow, node_str)
+    if len(segments) < 2:
         return None
     head = _find_by_str(workflow, segments[0])
     if head is None:
@@ -2196,7 +2239,7 @@ def _subgraph_boundary_error(workflow: dict, node_id: Any) -> ValueError | None:
             f"node {segments[0]} is not a subgraph, so {node_str} does not address a node — "
             f"connect to node {segments[0]}'s own slots instead (see `comfy workflow slots`)"
         )
-    canonical = "/".join(segments)
+    canonical = node_address.format_execution_id(segments)
     try:
         _navigate_subgraph_path(workflow, segments)
     except ValueError:
@@ -2209,7 +2252,7 @@ def _subgraph_boundary_error(workflow: dict, node_id: Any) -> ValueError | None:
     return ValueError(
         f"node {canonical} is inside subgraph {segments[0]} ({str(sg.get('name') or '?')!r}) — a link cannot cross "
         f"the subgraph boundary, so connect cannot reach it from outside. Two nodes inside the same subgraph CAN be "
-        f"wired (`connect {segments[0]}/<a>.<output> {segments[0]}/<b>.<input>`). Interior widgets ARE settable: "
+        f"wired (`connect {segments[0]}:<a>.<output> {segments[0]}:<b>.<input>`). Interior widgets ARE settable: "
         f"`comfy workflow set-widget <file> {canonical}.<widget> <value>`. To wire a live link, connect to one of "
         f"the instance's own slots (see `comfy workflow slots`), or promote the input in the ComfyUI editor first."
     )
@@ -2312,6 +2355,7 @@ def set_node_field(
     There is no interior/subgraph-promoted variant in this amendment: the
     write is top-level only, mirroring comfy-multi-player's own scope.
     """
+    _refuse_ambiguous(workflow, node_id)
     if field not in WRITABLE_NODE_FIELDS:
         raise ValueError(f"field must be one of {', '.join(WRITABLE_NODE_FIELDS)}, got {field!r}")
     expected = _NODE_FIELD_TYPES[field]
@@ -2345,6 +2389,7 @@ def connect(
 ) -> tuple[dict, dict]:
     """Wire two nodes, enriching a not-found endpoint error with the list of
     node ids that exist (see :func:`_enrich_resolution_error`)."""
+    _refuse_ambiguous(workflow, from_node, to_node)
     from_node, to_node = _template_ids(workflow, graph, from_node, to_node)
     try:
         return _connect_impl(
@@ -2364,6 +2409,7 @@ def disconnect(
     base_version: int = 0,
 ) -> tuple[dict, dict]:
     """Remove the link occupying one concrete input slot."""
+    _refuse_ambiguous(workflow, to_node)
     to_node = _template_id(workflow, to_node, graph)
     try:
         interior = _interior_disconnect_scope(workflow, to_node)
@@ -2482,7 +2528,7 @@ def _connect_impl(
 
 def _interior_link_scope(workflow: dict, from_node: Any, to_node: Any) -> dict | None:
     """The definition both endpoints of a connect live in, when they are two
-    interior nodes of ONE subgraph instance (``70/2005`` -> ``70/2011``).
+    interior nodes of ONE subgraph instance (``70:2005`` -> ``70:2011``).
 
     Returns ``{"path", "definition", "src", "dst"}`` — ``path`` is the
     instance path (``["70"]``, or ``["70", "5"]`` nested) — or ``None`` when
@@ -2502,12 +2548,9 @@ def _interior_link_scope(workflow: dict, from_node: Any, to_node: Any) -> dict |
         text = str(endpoint)
         if _find_by_str(workflow, text) is not None:
             return None  # a literal top-level node id
-        if _engine._SUBGRAPH_PATH_SEP in text:
-            segments = _engine.split_node_path(workflow, text)
-        elif ":" in text:
-            segments = text.split(":")
-        else:
+        if not node_address.contains_separator(text):
             return None
+        segments = node_address.split_node_address(workflow, text)
         if len(segments) < 2:
             return None
         ends.append(segments)
@@ -2530,7 +2573,8 @@ def _interior_link_scope(workflow: dict, from_node: Any, to_node: Any) -> dict |
     instances = _definition_instance_count(workflow, str(host.get("type", "")))
     if instances > 1:
         raise ValueError(
-            f"subgraph {'/'.join(path)} shares its definition {definition.get('id')} with "
+            f"subgraph {node_address.format_execution_id(path)} shares its definition "
+            f"{definition.get('id')} with "
             f"{instances} instances, so a link inside it would rewire all {instances} at once — "
             "connect refuses that; edit a single-instance copy (unpack or duplicate the subgraph in the editor)"
         )
@@ -2549,12 +2593,9 @@ def _interior_disconnect_scope(workflow: dict, to_node: Any) -> dict | None:
     text = str(to_node)
     if _find_by_str(workflow, text) is not None:
         return None
-    if _engine._SUBGRAPH_PATH_SEP in text:
-        segments = _engine.split_node_path(workflow, text)
-    elif ":" in text:
-        segments = text.split(":")
-    else:
+    if not node_address.contains_separator(text):
         return None
+    segments = node_address.split_node_address(workflow, text)
     if len(segments) < 2:
         return None
     path = segments[:-1]
@@ -2578,7 +2619,8 @@ def _interior_disconnect_scope(workflow: dict, to_node: Any) -> dict | None:
     instances = _definition_instance_count(workflow, str(host.get("type", "")))
     if instances > 1:
         raise ValueError(
-            f"subgraph {'/'.join(path)} shares its definition {definition.get('id')} with "
+            f"subgraph {node_address.format_execution_id(path)} shares its definition "
+            f"{definition.get('id')} with "
             f"{instances} instances, so disconnecting a link inside it would rewire all {instances} at once — "
             "disconnect refuses that; edit a single-instance copy (unpack or duplicate the subgraph in the editor)"
         )
@@ -2592,12 +2634,9 @@ def _interior_delete_scope(workflow: dict, node_id: Any) -> dict | None:
     text = str(node_id)
     if _find_by_str(workflow, text) is not None:
         return None
-    if _engine._SUBGRAPH_PATH_SEP in text:
-        segments = _engine.split_node_path(workflow, text)
-    elif ":" in text:
-        segments = text.split(":")
-    else:
+    if not node_address.contains_separator(text):
         return None
+    segments = node_address.split_node_address(workflow, text)
     if len(segments) < 2:
         return None
     path = segments[:-1]
@@ -2621,7 +2660,8 @@ def _interior_delete_scope(workflow: dict, node_id: Any) -> dict | None:
     instances = _definition_instance_count(workflow, str(host.get("type", "")))
     if instances > 1:
         raise ValueError(
-            f"subgraph {'/'.join(path)} shares its definition {definition.get('id')} with "
+            f"subgraph {node_address.format_execution_id(path)} shares its definition "
+            f"{definition.get('id')} with "
             f"{instances} instances, so deleting a node inside it would mutate all {instances} at once — "
             "delete-node refuses that; edit a single-instance copy (unpack or duplicate the subgraph in the editor)"
         )
@@ -2644,8 +2684,9 @@ def _interior_delete_scope(workflow: dict, node_id: Any) -> dict | None:
     ]
     if backed:
         raise ValueError(
-            f"node {'/'.join([*path, target_id])} backs the promoted widget(s) {sorted(set(backed))} of subgraph "
-            f"{'/'.join(path)}; deleting it would shift the subgraph's remaining widget values onto the wrong "
+            f"node {node_address.format_execution_id([*path, target_id])} backs the promoted widget(s) "
+            f"{sorted(set(backed))} of subgraph {node_address.format_execution_id(path)}; deleting it would "
+            f"shift the subgraph's remaining widget values onto the wrong "
             "inputs — delete-node refuses that; remove the promotion in the editor first"
         )
     return {
@@ -2719,15 +2760,17 @@ def _connect_interior(
     in_idx, grow = _resolve_input_target(dst, graph, to_slot, link_type)
     if grow is not None or in_idx is None:
         raise ValueError(
-            f"input {to_slot!r} of interior node {'/'.join(scope['path'])}/{dst.get('id')} is not an input slot "
+            f"input {to_slot!r} of interior node "
+            f"{node_address.format_execution_id([*scope['path'], dst.get('id')])} is not an input slot "
             "the node lists; inside a subgraph connect can only wire an existing input"
         )
     dst_type = (dst.get("inputs") or [])[in_idx].get("type")
     if not _input_accepts(link_type, (dst.get("inputs") or [])[in_idx]):
         raise ValueError(
-            f"type mismatch: {link_type} output of node {'/'.join(scope['path'])}/{src.get('id')} cannot connect "
+            f"type mismatch: {link_type} output of node "
+            f"{node_address.format_execution_id([*scope['path'], src.get('id')])} cannot connect "
             f"to {dst_type} input {(dst.get('inputs') or [])[in_idx].get('name')!r} of node "
-            f"{'/'.join(scope['path'])}/{dst.get('id')}"
+            f"{node_address.format_execution_id([*scope['path'], dst.get('id')])}"
         )
     op = _new_op(
         "connect",
@@ -2755,7 +2798,7 @@ def _disconnect_interior(
     in_idx = _resolve_input_slot(dst, graph, to_slot)
     inp = (dst.get("inputs") or [])[in_idx]
     link_id = inp.get("link")
-    address = f"{'/'.join(scope['path'])}/{dst.get('id')}"
+    address = node_address.format_execution_id([*scope["path"], dst.get("id")])
     if link_id is None:
         raise ValueError(f"input {to_slot!r} on interior node {address} is not connected")
 
@@ -3208,7 +3251,13 @@ def delete_node(
 ) -> tuple[dict, dict]:
     """Delete a node, enriching a not-found error with the list of node ids that
     exist (see :func:`_enrich_resolution_error`)."""
+    _refuse_ambiguous(workflow, node_id)
     node_id = _template_id(workflow, node_id, graph)
+    return delete_resolved_node(workflow, graph, node_id, actor=actor, base_version=base_version)
+
+
+def delete_resolved_node(workflow: dict, graph, node_id: Any, *, actor: str, base_version: int) -> tuple[dict, dict]:
+    """Delete a preflighted target without expanding a now-missing literal again."""
     try:
         return _delete_node_impl(workflow, graph, node_id, actor=actor, base_version=base_version)
     except ValueError as e:
@@ -3788,6 +3837,59 @@ def _split_ref_slot(spec_val: str, aliases: dict[str, Any]) -> tuple[Any, Any]:
     return resolve_ref(node_part, aliases), slot
 
 
+def preflight_targets(workflow: dict, graph, *targets: Any, widget_spec: dict | None = None) -> tuple:
+    """Check literal and expanded targets before earlier edits can erase a collision."""
+    _refuse_ambiguous(workflow, *targets)
+    resolved = _template_ids(workflow, graph, *targets)
+    for target in targets:
+        matches = inserted_candidates(workflow, target)
+        if not matches:
+            continue
+        literal = _find_by_str(workflow, str(target)) is not None
+        if literal and widget_spec is None:
+            continue
+        try:
+            if len(matches) > 1:
+                raise node_address.AmbiguousNodeAddress(str(target), [[match] for match in matches])
+            _refuse_ambiguous(workflow, matches[0])
+        except node_address.AmbiguousNodeAddress as collision:
+            if not literal or widget_spec is None:
+                raise
+            # Only probe when a retry would be ambiguous. Use the real
+            # widget validation on a copy so valid literal writes still win.
+            try:
+                _set_widget_impl(
+                    copy.deepcopy(workflow),
+                    graph,
+                    target,
+                    widget_spec["widget"],
+                    widget_spec["value"],
+                    actor="cli",
+                    base_version=0,
+                )
+            except (NoteTextNotWritable, node_address.AmbiguousNodeAddress):
+                raise
+            except ValueError:
+                raise collision from None
+    return resolved
+
+
+def _original_targets(spec: dict, aliases: set[str]):
+    kind = spec.get("op")
+    if kind in ("connect", "disconnect"):
+        keys = ("from", "to") if kind == "connect" else ("to",)
+        refs = [str(spec[key]).partition(".")[0] for key in keys if key in spec]
+    elif kind in ("delete_node", "set_widget", "set_node_field", "set_dynamic_group_rows"):
+        refs = [spec.get("node", spec.get("node_id"))]
+    else:
+        return
+    for ref in refs:
+        if isinstance(ref, str) and ref.removeprefix("$") in aliases:
+            continue
+        if isinstance(ref, (str, int)):
+            yield resolve_ref(ref, {})
+
+
 def apply_specs(
     workflow: dict, graph, specs: list, *, actor: str = "cli", base_version: int = 0
 ) -> tuple[dict, list, dict]:
@@ -3837,7 +3939,22 @@ def apply_specs(
     ops: list[dict] = []
     replaced: dict[tuple, bool] = {}
     input_targets: set[str] = set()
+    pinned_deletes: dict[int, Any] = {}
     try:
+        if workflow.get("nodes"):
+            declared: set[str] = set()
+            for i, spec in enumerate(specs):
+                if not isinstance(spec, dict):
+                    continue
+                if spec.get("op") == "add_node" and isinstance(spec.get("as"), str):
+                    declared.add(spec["as"])
+                if targets := list(_original_targets(spec, declared)):
+                    widget_spec = (
+                        spec if spec.get("op") == "set_widget" and "widget" in spec and "value" in spec else None
+                    )
+                    resolved = preflight_targets(workflow, graph, *targets, widget_spec=widget_spec)
+                    if spec.get("op") == "delete_node" and "node" in spec:
+                        pinned_deletes[i] = resolved[0]
         for i, spec in enumerate(specs):
             if not isinstance(spec, dict) or "op" not in spec:
                 raise ValueError(f"spec #{i} must be an object with an 'op' field")
@@ -3846,6 +3963,11 @@ def apply_specs(
             # wrap it so the batch/recipe caller learns WHICH spec and op are malformed.
             try:
                 if kind == "add_node":
+                    if "path" in spec:
+                        raise ValueError(
+                            f"spec #{i} (add_node): `path` is unsupported. The CLI can only add nodes at the top level. "
+                            "To add a node inside a subgraph, use the ComfyUI editor."
+                        )
                     # `add_node(text=None)` means "omitted" (empty note). A recipe that
                     # spells out `"text": null` is malformed, not shorthand for "" — the
                     # documented rule is that non-string text raises. Catch it here
@@ -3923,9 +4045,14 @@ def apply_specs(
                         base_version=base_version,
                     )
                 elif kind == "delete_node":
-                    workflow, op = delete_node(
-                        workflow, graph, resolve_ref(spec["node"], aliases), actor=actor, base_version=base_version
-                    )
+                    if i in pinned_deletes:
+                        workflow, op = delete_resolved_node(
+                            workflow, graph, pinned_deletes[i], actor=actor, base_version=base_version
+                        )
+                    else:
+                        workflow, op = delete_node(
+                            workflow, graph, resolve_ref(spec["node"], aliases), actor=actor, base_version=base_version
+                        )
                 elif kind == "define_subgraph":
                     workflow, op = define_subgraph(
                         workflow,
@@ -3983,6 +4110,14 @@ def apply_specs(
         # whole batch, so nothing this loop wrote survives.
         if len(ops) > _MAX_OPS_PER_BATCH:
             raise ValueError(f"malformed_op: batch mints {len(ops)} ops, more than the {_MAX_OPS_PER_BATCH}-op limit")
+    except node_address.AmbiguousNodeAddress as e:
+        # An undecidable TARGET, not a bad value: keep its registered code and
+        # the competing readings, and stamp the same batch position the other
+        # refusals carry. Nothing is written either way.
+        e.spec_index = i  # type: ignore[attr-defined]
+        e.spec_op = spec.get("op") if isinstance(spec, dict) else None  # type: ignore[attr-defined]
+        e.applied_count = 0  # type: ignore[attr-defined]
+        raise
     except (NotBatchableError, DeprecatedNodeType):
         # Already carries a registered code and a hint that says what to do
         # instead — don't wrap it into a generic hint.
@@ -5047,7 +5182,7 @@ def _write_target(op: dict) -> tuple:
     kind = op["op"]
     if kind == "set_widget":
         # Subgraph writes target the resolved interior path so the flat promoted
-        # form (``57.text``) and the nested form (``57/27.text``) that land on the
+        # form (``57.text``) and the nested form (``57:27.text``) that land on the
         # same interior widget share one write target (converge, not clobber).
         if op.get("path"):
             return ("widget", tuple(str(s) for s in op["path"]), op["inner_widget"])

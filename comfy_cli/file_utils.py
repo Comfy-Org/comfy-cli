@@ -6,6 +6,7 @@ import pathlib
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -362,6 +363,8 @@ def _poll_aria2_download(download, progress_callback: ProgressCallback | None = 
         TransferSpeedColumn,
     )
 
+    from comfy_cli.output.renderer import get_renderer
+
     with Progress(
         "[progress.description]{task.description}",
         BarColumn(),
@@ -369,6 +372,8 @@ def _poll_aria2_download(download, progress_callback: ProgressCallback | None = 
         TransferSpeedColumn(),
         TimeRemainingColumn(),
         transient=True,
+        # stdout in pretty mode, stderr under --json (keeps the envelope clean)
+        console=get_renderer().console(),
     ) as progress:
         task = progress.add_task("Downloading...", total=None)
 
@@ -931,6 +936,14 @@ def _download_file_httpx(
             raise
 
 
+def _pretty_output() -> bool:
+    """Whether the active renderer is in pretty (human) mode. Imported lazily:
+    ``comfy_cli.output.renderer`` must not become an import-time dependency here."""
+    from comfy_cli.output.renderer import get_renderer
+
+    return get_renderer().is_pretty()
+
+
 def download_file(
     url: str,
     local_filepath: pathlib.Path,
@@ -1007,8 +1020,22 @@ def download_file(
                 _report_progress(progress_callback, 0, None)
             if attempt < _DOWNLOAD_MAX_RETRIES - 1:
                 wait = _DOWNLOAD_RETRY_BACKOFF * (attempt + 1)
-                print(f"Download error (attempt {attempt + 1}/{_DOWNLOAD_MAX_RETRIES}): {_friendly_network_error(exc)}")
-                print(f"Retrying in {wait}s...")
+                # stderr outside pretty mode: in --json/--ndjson stdout carries only
+                # the envelope, and a retry that then succeeds must not corrupt it.
+                # With no stderr at all the notice is dropped: `print(file=None)`
+                # would fall back to stdout.
+                pretty = _pretty_output()
+                retry_stream = sys.stdout if pretty else sys.stderr
+                if retry_stream is not None:
+                    try:
+                        print(
+                            f"Download error (attempt {attempt + 1}/{_DOWNLOAD_MAX_RETRIES}): {_friendly_network_error(exc)}",
+                            file=retry_stream,
+                        )
+                        print(f"Retrying in {wait}s...", file=retry_stream)
+                    except (OSError, ValueError):
+                        # A closed diagnostic stream must not cancel the next attempt.
+                        pass
                 time.sleep(wait)
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             # Non-retriable httpx errors (e.g. UnsupportedProtocol, TooManyRedirects,

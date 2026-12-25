@@ -281,14 +281,14 @@ def _in_subgraph(graph) -> dict:
 
 
 def test_interior_write_to_a_hidden_sub_widget_is_refused(graph):
-    """An interior address (`57/7.<widget>`) gets the same refusal as a
+    """An interior address (`57:7.<widget>`) gets the same refusal as a
     top-level one. It used to record an op and write nothing."""
     wf = _in_subgraph(graph)
     with pytest.raises(ValueError) as exc:
-        workflow_ops.set_widget(wf, graph, "57/7", "model.prompt_expansion_mode", "quality")
+        workflow_ops.set_widget(wf, graph, "57:7", "model.prompt_expansion_mode", "quality")
     msg = str(exc.value)
     assert "'MiniMax H3 Max'" in msg and "'MiniMax H3'" in msg, msg
-    assert "57/7.model" in msg, f"must name the interior selector address: {msg}"
+    assert "57:7.model" in msg, f"must name the interior selector address: {msg}"
 
 
 def test_replayed_hidden_sub_widget_stays_retryable_without_forking(graph):
@@ -299,7 +299,7 @@ def test_replayed_hidden_sub_widget_stays_retryable_without_forking(graph):
         "set_widget",
         "agent",
         1,
-        node_id="57/7",
+        node_id="57:7",
         widget="model.prompt_expansion_mode",
         value="quality",
         path=["57", "7"],
@@ -413,8 +413,8 @@ def test_materializing_a_missing_selector_fills_plain_widget_defaults():
 
 def test_interior_write_succeeds_once_the_revealing_option_is_selected(graph):
     wf = _in_subgraph(graph)
-    wf, _ = workflow_ops.set_widget(wf, graph, "57/7", "model", "MiniMax H3 Max")
-    wf, op = workflow_ops.set_widget(wf, graph, "57/7", "model.prompt_expansion_mode", "quality")
+    wf, _ = workflow_ops.set_widget(wf, graph, "57:7", "model", "MiniMax H3 Max")
+    wf, op = workflow_ops.set_widget(wf, graph, "57:7", "model.prompt_expansion_mode", "quality")
     assert op["value"] == "quality"
     assert op["old"] == "balanced", op
 

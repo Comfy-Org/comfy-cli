@@ -2041,11 +2041,11 @@ class TestFrontendParity:
         result = convert_ui_to_api(workflow, object_info)
         assert result["2"]["inputs"]["images"] == ["1", 0]
 
-    def test_bypass_falls_back_to_first_linked_input_when_types_mismatch(self, object_info):
-        # SethRobinson's reference converter falls back to the first connected
-        # input regardless of type when no type-compatible match exists. We
-        # match that behavior so users who bypass a non-passthrough node still
-        # get a wired connection — the executor will surface any type error.
+    def test_bypass_drops_input_when_no_input_type_matches(self, object_info):
+        # The frontend's bypassInputIndex returns -1 when no input of the
+        # bypassed node connects to its output type, and the link resolves to
+        # nothing. Forwarding the first linked input regardless of type handed
+        # a LATENT to an IMAGE consumer (comfy-cli#1350, comfy-mcp#302).
         workflow = {
             "nodes": [
                 _node(1, "EmptyLatentImage", outputs=[{"links": [1]}], widgets=[512, 512, 1]),
@@ -2065,10 +2065,31 @@ class TestFrontendParity:
             "links": [[1, 1, 0, 99, 0, "LATENT"], [2, 99, 0, 2, 0, "IMAGE"]],
         }
         result = convert_ui_to_api(workflow, object_info)
-        # First-linked-input fallback wires PreviewImage to node 1 even though
-        # types don't match — preserves the user's intent rather than dropping
-        # the edge silently.
-        assert result["2"]["inputs"]["images"] == ["1", 0]
+        assert "99" not in result
+        assert "images" not in result["2"]["inputs"]
+
+    def test_bypass_type_mismatch_into_any_typed_input_is_dropped(self, object_info):
+        # comfy-mcp#302 shape: the bypassed VAEDecode feeds an ``*``-typed
+        # switch input. The switch must not receive the upstream LATENT.
+        workflow = {
+            "nodes": [
+                _node(1, "EmptyLatentImage", outputs=[{"links": [1]}], widgets=[512, 512, 1]),
+                _node(
+                    99,
+                    "VAEDecode",
+                    inputs=[
+                        {"name": "samples", "type": "LATENT", "link": 1},
+                        {"name": "vae", "type": "VAE", "link": None},
+                    ],
+                    outputs=[{"name": "IMAGE", "type": "IMAGE", "links": [2]}],
+                    mode=4,
+                ),
+                _node(2, "PreviewImage", inputs=[{"name": "images", "type": "*", "link": 2}]),
+            ],
+            "links": [[1, 1, 0, 99, 0, "LATENT"], [2, 99, 0, 2, 0, "*"]],
+        }
+        result = convert_ui_to_api(workflow, object_info)
+        assert "images" not in result["2"]["inputs"]
 
     def test_muted_node_does_not_leave_dangling_reference(self, object_info):
         # Intentional divergence from SethRobinson, who leaves a stray
@@ -3044,7 +3065,7 @@ class TestSubgraphExpansion:
         assert result["100:50"]["inputs"]["images"] == ["7", 0]
         assert result["100:51"]["inputs"]["width"] == 768
         [message] = [r.getMessage() for r in caplog.records if "widgets_values_named" in r.getMessage()]
-        assert "Node 100/51 (EmptyLatentImage) widget 'width'" in message
+        assert "Node 100:51 (EmptyLatentImage) widget 'width'" in message
 
 
 class TestAbsentOptionalWidgetsAreNotSynthesized:

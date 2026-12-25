@@ -105,7 +105,7 @@ def init_cmd(
         str | None,
         typer.Option(
             "--where",
-            help="Default backend for this project (local|cloud). Omitted: auto-detect "
+            help="Default backend for this project (local|cloud|deployment:<id>). Omitted: auto-detect "
             "(cloud if cloud credentials are configured, else local).",
         ),
     ] = None,
@@ -117,12 +117,19 @@ def init_cmd(
 
     try:
         # project_value=None: a project can't govern its own init; resolve from
-        # flag → env → config → auto-detect, same chain every routed command uses.
+        # flag → global_flag → env → auto-detect.
         decision = where_module.resolve(flag=where, project_value=None)
+    except where_module.WhereUnsupportedError as e:
+        raise where_module.where_error_exit(e, command="project init", supported=("local", "cloud")) from e
+    except where_module.WhereInvalidError as e:
+        if "targets" in e.details or e.deployment_like:
+            raise where_module.where_error_exit(e, command="project init", supported=("local", "cloud")) from e
+        renderer.error(code="invalid_argument", message=str(e))
+        raise typer.Exit(code=1) from e
     except ValueError as e:
         renderer.error(code="invalid_argument", message=str(e))
         raise typer.Exit(code=1) from e
-    default_where = decision.target.value
+    default_where = decision.raw
 
     existing = find_project(cwd)
     if existing is not None:
@@ -192,7 +199,7 @@ def assets_push_cmd(
         typer.Option(
             "--where",
             show_default=False,
-            help="Push target (local|cloud). Omitted: the usual chain — env, project default, config, auto.",
+            help="Push target (local|cloud|deployment:<id>). Omitted: the usual chain — env, project default, config, auto.",
         ),
     ] = None,
     force: Annotated[
@@ -202,13 +209,25 @@ def assets_push_cmd(
 ):
     """Sync ``assets/`` to the resolved target's input directory.
 
-    Uploads go through the server's ``/upload/image`` HTTP API only — the CLI
+    Uploads use ``/api/v2/assets`` on deployments and ``/upload/image`` elsewhere — the CLI
     never writes into a ComfyUI install's folders. Each pushed file is
     recorded in ``.comfy/assets.lock.json`` with its sha256 and the
     server-returned name; a file whose lock entry matches (same sha256 AND
     same target) is skipped unless ``--force``.
     """
+    from comfy_cli import where as where_module
+
     renderer = get_renderer()
+    try:
+        early_decision = where_module.resolve_default(flag=where)
+    except where_module.WhereUnsupportedError as e:
+        raise where_module.where_error_exit(e, command="assets push", supported=("local", "cloud")) from e
+    except where_module.WhereInvalidError as e:
+        if "targets" in e.details or e.deployment_like:
+            raise where_module.where_error_exit(e, command="assets push", supported=("local", "cloud")) from e
+        early_decision = None
+    except ValueError:
+        early_decision = None
     project = find_project()
     if project is None:
         renderer.error(
@@ -218,16 +237,26 @@ def assets_push_cmd(
         )
         raise typer.Exit(code=1)
 
-    try:
-        target = resolve_target(where=where)
-    except ValueError as e:
-        renderer.error(code="invalid_argument", message=str(e))
-        raise typer.Exit(code=1) from e
-    where_kind = target.kind
-    # Routing resolved — stamp it so the upload failures below name the backend
-    # this push targeted. The `project_not_found` and `invalid_argument` errors
-    # above precede the decision and stay `where: null`.
-    renderer.where = where_kind
+    deployment = None
+    receipt = {}
+    if early_decision and early_decision.is_deployment:
+        from comfy_cli.command.transfer import upload_deployment_input
+        from comfy_cli.deployment_target import load_context
+
+        renderer.where = None
+        deployment = load_context(early_decision, renderer=renderer, command="assets push")
+        where_kind = early_decision.raw
+        where_module.attach_deployment_target_fields(
+            receipt, decision=early_decision, catalog_result=deployment.catalog
+        )
+    else:
+        try:
+            target = resolve_target(where=where)
+        except ValueError as e:
+            renderer.error(code="invalid_argument", message=str(e))
+            raise typer.Exit(code=1) from e
+        where_kind = target.kind
+        renderer.where = where_kind
 
     assets_dir = project.root / "assets"
     lock_path = project.root / ".comfy" / "assets.lock.json"
@@ -248,7 +277,10 @@ def assets_push_cmd(
             current.append(name)
             continue
         try:
-            result = _upload_file(path, target, overwrite=True)
+            if deployment:
+                result = upload_deployment_input(path, deployment, command="assets push")
+            else:
+                result = _upload_file(path, target, overwrite=True)
         except urllib.error.HTTPError as e:
             renderer.error(
                 code="upload_failed",
@@ -268,7 +300,10 @@ def assets_push_cmd(
             "pushed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "where": where_kind,
         }
-        pushed.append({"name": name, "sha256": sha, "cloud_name": cloud_name, "size": size})
+        entry = {"name": name, "sha256": sha, "cloud_name": cloud_name, "size": size}
+        if deployment:
+            entry["asset_id"] = lock_assets[name]["asset_id"] = result["asset_id"]
+        pushed.append(entry)
 
     if pushed:
         _write_assets_lock(lock_path, lock_assets)
@@ -279,6 +314,7 @@ def assets_push_cmd(
         rprint(f"[dim]{len(pushed)} pushed, {skipped} skipped ({where_kind}) → {lock_path}[/dim]")
     renderer.emit(
         {
+            **receipt,
             "pushed": pushed,
             "current": current,
             "skipped": skipped,

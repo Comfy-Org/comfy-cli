@@ -1,1 +1,0 @@
-- **Breaking:** `knowledge pick` and search enrichment now exclude the opposite conversion for explicit directions such as “video to image”. A reversed match can now yield a zero hit or a different capability.

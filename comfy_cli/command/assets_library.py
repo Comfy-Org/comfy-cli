@@ -164,7 +164,7 @@ def ls_cmd(
     import urllib.parse
 
     renderer = get_renderer()
-    target = cloud_target_or_local_error(where, renderer)
+    target = cloud_target_or_local_error(where, renderer, command="assets library ls")
 
     # `capped_total=false` asks Comfy Cloud for the exact `total` this command
     # forwards; without it the server may answer with a capped count.
@@ -292,7 +292,7 @@ def ensure_cmd(
     import urllib.error
 
     renderer = get_renderer()
-    target = cloud_target_or_local_error(where, renderer)
+    target = cloud_target_or_local_error(where, renderer, command="assets library ensure")
 
     tag_list = [t.strip() for t in tags.split(",") if t.strip()] or ["input"]
     url = target.url("assets/from-hash")
@@ -1160,6 +1160,9 @@ def run_upload(
         return typer.Exit(code=1)
 
     renderer = get_renderer()
+    from comfy_cli import where as where_module
+
+    where_module.resolve_default_or_exit(where, command=command, supported=("cloud", "deployment"))
     refusal = _local_refusal(file)
     if refusal is not None:
         raise refuse(*refusal)
@@ -1169,7 +1172,7 @@ def run_upload(
         if m is None:
             raise refuse("bad_expected_sha256", f"--expected-sha256 {expected_sha256!r} is not a 64-hex SHA-256")
         approved = m.group(1).lower()
-    target = cloud_target_or_local_error(where, renderer)
+    target = cloud_target_or_local_error(where, renderer, command=command)
     # A stored sign-in's token can expire during the PUT, so completion and
     # polling keep it fresh, but only from the same sign-in: Comfy Cloud files the
     # staged bytes and the task under the user and workspace that started them.
@@ -1691,7 +1694,7 @@ def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, fol
     return typer.Exit(code=1)
 
 
-def run_import(url: str, folder: str, *, shown_url: str, command: str) -> None:
+def run_import(url: str, folder: str, *, shown_url: str, command: str, where: str = "cloud") -> None:
     """Import the model at ``url`` into ``folder`` of the Comfy Cloud model library, server side.
 
     POST /api/assets/download answers 200 with the asset when Comfy Cloud
@@ -1727,7 +1730,11 @@ def run_import(url: str, folder: str, *, shown_url: str, command: str) -> None:
         )
 
     where_module.cloud_preflight_or_exit()
-    target = cloud_target_or_local_error("cloud", renderer)
+    target = (
+        cloud_target_or_local_error(where, renderer)
+        if where == "cloud"
+        else cloud_target_or_local_error(where, renderer, command=command)
+    )
     sign_in = (
         DataPlaneToken.for_target_token(
             target.auth_token, base_url=target.base_url, allow_clear=True, same_account=True

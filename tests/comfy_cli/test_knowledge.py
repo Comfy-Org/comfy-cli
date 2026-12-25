@@ -1565,6 +1565,29 @@ class TestCli:
         assert "fits" not in y
         _validate(env["data"])
 
+    def test_empty_fits_match_between_pick_cli_and_attached_model_rows(self, tmp_path, monkeypatch, capsys):
+        models = {
+            "empty": {"id": "empty", "aliases": ["Empty Fits Model"], "fits": {}},
+            "absent": {"id": "absent", "aliases": ["Absent Fits Model"]},
+        }
+        cap = {"id": "c", "picks": [{"model": "empty", "rank": 1}, {"model": "absent", "rank": 2}]}
+        path = tmp_path / "k.json"
+        path.write_text(json.dumps({"models": models, "capabilities": {"c": cap}}))
+        monkeypatch.setenv(knowledge.ENV_FILE, str(path))
+
+        rc, env = _run(["pick", "c"], capsys)
+        assert rc == 0
+        picks = {entry["model"]: entry for entry in env["data"]["picks"]}
+        assert picks["empty"]["fits"] == {}
+        assert "fits" not in picks["absent"]
+        _validate(env["data"])
+
+        payload: dict = {}
+        knowledge.attach(payload, queries=["Empty Fits Model", "Absent Fits Model"])
+        attached = {entry["id"]: entry for entry in payload["knowledge"]["models"]}
+        assert attached["empty"]["fits"] == {}
+        assert "fits" not in attached["absent"]
+
     def test_resolve_pretty_tolerates_malformed_row_fields(self, tmp_path, monkeypatch, pretty_no_stdout):
         p = tmp_path / "k.json"
         p.write_text(json.dumps({"models": {"m": {"id": "m", "best_for": 5, "pitfalls": "ouch"}}}))

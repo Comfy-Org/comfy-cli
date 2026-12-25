@@ -18,11 +18,75 @@ import typer
 _MAX_BODY_BYTES = 64 * 1024 * 1024
 
 
-def cloud_target_or_local_error(where: str | None, renderer):
-    """Resolve a cloud Target, or emit ``cloud_only_command`` for a non-cloud target."""
+def deployment_workspace(decision, renderer, *, command: str):
+    """Use the authenticated workspace that resolved the deployment, never a local fallback."""
+    import http.client
+
+    from comfy_cli import where
+    from comfy_cli.cloud_own_models import deployment_store_target
+    from comfy_cli.deploy_api_errors import DeployAPIError
+    from comfy_cli.deployment_target import load_context
+
+    renderer.where = None
+    context = load_context(decision, renderer=renderer, command=command)
+    receipt = where.attach_deployment_target_fields(
+        renderer.deployment_receipt, decision=decision, catalog_result=context.catalog
+    )
+    try:
+        target = deployment_store_target(context.deployment_id, context.endpoint_origin)
+        # A sign-in may have changed while the deployment was being resolved.
+        if (
+            not (target.api_key or target.auth_token)
+            or (target.api_key or target.auth_token) != context.token.current()
+        ):
+            raise DeployAPIError(
+                "deploy_forbidden",
+                "The Cloud credential changed during deployment lookup. Retry with the same account.",
+            )
+
+        def identity(*parts):
+            _, body = http_request(target.url(*parts), target, strict_json=True, follow_redirects=False)
+            value = body.get("id") if isinstance(body, dict) else None
+            if not isinstance(value, str) or not value.strip():
+                raise DeployAPIError("deploy_server_error", "Cloud did not identify the account or workspace.")
+            return value
+
+        workspace_id = identity("workspaces", "current")
+        dep = context.catalog.deployment
+        expected = dep.get("workspaceId") or dep.get("workspace_id")
+        if expected and expected != workspace_id:
+            raise DeployAPIError("deploy_forbidden", "This deployment belongs to another workspace.")
+        account_id = identity("user")
+    except DeployAPIError as exc:
+        where.emit_deployment_preflight_error(
+            renderer, exc, decision=decision, command=command, catalog_result=context.catalog
+        )
+        raise typer.Exit(1) from exc
+    except (OSError, http.client.HTTPException, ResponseUnparseable) as exc:
+        status = getattr(exc, "code", None)
+        renderer.error(
+            code="deploy_forbidden" if status == 403 else "cloud_http_error",
+            message="Could not verify the deployment workspace and Cloud account.",
+            details={"status": status},
+        )
+        raise typer.Exit(1) from exc
+    receipt.update(workspace_id=workspace_id, account_id=account_id)
+    if renderer.is_pretty():
+        from comfy_cli.output.sanitize import sanitize_markup
+
+        renderer.info(f"Workspace {sanitize_markup(workspace_id)} · Cloud account {sanitize_markup(account_id)}")
+    return target
+
+
+def cloud_target_or_local_error(where: str | None, renderer, *, command: str = ""):
+    """Resolve a cloud or deployment workspace Target, or ``cloud_only_command`` for local."""
+    from comfy_cli import where as where_module
     from comfy_cli.target import resolve_target
 
-    target = resolve_target(where=where)
+    decision = where_module.resolve_default_or_exit(where, command=command, supported=("cloud",))
+    if decision.is_deployment:
+        return deployment_workspace(decision, renderer, command=command)
+    target = resolve_target(where=decision.raw)
     if not target.is_cloud:
         renderer.error(
             code="cloud_only_command",

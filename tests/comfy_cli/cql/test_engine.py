@@ -4921,6 +4921,142 @@ class TestMatchTypeWildcard:
         assert not is_wildcard_type("")
 
 
+class TestMatchTypeGroupMismatch:
+    """A match-type group (the If/Else switch's on_true/on_false) resolves to
+    one concrete type. INT on one input and FLOAT on the other passed every
+    edge check and validated clean; the frontend then refused the links on
+    load ("invalid connection")."""
+
+    @staticmethod
+    def _object_info() -> dict[str, Any]:
+        matchtype = ["COMFY_MATCHTYPE_V3", {"template": {"template_id": "switch", "allowed_types": "*"}}]
+        return {
+            "PrimitiveInt": {
+                "input": {"required": {"value": ["INT", {}]}},
+                "input_order": {"required": ["value"]},
+                "output": ["INT"],
+                "output_name": ["INT"],
+                "name": "PrimitiveInt",
+            },
+            "PrimitiveFloat": {
+                "input": {"required": {"value": ["FLOAT", {}]}},
+                "input_order": {"required": ["value"]},
+                "output": ["FLOAT"],
+                "output_name": ["FLOAT"],
+                "name": "PrimitiveFloat",
+            },
+            "MathAny": {
+                "input": {"required": {}},
+                "input_order": {"required": []},
+                "output": ["INT,FLOAT"],
+                "output_name": ["value"],
+                "name": "MathAny",
+            },
+            "ComfySwitchNode": {
+                "input": {"required": {"switch": ["BOOLEAN", {}], "on_false": matchtype, "on_true": matchtype}},
+                "input_order": {"required": ["switch", "on_false", "on_true"]},
+                "output": ["COMFY_MATCHTYPE_V3"],
+                "output_name": ["output"],
+                "output_matchtypes": ["switch"],
+                "name": "ComfySwitchNode",
+            },
+            "PreviewAny": {
+                "input": {"required": {"source": ["*", {}]}},
+                "input_order": {"required": ["source"]},
+                "output": [],
+                "output_name": [],
+                "output_node": True,
+                "name": "PreviewAny",
+            },
+        }
+
+    @pytest.fixture
+    def graph(self) -> Graph:
+        return Graph.from_object_info(self._object_info())
+
+    @staticmethod
+    def _wf(on_true: list, on_false: list) -> dict[str, Any]:
+        return {
+            "1": {"class_type": "PrimitiveInt", "inputs": {"value": 1}},
+            "2": {"class_type": "PrimitiveFloat", "inputs": {"value": 1.5}},
+            "3": {"class_type": "MathAny", "inputs": {}},
+            "4": {
+                "class_type": "ComfySwitchNode",
+                "inputs": {"switch": True, "on_true": on_true, "on_false": on_false},
+            },
+            "5": {"class_type": "PreviewAny", "inputs": {"source": ["4", 0]}},
+        }
+
+    @staticmethod
+    def _found(result: dict) -> list[dict]:
+        return [w for w in result["warnings"] if w["code"] == "matchtype_group_mismatch"]
+
+    def test_int_and_float_in_one_switch_is_flagged(self, graph: Graph):
+        result = graph.validate_workflow(self._wf(["1", 0], ["2", 0]))
+        found = self._found(result)
+        assert len(found) == 1
+        assert found[0]["node_id"] == "4"
+        assert "INT" in found[0]["message"] and "FLOAT" in found[0]["message"]
+        assert found[0]["class_type"] == "ComfySwitchNode"
+        # Advisory only: the server runs whichever branch is taken.
+        assert result["valid"] is True
+
+    def test_same_type_in_both_inputs_is_clean(self, graph: Graph):
+        assert self._found(graph.validate_workflow(self._wf(["1", 0], ["1", 0]))) == []
+
+    def test_union_overlap_is_compatible(self, graph: Graph):
+        assert self._found(graph.validate_workflow(self._wf(["3", 0], ["2", 0]))) == []
+
+    def test_one_input_unlinked_is_clean(self, graph: Graph):
+        wf = self._wf(["1", 0], ["2", 0])
+        del wf["4"]["inputs"]["on_false"]
+        assert self._found(graph.validate_workflow(wf)) == []
+
+    def test_conflict_behind_a_union_member_is_flagged(self):
+        """INT,FLOAT then INT then FLOAT: each pair with the first overlaps, but
+        INT and FLOAT cannot share one type."""
+        oi = self._object_info()
+        matchtype = oi["ComfySwitchNode"]["input"]["required"]["on_true"]
+        oi["Switch3"] = {
+            "input": {"required": {"a": matchtype, "b": matchtype, "c": matchtype}},
+            "input_order": {"required": ["a", "b", "c"]},
+            "output": ["COMFY_MATCHTYPE_V3"],
+            "output_name": ["output"],
+            "name": "Switch3",
+        }
+        g = Graph.from_object_info(oi)
+        wf = {
+            "1": {"class_type": "PrimitiveInt", "inputs": {"value": 1}},
+            "2": {"class_type": "PrimitiveFloat", "inputs": {"value": 1.5}},
+            "3": {"class_type": "MathAny", "inputs": {}},
+            "4": {"class_type": "Switch3", "inputs": {"a": ["3", 0], "b": ["1", 0], "c": ["2", 0]}},
+            "5": {"class_type": "PreviewAny", "inputs": {"source": ["4", 0]}},
+        }
+        found = self._found(g.validate_workflow(wf))
+        assert len(found) == 1
+        assert found[0]["field"] == "c"
+        assert "Switch3 node 4" in found[0]["message"]
+
+    def test_wildcard_inside_a_union_source_is_not_compared(self):
+        oi = self._object_info()
+        oi["MathAny"]["output"] = ["INT,*"]
+        g = Graph.from_object_info(oi)
+        assert self._found(g.validate_workflow(self._wf(["3", 0], ["2", 0]))) == []
+        assert len(self._found(g.validate_workflow(self._wf(["1", 0], ["2", 0])))) == 1
+
+    def test_non_dict_inputs_does_not_raise(self, graph: Graph):
+        wf = self._wf(["1", 0], ["2", 0])
+        wf["4"]["inputs"] = "not-a-dict"
+        result = graph.validate_workflow(wf)
+        assert self._found(result) == []
+
+    def test_wildcard_source_is_not_compared(self, graph: Graph):
+        wf = self._wf(["1", 0], ["2", 0])
+        wf["6"] = {"class_type": "ComfySwitchNode", "inputs": {"switch": True, "on_true": ["2", 0]}}
+        wf["4"]["inputs"]["on_false"] = ["6", 0]
+        assert self._found(graph.validate_workflow(wf)) == []
+
+
 class TestMultiTypeEdge:
     """A socket type is a COMMA-SEPARATED UNION in ComfyUI: ``INT,FLOAT`` on a
     math node's operand, ``MESH,FILE_3D_GLB,FILE_3D_GLTF,…`` on a 3D importer.
@@ -6095,3 +6231,51 @@ class TestDefaultInputMigration:
         # shape the doc host stores must not move in this change.
         graph = Graph.from_object_info(copy.deepcopy(self.OBJECT_INFO))
         assert graph.widget_order("Adapter") == ["scheduler", "steps", "seed_override", "cfg"]
+
+
+class TestAdmittedValuesAreNotNormalizationTargets:
+    """A value admitted from the workspace library is an option of the input only
+    because a value named it, so basename normalization never rewrites another
+    value to it; the catalog's own options normalize as before."""
+
+    def _port(self):
+        from comfy_cli.cql.engine import Port
+
+        return Port(
+            name="ckpt_name",
+            type="COMBO",
+            enum_values=["sd_xl_base.safetensors", "sub/model_x.safetensors"],
+        )
+
+    def _admit(self, port, *values):
+        from comfy_cli.cql.engine import Graph
+
+        graph = Graph.from_object_info(
+            {
+                "CheckpointLoaderSimple": {
+                    "input": {"required": {"ckpt_name": [list(port.enum_values), {}]}},
+                    "input_order": {"required": ["ckpt_name"]},
+                    "output": ["MODEL"],
+                    "output_name": ["MODEL"],
+                    "category": "loaders",
+                    "display_name": "Load Checkpoint",
+                    "description": "",
+                    "output_node": False,
+                    "python_module": "nodes",
+                }
+            }
+        )
+        for v in values:
+            assert graph.admit_combo_value("CheckpointLoaderSimple", "ckpt_name", v)
+        return next(p for p in graph.node("CheckpointLoaderSimple").inputs if p.name == "ckpt_name")
+
+    def test_another_upload_with_the_same_basename_is_not_rewritten(self):
+        p = self._admit(self._port(), "team-a/custom.safetensors")
+        assert p.canonical_combo("team-b/custom.safetensors") is None
+        assert p.canonical_combo("TEAM-A/CUSTOM.SAFETENSORS") is None
+
+    def test_catalog_options_still_normalize_beside_an_admitted_value(self):
+        p = self._admit(self._port(), "team-a/custom.safetensors")
+        assert p.canonical_combo("checkpoints/sd_xl_base.safetensors") == "sd_xl_base.safetensors"
+        assert p.canonical_combo("model_x.safetensors") == "sub/model_x.safetensors"
+        assert p.canonical_combo("SD_XL_BASE.SAFETENSORS") == "sd_xl_base.safetensors"

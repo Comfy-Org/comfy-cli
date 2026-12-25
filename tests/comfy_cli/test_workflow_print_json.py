@@ -96,17 +96,17 @@ def test_subgraph_interior_once_per_instance(subgraph_graph):
     res = render_py(wf, subgraph_graph)
     nodes = _by_id(res)
     assert nodes["10"]["subgraph"] == inst["type"]
-    interior_10 = {i[3:] for i in nodes if i.startswith("10/") and i.count("/") == 1}
-    interior_900 = {i[4:] for i in nodes if i.startswith("900/") and i.count("/") == 1}
+    interior_10 = {i[3:] for i in nodes if i.startswith("10:") and i.count(":") == 1}
+    interior_900 = {i[4:] for i in nodes if i.startswith("900:") and i.count(":") == 1}
     assert interior_10 and interior_10 == interior_900
     for i in nodes:
-        if i.startswith("900/"):
+        if i.startswith("900:"):
             rec = nodes[i]
             for link in rec["links"].values():
-                assert link is None or link["node"].startswith("900/")
+                assert link is None or link["node"].startswith("900:")
             for p in rec["promoted"].values():
-                assert p["instance"] == rec["id"].rsplit("/", 1)[0]
-    assert any(r["promoted"] for r in res.nodes if r["id"].startswith("10/"))
+                assert p["instance"] == rec["id"].rsplit(":", 1)[0]
+    assert any(r["promoted"] for r in res.nodes if r["id"].startswith("10:"))
     # Every link points at a node the records hold.
     for r in res.nodes:
         for link in r["links"].values():
@@ -176,7 +176,7 @@ def assert_records_match_source(res) -> None:
         stmt = tree.body[0]
         name = stmt.targets[0].id
         rec = first[(current_def, name) if raw.startswith("    ") else name]
-        assert _LINE_ID.search(line[len(code) + 3 :]).group(1) == rec["id"].rsplit("/", 1)[-1]
+        assert _LINE_ID.search(line[len(code) + 3 :]).group(1) == rec["id"].rsplit(":", 1)[-1]
         call = stmt.value
         kws = {}
         for kw in call.keywords:
@@ -288,8 +288,8 @@ def test_promoted_widget_records_carry_the_input_label():
     assert nodes["3"]["widgets"] == {"value": 512, "value_1": 768}
     assert nodes["3"]["promoted"] == {}
     # Interior target and promotion address unchanged; the label is added.
-    assert nodes["3/1"]["promoted"] == {"value": {"instance": "3", "widget": "value", "label": "Width"}}
-    assert nodes["3/2"]["promoted"] == {"value": {"instance": "3", "widget": "value_1", "label": "Height"}}
+    assert nodes["3:1"]["promoted"] == {"value": {"instance": "3", "widget": "value", "label": "Width"}}
+    assert nodes["3:2"]["promoted"] == {"value": {"instance": "3", "widget": "value_1", "label": "Height"}}
     assert not any("_promoted_labels" in r for r in res.nodes)
     assert_records_match_source(res)
 
@@ -305,8 +305,8 @@ def test_promoted_widget_record_omits_a_missing_or_redundant_label(label):
     else:
         sg_input["label"] = label
     nodes = _by_id(render_py(wf, graph))
-    assert nodes["3/2"]["promoted"] == {"value": {"instance": "3", "widget": "value_1"}}
-    assert nodes["3/1"]["promoted"]["value"]["label"] == "Width"
+    assert nodes["3:2"]["promoted"] == {"value": {"instance": "3", "widget": "value_1"}}
+    assert nodes["3:1"]["promoted"]["value"]["label"] == "Width"
 
 
 def test_promoted_widget_label_follows_every_instance():
@@ -317,8 +317,8 @@ def test_promoted_widget_label_follows_every_instance():
     wf["nodes"].append(twin)
     nodes = _by_id(render_py(wf, graph))
     assert nodes["9"]["widgets"] == {"value": 64, "value_1": 32}
-    assert nodes["9/2"]["promoted"] == {"value": {"instance": "9", "widget": "value_1", "label": "Height"}}
-    assert nodes["3/2"]["promoted"] == {"value": {"instance": "3", "widget": "value_1", "label": "Height"}}
+    assert nodes["9:2"]["promoted"] == {"value": {"instance": "9", "widget": "value_1", "label": "Height"}}
+    assert nodes["3:2"]["promoted"] == {"value": {"instance": "3", "widget": "value_1", "label": "Height"}}
 
 
 @pytest.mark.parametrize("name", [None, ""])
@@ -332,7 +332,7 @@ def test_promoted_widget_label_uses_effective_fallback_name(name, label, expecte
         sg_input["name"] = name
     sg_input["label"] = label
     nodes = _by_id(render_py(wf, graph))
-    assert nodes["3/2"]["promoted"] == {"value": {"instance": "3", "widget": "slot1", **expected}}
+    assert nodes["3:2"]["promoted"] == {"value": {"instance": "3", "widget": "slot1", **expected}}
 
 
 @pytest.mark.parametrize("second_label", [None, "Height"])
@@ -354,7 +354,7 @@ def test_promoted_widgets_with_duplicate_input_names_keep_their_own_labels(secon
     other = {"instance": "3", "widget": "value"}
     if second_label is not None:
         other["label"] = second_label
-    assert nodes["3/1"]["promoted"] == {
+    assert nodes["3:1"]["promoted"] == {
         "value": {"instance": "3", "widget": "value", "label": "Width"},
         "other": other,
     }

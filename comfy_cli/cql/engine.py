@@ -26,6 +26,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from comfy_cli import node_address
 from comfy_cli.cql._net import is_loopback_host
 from comfy_cli.http import NoRedirectHandler, build_http_only_opener
 
@@ -133,6 +134,8 @@ ENUM_INLINE_MAX = 12
 ENUM_SUGGEST_MAX = 5
 
 _FULL_ENUM_OPTIONS: ContextVar[bool] = ContextVar("comfy_full_enum_options", default=False)
+_CLOUD_ASSET_RECEIPTS: ContextVar[list[dict[str, Any]] | None] = ContextVar("comfy_cloud_asset_receipts", default=None)
+_CLOUD_ASSET_HITS: ContextVar[list[Any] | None] = ContextVar("comfy_cloud_asset_hits", default=None)
 
 
 @contextmanager
@@ -144,6 +147,18 @@ def full_enum_options(enabled: bool = True) -> Iterator[None]:
         yield
     finally:
         _FULL_ENUM_OPTIONS.reset(token)
+
+
+@contextmanager
+def record_cloud_model_assets() -> Iterator[list[dict[str, Any]]]:
+    """Within this block, collect ``{node_id, class_type, field, value}`` rows for
+    values accepted via :meth:`Port.is_cloud_model_asset` without repeating the lookup."""
+    receipts: list[dict[str, Any]] = []
+    token = _CLOUD_ASSET_RECEIPTS.set(receipts)
+    try:
+        yield receipts
+    finally:
+        _CLOUD_ASSET_RECEIPTS.reset(token)
 
 
 def enum_option_fields(options: list, closest: list | None = None) -> dict[str, Any]:
@@ -332,6 +347,11 @@ class Port:
     # in the spec's ``options`` blocks and is NOT recoverable from the parsed
     # fields above. Output ports carry ``None``.
     raw_spec: Any = None
+    # Values admitted into this input by :meth:`Graph.admit_combo_value`: models the
+    # workspace's Comfy Cloud library holds, which the catalog does not list. They
+    # are options here only because a value naming one was admitted, so basename
+    # normalization never rewrites another value to one of them.
+    admitted_values: list[Any] = field(default_factory=list, compare=False)
 
     @property
     def is_socketless(self) -> bool:
@@ -780,7 +800,8 @@ class Port:
             return None
         opts = [str(e) for e in self.enum_values]
         s = str(value)
-        if s in opts:
+        admitted = {str(v) for v in self.admitted_values}
+        if s in opts or s in admitted:
             return None
         base = s.rsplit("/", 1)[-1].lower()
         matches = [o for o in opts if o.rsplit("/", 1)[-1].lower() == base]
@@ -1039,10 +1060,23 @@ class Port:
             if isinstance(value, float) and value.is_integer():
                 candidates.add(str(int(value)))
             enum_str = {str(e) for e in self.enum_values}
+            admitted_str = {str(v) for v in self.admitted_values}
+            cloud_asset = False
             if (
                 not (candidates & enum_str)
+                and not (candidates & admitted_str)
                 and not self._numeric_combo_member(value)
-                and not self.is_cloud_model_asset(value)
+            ):
+                cloud_asset = self.is_cloud_model_asset(value)
+                if cloud_asset:
+                    hits = _CLOUD_ASSET_HITS.get()
+                    if hits is not None:
+                        hits.append(value)
+            if (
+                not (candidates & enum_str)
+                and not (candidates & admitted_str)
+                and not self._numeric_combo_member(value)
+                and not cloud_asset
             ):
                 suggestions = self.suggest_combo(value, limit=ENUM_SUGGEST_MAX)
                 best = self.best_combo_match(value)
@@ -1068,7 +1102,7 @@ class Port:
                     warning["message"] += f" ({best!r} is the only option starting {lead!r})"
                 self._note_precision_sibling(warning, value)
                 warnings.append(warning)
-        elif self.type == "COMBO" and self.enum_declared:
+        elif self.type == "COMBO" and self.enum_declared and str(value) not in {str(v) for v in self.admitted_values}:
             # The server declared this field's choices and shipped NONE of them:
             # the folder backing it is empty — no models (or inputs) installed.
             # An empty option list is STRONGER evidence the value is unavailable
@@ -1608,14 +1642,14 @@ def _is_scalar_choice(v: Any) -> bool:
 
 
 def _ordered_names(raw: dict, order: list[str] | None) -> list[str]:
-    """Return input names in declared order, falling back to alphabetical."""
+    """Return input names in declared ``input_order``, falling back to raw dict key order."""
     seen: set[str] = set()
     out: list[str] = []
     for name in order or []:
         if name in raw and name not in seen:
             out.append(name)
             seen.add(name)
-    for name in sorted(raw.keys()):
+    for name in raw:
         if name not in seen:
             out.append(name)
     return out
@@ -2009,9 +2043,10 @@ class Graph:
         port = next((p for p in m.inputs if p.name == input_name), None) if m is not None else None
         if port is None or port.type != "COMBO":
             return False
-        if value not in port.enum_values:
-            # A new list: the old one can be the catalog payload's own.
-            port.enum_values = [*port.enum_values, value]
+        if value not in port.enum_values and value not in port.admitted_values:
+            # Keep admitted uploads separate from enum_values so they never become
+            # a fresh node's default or a normalization target for another value.
+            port.admitted_values = [*port.admitted_values, value]
         return True
 
     def all_nodes(self) -> list[Morphism]:
@@ -2084,6 +2119,19 @@ class Graph:
                             changed = True
             self._free_types = frozenset(free)
         return self._free_types
+
+    @staticmethod
+    def _is_direct_converter(node: Morphism, source: str, target: str) -> bool:
+        """Prefer a converter fed by one required link over a generator or sink.
+
+        A target input or source output can indicate passthrough. Count
+        sockets individually because a two-video mixer needs a second link.
+        """
+        if node.is_api_node or node.is_output_node or not node.has_output(target):
+            return False
+        if node.has_input(target) or node.has_output(source):
+            return False
+        return [p.type for p in node.inputs if p.is_link and p.required] == [source]
 
     def search_paths(
         self,
@@ -2169,6 +2217,10 @@ class Graph:
                     if consumers:
                         result["depth_limited"] = True
                     continue
+                if exact and not steps and from_type != to_type and to_type != "*":
+                    # Rank before max_paths can discard a direct conversion.
+                    # Keep ID order on ties and leave the shared index intact.
+                    consumers = sorted(consumers, key=lambda m: not self._is_direct_converter(m, from_type, to_type))
                 available = free | produced | {from_type}
                 for consumer in consumers:
                     if exact and not consumer.can_apply(available):
@@ -3032,6 +3084,15 @@ class Graph:
                 errors.extend(dyn_errors)
                 errors.extend(group_errors)
 
+        # A V3 match-type group (the If/Else switch's on_true/on_false, which
+        # share template_id "switch") resolves to ONE concrete type. Each edge
+        # into it passes the wildcard check above, so a group fed INT on one
+        # input and FLOAT on the other validated clean, and the frontend then
+        # refused the links on load ("invalid connection"). Advisory: the
+        # server runs whichever branch is taken, so this never blocks a run;
+        # it tells the author to make the inputs agree.
+        warnings.extend(_matchtype_group_mismatches(workflow, self))
+
         # No-outputs check: the server rejects any prompt with zero output
         # nodes (execution.py:1155-1162, prompt_no_outputs) — including an
         # empty/node-less prompt. Suppress it only when an unknown_class_type
@@ -3387,6 +3448,94 @@ def _dependency_cycle(workflow: dict[str, Any], reachable: set[str], graph: Grap
     return None
 
 
+def _matchtype_template_id(port: Port) -> str | None:
+    """The ``template_id`` of a V3 match-type input, or None for any other port."""
+    if not is_wildcard_type(port.type) or port.type == "*":
+        return None
+    template = port.options.template
+    template_id = template.get("template_id") if isinstance(template, dict) else None
+    return template_id if isinstance(template_id, str) and template_id else None
+
+
+def _socket_type_alternatives(type_id: str) -> frozenset[str]:
+    """The concrete types a socket type stands for: a comma-separated union
+    splits, and the compare is case-insensitive like ``_is_valid_connection``."""
+    return frozenset(t.strip().upper() for t in type_id.split(",") if t.strip())
+
+
+def _matchtype_group_mismatches(workflow: dict[str, Any], graph: Graph) -> list[dict]:
+    """``matchtype_group_mismatch`` warnings: one per match-type group whose
+    linked inputs carry concrete types that cannot share one socket type.
+
+    Only concrete source types are compared. A wildcard source (another
+    switch's output, a reroute) is unresolved here and is skipped, and a union
+    overlap (``INT,FLOAT`` with ``FLOAT``) is compatible, so the check stays on
+    the permissive side like the edge check.
+    """
+    found: list[dict] = []
+    for node_id, node_data in workflow.items():
+        if node_id == "_meta" or not isinstance(node_data, dict):
+            continue
+        class_type = node_data.get("class_type")
+        m = graph.node(class_type) if isinstance(class_type, str) and class_type else None
+        if m is None:
+            continue
+        node_inputs = node_data.get("inputs")
+        if not isinstance(node_inputs, dict):
+            continue
+        groups: dict[str, list[tuple[str, str, str]]] = {}
+        for port in m.inputs:
+            template_id = _matchtype_template_id(port)
+            if template_id is None:
+                continue
+            value = node_inputs.get(port.name)
+            if not (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)):
+                continue
+            out_idx = value[1]
+            if not isinstance(out_idx, int) or isinstance(out_idx, bool):
+                continue
+            src_data = workflow.get(value[0])
+            src_class = src_data.get("class_type") if isinstance(src_data, dict) else None
+            src_m = graph.node(src_class) if isinstance(src_class, str) and src_class else None
+            if src_m is None or not 0 <= out_idx < len(src_m.outputs):
+                continue
+            src_type = src_m.outputs[out_idx].type
+            if not src_type or any(is_wildcard_type(t.strip()) for t in src_type.split(",")):
+                continue
+            groups.setdefault(template_id, []).append((port.name, src_type, f"{src_class}[{out_idx}]"))
+        for template_id, members in groups.items():
+            # The types every member so far can share. A union source
+            # (``INT,FLOAT``) narrows it; an empty intersection is the
+            # conflict, whatever order the inputs are declared in.
+            common = _socket_type_alternatives(members[0][1])
+            earlier = [members[0][0]]
+            for name, src_type, src in members[1:]:
+                narrowed = common & _socket_type_alternatives(src_type)
+                if narrowed:
+                    common = narrowed
+                    earlier.append(name)
+                    continue
+                shared = ",".join(sorted(common))
+                others = ", ".join(repr(n) for n in earlier)
+                found.append(
+                    {
+                        "node_id": node_id,
+                        "field": name,
+                        "code": "matchtype_group_mismatch",
+                        "message": (
+                            f"{class_type} node {node_id}: input {name!r} gets {src_type} from {src}, but the "
+                            f"inputs it must share one type with (group {template_id!r}: {others}) only allow {shared}"
+                        ),
+                        "hint": (
+                            f"wire {name!r} from an output of type {shared}, or rewire {others} to match "
+                            f"{src_type}; the frontend refuses links that disagree"
+                        ),
+                    }
+                )
+                break
+    return found
+
+
 def _output_reachable_node_ids(workflow: dict[str, Any], graph: Graph) -> set[str]:
     """Node ids the server would actually validate: output nodes and their
     transitive input ancestors.
@@ -3447,6 +3596,49 @@ def _closest_options(value: Any, options: list) -> list:
     return [by_str[m] for m in difflib.get_close_matches(str(value), list(by_str), n=ENUM_SUGGEST_MAX, cutoff=0.5)]
 
 
+# Core nodes_lt.py and nodes_wan.py allocate (length - 1) // stride + 1
+# temporal slots. Most widget steps are UI increments only. Never infer a
+# restriction from step alone, or change a workflow the server will accept.
+_VIDEO_LENGTH_STRIDES = {
+    "EmptyLTXVLatentVideo": 8,
+    "LTXVImgToVideo": 8,
+    "WanImageToVideo": 4,
+    "WanFirstLastFrameToVideo": 4,
+    "WanFunControlToVideo": 4,
+    "Wan22FunControlToVideo": 4,
+}
+
+
+def _video_length_warning(node_id: str, class_type: str, port: Port, value: Any) -> dict | None:
+    stride = _VIDEO_LENGTH_STRIDES.get(class_type)
+    if stride is None or port.type != "INT":
+        return None
+    # Validation accepts 80.0 as an INT, so it needs the same advice as 80.
+    if type(value) is float and value.is_integer():
+        value = int(value)
+    if type(value) is not int:
+        return None
+    opts = port.options
+    if opts.step != stride or opts.min is None or opts.min < 1 or (opts.min - 1) % stride:
+        return None
+    lower = value - (value - 1) % stride
+    if lower == value:
+        return None
+    upper = lower + stride
+    hint = f"Use {lower} frames"
+    if opts.max is None or upper <= opts.max:
+        hint += f" or generate {upper} and trim to {value}"
+    return {
+        "node_id": node_id,
+        "field": f"{node_id}.{class_type}.length",
+        "code": "video_length_alignment",
+        "severity": SEVERITY_WARNING,
+        "value": value,
+        "message": f"length={value} produces the same temporal latent size as {lower} frames ({stride}n+1).",
+        "hint": hint + ". Check the output FPS and duration.",
+    }
+
+
 def _validate_catalog_value(
     node_id: str, class_type: str, input_name: str, port: Port, value: Any, *, range_is_error: bool = True
 ) -> tuple[list[dict], list[dict]]:
@@ -3462,7 +3654,19 @@ def _validate_catalog_value(
     """
     errors: list[dict] = []
     warnings: list[dict] = []
-    for w in port.validate_catalog(value):
+    receipts = _CLOUD_ASSET_RECEIPTS.get()
+    if receipts is not None:
+        hits: list[Any] = []
+        token = _CLOUD_ASSET_HITS.set(hits)
+        try:
+            findings = port.validate_catalog(value)
+        finally:
+            _CLOUD_ASSET_HITS.reset(token)
+        if hits:
+            receipts.append({"node_id": node_id, "class_type": class_type, "field": input_name, "value": value})
+    else:
+        findings = port.validate_catalog(value)
+    for w in findings:
         if w["code"] == "unknown_enum_value":
             # The closest options and the count, not the whole list (see
             # enum_option_fields): a short list is still carried whole.
@@ -3533,6 +3737,10 @@ def _validate_catalog_value(
         else:
             w["field"] = f"{node_id}.{class_type}.{w['field']}"
             warnings.append(w)
+    if input_name == "length" and range_is_error and not errors:
+        alignment = _video_length_warning(node_id, class_type, port, value)
+        if alignment:
+            warnings.append(alignment)
     return errors, warnings
 
 
@@ -4597,50 +4805,31 @@ def _load_from_target(*, mode: str = "local", host: str | None = None, port: int
 _MAX_SUBGRAPH_DEPTH = 32
 
 
-# Delimiter that separates subgraph-nesting levels in a slot address. The
-# final ``.`` separates the (possibly nested) node path from the input name.
-# Examples:
+# Delimiter that separates subgraph-nesting levels in a slot address — the
+# frontend's execution-ID separator. The final ``.`` separates the (possibly
+# nested) node path from the input name. Examples:
 #   ``3.seed``          top-level node 3, widget ``seed``
-#   ``10/9.prompt``     subgraph instance 10 → interior node 9, widget ``prompt``
-#   ``10/3/7.value``    instance 10 → interior subgraph node 3 → interior node 7
-# UUID subgraph class_types contain ``-`` but never ``/`` or top-level ``.`` in
-# an instance id. A node id itself CAN contain ``/``: the doc host's
+#   ``10:9.prompt``     subgraph instance 10 → interior node 9, widget ``prompt``
+#   ``10:3:7.value``    instance 10 → interior subgraph node 3 → interior node 7
+# A node id itself CAN contain the separator: the doc host's
 # ``insert_workflow`` remaps an interior node to
 # ``insert:<op>:root/definition:%22<uuid>%22:node:27`` — so split a path with
 # :func:`split_node_path`, which matches segments against real ids, never with
-# a bare ``str.split``.
-_SUBGRAPH_PATH_SEP = "/"
+# a bare ``str.split``. ``comfy_cli.node_address`` owns that grammar (the
+# legacy ``/`` spelling is still accepted on input).
+_SUBGRAPH_PATH_SEP = node_address.EXECUTION_ID_SEP
 _MAX_DEFINITION_ALIAS_MASK_BITS = 8_000_000
 
 
 def split_node_path(workflow: dict, node_path: str) -> list[str]:
-    """Split a ``/``-separated node path into the node ids it walks through.
+    """Resolve a node address to the ids it walks through.
 
-    Each hop takes the LONGEST run of ``/``-parts that is a real node id at that
-    level (top-level nodes first, then the interior of the definition the
-    previous hop instantiates), so an id that contains ``/`` stays one segment.
-    A hop that matches nothing falls back to the plain split for the rest of
-    the path, which leaves the resolvers' own "not found" errors unchanged.
+    Thin alias for :func:`comfy_cli.node_address.split_node_address` — kept so
+    the engine's own call sites read in context. Raises
+    :class:`~comfy_cli.node_address.AmbiguousNodeAddress` when the document
+    supports more than one reading of the text.
     """
-    parts = node_path.split(_SUBGRAPH_PATH_SEP)
-    defs_by_id = _subgraph_defs_by_id(workflow)
-    nodes = workflow.get("nodes") or []
-    segments: list[str] = []
-    i = 0
-    while i < len(parts):
-        ids = {str(n.get("id", "")): n for n in nodes if isinstance(n, dict)}
-        match = next(
-            (j for j in range(len(parts), i, -1) if _SUBGRAPH_PATH_SEP.join(parts[i:j]) in ids),
-            None,
-        )
-        if match is None:
-            return segments + parts[i:]
-        seg = _SUBGRAPH_PATH_SEP.join(parts[i:match])
-        segments.append(seg)
-        sg = defs_by_id.get(str(ids[seg].get("type", "")))
-        nodes = (sg or {}).get("nodes") or []
-        i = match
-    return segments
+    return node_address.split_node_address(workflow, node_path)
 
 
 def _definition_alias_conflicts(
@@ -5742,7 +5931,7 @@ def _expand_widget_entries(
 def _node_widget_slots(node: dict, prefix: str, graph: Graph, warnings: list[dict] | None = None) -> list[dict]:
     """Surface a regular node's widget inputs as slots under ``prefix``.
 
-    ``prefix`` is the addressable node path (``"3"`` at top level, ``"10/9"``
+    ``prefix`` is the addressable node path (``"3"`` at top level, ``"10:9"``
     inside a subgraph). Returns one slot per widget input the schema knows
     about — including a dynamic combo's selector (enum = its option keys) and
     the selected option's ``<name>.<sub>`` sub-inputs. Returns ``[]`` for
@@ -5820,7 +6009,7 @@ def _extract_frontend_slots(workflow: dict, graph: Graph, warnings: list[dict] |
     a node is a *subgraph instance* (its ``type`` is a UUID matching a def under
     ``definitions.subgraphs``) we additionally recurse INTO the definition and
     surface every interior node's widget inputs under a nested, instance-scoped
-    address (``<instanceId>/<interiorId>.<input>``, recursing for deeper
+    address (``<instanceId>:<interiorId>.<input>``, recursing for deeper
     subgraphs). This is what lets an agent slot-edit a fetched gallery template
     whose editable prompt/seed/image live inside an opaque UUID subgraph.
 
@@ -5836,10 +6025,18 @@ def _extract_frontend_slots(workflow: dict, graph: Graph, warnings: list[dict] |
     defs_by_id = _subgraph_defs_by_id(workflow)
     slots: list[dict] = []
     seen_addrs: set[str] = set()
+    checked_duplicates: set[str] = set()
 
     def add(slot: dict) -> None:
         addr = slot["address"]
         if addr in seen_addrs:
+            iid = slot["instance_id"]
+            if warnings is not None and iid not in checked_duplicates:
+                checked_duplicates.add(iid)
+                try:
+                    node_address.split_node_address(workflow, iid)
+                except node_address.AmbiguousNodeAddress as e:
+                    warnings.append({"code": e.code, "message": str(e), "instance_id": iid, "details": e.details})
             return
         seen_addrs.add(addr)
         slots.append(slot)
@@ -5853,7 +6050,7 @@ def _extract_frontend_slots(workflow: dict, graph: Graph, warnings: list[dict] |
             if not isinstance(node, dict):
                 continue
             node_id = str(node.get("id", ""))
-            node_path = f"{prefix}{_SUBGRAPH_PATH_SEP}{node_id}" if prefix else node_id
+            node_path = node_address.qualify(prefix, node_id)
             node_type = node.get("type", "")
             sg = defs_by_id.get(node_type)
             if sg is None:
@@ -5865,9 +6062,9 @@ def _extract_frontend_slots(workflow: dict, graph: Graph, warnings: list[dict] |
             # Subgraph instance. Its promoted widgets are advertised at the
             # instance address (``57.width``) — the value the frontend runs
             # lives on the host (cql.promoted), so the interior widget behind
-            # a promotion is NOT advertised: ``57/13.width`` is exactly the
+            # a promotion is NOT advertised: ``57:13.width`` is exactly the
             # "layer 2" address whose edits the surface overrides. Every
-            # other interior widget is reachable at ``<instance>/<inner>.<w>``
+            # other interior widget is reachable at ``<instance>:<inner>.<w>``
             # (recursing for nested instances). A legacy template whose
             # curated surface comes entirely from ``proxyWidgets`` (nothing
             # linked) keeps its hand-picked view without recursion.
@@ -6026,7 +6223,7 @@ def _promoted_source_address(
     instance: dict | None = None,
     scope: dict | None = None,
 ) -> str | None:
-    """``<instance>/<interior>[/<deeper>…].<widget>`` — the concrete interior
+    """``<instance>:<interior>[:<deeper>…].<widget>`` — the concrete interior
     widget a promoted row stands for, through any nested promotion chain.
     Informational only: the row is still edited at ``<instance>.<name>``.
     ``None`` when the chain does not resolve to a live interior widget: a
@@ -6062,7 +6259,7 @@ def _promoted_source_address(
                 order = graph.widget_order_for_node(class_type, values)
             if widget not in order:
                 return None
-    return f"{_SUBGRAPH_PATH_SEP.join([instance_id, *path])}.{widget}"
+    return f"{node_address.format_execution_id([instance_id, *path])}.{widget}"
 
 
 def _promoted_selector_value(
@@ -6945,7 +7142,7 @@ def _suggest_slots_for_input(workflow: dict, input_name: str, graph: Graph, *, l
 
     Turns an unresolvable address into an actionable correction: an agent that
     named the right widget but the wrong node or separator (e.g.
-    ``285/288.vae_name`` or ``285:288.vae_name`` when the VAELoader is ``285/29``)
+    ``285:288.vae_name`` when the VAELoader is ``285:29``)
     is pointed at the address that actually carries ``vae_name``. Best-effort —
     any extraction failure yields no suggestions rather than masking the error.
     """
@@ -6972,7 +7169,7 @@ def _apply_one_slot(workflow: dict, addr: str, value: Any, graph: Graph) -> list
 
     An LLM that reconstructs an interior address from memory (rather than copying
     it from ``slots``) tends to hit a real *sibling* node — e.g. writing
-    ``285/288.vae_name`` (a CLIPLoader) when the VAELoader is ``285/29``. The
+    ``285:288.vae_name`` (a CLIPLoader) when the VAELoader is ``285:29``. The
     intended widget name is almost always right, so on a not-found failure we
     scan the workflow for the address that actually carries that widget and name
     it in the error. Shape/enum errors (the target resolved fine) pass through
@@ -6980,6 +7177,8 @@ def _apply_one_slot(workflow: dict, addr: str, value: Any, graph: Graph) -> list
     """
     try:
         return _apply_one_slot_impl(workflow, addr, value, graph)
+    except node_address.AmbiguousNodeAddress:
+        raise
     except ValueError as e:
         if "not found" not in str(e):
             raise
@@ -7001,7 +7200,7 @@ def _apply_one_slot_impl(workflow: dict, addr: str, value: Any, graph: Graph) ->
       * ``<id>.<declaredInput>``         — curated subgraph proxy input, routed
                                            through ``proxyWidgets`` to its interior
                                            node (legacy template mode).
-      * ``<instanceId>/<innerId>.<input>`` (and deeper) — a widget on an interior
+      * ``<instanceId>:<innerId>.<input>`` (and deeper) — a widget on an interior
                                            node reached by descending into the
                                            subgraph definition(s).
     """
