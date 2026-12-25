@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from test_workflow_edit import (  # type: ignore[import-not-found]
     _base_workflow,
+    _convergence_base,
+    _graph_with_autogrow_template,
     _run,
     _write,
     patched_graph,  # noqa: F401  (fixture)
@@ -75,3 +77,17 @@ def test_apply_batch_keeps_refusal_cause(patched_graph, tmp_path, capsys):  # no
     assert env["ok"] is False
     assert env["error"]["code"] == "workflow_edit_invalid"
     assert _causes(env) == ["edge_type_mismatch"]
+
+
+def test_index_addressed_autogrow_mismatch_names_edge_type_mismatch(monkeypatch, tmp_path, capsys):  # noqa: F811
+    """Regression for the re-raise in ``_resolve_connect_target`` (workflow_ops.py,
+    ``if e.cause == "edge_type_mismatch": raise``): dropping it reports unknown_input."""
+    from comfy_cli.command import workflow_edit
+
+    g = _graph_with_autogrow_template({"input": {"required": {"image0": ["IMAGE", {}]}}, "prefix": "image"})
+    monkeypatch.setattr(workflow_edit, "_get_graph", lambda *a, **kw: g)
+    for target in ("10.0", "10.images"):
+        path = _write(tmp_path, _convergence_base())
+        env = _run(["connect", str(path), "7.LATENT", target], capsys)
+        assert env["ok"] is False, target
+        assert _causes(env) == ["edge_type_mismatch"], target
