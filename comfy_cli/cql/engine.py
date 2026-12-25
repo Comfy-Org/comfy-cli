@@ -3500,32 +3500,34 @@ def _matchtype_group_mismatches(workflow: dict[str, Any], graph: Graph) -> list[
             if src_m is None or not 0 <= out_idx < len(src_m.outputs):
                 continue
             src_type = src_m.outputs[out_idx].type
-            if not src_type or is_wildcard_type(src_type):
+            if not src_type or any(is_wildcard_type(t.strip()) for t in src_type.split(",")):
                 continue
             groups.setdefault(template_id, []).append((port.name, src_type, f"{src_class}[{out_idx}]"))
         for template_id, members in groups.items():
             # The types every member so far can share. A union source
             # (``INT,FLOAT``) narrows it; an empty intersection is the
             # conflict, whatever order the inputs are declared in.
-            first_name, _, first_src = members[0]
             common = _socket_type_alternatives(members[0][1])
+            earlier = [members[0][0]]
             for name, src_type, src in members[1:]:
                 narrowed = common & _socket_type_alternatives(src_type)
                 if narrowed:
                     common = narrowed
+                    earlier.append(name)
                     continue
                 shared = ",".join(sorted(common))
+                others = ", ".join(repr(n) for n in earlier)
                 found.append(
                     {
                         "node_id": node_id,
                         "field": name,
                         "code": "matchtype_group_mismatch",
                         "message": (
-                            f"{class_type} node {node_id}: inputs {first_name!r} and {name!r} share one type "
-                            f"(group {template_id!r}) but {first_src} leaves {shared} and {src} produces {src_type}"
+                            f"{class_type} node {node_id}: input {name!r} gets {src_type} from {src}, but the "
+                            f"inputs it must share one type with (group {template_id!r}: {others}) only allow {shared}"
                         ),
                         "hint": (
-                            f"wire {name!r} from an output of type {shared}, or rewire the other inputs to "
+                            f"wire {name!r} from an output of type {shared}, or rewire {others} to match "
                             f"{src_type}; the frontend refuses links that disagree"
                         ),
                     }

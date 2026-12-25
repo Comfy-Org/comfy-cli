@@ -5037,6 +5037,13 @@ class TestMatchTypeGroupMismatch:
         assert found[0]["field"] == "c"
         assert "Switch3 node 4" in found[0]["message"]
 
+    def test_wildcard_inside_a_union_source_is_not_compared(self):
+        oi = self._object_info()
+        oi["MathAny"]["output"] = ["INT,*"]
+        g = Graph.from_object_info(oi)
+        assert self._found(g.validate_workflow(self._wf(["3", 0], ["2", 0]))) == []
+        assert len(self._found(g.validate_workflow(self._wf(["1", 0], ["2", 0])))) == 1
+
     def test_non_dict_inputs_does_not_raise(self, graph: Graph):
         wf = self._wf(["1", 0], ["2", 0])
         wf["4"]["inputs"] = "not-a-dict"
