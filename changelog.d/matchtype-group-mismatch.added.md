@@ -1,0 +1,1 @@
+- `comfy workflow validate` warns (`matchtype_group_mismatch`) when the inputs of one V3 match-type group, such as the If/Else switch's `on_true` and `on_false`, are wired to incompatible concrete types (INT and FLOAT). Each edge passed the wildcard check, so the graph validated clean and the frontend then refused the links on load.
