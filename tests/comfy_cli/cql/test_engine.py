@@ -4921,6 +4921,142 @@ class TestMatchTypeWildcard:
         assert not is_wildcard_type("")
 
 
+class TestMatchTypeGroupMismatch:
+    """A match-type group (the If/Else switch's on_true/on_false) resolves to
+    one concrete type. INT on one input and FLOAT on the other passed every
+    edge check and validated clean; the frontend then refused the links on
+    load ("invalid connection")."""
+
+    @staticmethod
+    def _object_info() -> dict[str, Any]:
+        matchtype = ["COMFY_MATCHTYPE_V3", {"template": {"template_id": "switch", "allowed_types": "*"}}]
+        return {
+            "PrimitiveInt": {
+                "input": {"required": {"value": ["INT", {}]}},
+                "input_order": {"required": ["value"]},
+                "output": ["INT"],
+                "output_name": ["INT"],
+                "name": "PrimitiveInt",
+            },
+            "PrimitiveFloat": {
+                "input": {"required": {"value": ["FLOAT", {}]}},
+                "input_order": {"required": ["value"]},
+                "output": ["FLOAT"],
+                "output_name": ["FLOAT"],
+                "name": "PrimitiveFloat",
+            },
+            "MathAny": {
+                "input": {"required": {}},
+                "input_order": {"required": []},
+                "output": ["INT,FLOAT"],
+                "output_name": ["value"],
+                "name": "MathAny",
+            },
+            "ComfySwitchNode": {
+                "input": {"required": {"switch": ["BOOLEAN", {}], "on_false": matchtype, "on_true": matchtype}},
+                "input_order": {"required": ["switch", "on_false", "on_true"]},
+                "output": ["COMFY_MATCHTYPE_V3"],
+                "output_name": ["output"],
+                "output_matchtypes": ["switch"],
+                "name": "ComfySwitchNode",
+            },
+            "PreviewAny": {
+                "input": {"required": {"source": ["*", {}]}},
+                "input_order": {"required": ["source"]},
+                "output": [],
+                "output_name": [],
+                "output_node": True,
+                "name": "PreviewAny",
+            },
+        }
+
+    @pytest.fixture
+    def graph(self) -> Graph:
+        return Graph.from_object_info(self._object_info())
+
+    @staticmethod
+    def _wf(on_true: list, on_false: list) -> dict[str, Any]:
+        return {
+            "1": {"class_type": "PrimitiveInt", "inputs": {"value": 1}},
+            "2": {"class_type": "PrimitiveFloat", "inputs": {"value": 1.5}},
+            "3": {"class_type": "MathAny", "inputs": {}},
+            "4": {
+                "class_type": "ComfySwitchNode",
+                "inputs": {"switch": True, "on_true": on_true, "on_false": on_false},
+            },
+            "5": {"class_type": "PreviewAny", "inputs": {"source": ["4", 0]}},
+        }
+
+    @staticmethod
+    def _found(result: dict) -> list[dict]:
+        return [w for w in result["warnings"] if w["code"] == "matchtype_group_mismatch"]
+
+    def test_int_and_float_in_one_switch_is_flagged(self, graph: Graph):
+        result = graph.validate_workflow(self._wf(["1", 0], ["2", 0]))
+        found = self._found(result)
+        assert len(found) == 1
+        assert found[0]["node_id"] == "4"
+        assert "INT" in found[0]["message"] and "FLOAT" in found[0]["message"]
+        assert found[0]["class_type"] == "ComfySwitchNode"
+        # Advisory only: the server runs whichever branch is taken.
+        assert result["valid"] is True
+
+    def test_same_type_in_both_inputs_is_clean(self, graph: Graph):
+        assert self._found(graph.validate_workflow(self._wf(["1", 0], ["1", 0]))) == []
+
+    def test_union_overlap_is_compatible(self, graph: Graph):
+        assert self._found(graph.validate_workflow(self._wf(["3", 0], ["2", 0]))) == []
+
+    def test_one_input_unlinked_is_clean(self, graph: Graph):
+        wf = self._wf(["1", 0], ["2", 0])
+        del wf["4"]["inputs"]["on_false"]
+        assert self._found(graph.validate_workflow(wf)) == []
+
+    def test_conflict_behind_a_union_member_is_flagged(self):
+        """INT,FLOAT then INT then FLOAT: each pair with the first overlaps, but
+        INT and FLOAT cannot share one type."""
+        oi = self._object_info()
+        matchtype = oi["ComfySwitchNode"]["input"]["required"]["on_true"]
+        oi["Switch3"] = {
+            "input": {"required": {"a": matchtype, "b": matchtype, "c": matchtype}},
+            "input_order": {"required": ["a", "b", "c"]},
+            "output": ["COMFY_MATCHTYPE_V3"],
+            "output_name": ["output"],
+            "name": "Switch3",
+        }
+        g = Graph.from_object_info(oi)
+        wf = {
+            "1": {"class_type": "PrimitiveInt", "inputs": {"value": 1}},
+            "2": {"class_type": "PrimitiveFloat", "inputs": {"value": 1.5}},
+            "3": {"class_type": "MathAny", "inputs": {}},
+            "4": {"class_type": "Switch3", "inputs": {"a": ["3", 0], "b": ["1", 0], "c": ["2", 0]}},
+            "5": {"class_type": "PreviewAny", "inputs": {"source": ["4", 0]}},
+        }
+        found = self._found(g.validate_workflow(wf))
+        assert len(found) == 1
+        assert found[0]["field"] == "c"
+        assert "Switch3 node 4" in found[0]["message"]
+
+    def test_wildcard_inside_a_union_source_is_not_compared(self):
+        oi = self._object_info()
+        oi["MathAny"]["output"] = ["INT,*"]
+        g = Graph.from_object_info(oi)
+        assert self._found(g.validate_workflow(self._wf(["3", 0], ["2", 0]))) == []
+        assert len(self._found(g.validate_workflow(self._wf(["1", 0], ["2", 0])))) == 1
+
+    def test_non_dict_inputs_does_not_raise(self, graph: Graph):
+        wf = self._wf(["1", 0], ["2", 0])
+        wf["4"]["inputs"] = "not-a-dict"
+        result = graph.validate_workflow(wf)
+        assert self._found(result) == []
+
+    def test_wildcard_source_is_not_compared(self, graph: Graph):
+        wf = self._wf(["1", 0], ["2", 0])
+        wf["6"] = {"class_type": "ComfySwitchNode", "inputs": {"switch": True, "on_true": ["2", 0]}}
+        wf["4"]["inputs"]["on_false"] = ["6", 0]
+        assert self._found(graph.validate_workflow(wf)) == []
+
+
 class TestMultiTypeEdge:
     """A socket type is a COMMA-SEPARATED UNION in ComfyUI: ``INT,FLOAT`` on a
     math node's operand, ``MESH,FILE_3D_GLB,FILE_3D_GLTF,…`` on a 3D importer.
