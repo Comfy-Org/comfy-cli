@@ -3875,6 +3875,30 @@ def test_wait_cmd_any_error_exits_one(monkeypatch):
     assert r.exit_code == 1, r.output
 
 
+def test_wait_cmd_passes_one_total_deadline_to_local_snapshots(monkeypatch):
+    """Each HTTP poll shares the command deadline instead of taking 10s per request."""
+    from typer.testing import CliRunner
+
+    deadlines = []
+
+    def snapshot(host, port, prompt_id, *, deadline=None):
+        deadlines.append(deadline)
+        return {"prompt_id": prompt_id, "status": "running", "outputs": []}
+
+    monkeypatch.setattr(jobs_mod, "_snapshot", snapshot)
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: True)
+
+    result = CliRunner().invoke(
+        jobs_mod.app,
+        ["wait", "a", "b", "--where", "local", "--poll-interval", "0", "--timeout", "0"],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert len(deadlines) == 2
+    assert deadlines[0] is not None
+    assert deadlines[0] == deadlines[1]
+
+
 def test_wait_cmd_all_discovers_only_jobs_for_the_resolved_local_target(monkeypatch, tmp_path):
     """`--all --port 8188` must not wait forever on another local server's job."""
     from typer.testing import CliRunner

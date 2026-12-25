@@ -1877,7 +1877,13 @@ def _wait_error_for_export(record: dict) -> dict:
 
 
 def _wait_fetch_snapshot(
-    prompt_id: str, *, cloud: bool, host: str | None, port: int | None, server_up: bool
+    prompt_id: str,
+    *,
+    cloud: bool,
+    host: str | None,
+    port: int | None,
+    server_up: bool,
+    deadline: float | None = None,
 ) -> dict | None:
     """Best-effort single-job status snapshot for the wait loop.
 
@@ -1887,7 +1893,11 @@ def _wait_fetch_snapshot(
     if cloud:
         return _cloud_status_snapshot(prompt_id)
     if server_up and host is not None and port is not None:
-        snap = _snapshot(host, port, prompt_id)
+        snap = (
+            _snapshot(host, port, prompt_id, deadline=deadline)
+            if deadline is not None
+            else _snapshot(host, port, prompt_id)
+        )
         if snap is not None:
             _record_terminal_snapshot(prompt_id, snap, host=host, port=port)
             return snap
@@ -2049,12 +2059,20 @@ def wait_cmd(
 
     start = time.time()
     deadline = start + timeout
+    snapshot_deadline = time.monotonic() + max(0.0, timeout)
 
     def fetch(pid: str) -> dict | None:
         if deployment:
             assert deployment_decision is not None
             return _deployment_snapshot(pid, deployment_decision)
-        return _wait_fetch_snapshot(pid, cloud=cloud, host=h, port=p, server_up=server_up)
+        return _wait_fetch_snapshot(
+            pid,
+            cloud=cloud,
+            host=h,
+            port=p,
+            server_up=server_up,
+            deadline=snapshot_deadline,
+        )
 
     if renderer.is_pretty():
         renderer.console().print(
