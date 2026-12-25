@@ -3457,6 +3457,12 @@ def _matchtype_template_id(port: Port) -> str | None:
     return template_id if isinstance(template_id, str) and template_id else None
 
 
+def _socket_type_alternatives(type_id: str) -> frozenset[str]:
+    """The concrete types a socket type stands for: a comma-separated union
+    splits, and the compare is case-insensitive like ``_is_valid_connection``."""
+    return frozenset(t.strip().upper() for t in type_id.split(",") if t.strip())
+
+
 def _matchtype_group_mismatches(workflow: dict[str, Any], graph: Graph) -> list[dict]:
     """``matchtype_group_mismatch`` warnings: one per match-type group whose
     linked inputs carry concrete types that cannot share one socket type.
@@ -3474,12 +3480,15 @@ def _matchtype_group_mismatches(workflow: dict[str, Any], graph: Graph) -> list[
         m = graph.node(class_type) if isinstance(class_type, str) and class_type else None
         if m is None:
             continue
+        node_inputs = node_data.get("inputs")
+        if not isinstance(node_inputs, dict):
+            continue
         groups: dict[str, list[tuple[str, str, str]]] = {}
         for port in m.inputs:
             template_id = _matchtype_template_id(port)
             if template_id is None:
                 continue
-            value = (node_data.get("inputs") or {}).get(port.name)
+            value = node_inputs.get(port.name)
             if not (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)):
                 continue
             out_idx = value[1]
@@ -3495,22 +3504,29 @@ def _matchtype_group_mismatches(workflow: dict[str, Any], graph: Graph) -> list[
                 continue
             groups.setdefault(template_id, []).append((port.name, src_type, f"{src_class}[{out_idx}]"))
         for template_id, members in groups.items():
-            first_name, first_type, first_src = members[0]
+            # The types every member so far can share. A union source
+            # (``INT,FLOAT``) narrows it; an empty intersection is the
+            # conflict, whatever order the inputs are declared in.
+            first_name, _, first_src = members[0]
+            common = _socket_type_alternatives(members[0][1])
             for name, src_type, src in members[1:]:
-                if _edge_types_compatible(src_type, first_type) or _edge_types_compatible(first_type, src_type):
+                narrowed = common & _socket_type_alternatives(src_type)
+                if narrowed:
+                    common = narrowed
                     continue
+                shared = ",".join(sorted(common))
                 found.append(
                     {
                         "node_id": node_id,
                         "field": name,
                         "code": "matchtype_group_mismatch",
                         "message": (
-                            f"inputs {first_name!r} and {name!r} share one type (group {template_id!r}) but "
-                            f"{first_src} produces {first_type} and {src} produces {src_type}"
+                            f"{class_type} node {node_id}: inputs {first_name!r} and {name!r} share one type "
+                            f"(group {template_id!r}) but {first_src} leaves {shared} and {src} produces {src_type}"
                         ),
                         "hint": (
-                            f"wire {name!r} from an output of type {first_type}, or {first_name!r} from one of "
-                            f"type {src_type}; the frontend refuses links that disagree"
+                            f"wire {name!r} from an output of type {shared}, or rewire the other inputs to "
+                            f"{src_type}; the frontend refuses links that disagree"
                         ),
                     }
                 )

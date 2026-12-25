@@ -5012,6 +5012,37 @@ class TestMatchTypeGroupMismatch:
         del wf["4"]["inputs"]["on_false"]
         assert self._found(graph.validate_workflow(wf)) == []
 
+    def test_conflict_behind_a_union_member_is_flagged(self):
+        """INT,FLOAT then INT then FLOAT: each pair with the first overlaps, but
+        INT and FLOAT cannot share one type."""
+        oi = self._object_info()
+        matchtype = oi["ComfySwitchNode"]["input"]["required"]["on_true"]
+        oi["Switch3"] = {
+            "input": {"required": {"a": matchtype, "b": matchtype, "c": matchtype}},
+            "input_order": {"required": ["a", "b", "c"]},
+            "output": ["COMFY_MATCHTYPE_V3"],
+            "output_name": ["output"],
+            "name": "Switch3",
+        }
+        g = Graph.from_object_info(oi)
+        wf = {
+            "1": {"class_type": "PrimitiveInt", "inputs": {"value": 1}},
+            "2": {"class_type": "PrimitiveFloat", "inputs": {"value": 1.5}},
+            "3": {"class_type": "MathAny", "inputs": {}},
+            "4": {"class_type": "Switch3", "inputs": {"a": ["3", 0], "b": ["1", 0], "c": ["2", 0]}},
+            "5": {"class_type": "PreviewAny", "inputs": {"source": ["4", 0]}},
+        }
+        found = self._found(g.validate_workflow(wf))
+        assert len(found) == 1
+        assert found[0]["field"] == "c"
+        assert "Switch3 node 4" in found[0]["message"]
+
+    def test_non_dict_inputs_does_not_raise(self, graph: Graph):
+        wf = self._wf(["1", 0], ["2", 0])
+        wf["4"]["inputs"] = "not-a-dict"
+        result = graph.validate_workflow(wf)
+        assert self._found(result) == []
+
     def test_wildcard_source_is_not_compared(self, graph: Graph):
         wf = self._wf(["1", 0], ["2", 0])
         wf["6"] = {"class_type": "ComfySwitchNode", "inputs": {"switch": True, "on_true": ["2", 0]}}
