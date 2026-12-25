@@ -1664,9 +1664,9 @@ def _snapshot(host: str, port: int, prompt_id: str, *, deadline: float | None = 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError("snapshot deadline expired")
-        # urllib applies this timeout to the connected socket too, so the
-        # capped response-body read cannot outlive the same remaining budget.
-        return _http_get_json(url, timeout=remaining)
+        # Preserve the ordinary per-request cap while ensuring the request
+        # cannot outlive the wait command's shared deadline.
+        return _http_get_json(url, timeout=min(10.0, remaining))
 
     # First: is it in the queue?
     try:

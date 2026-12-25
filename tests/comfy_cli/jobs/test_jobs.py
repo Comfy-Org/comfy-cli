@@ -145,6 +145,23 @@ def test_snapshot_missing_returns_none(monkeypatch: pytest.MonkeyPatch):
     assert jobs_mod._snapshot("h", 8188, "ghost") is None
 
 
+def test_snapshot_deadline_keeps_the_per_request_timeout_cap(monkeypatch: pytest.MonkeyPatch):
+    """A long wait budget must not turn one stalled request into a long stall."""
+    timeouts = []
+
+    def fake_get(url, *, timeout=10.0):
+        timeouts.append(timeout)
+        if url.endswith("/queue"):
+            return {"queue_running": [], "queue_pending": []}
+        return {}
+
+    monkeypatch.setattr(jobs_mod, "_http_get_json", fake_get)
+    monkeypatch.setattr(jobs_mod.time, "monotonic", lambda: 100.0)
+
+    assert jobs_mod._snapshot("h", 8188, "ghost", deadline=160.0) is None
+    assert timeouts == [10.0, 10.0]
+
+
 class TestLocalSnapshotGroupedOutputs:
     """Local-path parity with the cloud snapshot: `_snapshot` exposes the
     node-keyed /history outputs grouped by producing node and — when the
