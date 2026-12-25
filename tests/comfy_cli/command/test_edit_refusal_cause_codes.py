@@ -55,3 +55,23 @@ def test_missing_node_carries_no_cause(patched_graph, tmp_path, capsys):  # noqa
     assert env["ok"] is False
     assert env["error"]["code"] == "workflow_edit_invalid"
     assert _causes(env) == []
+
+
+def test_disconnect_out_of_range_index_names_unknown_input(patched_graph, tmp_path, capsys):  # noqa: F811
+    path = _write(tmp_path, _base_workflow())
+    env = _run(["disconnect", str(path), "3.99"], capsys)
+    assert env["ok"] is False
+    assert "out of range" in env["error"]["message"]
+    assert _causes(env) == ["unknown_input"]
+
+
+def test_apply_batch_keeps_refusal_cause(patched_graph, tmp_path, capsys):  # noqa: F811
+    import json
+
+    path = _write(tmp_path, _base_workflow())
+    ops = tmp_path / "ops.json"
+    ops.write_text(json.dumps([{"op": "connect", "from": "7.LATENT", "to": "3.model"}]), encoding="utf-8")
+    env = _run(["apply", str(path), "--ops", str(ops)], capsys)
+    assert env["ok"] is False
+    assert env["error"]["code"] == "workflow_edit_invalid"
+    assert _causes(env) == ["edge_type_mismatch"]

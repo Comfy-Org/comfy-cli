@@ -5793,7 +5793,7 @@ def _resolve_input_slot(node: dict, graph, slot: Any) -> int:
     if isinstance(slot, int) or (isinstance(slot, str) and slot.lstrip("-").isdigit()):
         i = int(slot)
         if not (0 <= i < len(ins)):
-            raise ValueError(f"input slot {i} out of range for node {node.get('id')}")
+            raise EditCauseError(f"input slot {i} out of range for node {node.get('id')}", cause="unknown_input")
         return i
     for i, inp in enumerate(ins):
         if inp.get("name") == slot:
@@ -5928,6 +5928,11 @@ def _resolve_input_target(
         return idx, None
     except _DynamicLinkTypeMismatch:
         raise
+    except EditCauseError as e:
+        # A type mismatch found while resolving an autogrow base addressed by
+        # index is the real cause; falling through would report unknown_input.
+        if e.cause == "edge_type_mismatch":
+            raise
     except ValueError:
         pass
     # Dotted autogrow key (images.image0) or a base that has no concrete slot yet.
