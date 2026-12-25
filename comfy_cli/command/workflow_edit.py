@@ -78,6 +78,14 @@ def _json_safe_evidence(value: Any) -> Any:
     return value
 
 
+def _with_cause(e: Exception, details: dict | None) -> dict | None:
+    """``details`` plus ``errors[].code`` when ``e`` carries a refusal cause."""
+    cause = getattr(e, "cause", None)
+    if isinstance(cause, str) and cause:
+        return {**(details or {}), "errors": [{"code": cause}]}
+    return details
+
+
 def _emit_edit_error(
     renderer,
     e: ValueError,
@@ -135,7 +143,11 @@ def _emit_edit_error(
             details=details,
         )
         return
-    renderer.error(code="workflow_edit_invalid", message=str(e), hint=hint)
+    # A refusal with a known cause names it as a per-error record; the
+    # umbrella code stays workflow_edit_invalid so repeat detection keyed on
+    # it is unchanged.
+    details = _with_cause(e, None)
+    renderer.error(code="workflow_edit_invalid", message=str(e), hint=hint, details=details)
 
 
 def _split_addr(addr: str, renderer) -> tuple[Any, str]:
@@ -1459,7 +1471,7 @@ def apply_cmd(
                 # Specs applied before the abort — all discarded (atomic batch).
                 "applied_count": getattr(e, "applied_count", 0),
             }
-        renderer.error(code="workflow_edit_invalid", message=f"batch failed: {e}", details=details)
+        renderer.error(code="workflow_edit_invalid", message=f"batch failed: {e}", details=_with_cause(e, details))
         raise typer.Exit(code=1) from e
 
     workflow_ops.strip_internal(workflow)
@@ -1708,7 +1720,7 @@ def foreach_cmd(
             code="workflow_edit_invalid",
             message=f"foreach failed: {e}",
             hint="; ".join(hints) or None,
-            details={"written": written} if written else None,
+            details=_with_cause(e, {"written": written} if written else None),
         )
         raise typer.Exit(code=1) from e
 
