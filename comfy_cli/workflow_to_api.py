@@ -2453,7 +2453,7 @@ def _read_schema_widgets(
                     (
                         "Node %s (%s): the saved widget markers do not fit widgets_values. "
                         "Conversion uses the catalog order, which widgets_values_named confirms.",
-                        str(node.get("id")).replace(":", "/"),
+                        str(node.get("id")),
                         node_type,
                     )
                 )
@@ -2511,7 +2511,7 @@ def _read_schema_widgets(
                         (
                             "Node %s (%s) widget %r: widgets_values_named disagrees with widgets_values. "
                             "Conversion uses the %s value. Check both entries in the saved workflow.",
-                            str(node.get("id")).replace(":", "/"),
+                            str(node.get("id")),
                             node_type,
                             name,
                             "positional" if structural else "named",

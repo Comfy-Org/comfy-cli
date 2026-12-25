@@ -22,7 +22,8 @@ only Cloud's own models makes no extra request.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterator
+import urllib.parse
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -76,8 +77,14 @@ class OwnModels:
     recorded, never raised: the refusal it would have lifted stands.
     """
 
-    def __init__(self, lookup: Callable[[str], list[dict[str, Any]]]):
+    def __init__(
+        self,
+        lookup: Callable[[str], list[dict[str, Any]]],
+        *,
+        confirmed: Sequence[dict[str, Any]] = (),
+    ):
         self._lookup = lookup
+        self._confirmed = tuple(row for row in confirmed if isinstance(row, dict))
         self._asked: dict[str, list[dict[str, Any]] | None] = {}
         self.errors: dict[str, str] = {}
 
@@ -100,6 +107,8 @@ class OwnModels:
                 self.errors[name] = f"{type(e).__name__}: {e}"
         uploads = self._asked[name]
         if uploads is None:
+            if any(row.get("name") == value for row in self._confirmed):
+                return "present", value, []
             return "unknown", None, []
         return _pick_upload(value, uploads)
 
@@ -130,6 +139,135 @@ def offline_catalog(input_path: str | None) -> bool:
     ``--input`` dump, or a nonempty ``COMFY_OBJECT_INFO_FILE``, which the
     object_info loader reads exactly like ``--input`` (no fetch, no credential)."""
     return input_path is not None or bool(os.environ.get("COMFY_OBJECT_INFO_FILE"))
+
+
+def ready_added_model_rows(deployment: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Ready ``addedModels`` rows from a deployment record formatted like ``/api/assets`` entries."""
+    raw_added = deployment.get("addedModels")
+    if not isinstance(raw_added, list):
+        return []
+    rows: list[dict[str, Any]] = []
+    for entry in raw_added:
+        if not isinstance(entry, dict) or entry.get("status") != "ready":
+            continue
+        filename = entry.get("filename")
+        if not isinstance(filename, str) or not filename:
+            continue
+        row: dict[str, Any] = {"name": filename}
+        size = entry.get("sizeBytes")
+        if isinstance(size, int) and not isinstance(size, bool):
+            row["size"] = size
+        rows.append(row)
+    return rows
+
+
+_PROD_CLOUD_STORE_URL = "https://cloud.comfy.org"
+_STAGING_CLOUD_STORE_URL = "https://stagingcloud.comfy.org"
+
+
+def deployment_store_target(
+    deployment_id: str,
+    endpoint_origin: str,
+    *,
+    allow_clear: bool = False,
+):
+    """Build a Cloud ``Target`` bound to *endpoint_origin*'s validated deployment environment."""
+    from comfy_cli.cloud_project import get_project_id
+    from comfy_cli.credentials import resolve_cloud_credential
+    from comfy_cli.deploy_api_errors import assert_safe_deploy_url
+    from comfy_cli.deploy_download import (
+        _PUBLISHED_CLOUD_AUTHORITIES,
+        DeployEndpointUnknownError,
+        _canonical_origin,
+        _explicit_cloud_base_url,
+    )
+    from comfy_cli.target import Target
+
+    host = (urllib.parse.urlsplit(endpoint_origin).hostname or "").lower()
+    is_staging_endpoint = host.endswith(".stg.run.comfy.app")
+    is_prod_endpoint = not is_staging_endpoint and host.endswith(".run.comfy.app")
+    expected_suffix = ".stg.run.comfy.app" if is_staging_endpoint else (".run.comfy.app" if is_prod_endpoint else None)
+
+    explicit = _explicit_cloud_base_url()
+    if explicit is not None:
+        assert_safe_deploy_url(explicit, source="COMFY_CLOUD_BASE_URL")
+        published_suffix: str | None = None
+        try:
+            origin = _canonical_origin(explicit, allow_port=False)
+            published_suffix = _PUBLISHED_CLOUD_AUTHORITIES.get(origin)
+        except DeployEndpointUnknownError:
+            origin = explicit
+        if published_suffix is not None and published_suffix != expected_suffix:
+            raise DeployEndpointUnknownError(
+                "conflicting Cloud store and deployment authorities select different environments; "
+                "align COMFY_CLOUD_BASE_URL with the deployment environment",
+                details={"deployment_id": deployment_id, "cloud_base_url": origin},
+            )
+        base_url = explicit
+    elif is_staging_endpoint:
+        base_url = _STAGING_CLOUD_STORE_URL
+    elif is_prod_endpoint:
+        base_url = _PROD_CLOUD_STORE_URL
+    else:
+        raise DeployEndpointUnknownError(
+            f"no Cloud store authority is configured for deployment {deployment_id}; "
+            "set COMFY_CLOUD_BASE_URL to the matching environment",
+            details={"deployment_id": deployment_id, "variable": "COMFY_CLOUD_BASE_URL"},
+        )
+
+    cred = resolve_cloud_credential(purpose="cloud", base_url=base_url, refresh=True, allow_clear=allow_clear)
+    token = cred.value if cred is not None and cred.kind == "oauth" else None
+    api_key = cred.value if cred is not None and cred.kind == "api_key" else None
+    return Target(
+        kind="cloud",
+        base_url=base_url,
+        path_prefix="/api",
+        history_path="history_v2",
+        jobs_path="jobs",
+        auth_token=token,
+        api_key=api_key,
+        project_id=get_project_id(),
+    )
+
+
+def for_deployment(
+    deployment: Mapping[str, Any],
+    *,
+    deployment_id: str | None = None,
+    endpoint_origin: str | None = None,
+) -> OwnModels | None:
+    """:class:`OwnModels` for a deployment's ready ``addedModels`` plus its workspace store when enabled."""
+    added = ready_added_model_rows(deployment)
+    reads_store = deployment.get("readsWorkspaceModelStore") is True
+    if not added and not reads_store:
+        return None
+    target = None
+
+    def lookup(name: str) -> list[dict[str, Any]]:
+        nonlocal target
+        matched = [row for row in added if name in row["name"]]
+        if not reads_store:
+            return matched
+        from comfy_cli.command.workflow_check import _fetch_model_assets
+        from comfy_cli.deploy_download import validate_endpoint_origin
+
+        if target is None:
+            raw_dep_id = deployment_id
+            if not isinstance(raw_dep_id, str) or not raw_dep_id:
+                dep_field = deployment.get("id")
+                raw_dep_id = dep_field if isinstance(dep_field, str) and dep_field else "unattested"
+            resolved_origin = endpoint_origin
+            if not isinstance(resolved_origin, str) or not resolved_origin:
+                resolved_origin = validate_endpoint_origin(raw_dep_id, deployment.get("endpointUrl"))
+            target = deployment_store_target(raw_dep_id, resolved_origin, allow_clear=False)
+        store_rows = _fetch_model_assets(target, name, include_public=False)
+        seen = {row.get("name") for row in matched}
+        for row in store_rows:
+            if row.get("name") not in seen:
+                matched.append(row)
+        return matched
+
+    return OwnModels(lookup, confirmed=added)
 
 
 def for_cloud() -> OwnModels:

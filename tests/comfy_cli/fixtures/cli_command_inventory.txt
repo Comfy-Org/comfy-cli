@@ -30,6 +30,7 @@ comfy build refs build-targets
 comfy build refs model-dirs
 comfy build refs resolve
 comfy build release
+comfy build release catalog
 comfy build release create
 comfy build release delete
 comfy build release logs

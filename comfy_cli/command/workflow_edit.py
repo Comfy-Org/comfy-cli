@@ -24,7 +24,7 @@ from typing import Annotated, Any
 
 import typer
 
-from comfy_cli import layout_quality, tracking, workflow_ops
+from comfy_cli import layout_quality, node_address, tracking, workflow_ops
 from comfy_cli.command.workflow import (
     _atomic_write_text,
     _get_graph,
@@ -93,6 +93,20 @@ def _emit_edit_error(
     and ``did_you_mean`` as DETAILS rather than burying them in prose a caller
     has to regex. Any other ValueError keeps the previous shape.
     """
+    if isinstance(e, node_address.AmbiguousNodeAddress):
+        # Not a value problem: the TARGET is undecidable, so the remediation is
+        # about the address, not about `print`/`slots` output.
+        details = dict(e.details)
+        if extra_details:
+            details.update(_json_safe_evidence(extra_details))
+        renderer.error(
+            code=e.code,
+            message=f"{message_prefix}{e}",
+            hint="rename one of the two nodes in the ComfyUI editor, or address the interior node from a host "
+            "whose id does not collide — `comfy workflow ls-nodes <file>` lists both",
+            details=details,
+        )
+        return
     if isinstance(e, workflow_ops.FatalFindingError):
         f = e.finding
         code = str(f.get("code") or "workflow_edit_invalid")
@@ -215,7 +229,32 @@ def _emit_op(renderer, p: Path, op: dict, base_version: int, command: str) -> No
     renderer.emit(payload, command=command, changed=False)
 
 
+def _check_edit_where(where: str | None, *, command: str) -> None:
+    from comfy_cli import where as where_module
+
+    global_flag = where_module.get_global_flag()
+    if where is None and global_flag is None:
+        return
+    try:
+        decision = where_module.resolve(
+            flag=where,
+            global_flag=global_flag,
+            env={},
+            project_value=None,
+        )
+    except ValueError as e:
+        raise where_module.where_error_exit(e, command=command, supported=("local", "cloud")) from e
+    if decision.is_deployment:
+        # Clear and reset discard the document and need no schema lookup.
+        where_module.attach_deployment_target_fields(get_renderer().deployment_receipt, decision=decision)
+
+
 def _graph_or_exit(input_path, host, port, renderer, where=None):
+    from comfy_cli.command.workflow import _deployment_edit_graph
+
+    graph = _deployment_edit_graph(where, input_path=input_path, host=host, port=port, command=renderer.command or "")
+    if graph is not None:
+        return graph
     return _get_graph(input_path, host, port, where=where)
 
 
@@ -231,7 +270,13 @@ def _cloud_own_models(input_path: str | None, where: str | None):
         return None
     from comfy_cli import where as where_module
 
-    if where_module.resolve_default_or_exit(where).target is not where_module.WhereTarget.CLOUD:
+    decision = where_module.resolve_default_or_exit(where)
+    if decision.is_deployment:
+        from comfy_cli.command.workflow import _validate_own_models
+        from comfy_cli.cql.loader import last_deployment_catalog
+
+        return _validate_own_models(decision, input_path=input_path, dep_catalog=last_deployment_catalog())
+    if decision.target is not where_module.WhereTarget.CLOUD:
         return None
     return cloud_own_models.for_cloud()
 
@@ -484,7 +529,7 @@ def set_widget_cmd(
     node_id, widget = _split_addr(addr, renderer)
     # Subgraph addresses — a promoted input on a subgraph instance (flat
     # ``57.text``, exactly what `slots` advertises) or an interior node (nested
-    # ``57/27.text``) — are resolved inside ``workflow_ops.set_widget`` against
+    # ``57:27.text``) — are resolved inside ``workflow_ops.set_widget`` against
     # the same CQL resolver `slots` uses, and emit a replayable op that writes
     # back into the subgraph definition.
     own_models = _cloud_own_models(input_path, where)
@@ -656,7 +701,7 @@ def disconnect_cmd(
 @tracking.track_command("workflow")
 def delete_cmd(
     file: Annotated[str, typer.Argument(help="Frontend-format workflow JSON.")],
-    node: Annotated[str, typer.Argument(help="Node id or interior path to delete (for example 70/22).")],
+    node: Annotated[str, typer.Argument(help="Node id or interior execution ID to delete (for example 70:22).")],
     actor: ActorOpt = "cli",
     base_version: BaseVersionOpt = 0,
     stdout: StdoutOpt = False,
@@ -693,7 +738,7 @@ def delete_cmd(
 @tracking.track_command("workflow")
 def delete_nodes_cmd(
     file: Annotated[str, typer.Argument(help="Frontend-format workflow JSON.")],
-    nodes: Annotated[list[str], typer.Argument(help="Node ids or interior paths to delete (one or more).")],
+    nodes: Annotated[list[str], typer.Argument(help="Node ids or interior execution IDs to delete (one or more).")],
     actor: ActorOpt = "cli",
     base_version: BaseVersionOpt = 0,
     stdout: StdoutOpt = False,
@@ -719,11 +764,16 @@ def delete_nodes_cmd(
     pre_batch_hint = workflow_ops._available_nodes_hint(workflow)
     ops: list[dict] = []
     try:
-        for raw in nodes:
-            raw = raw.strip()
-            node_id: Any = int(raw) if raw.lstrip("-").isdigit() else raw
-            workflow, op = workflow_ops.delete_node(workflow, graph, node_id, actor=actor, base_version=base_version)
+        targets = [int(raw) if raw.lstrip("-").isdigit() else raw for raw in map(str.strip, nodes)]
+        targets = workflow_ops.preflight_targets(workflow, graph, *targets)
+        for node_id in targets:
+            workflow, op = workflow_ops.delete_resolved_node(
+                workflow, graph, node_id, actor=actor, base_version=base_version
+            )
             ops.append(op)
+    except node_address.AmbiguousNodeAddress as e:
+        _emit_edit_error(renderer, e, hint="", message_prefix="batch failed: ")
+        raise typer.Exit(code=1) from e
     except ValueError as e:
         renderer.error(
             code="workflow_edit_invalid",
@@ -827,6 +877,7 @@ def clear_cmd(
 ):
     renderer = get_renderer()
     renderer.command = "workflow clear"
+    _check_edit_where(where, command="workflow clear")
     p, workflow = _load_clearable_workflow_or_fail(renderer, file)
     workflow, op = workflow_ops.clear(workflow, actor=actor, base_version=base_version)
     _finish(renderer, p, workflow, op, base_version, stdout, "workflow clear")
@@ -862,6 +913,7 @@ def reset_doc_cmd(
     """
     renderer = get_renderer()
     renderer.command = "workflow reset-doc"
+    _check_edit_where(where, command="workflow reset-doc")
     if not confirm:
         renderer.error(
             code="workflow_reset_doc_unconfirmed",
@@ -945,8 +997,8 @@ def _subgraph_interior_rows(workflow: dict) -> tuple[list[dict], bool]:
     are muted/bypassed — so without this a reader sees a graph that silently
     runs without a node, with nothing in ``ls-nodes`` to explain it.
 
-    Addresses match ``comfy workflow slots`` exactly (``<instance>/<interior>``,
-    nesting with ``/``), so a path from here is directly usable as a slot
+    Addresses match ``comfy workflow slots`` exactly (``<instance>:<interior>``,
+    nesting with ``:``), so a path from here is directly usable as a slot
     address prefix. Emitted under the sibling ``subgraph_nodes`` key, never
     appended to ``nodes`` — consumers render ``nodes[]`` verbatim and pin it.
 
@@ -1365,6 +1417,15 @@ def apply_cmd(
             details={"requested": e.class_type, "replacement": e.replacement},
         )
         raise typer.Exit(code=1) from e
+    except node_address.AmbiguousNodeAddress as e:
+        details = None
+        if ack == "summary":
+            details = {
+                "failed": {"index": e.spec_index, "op": e.spec_op, "code": e.code},
+                "applied_count": e.applied_count,
+            }
+        _emit_edit_error(renderer, e, hint="", message_prefix="batch failed: ", extra_details=details)
+        raise typer.Exit(code=1) from e
     except workflow_ops.FatalFindingError as e:
         # ``apply_specs`` preserves typed catalog refusals while re-hinting
         # them against the pre-batch graph. Emit the same operand evidence as
@@ -1623,6 +1684,15 @@ def foreach_cmd(
                 else ""
             ),
             details={"requested": e.class_type, "replacement": e.replacement, "written": written},
+        )
+        raise typer.Exit(code=1) from e
+    except node_address.AmbiguousNodeAddress as e:
+        _emit_edit_error(
+            renderer,
+            e,
+            hint="",
+            message_prefix="foreach failed: ",
+            extra_details={"written": written} if written else None,
         )
         raise typer.Exit(code=1) from e
     except (workflow_ops.RecipeError, ValueError, KeyError) as e:

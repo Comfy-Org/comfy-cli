@@ -365,8 +365,17 @@ REGISTRY: tuple[ErrorCode, ...] = (
     # --- routing / cloud / auth ---------------------------------------------
     ErrorCode(
         "where_invalid",
-        "`--where` value was neither `local` nor `cloud`.",
-        "use `--where local` or `--where cloud`",
+        "`--where` value was malformed (not `local`, `cloud`, or `deployment:<id>`), was a bare deployment ID "
+        "without `deployment:`, or gave two different targets in one call.",
+        "use `--where local`, `--where cloud`, or `--where deployment:<id>`",
+    ),
+    ErrorCode(
+        "where_unsupported",
+        "The `--where` target uses a reserved form (`details.reason` is `reserved` and `details.form` names it), "
+        "or names a target this command cannot serve (`details.command`, `details.source`, "
+        "and `details.supported`). Nothing ran and no network request was made.",
+        "use one of `details.supported` (such as `--where local` or `--where cloud`), or use `comfy deploy` for "
+        "deployment management",
     ),
     ErrorCode(
         "host_port_invalid",
@@ -877,7 +886,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "A `workflow validate` finding: a link row of a canvas workflow reads an output slot its source node "
         "does not have, or targets an input slot its node does not have while an input that could take the "
         "value sits empty. The UI→API lowering drops such a row, so the value it was drawn to carry reaches "
-        "nothing. `node_id` addresses the target (`70/2011` inside a subgraph).",
+        "nothing. `node_id` addresses the target (`70:2011` inside a subgraph).",
         "re-wire it with the `connect` the hint names (it works between two nodes inside one subgraph too) — "
         "don't retype the value the link was meant to carry",
     ),
@@ -914,6 +923,14 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "unknown class_type, missing node, bad slot/widget name, or malformed address.",
         "run `comfy workflow print <file>` to see every node, edge and widget value with its id in one read "
         "(`comfy workflow slots <file>` for exact `<node_id>.<input>` addresses, `comfy nodes search` for class names)",
+    ),
+    ErrorCode(
+        "workflow_node_address_ambiguous",
+        "A node address reads more than one way in this workflow: the text spells both a root node's own id and "
+        "an interior node under a host (`70:1` is root node `70:1` and interior `1` of instance `70`). "
+        "Nothing was changed. `details.paths` carries the competing readings as segment arrays.",
+        "rename one of the two nodes in the ComfyUI editor, or address the interior node from a host whose id "
+        "does not collide — `comfy workflow ls-nodes <file>` lists both",
     ),
     ErrorCode(
         "unknown_enum_value",
@@ -2100,7 +2117,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "deploy_endpoint_unknown",
         "The control plane returned a null or untrusted deployment `endpointUrl`, or a data-plane follow-up/output "
         "link named an origin outside the configured exact-origin allowlists. No data-plane credential is attached.",
-        "check COMFY_DEPLOY_HOST_SUFFIXES or COMFY_DEPLOY_STORAGE_ORIGINS, then retry with a trusted platform origin",
+        "check COMFY_CLOUD_BASE_URL, COMFY_DEPLOY_HOST_SUFFIXES, or COMFY_DEPLOY_STORAGE_ORIGINS, then retry with a trusted platform origin",
     ),
     # --- deploy data plane ---------------------------------------------------
     ErrorCode(

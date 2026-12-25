@@ -33,6 +33,7 @@ from deploy_auth_support import (
 from typer.testing import CliRunner
 from typing_extensions import assert_never
 
+from comfy_cli.builder_api import BuilderClient, ReleaseCatalogResponse
 from comfy_cli.cmdline import app as cli_app
 from comfy_cli.command import build
 
@@ -65,6 +66,7 @@ class FixtureKind(Enum):
     RELEASE_SHOW = "release show"
     RELEASE_LOGS = "release logs"
     RELEASE_MANIFEST = "release manifest"
+    RELEASE_CATALOG = "release catalog"
     RELEASE_DELETE = "release delete"
     REFS_RESOLVE = "refs resolve"
     REFS_BASE_IMAGES = "refs base-images"
@@ -112,6 +114,7 @@ BUILD_AUTH_CASES = (
     BuildAuthCase(FixtureKind.RELEASE_SHOW, "release show", True, _ONE_PLUS),
     BuildAuthCase(FixtureKind.RELEASE_LOGS, "release logs", True, _ONE_PLUS),
     BuildAuthCase(FixtureKind.RELEASE_MANIFEST, "release manifest", True, _ONE_PLUS),
+    BuildAuthCase(FixtureKind.RELEASE_CATALOG, "release catalog", True, _ONE_PLUS),
     BuildAuthCase(FixtureKind.RELEASE_DELETE, "release delete", True, _ONE_PLUS),
     BuildAuthCase(FixtureKind.REFS_RESOLVE, "refs resolve", True, _ONE_PLUS),
     BuildAuthCase(FixtureKind.REFS_BASE_IMAGES, "refs base-images", True, _ONE_PLUS),
@@ -204,6 +207,8 @@ def _prepare(kind: FixtureKind, root: Path) -> list[str]:
             return ["build", "release", "logs", "--id", BUILD_ID, "--target", "linux/nvidia"]
         case FixtureKind.RELEASE_MANIFEST:
             return ["build", "release", "manifest", "--id", BUILD_ID]
+        case FixtureKind.RELEASE_CATALOG:
+            return ["build", "release", "catalog", RELEASE_ID, "--query", "Sampler"]
         case FixtureKind.RELEASE_DELETE:
             return ["build", "release", "delete", RELEASE_ID, "-y"]
         case FixtureKind.REFS_RESOLVE:
@@ -269,6 +274,16 @@ def test_build_auth_contract(case: BuildAuthCase, tmp_path: Path, monkeypatch: p
         assert _error_code(signed_out) == "build_not_signed_in"
         assert recorder.calls == []
         assert control.calls == []
+
+    if case.fixture is FixtureKind.RELEASE_CATALOG:
+        # The catalogue is read as raw bytes, beside the JSON transport recorded above.
+        def catalog(client, release_id: str, *, partial: bool = True) -> ReleaseCatalogResponse:
+            recorder.calls.append({"url": f"/v1/releases/{release_id}/catalog", "method": "GET", "body": None})
+            return ReleaseCatalogResponse(raw_bytes=b'{"KSampler": {"display_name": "KSampler"}}', complete=True)
+
+        monkeypatch.setattr(BuilderClient, "get_release_catalog", catalog)
+        monkeypatch.setattr("comfy_cli.cql.loader.read_release_catalog_cache", lambda *args: None)
+        monkeypatch.setattr("comfy_cli.cql.loader.write_release_catalog_cache", lambda *args, **kwargs: None)
 
     if case.fixture is FixtureKind.QUOTA:
         # COMFY_BUILDER_TOKEN reaches the builder only; the deploy read signs in as `comfy deploy` does.

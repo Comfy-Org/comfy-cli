@@ -26,7 +26,17 @@ from comfy_cli.output.renderer import Renderer
 
 _HOST_SUFFIXES_ENV: Final = "COMFY_DEPLOY_HOST_SUFFIXES"
 _STORAGE_ORIGINS_ENV: Final = "COMFY_DEPLOY_STORAGE_ORIGINS"
-_DEFAULT_HOST_SUFFIXES: Final = ".run.comfy.app,.stg.run.comfy.app"
+_DEPLOY_URL_ENV: Final = "COMFY_DEPLOY_URL"
+_PUBLISHED_CLOUD_AUTHORITIES: Final[dict[str, str]] = {
+    "https://cloud.comfy.org": ".run.comfy.app",
+    "https://api.comfy.org": ".run.comfy.app",
+    "https://stagingcloud.comfy.org": ".stg.run.comfy.app",
+    "https://stagingapi.comfy.org": ".stg.run.comfy.app",
+}
+_PUBLISHED_DEPLOY_AUTHORITIES: Final[dict[str, str]] = {
+    "https://platformapi.comfy.org": ".run.comfy.app",
+    "https://stagingplatformapi.comfy.org": ".stg.run.comfy.app",
+}
 _DEFAULT_STORAGE_ORIGINS: Final = "https://storage.googleapis.com"
 _LDH_LABEL: Final = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 
@@ -90,9 +100,152 @@ def _configured_values(name: str, default: str) -> tuple[str, ...]:
     return values
 
 
-def _configured_host_suffixes() -> tuple[str, ...]:
+def _explicit_cloud_base_url() -> str | None:
+    override = os.environ.get("COMFY_CLOUD_BASE_URL")
+    if override and override.strip():
+        return override.strip().rstrip("/")
+    try:
+        from comfy_cli.cloud import CONFIG_KEY_BASE_URL
+        from comfy_cli.config_manager import ConfigManager
+
+        stored = ConfigManager().get(CONFIG_KEY_BASE_URL)
+        if isinstance(stored, str) and stored.strip():
+            return stored.strip().rstrip("/")
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _sanitized_authority_diagnostic(raw_url: str) -> str:
+    """Return ``scheme://host[:port]`` with userinfo, path, query, and fragment stripped."""
+    try:
+        parsed = urllib.parse.urlsplit(raw_url.strip())
+    except ValueError:
+        return "<invalid-url>"
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname
+    if not scheme or not hostname:
+        return "<invalid-url>"
+    host_display = f"[{hostname}]" if ":" in hostname else hostname
+    try:
+        port = parsed.port
+    except ValueError:
+        return f"{scheme}://{host_display}"
+    return f"{scheme}://{host_display}:{port}" if port is not None else f"{scheme}://{host_display}"
+
+
+def _authority_suffix(
+    raw_url: str,
+    *,
+    allow_path: bool,
+    table: dict[str, str],
+    label: str,
+    detail_key: str,
+) -> tuple[str, str]:
+    safe_display = _sanitized_authority_diagnostic(raw_url)
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+    except ValueError as error:
+        raise DeployEndpointUnknownError(
+            f"no published deployment host suffix is configured for {label} ({detail_key}={safe_display})",
+            details={detail_key: safe_display, "variable": _HOST_SUFFIXES_ENV},
+        ) from error
+    if (not allow_path and parsed.path not in {"", "/"}) or parsed.query or parsed.fragment:
+        raise DeployEndpointUnknownError(
+            f"no published deployment host suffix is configured for {label} ({detail_key}={safe_display})",
+            details={detail_key: safe_display, "variable": _HOST_SUFFIXES_ENV},
+        )
+    try:
+        origin = _canonical_origin(raw_url, allow_port=False)
+    except DeployEndpointUnknownError as error:
+        raise DeployEndpointUnknownError(
+            f"no published deployment host suffix is configured for {label} ({detail_key}={safe_display})",
+            details={detail_key: safe_display, "variable": _HOST_SUFFIXES_ENV},
+        ) from error
+    suffix = table.get(origin)
+    if suffix is None:
+        raise DeployEndpointUnknownError(
+            f"no published deployment host suffix is configured for {label} {origin}",
+            details={detail_key: origin, "variable": _HOST_SUFFIXES_ENV},
+        )
+    return (origin, suffix)
+
+
+def _published_deploy_suffix(raw_url: str) -> tuple[str, str] | None:
+    """Return ``(origin, suffix)`` when *raw_url* names a published deploy control plane."""
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    try:
+        origin = _canonical_origin(raw_url, allow_port=False)
+    except DeployEndpointUnknownError:
+        return None
+    suffix = _PUBLISHED_DEPLOY_AUTHORITIES.get(origin)
+    if suffix is None:
+        return None
+    return (origin, suffix)
+
+
+def _default_host_suffix(*, sign_in_base_url: str | None = None) -> str:
+    from comfy_cli.cloud import get_base_url
+
+    selected: list[tuple[str, str, str]] = []
+    if sign_in_base_url and sign_in_base_url.strip():
+        clean = sign_in_base_url.strip().rstrip("/")
+        origin, suffix = _authority_suffix(
+            clean,
+            allow_path=False,
+            table=_PUBLISHED_CLOUD_AUTHORITIES,
+            label="sign-in Cloud authority",
+            detail_key="sign_in_base_url",
+        )
+        selected.append(("sign_in_base_url", origin, suffix))
+    deploy_url = os.environ.get(_DEPLOY_URL_ENV)
+    if deploy_url and deploy_url.strip():
+        published_deploy = _published_deploy_suffix(deploy_url.strip().rstrip("/"))
+        if published_deploy is not None:
+            selected.append(("deploy_url", published_deploy[0], published_deploy[1]))
+    explicit_cloud = _explicit_cloud_base_url()
+    if explicit_cloud is not None:
+        origin, suffix = _authority_suffix(
+            explicit_cloud,
+            allow_path=False,
+            table=_PUBLISHED_CLOUD_AUTHORITIES,
+            label="Cloud authority",
+            detail_key="cloud_base_url",
+        )
+        selected.append(("cloud_base_url", origin, suffix))
+
+    if not selected:
+        default_cloud = get_base_url()
+        _, suffix = _authority_suffix(
+            default_cloud,
+            allow_path=False,
+            table=_PUBLISHED_CLOUD_AUTHORITIES,
+            label="Cloud authority",
+            detail_key="cloud_base_url",
+        )
+        return suffix
+
+    suffixes = {suffix for _, _, suffix in selected}
+    if len(suffixes) > 1:
+        authorities = {key: url for key, url, _ in selected}
+        raise DeployEndpointUnknownError(
+            "conflicting Cloud and deploy authorities select different environments; "
+            "align COMFY_CLOUD_BASE_URL and COMFY_DEPLOY_URL with the credential environment",
+            details={**authorities, "variable": _HOST_SUFFIXES_ENV},
+        )
+    return selected[0][2]
+
+
+def _configured_host_suffixes(*, sign_in_base_url: str | None = None) -> tuple[str, ...]:
+    raw_override = os.environ.get(_HOST_SUFFIXES_ENV)
+    default_suffix = "" if raw_override is not None else _default_host_suffix(sign_in_base_url=sign_in_base_url)
     normalized: list[str] = []
-    for raw in _configured_values(_HOST_SUFFIXES_ENV, _DEFAULT_HOST_SUFFIXES):
+    for raw in _configured_values(_HOST_SUFFIXES_ENV, default_suffix):
         if not raw.startswith("."):
             raise DeployEndpointUnknownError(
                 f"{_HOST_SUFFIXES_ENV} contains an invalid DNS suffix",
@@ -102,30 +255,63 @@ def _configured_host_suffixes() -> tuple[str, ...]:
     return tuple(normalized)
 
 
-def validate_endpoint_origin(deployment_id: str, endpoint_url: str | None) -> str:
-    if endpoint_url is None:
-        raise DeployEndpointUnknownError("the deployment has no endpointUrl", details={"deployment_id": deployment_id})
-    parsed = urllib.parse.urlsplit(endpoint_url)
-    origin = _canonical_origin(endpoint_url, allow_port=False)
-    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-        raise DeployEndpointUnknownError("the deployment endpoint must be an origin without a path, query, or fragment")
-    normalized_id = _normalized_dns_name(f"{deployment_id}.invalid").removesuffix(".invalid")
-    hostname = urllib.parse.urlsplit(origin).hostname
-    if hostname is None:
-        raise DeployEndpointUnknownError("the deployment endpoint has no hostname")
-    trusted = False
-    for suffix in _configured_host_suffixes():
-        if hostname.endswith(suffix):
-            prefix = hostname.removesuffix(suffix)
-            trusted = prefix == normalized_id and "." not in prefix
-            if trusted:
-                break
-    if not trusted:
+def _with_deployment_id(error: DeployEndpointUnknownError, deployment_id: str) -> DeployEndpointUnknownError:
+    details: JsonObject = {"deployment_id": deployment_id, **error.details}
+    message = str(error)
+    if deployment_id not in message:
+        message = f"{message} (deployment {deployment_id})"
+    return DeployEndpointUnknownError(message, details=details)
+
+
+def validate_endpoint_origin(
+    deployment_id: str,
+    endpoint_url: str | None,
+    *,
+    sign_in_base_url: str | None = None,
+) -> str:
+    if not endpoint_url:
         raise DeployEndpointUnknownError(
-            "the server-returned endpointUrl is outside the trusted deployment host suffixes",
-            details={"deployment_id": deployment_id, "endpoint_origin": origin, "variable": _HOST_SUFFIXES_ENV},
+            f"deployment {deployment_id} has no conforming endpointUrl",
+            details={"deployment_id": deployment_id},
         )
-    return origin
+    try:
+        parsed = urllib.parse.urlsplit(endpoint_url)
+        origin = _canonical_origin(endpoint_url, allow_port=False)
+        if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+            raise DeployEndpointUnknownError(
+                "the deployment endpoint must be an origin without a path, query, or fragment",
+                details={"deployment_id": deployment_id},
+            )
+        try:
+            normalized_id = _normalized_dns_name(f"{deployment_id}.invalid").removesuffix(".invalid")
+        except DeployEndpointUnknownError as error:
+            raise DeployEndpointUnknownError(
+                f"deployment {deployment_id} does not have a conforming DNS hostname",
+                details={"deployment_id": deployment_id, "endpoint_origin": origin},
+            ) from error
+        hostname = urllib.parse.urlsplit(origin).hostname
+        if hostname is None:
+            raise DeployEndpointUnknownError(
+                "the deployment endpoint has no hostname",
+                details={"deployment_id": deployment_id},
+            )
+        trusted = False
+        for suffix in _configured_host_suffixes(sign_in_base_url=sign_in_base_url):
+            if hostname.endswith(suffix):
+                prefix = hostname.removesuffix(suffix)
+                trusted = prefix == normalized_id and "." not in prefix
+                if trusted:
+                    break
+        if not trusted:
+            raise DeployEndpointUnknownError(
+                f"the server-returned endpointUrl for deployment {deployment_id} is outside the trusted deployment host suffixes",
+                details={"deployment_id": deployment_id, "endpoint_origin": origin, "variable": _HOST_SUFFIXES_ENV},
+            )
+        return origin
+    except DeployEndpointUnknownError as error:
+        if error.details.get("deployment_id") == deployment_id and deployment_id in str(error):
+            raise
+        raise _with_deployment_id(error, deployment_id) from error
 
 
 def configured_storage_origins() -> frozenset[str]:

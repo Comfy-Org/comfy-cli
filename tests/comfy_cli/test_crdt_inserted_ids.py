@@ -70,7 +70,7 @@ def test_every_advertised_slot_resolves_for_set_widget(variant, promoted_graph):
     """
     wf = _load(Z_IMAGE[variant])
     slots = _extract_frontend_slots(wf, promoted_graph)
-    interior = [s for s in slots if "/" in s["address"]]
+    interior = [s for s in slots if ":" in s["address"]]
     assert interior, "fixture no longer advertises any subgraph-interior slot"
 
     unresolved = []
@@ -376,7 +376,7 @@ def test_slots_node_on_an_inserted_subgraph_includes_its_interior(tmp_path):
 
     rows = env["data"]["slots"]
     assert {r["instance_id"] for r in rows if "template_node_id" in r} == {INSERTED_57}
-    assert any(r["instance_id"].startswith(f"{INSERTED_57}/") and "template_node_id" not in r for r in rows)
+    assert any(r["instance_id"].startswith(f"{INSERTED_57}:") and "template_node_id" not in r for r in rows)
 
 
 def test_slots_node_keeps_a_nested_subgraph_declared_slot_on_its_full_path(tmp_path):
@@ -428,8 +428,8 @@ def test_slots_node_keeps_a_nested_subgraph_declared_slot_on_its_full_path(tmp_p
     env = _run_slots(tmp_path, wf, "--node", "10", object_info="object_info_subgraph_promoted.json")
 
     rows = env["data"]["slots"]
-    assert [r["address"] for r in rows] == ["10/5.prompt_text"]
-    assert [r["instance_id"] for r in rows] == ["10/5"]
+    assert [r["address"] for r in rows] == ["10:5.prompt_text"]
+    assert [r["instance_id"] for r in rows] == ["10:5"]
 
 
 def test_validate_issue_carries_the_template_id(tmp_path):
