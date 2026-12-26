@@ -343,7 +343,7 @@ _REPO_INFO = {
     "defaultBranch": {
         "name": "refs/heads/main",
         "displayName": "main",
-        "target": {"commit": {"oid": "abc123def456", "abbreviatedOID": "abc123d"}},
+        "target": {"commit": {"oid": "a" * 40, "abbreviatedOID": "aaaaaaa"}},
     },
 }
 
@@ -589,9 +589,9 @@ class TestFormatResults:
         assert first["repository"] == "Comfy-Org/ComfyUI"
         assert first["file"] == "nodes.py"
         assert first["branch"] == "main"
-        assert first["commit"] == "abc123def456"
+        assert first["commit"] == "a" * 40
         assert first["provenance"] == "default_branch_head"
-        assert first["file_url"] == "https://github.com/Comfy-Org/ComfyUI/blob/abc123def456/nodes.py"
+        assert first["file_url"] == f"https://github.com/Comfy-Org/ComfyUI/blob/{'a' * 40}/nodes.py"
         assert len(first["matches"]) == 2
 
         match = first["matches"][0]
@@ -942,6 +942,25 @@ class TestFormatResults:
         assert results[0]["commit"] == ""
         assert results[0]["branch"] == "main"
 
+    @pytest.mark.parametrize("oid", ["short", "g" * 40, 0, False, [], {}])
+    def test_rejects_malformed_default_branch_commit_oid(self, oid):
+        search = {
+            "results": {
+                "results": [
+                    {
+                        "repository": {
+                            "name": "github.com/Comfy-Org/ComfyUI",
+                            "defaultBranch": {"displayName": "main", "target": {"commit": {"oid": oid}}},
+                        },
+                        "file": {"path": "x.py"},
+                    }
+                ]
+            }
+        }
+
+        with pytest.raises(SearchUnavailableError, match="malformed commit oid"):
+            _format_results(search)
+
     def test_null_display_name_does_not_leak_none_into_branch(self):
         """`defaultBranch.displayName: null` must not leak a None into the
         `branch` field (e.g. when later JSON-serialized or concatenated)."""
@@ -951,7 +970,7 @@ class TestFormatResults:
                     {
                         "repository": {
                             "name": "github.com/Comfy-Org/ComfyUI",
-                            "defaultBranch": {"displayName": None, "target": {"commit": {"oid": "abc123"}}},
+                            "defaultBranch": {"displayName": None, "target": {"commit": {"oid": "a" * 40}}},
                         },
                         "file": {"path": "x.py"},
                     }
@@ -1530,10 +1549,11 @@ class TestPrintResults:
             _print_results(results, stats, json_output=False)
 
         output = capsys.readouterr().out
+        unwrapped_output = output.replace("\n", "")
         # File URL printed once per file (2 files in fixture).
-        assert output.count("https://github.com/Comfy-Org/ComfyUI/blob/abc123def456/nodes.py") == 1
-        assert "blob/abc123def456/nodes.py" in output
-        assert "blob/abc123def456/server.py" in output
+        assert unwrapped_output.count(f"https://github.com/Comfy-Org/ComfyUI/blob/{'a' * 40}/nodes.py") == 1
+        assert f"blob/{'a' * 40}/nodes.py" in unwrapped_output
+        assert f"blob/{'a' * 40}/server.py" in unwrapped_output
         # Per-line anchors must NOT appear in non-TTY mode.
         assert "#L42" not in output
         assert "#L56" not in output

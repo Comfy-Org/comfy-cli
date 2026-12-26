@@ -524,9 +524,15 @@ def _format_results(search: dict) -> list[dict]:
             commit = (target or {}).get("commit") or {}
             if not isinstance(commit, dict):
                 raise SearchUnavailableError("code search returned a malformed commit entry")
-            default_branch_commit_hash = commit.get("oid") or ""
-            if not isinstance(default_branch_commit_hash, str):
+            default_branch_commit_oid = commit.get("oid")
+            if default_branch_commit_oid is None:
+                default_branch_commit_hash = ""
+            elif not isinstance(default_branch_commit_oid, str) or not re.fullmatch(
+                r"[0-9a-fA-F]{40}", default_branch_commit_oid
+            ):
                 raise SearchUnavailableError("code search returned a malformed commit oid")
+            else:
+                default_branch_commit_hash = default_branch_commit_oid
         commit_hash = indexed_commit_hash or default_branch_commit_hash
         ref = commit_hash or branch_name
 
