@@ -713,7 +713,7 @@ class TestTheIdIsCheckedToNotJustThePrompt:
         )
         with pytest.raises(_ClientIdRejected):
             _select_watch_client_id("127.0.0.1", 8188, "P_OTHER", BORROWED)
-        assert [u for u in reads if u.endswith("/queue")] == ["http://127.0.0.1:8188/queue"]
+        assert [u for u in reads if u.endswith("/queue")] == ["http://127.0.0.1:8188/api/queue"]
 
 
 class TestAnAlreadyTerminalFailureIsTrimmedToo:

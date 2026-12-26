@@ -53,7 +53,7 @@ class TestCheckComfyServerRunning:
         mock_get.return_value.status_code = 200
         check_comfy_server_running(port=9999, host="0.0.0.0")
         mock_get.assert_called_once()
-        assert mock_get.call_args.args == ("http://0.0.0.0:9999/history",)
+        assert mock_get.call_args.args == ("http://0.0.0.0:9999/api/history",)
         # Pin the default timeout — a silent change to this value would
         # alter user-visible "is the server up?" behaviour on slow hosts.
         assert mock_get.call_args.kwargs["timeout"] == 5.0
@@ -70,7 +70,7 @@ class TestCheckComfyServerRunning:
         # (``http://::1:8189/history``) and the server always reads as "down".
         mock_get.return_value.status_code = 200
         check_comfy_server_running(port=8189, host="::1")
-        assert mock_get.call_args.args == ("http://[::1]:8189/history",)
+        assert mock_get.call_args.args == ("http://[::1]:8189/api/history",)
 
     @patch("requests.get")
     def test_already_bracketed_ipv6_host_is_not_double_bracketed(self, mock_get):
@@ -78,7 +78,7 @@ class TestCheckComfyServerRunning:
         # yield ``http://[[::1]]:8189``.
         mock_get.return_value.status_code = 200
         check_comfy_server_running(port=8189, host="[::1]")
-        assert mock_get.call_args.args == ("http://[::1]:8189/history",)
+        assert mock_get.call_args.args == ("http://[::1]:8189/api/history",)
 
 
 class TestEnvChecker:

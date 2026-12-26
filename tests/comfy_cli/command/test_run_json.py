@@ -769,7 +769,7 @@ class TestOutputObject:
         )
         executed = self._executed_event(capsys)
         url = executed["outputs"][0]["url"]
-        assert url.startswith("http://127.0.0.1:8188/view?")
+        assert url.startswith("http://127.0.0.1:8188/api/view?")
         assert "filename=x.png" in url
         assert "type=output" in url
 
@@ -1443,7 +1443,7 @@ class TestErrorPathCoverage:
                 patch("comfy_cli.http._PLAIN_OPENER.open", side_effect=TimeoutError("timed out")) as mock_open,
             ):
                 lines, exit_code = _run_execute_capture(path, capsys)
-            mock_open.assert_called_once_with("http://127.0.0.1:8188/object_info", timeout=30)
+            mock_open.assert_called_once_with("http://127.0.0.1:8188/api/object_info", timeout=30)
             assert _envelope(lines)["error"]["code"] == "connection_error"
         finally:
             os.unlink(path)

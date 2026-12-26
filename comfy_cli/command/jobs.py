@@ -2844,7 +2844,7 @@ def _watch_executed(state: _WatchState, data: dict[str, Any]) -> None:
         for item in output.get(key) or []:
             if isinstance(item, dict) and "filename" in item:
                 q = urllib.parse.urlencode({k: item[k] for k in ("filename", "subfolder", "type") if k in item})
-                url = f"http://{state.host}:{state.port}/view?{q}"
+                url = f"http://{state.host}:{state.port}/api/view?{q}"
                 state.outputs.append(url)
                 if renderer.is_pretty():
                     renderer.console().print(f"[bold green]✓[/bold green] output: [cyan]{url}[/cyan]")

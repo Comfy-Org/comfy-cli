@@ -123,8 +123,8 @@ def _local_routes() -> dict[str, Any]:
     Order matters — `_patch_urlopen` matches URL substrings first-wins, and the
     bare `/models` needle would otherwise swallow every `/models/<folder>` hit.
     """
-    routes: dict[str, Any] = {f"127.0.0.1:8188/models/{f}": files for f, files in _LOCAL_FILES_BY_FOLDER.items()}
-    routes["127.0.0.1:8188/models"] = _LOCAL_SEARCH_FOLDERS
+    routes: dict[str, Any] = {f"127.0.0.1:8188/api/models/{f}": files for f, files in _LOCAL_FILES_BY_FOLDER.items()}
+    routes["127.0.0.1:8188/api/models"] = _LOCAL_SEARCH_FOLDERS
     return routes
 
 
@@ -195,7 +195,7 @@ def local_target(monkeypatch: pytest.MonkeyPatch):
     fake = Target(
         kind="local",
         base_url="http://127.0.0.1:8188",
-        path_prefix="",
+        path_prefix="/api",
         history_path="history",
         host="127.0.0.1",
         port=8188,
@@ -254,7 +254,7 @@ class TestListFolders:
         assert any(h.get("X-api-key") or h.get("X-Api-Key") for h in [c["headers"] for c in calls])
 
     def test_local_happy_path(self, local_target, monkeypatch, capsys):
-        _patch_urlopen(monkeypatch, {"127.0.0.1:8188/models": _LOCAL_FOLDERS})
+        _patch_urlopen(monkeypatch, {"127.0.0.1:8188/api/models": _LOCAL_FOLDERS})
         env = _run(["list-folders", "--where", "local"], capsys)
         assert env["ok"] is True
         assert env["data"]["mode"] == "local"
@@ -274,7 +274,7 @@ class TestListFolders:
     def test_local_http_error_uses_server_not_running(self, local_target, monkeypatch, capsys):
         # Same shared path, local branch: code flips to server_not_running.
         err = urllib.error.HTTPError("http://x", 500, "Server Error", {}, io.BytesIO(b"boom"))
-        _patch_urlopen(monkeypatch, {"127.0.0.1:8188/models": err})
+        _patch_urlopen(monkeypatch, {"127.0.0.1:8188/api/models": err})
         env = _run(["list-folders", "--where", "local"], capsys)
         assert env["ok"] is False
         assert env["error"]["code"] == "server_not_running"
@@ -364,7 +364,7 @@ class TestSearchUnreachableLocalHint:
         assert "auth" not in hint
 
     def test_local_http_error_hint_has_no_auth(self, local_target, monkeypatch, capsys):
-        err = urllib.error.HTTPError("http://127.0.0.1:8188/models/nope", 404, "Not Found", {}, None)
+        err = urllib.error.HTTPError("http://127.0.0.1:8188/api/models/nope", 404, "Not Found", {}, None)
         _patch_urlopen(monkeypatch, {"127.0.0.1:8188": err})
         env = _run(["search", "--text", "flux", "--type", "nope", "--where", "local"], capsys)
         assert env["ok"] is False
@@ -401,7 +401,7 @@ class TestMalformedResponseEnvelopes:
 
     def test_oversize_response_local_uses_server_not_running(self, local_target, monkeypatch, capsys):
         monkeypatch.setattr(search_cmd, "_MAX_RESPONSE_BYTES", 4)
-        _patch_urlopen(monkeypatch, {"127.0.0.1:8188/models": _LOCAL_FOLDERS})
+        _patch_urlopen(monkeypatch, {"127.0.0.1:8188/api/models": _LOCAL_FOLDERS})
         env = _run(["list-folders", "--where", "local"], capsys)
         assert env["ok"] is False
         assert env["error"]["code"] == "server_not_running"
@@ -487,11 +487,11 @@ class TestListFolder:
 
     def test_folder_name_with_space_is_accepted_and_encoded(self, local_target, monkeypatch, capsys):
         """A user-configured folder like `my loras` lists, matching what `search --where local` finds."""
-        routes = {"127.0.0.1:8188/models/my%20loras": [{"name": "ltx-custom.safetensors", "pathIndex": 0}]}
+        routes = {"127.0.0.1:8188/api/models/my%20loras": [{"name": "ltx-custom.safetensors", "pathIndex": 0}]}
         calls = _patch_urlopen(monkeypatch, routes)
         env = _run(["list-folder", "my loras", "--where", "local"], capsys)
         assert env["ok"] is True, env
-        assert [c["url"] for c in calls] == ["http://127.0.0.1:8188/models/my%20loras"]
+        assert [c["url"] for c in calls] == ["http://127.0.0.1:8188/api/models/my%20loras"]
         # The payload echoes the decoded name the user typed, not the wire form.
         assert env["data"]["folder"] == "my loras"
         assert [f["name"] for f in env["data"]["files"]] == ["ltx-custom.safetensors"]
@@ -507,11 +507,11 @@ class TestListFolder:
     )
     def test_non_traversal_folder_names_are_accepted(self, local_target, monkeypatch, capsys, folder):
         segment = urllib.parse.quote(folder, safe="")
-        calls = _patch_urlopen(monkeypatch, {f"127.0.0.1:8188/models/{segment}": []})
+        calls = _patch_urlopen(monkeypatch, {f"127.0.0.1:8188/api/models/{segment}": []})
         env = _run(["list-folder", folder, "--where", "local"], capsys)
         assert env["ok"] is True, env
         # Every character that could re-shape the request is encoded away.
-        assert [c["url"] for c in calls] == [f"http://127.0.0.1:8188/models/{segment}"]
+        assert [c["url"] for c in calls] == [f"http://127.0.0.1:8188/api/models/{segment}"]
         assert env["data"]["folder"] == folder
 
     @pytest.mark.parametrize("folder", ["../../etc", "..", "a/b", "a\\b", ""])
@@ -534,16 +534,16 @@ class TestListFolder:
         encoded `../` can never be decoded back into one by the server.
         """
         segment = urllib.parse.quote(folder, safe="")
-        calls = _patch_urlopen(monkeypatch, {f"127.0.0.1:8188/models/{segment}": []})
+        calls = _patch_urlopen(monkeypatch, {f"127.0.0.1:8188/api/models/{segment}": []})
         env = _run(["list-folder", folder, "--where", "local"], capsys)
         assert env["ok"] is True, env
         url = calls[0]["url"]
-        assert url == f"http://127.0.0.1:8188/models/{segment}"
+        assert url == f"http://127.0.0.1:8188/api/models/{segment}"
         # Exactly one layer of encoding: the server decodes back to the literal
         # folder name the user asked for, never to a traversal or a new header.
         assert urllib.parse.unquote(segment) == folder
         # And nothing escaped the segment on the wire.
-        assert url.count("/") == 4  # http:// + /127.0.0.1:8188 + /models + /<segment>
+        assert url.count("/") == 5  # http:// + /127.0.0.1:8188 + /api + /models + /<segment>
         assert not any(c in url for c in "\r\n\x00")
 
     @pytest.mark.parametrize("folder", ["model..v2", "my..folder", "..hidden", "trailing.."])
@@ -555,10 +555,10 @@ class TestListFolder:
         `/models/model..v2` resolves to exactly that folder — no resolver rewrites it.
         """
         segment = urllib.parse.quote(folder, safe="")
-        calls = _patch_urlopen(monkeypatch, {f"127.0.0.1:8188/models/{segment}": []})
+        calls = _patch_urlopen(monkeypatch, {f"127.0.0.1:8188/api/models/{segment}": []})
         env = _run(["list-folder", folder, "--where", "local"], capsys)
         assert env["ok"] is True, env
-        assert [c["url"] for c in calls] == [f"http://127.0.0.1:8188/models/{segment}"]
+        assert [c["url"] for c in calls] == [f"http://127.0.0.1:8188/api/models/{segment}"]
         assert env["data"]["folder"] == folder
 
     @pytest.mark.parametrize("folder", [".", ".."])
@@ -790,8 +790,8 @@ class TestSearch:
         ]
         # One folder-list call plus one listing per advertised folder.
         assert [c["url"] for c in calls] == [
-            "http://127.0.0.1:8188/models",
-            *[f"http://127.0.0.1:8188/models/{f}" for f in _LOCAL_SEARCH_FOLDERS],
+            "http://127.0.0.1:8188/api/models",
+            *[f"http://127.0.0.1:8188/api/models/{f}" for f in _LOCAL_SEARCH_FOLDERS],
         ]
 
     def test_local_type_still_scopes_to_one_folder(self, local_target, monkeypatch, capsys):
@@ -799,12 +799,12 @@ class TestSearch:
         env = _run(["search", "--text", "ltx", "--type", "lora", "--where", "local"], capsys)
         assert [r["name"] for r in env["data"]["rows"]] == ["ltx-lora-detail.safetensors"]
         # Exactly one fetch, of /models/loras — no folder-list walk.
-        assert [c["url"] for c in calls] == ["http://127.0.0.1:8188/models/loras"]
+        assert [c["url"] for c in calls] == ["http://127.0.0.1:8188/api/models/loras"]
 
     def test_local_folder_fetch_error_is_skipped(self, local_target, monkeypatch, capsys):
         routes = _local_routes()
-        routes["127.0.0.1:8188/models/vae"] = urllib.error.HTTPError(
-            "http://127.0.0.1:8188/models/vae", 404, "Not Found", {}, io.BytesIO(b"nope")
+        routes["127.0.0.1:8188/api/models/vae"] = urllib.error.HTTPError(
+            "http://127.0.0.1:8188/api/models/vae", 404, "Not Found", {}, io.BytesIO(b"nope")
         )
         _patch_urlopen(monkeypatch, routes)
         env = _run(["search", "--text", "ltx", "--where", "local"], capsys)
@@ -833,7 +833,7 @@ class TestSearch:
         serving an HTML error page aborted the entire multi-folder search.
         """
         routes = _local_routes()
-        routes["127.0.0.1:8188/models/vae"] = failure
+        routes["127.0.0.1:8188/api/models/vae"] = failure
         _patch_urlopen(monkeypatch, routes)
         env = _run(["search", "--text", "ltx", "--where", "local"], capsys)
         assert env["ok"] is True, env
@@ -849,26 +849,26 @@ class TestSearch:
         # Built explicitly (not via `_local_routes`) so the per-folder needle is
         # registered before the bare `/models` one — first-wins substring match.
         routes = {
-            "127.0.0.1:8188/models/my%20loras": [{"name": "ltx-custom.safetensors", "pathIndex": 0}],
-            "127.0.0.1:8188/models": ["my loras"],
+            "127.0.0.1:8188/api/models/my%20loras": [{"name": "ltx-custom.safetensors", "pathIndex": 0}],
+            "127.0.0.1:8188/api/models": ["my loras"],
         }
         calls = _patch_urlopen(monkeypatch, routes)
         env = _run(["search", "--text", "ltx", "--where", "local"], capsys)
         assert env["ok"] is True, env
         assert [r["name"] for r in env["data"]["rows"]] == ["ltx-custom.safetensors"]
         # The segment is percent-encoded on the wire but decoded in the payload.
-        assert [c["url"] for c in calls[1:]] == ["http://127.0.0.1:8188/models/my%20loras"]
+        assert [c["url"] for c in calls[1:]] == ["http://127.0.0.1:8188/api/models/my%20loras"]
         assert env["data"]["rows"][0]["type"] == "my loras"
         assert env["data"]["rows"][0]["tags"] == ["my loras"]
 
     def test_local_type_with_space_scopes_to_that_folder(self, local_target, monkeypatch, capsys):
         """`--type "my loras"` is an unmapped passthrough — it must scope, not error."""
-        routes = {"127.0.0.1:8188/models/my%20loras": [{"name": "ltx-custom.safetensors", "pathIndex": 0}]}
+        routes = {"127.0.0.1:8188/api/models/my%20loras": [{"name": "ltx-custom.safetensors", "pathIndex": 0}]}
         calls = _patch_urlopen(monkeypatch, routes)
         env = _run(["search", "--text", "ltx", "--type", "my loras", "--where", "local"], capsys)
         assert env["ok"] is True, env
         # Scoped: the bare `/models` folder listing is never fetched.
-        assert [c["url"] for c in calls] == ["http://127.0.0.1:8188/models/my%20loras"]
+        assert [c["url"] for c in calls] == ["http://127.0.0.1:8188/api/models/my%20loras"]
         assert [r["name"] for r in env["data"]["rows"]] == ["ltx-custom.safetensors"]
         assert env["data"]["rows"][0]["type"] == "my loras"
 
@@ -900,8 +900,8 @@ class TestSearch:
         folder and still return every other folder's models.
         """
         routes = {
-            "127.0.0.1:8188/models/loras": [{"name": "ltx-lora-detail.safetensors", "pathIndex": 0}],
-            "127.0.0.1:8188/models": ["loras", "bad\udcffname"],
+            "127.0.0.1:8188/api/models/loras": [{"name": "ltx-lora-detail.safetensors", "pathIndex": 0}],
+            "127.0.0.1:8188/api/models": ["loras", "bad\udcffname"],
         }
         calls = _patch_urlopen(monkeypatch, routes)
         env = _run(["search", "--text", "ltx", "--where", "local"], capsys)
@@ -909,14 +909,14 @@ class TestSearch:
         assert [r["name"] for r in env["data"]["rows"]] == ["ltx-lora-detail.safetensors"]
         # The undecodable folder is never fetched at all.
         assert [c["url"] for c in calls] == [
-            "http://127.0.0.1:8188/models",
-            "http://127.0.0.1:8188/models/loras",
+            "http://127.0.0.1:8188/api/models",
+            "http://127.0.0.1:8188/api/models/loras",
         ]
 
     def test_local_non_string_entry_name_is_skipped(self, local_target, monkeypatch, capsys):
         """A server sending a non-string `name` must not crash the walk or the sort."""
         routes = _local_routes()
-        routes["127.0.0.1:8188/models/vae"] = [{"name": 1234, "pathIndex": 0}, {"name": "ltx-vae.safetensors"}]
+        routes["127.0.0.1:8188/api/models/vae"] = [{"name": 1234, "pathIndex": 0}, {"name": "ltx-vae.safetensors"}]
         _patch_urlopen(monkeypatch, routes)
         env = _run(["search", "--text", "ltx", "--where", "local"], capsys)
         assert env["ok"] is True, env
@@ -944,7 +944,7 @@ class TestSearch:
     def test_local_unsafe_folder_name_is_skipped(self, local_target, monkeypatch, capsys):
         """A server-advertised folder that can't be a URL path segment is skipped, not fatal."""
         routes = _local_routes()
-        routes["127.0.0.1:8188/models"] = ["../../etc", "loras"]
+        routes["127.0.0.1:8188/api/models"] = ["../../etc", "loras"]
         calls = _patch_urlopen(monkeypatch, routes)
         env = _run(["search", "--text", "ltx", "--where", "local"], capsys)
         assert env["ok"] is True
@@ -954,7 +954,7 @@ class TestSearch:
     def test_local_duplicate_folder_is_fetched_once(self, local_target, monkeypatch, capsys):
         """A folder listed twice by the server must not double-count its files."""
         routes = _local_routes()
-        routes["127.0.0.1:8188/models"] = ["loras", "loras", "vae"]
+        routes["127.0.0.1:8188/api/models"] = ["loras", "loras", "vae"]
         calls = _patch_urlopen(monkeypatch, routes)
         env = _run(["search", "--text", "ltx", "--where", "local"], capsys)
         assert [r["name"] for r in env["data"]["rows"]] == ["ltx-lora-detail.safetensors", "ltx-vae.safetensors"]
@@ -962,7 +962,7 @@ class TestSearch:
         assert sum(1 for c in calls if c["url"].endswith("/models/loras")) == 1
 
     def test_local_folder_list_error_surfaces_server_not_running(self, local_target, monkeypatch, capsys):
-        _patch_urlopen(monkeypatch, {"127.0.0.1:8188/models": urllib.error.URLError("connection refused")})
+        _patch_urlopen(monkeypatch, {"127.0.0.1:8188/api/models": urllib.error.URLError("connection refused")})
         env = _run(["search", "--text", "ltx", "--where", "local"], capsys)
         assert env["ok"] is False
         assert env["error"]["code"] == "server_not_running"
@@ -1182,48 +1182,48 @@ class TestHostPortRouting:
 
     def test_host_and_port_reach_the_resolved_url(self, monkeypatch, capsys):
         monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
-        _patch_urlopen(monkeypatch, {"10.0.0.5:9999/models": _LOCAL_FOLDERS})
+        _patch_urlopen(monkeypatch, {"10.0.0.5:9999/api/models": _LOCAL_FOLDERS})
         env = _run(["list-folders", "--where", "local", "--host", "10.0.0.5", "--port", "9999"], capsys)
         assert env["ok"] is True, env
-        assert env["data"]["url"] == "http://10.0.0.5:9999/models"
+        assert env["data"]["url"] == "http://10.0.0.5:9999/api/models"
 
     def test_no_flags_keeps_the_loopback_default(self, monkeypatch, capsys):
         # Acceptance: no flags -> behavior identical to today.
         monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
-        _patch_urlopen(monkeypatch, {"127.0.0.1:8188/models": _LOCAL_FOLDERS})
+        _patch_urlopen(monkeypatch, {"127.0.0.1:8188/api/models": _LOCAL_FOLDERS})
         env = _run(["list-folders", "--where", "local"], capsys)
         assert env["ok"] is True, env
-        assert env["data"]["url"] == "http://127.0.0.1:8188/models"
+        assert env["data"]["url"] == "http://127.0.0.1:8188/api/models"
 
     def test_no_flags_still_honors_comfy_local_url(self, monkeypatch, capsys):
         monkeypatch.setenv("COMFY_LOCAL_URL", "http://192.168.1.50:7777")
-        _patch_urlopen(monkeypatch, {"192.168.1.50:7777/models": _LOCAL_FOLDERS})
+        _patch_urlopen(monkeypatch, {"192.168.1.50:7777/api/models": _LOCAL_FOLDERS})
         env = _run(["list-folders", "--where", "local"], capsys)
         assert env["ok"] is True, env
-        assert env["data"]["url"] == "http://192.168.1.50:7777/models"
+        assert env["data"]["url"] == "http://192.168.1.50:7777/api/models"
 
     def test_flags_beat_comfy_local_url(self, monkeypatch, capsys):
         monkeypatch.setenv("COMFY_LOCAL_URL", "http://192.168.1.50:7777")
-        _patch_urlopen(monkeypatch, {"10.0.0.5:9999/models": _LOCAL_FOLDERS})
+        _patch_urlopen(monkeypatch, {"10.0.0.5:9999/api/models": _LOCAL_FOLDERS})
         env = _run(["list-folders", "--where", "local", "--host", "10.0.0.5", "--port", "9999"], capsys)
         assert env["ok"] is True, env
-        assert env["data"]["url"] == "http://10.0.0.5:9999/models"
+        assert env["data"]["url"] == "http://10.0.0.5:9999/api/models"
 
     def test_host_only_flag_keeps_the_env_port(self, monkeypatch, capsys):
         # host and port resolve independently, so --host alone must not drop the
         # env var's port back to the 8188 default.
         monkeypatch.setenv("COMFY_LOCAL_URL", "http://192.168.1.50:7777")
-        _patch_urlopen(monkeypatch, {"10.0.0.5:7777/models": _LOCAL_FOLDERS})
+        _patch_urlopen(monkeypatch, {"10.0.0.5:7777/api/models": _LOCAL_FOLDERS})
         env = _run(["list-folders", "--where", "local", "--host", "10.0.0.5"], capsys)
         assert env["ok"] is True, env
-        assert env["data"]["url"] == "http://10.0.0.5:7777/models"
+        assert env["data"]["url"] == "http://10.0.0.5:7777/api/models"
 
     def test_ipv6_host_is_bracketed_in_the_url(self, monkeypatch, capsys):
         monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
-        _patch_urlopen(monkeypatch, {"[::1]:8189/models": _LOCAL_FOLDERS})
+        _patch_urlopen(monkeypatch, {"[::1]:8189/api/models": _LOCAL_FOLDERS})
         env = _run(["list-folders", "--where", "local", "--host", "::1", "--port", "8189"], capsys)
         assert env["ok"] is True, env
-        assert env["data"]["url"] == "http://[::1]:8189/models"
+        assert env["data"]["url"] == "http://[::1]:8189/api/models"
 
     def test_unicode_host_is_forwarded_as_idna_ascii(self, monkeypatch, capsys):
         # urllib copies the authority into the Host header, which http.client
@@ -1234,11 +1234,11 @@ class TestHostPortRouting:
 
         monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
         ascii_host = "例え.test".encode("idna").decode("ascii")
-        calls = _patch_urlopen(monkeypatch, {f"{ascii_host}:8188/models/loras": _LOCAL_FILES_BY_FOLDER["loras"]})
+        calls = _patch_urlopen(monkeypatch, {f"{ascii_host}:8188/api/models/loras": _LOCAL_FILES_BY_FOLDER["loras"]})
         env = _run(["search", "--where", "local", "--host", "例え.test", "--type", "lora"], capsys)
         assert env["ok"] is True, env
         url = calls[0]["url"]
-        assert url == f"http://{ascii_host}:8188/models/loras"
+        assert url == f"http://{ascii_host}:8188/api/models/loras"
         urllib.request.Request(url).host.encode("latin-1")
 
     def test_host_whose_idna_form_is_unsafe_is_a_usage_error(self, monkeypatch, capsys):
@@ -1271,14 +1271,14 @@ class TestHostPortRouting:
             return Target(
                 kind="local",
                 base_url="http://10.0.0.5:9999",
-                path_prefix="",
+                path_prefix="/api",
                 history_path="history",
                 host="10.0.0.5",
                 port=9999,
             )
 
         monkeypatch.setattr("comfy_cli.target.resolve_target", fake_resolve_target)
-        _patch_urlopen(monkeypatch, {"10.0.0.5:9999/models/loras": _LOCAL_FILES_BY_FOLDER["loras"]})
+        _patch_urlopen(monkeypatch, {"10.0.0.5:9999/api/models/loras": _LOCAL_FILES_BY_FOLDER["loras"]})
         env = _run(
             ["search", "--text", "ltx", "--type", "lora", "--where", "local", "--host", "10.0.0.5", "--port", "9999"],
             capsys,
@@ -1344,10 +1344,10 @@ class TestRoutingResolutionFallbacks:
         monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
         monkeypatch.delenv("COMFY_WHERE", raising=False)
         monkeypatch.setattr("comfy_cli.config_manager.ConfigManager", broken_config)
-        _patch_urlopen(monkeypatch, {"127.0.0.1:8188/models": _LOCAL_FOLDERS})
+        _patch_urlopen(monkeypatch, {"127.0.0.1:8188/api/models": _LOCAL_FOLDERS})
         env = _run(["list-folders", "--where", "local"], capsys)
         assert env["ok"] is True, env
-        assert env["data"]["url"] == "http://127.0.0.1:8188/models"
+        assert env["data"]["url"] == "http://127.0.0.1:8188/api/models"
 
     def test_invalid_where_env_is_a_where_invalid_envelope(self, monkeypatch, capsys):
         monkeypatch.setenv("COMFY_WHERE", "moon")
@@ -1406,7 +1406,7 @@ class TestHostPortUsageErrors:
     def test_ipv6_literal_host_is_accepted(self, good, monkeypatch, capsys):
         monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
         bracketed = good if good.startswith("[") else f"[{good}]"
-        _patch_urlopen(monkeypatch, {f"{bracketed}:8188/models": _LOCAL_FOLDERS})
+        _patch_urlopen(monkeypatch, {f"{bracketed}:8188/api/models": _LOCAL_FOLDERS})
         env = _run(["list-folders", "--where", "local", "--host", good], capsys)
         assert env["ok"] is True, env
-        assert env["data"]["url"] == f"http://{bracketed}:8188/models"
+        assert env["data"]["url"] == f"http://{bracketed}:8188/api/models"
