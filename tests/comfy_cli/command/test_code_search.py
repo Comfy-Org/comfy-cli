@@ -343,7 +343,7 @@ _REPO_INFO = {
     "defaultBranch": {
         "name": "refs/heads/main",
         "displayName": "main",
-        "target": {"commit": {"oid": "abc123def456", "abbreviatedOID": "abc123d"}},
+        "target": {"commit": {"oid": "a" * 40, "abbreviatedOID": "aaaaaaa"}},
     },
 }
 
@@ -589,15 +589,112 @@ class TestFormatResults:
         assert first["repository"] == "Comfy-Org/ComfyUI"
         assert first["file"] == "nodes.py"
         assert first["branch"] == "main"
-        assert first["commit"] == "abc123def456"
+        assert first["commit"] == "a" * 40
         assert first["provenance"] == "default_branch_head"
-        assert first["file_url"] == "https://github.com/Comfy-Org/ComfyUI/blob/abc123def456/nodes.py"
+        assert first["file_url"] == f"https://github.com/Comfy-Org/ComfyUI/blob/{'a' * 40}/nodes.py"
         assert len(first["matches"]) == 2
 
         match = first["matches"][0]
         assert match["line"] == 42  # lineNumber + 1
         assert match["preview"] == "class LoadImage:"
         assert match["url"] == f"{first['file_url']}#L42"
+
+    def test_prefers_indexed_file_commit_without_default_branch(self):
+        """Search remains usable when Sourcegraph's gitserver cannot resolve
+        repository metadata but the exact indexed revision is available on
+        the FileMatch itself."""
+        search = {
+            "results": {
+                "results": [
+                    {
+                        "__typename": "FileMatch",
+                        "repository": {"name": "github.com/kijai/ComfyUI-KJNodes"},
+                        "file": {
+                            "path": "nodes/image_nodes.py",
+                            "commit": {
+                                "oid": "ec4924dd88922022476d40156d0c7f6ba857ec19",
+                                "abbreviatedOID": "ec4924d",
+                            },
+                        },
+                        "lineMatches": [{"preview": "class Example:", "lineNumber": 9}],
+                    }
+                ]
+            }
+        }
+
+        results = _format_results(search)
+
+        assert results == [
+            {
+                "repository": "kijai/ComfyUI-KJNodes",
+                "file": "nodes/image_nodes.py",
+                "file_url": (
+                    "https://github.com/kijai/ComfyUI-KJNodes/blob/"
+                    "ec4924dd88922022476d40156d0c7f6ba857ec19/nodes/image_nodes.py"
+                ),
+                "branch": "",
+                "commit": "ec4924dd88922022476d40156d0c7f6ba857ec19",
+                "provenance": "indexed_commit",
+                "matches": [
+                    {
+                        "line": 10,
+                        "preview": "class Example:",
+                        "url": (
+                            "https://github.com/kijai/ComfyUI-KJNodes/blob/"
+                            "ec4924dd88922022476d40156d0c7f6ba857ec19/nodes/image_nodes.py#L10"
+                        ),
+                    }
+                ],
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        "commit",
+        [
+            "not-an-object",
+            {"oid": "short"},
+            {"oid": "g" * 40},
+            {"oid": 0},
+            {"oid": False},
+            {"oid": []},
+            {"oid": {}},
+        ],
+    )
+    def test_rejects_malformed_indexed_file_commit(self, commit):
+        search = {
+            "results": {
+                "results": [
+                    {
+                        "repository": {"name": "github.com/Comfy-Org/ComfyUI"},
+                        "file": {"path": "nodes.py", "commit": commit},
+                    }
+                ]
+            }
+        }
+
+        with pytest.raises(SearchUnavailableError):
+            _format_results(search)
+
+    def test_valid_indexed_commit_ignores_malformed_unused_branch_fallback(self):
+        search = {
+            "results": {
+                "results": [
+                    {
+                        "repository": {
+                            "name": "github.com/Comfy-Org/ComfyUI",
+                            "defaultBranch": "gitserver metadata unavailable",
+                        },
+                        "file": {"path": "nodes.py", "commit": {"oid": "a" * 40}},
+                    }
+                ]
+            }
+        }
+
+        [result] = _format_results(search)
+
+        assert result["branch"] == ""
+        assert result["commit"] == "a" * 40
+        assert result["provenance"] == "indexed_commit"
 
     def test_empty_results(self, empty_search):
         assert _format_results(empty_search) == []
@@ -845,6 +942,25 @@ class TestFormatResults:
         assert results[0]["commit"] == ""
         assert results[0]["branch"] == "main"
 
+    @pytest.mark.parametrize("oid", ["short", "g" * 40, 0, False, [], {}])
+    def test_rejects_malformed_default_branch_commit_oid(self, oid):
+        search = {
+            "results": {
+                "results": [
+                    {
+                        "repository": {
+                            "name": "github.com/Comfy-Org/ComfyUI",
+                            "defaultBranch": {"displayName": "main", "target": {"commit": {"oid": oid}}},
+                        },
+                        "file": {"path": "x.py"},
+                    }
+                ]
+            }
+        }
+
+        with pytest.raises(SearchUnavailableError, match="malformed commit oid"):
+            _format_results(search)
+
     def test_null_display_name_does_not_leak_none_into_branch(self):
         """`defaultBranch.displayName: null` must not leak a None into the
         `branch` field (e.g. when later JSON-serialized or concatenated)."""
@@ -854,7 +970,7 @@ class TestFormatResults:
                     {
                         "repository": {
                             "name": "github.com/Comfy-Org/ComfyUI",
-                            "defaultBranch": {"displayName": None, "target": {"commit": {"oid": "abc123"}}},
+                            "defaultBranch": {"displayName": None, "target": {"commit": {"oid": "a" * 40}}},
                         },
                         "file": {"path": "x.py"},
                     }
@@ -1433,10 +1549,11 @@ class TestPrintResults:
             _print_results(results, stats, json_output=False)
 
         output = capsys.readouterr().out
+        unwrapped_output = output.replace("\n", "")
         # File URL printed once per file (2 files in fixture).
-        assert output.count("https://github.com/Comfy-Org/ComfyUI/blob/abc123def456/nodes.py") == 1
-        assert "blob/abc123def456/nodes.py" in output
-        assert "blob/abc123def456/server.py" in output
+        assert unwrapped_output.count(f"https://github.com/Comfy-Org/ComfyUI/blob/{'a' * 40}/nodes.py") == 1
+        assert f"blob/{'a' * 40}/nodes.py" in unwrapped_output
+        assert f"blob/{'a' * 40}/server.py" in unwrapped_output
         # Per-line anchors must NOT appear in non-TTY mode.
         assert "#L42" not in output
         assert "#L56" not in output

@@ -490,26 +490,50 @@ def _format_results(search: dict) -> list[dict]:
         if not clean_name or not file_path:
             continue
 
-        default_branch = repo_info.get("defaultBranch")
-        if default_branch is not None and not isinstance(default_branch, dict):
-            raise SearchUnavailableError("code search returned a malformed defaultBranch entry")
-        default_branch = default_branch or {}
-        branch_name = default_branch.get("displayName") or ""
-        if not isinstance(branch_name, str):
-            raise SearchUnavailableError("code search returned a malformed branch name")
-        branch_name = _strip_control_chars(branch_name)
-        target = default_branch.get("target")
-        if target is not None and not isinstance(target, dict):
-            raise SearchUnavailableError("code search returned a malformed target entry")
-        # `.get("commit", {})` only falls back to `{}` when the key is
-        # *absent*; when the key is present with value `None` (a real shape
-        # the service can send) it returns `None`, and the chained
-        # `.get("oid")` on that then raises AttributeError. `(x or {})`
-        # catches both the absent and the explicit-None case.
-        commit = (target or {}).get("commit") or {}
-        if not isinstance(commit, dict):
-            raise SearchUnavailableError("code search returned a malformed commit entry")
-        commit_hash = commit.get("oid") or ""
+        indexed_commit = file_info.get("commit")
+        if indexed_commit is not None and not isinstance(indexed_commit, dict):
+            raise SearchUnavailableError("code search returned a malformed indexed commit entry")
+        indexed_commit = indexed_commit or {}
+        indexed_commit_oid = indexed_commit.get("oid")
+        if indexed_commit_oid is None:
+            indexed_commit_hash = ""
+        elif not isinstance(indexed_commit_oid, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", indexed_commit_oid):
+            raise SearchUnavailableError("code search returned a malformed indexed commit oid")
+        else:
+            indexed_commit_hash = indexed_commit_oid
+
+        branch_name = ""
+        default_branch_commit_hash = ""
+        if not indexed_commit_hash:
+            default_branch = repo_info.get("defaultBranch")
+            if default_branch is not None and not isinstance(default_branch, dict):
+                raise SearchUnavailableError("code search returned a malformed defaultBranch entry")
+            default_branch = default_branch or {}
+            branch_name = default_branch.get("displayName") or ""
+            if not isinstance(branch_name, str):
+                raise SearchUnavailableError("code search returned a malformed branch name")
+            branch_name = _strip_control_chars(branch_name)
+            target = default_branch.get("target")
+            if target is not None and not isinstance(target, dict):
+                raise SearchUnavailableError("code search returned a malformed target entry")
+            # `.get("commit", {})` only falls back to `{}` when the key is
+            # *absent*; when the key is present with value `None` (a real shape
+            # the service can send) it returns `None`, and the chained
+            # `.get("oid")` on that then raises AttributeError. `(x or {})`
+            # catches both the absent and the explicit-None case.
+            commit = (target or {}).get("commit") or {}
+            if not isinstance(commit, dict):
+                raise SearchUnavailableError("code search returned a malformed commit entry")
+            default_branch_commit_oid = commit.get("oid")
+            if default_branch_commit_oid is None:
+                default_branch_commit_hash = ""
+            elif not isinstance(default_branch_commit_oid, str) or not re.fullmatch(
+                r"[0-9a-fA-F]{40}", default_branch_commit_oid
+            ):
+                raise SearchUnavailableError("code search returned a malformed commit oid")
+            else:
+                default_branch_commit_hash = default_branch_commit_oid
+        commit_hash = indexed_commit_hash or default_branch_commit_hash
         ref = commit_hash or branch_name
 
         encoded_path = quote(file_path, safe="/")
@@ -544,7 +568,7 @@ def _format_results(search: dict) -> list[dict]:
                 "file_url": file_url,
                 "branch": branch_name,
                 "commit": commit_hash,
-                "provenance": "default_branch_head",
+                "provenance": "indexed_commit" if indexed_commit_hash else "default_branch_head",
                 "matches": matches,
             }
         )
