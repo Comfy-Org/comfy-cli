@@ -736,3 +736,83 @@ def test_unauthorized_body_read_is_bounded_for_detection():
 
     assert len(scope_body) == _MAX_SCOPE_BODY_BYTES
     assert body == "A" * _MAX_ERROR_BODY_BYTES
+
+
+_GOOGLE_SIGN_IN_BODY = (
+    '{"error":{"type":"CLOUD_SUBSCRIPTION_REQUIRED","message":"A cloud subscription is required to queue workflows.",'
+    '"credits_locked":false,"reason":"google_sign_in_required"}}'
+)
+
+
+@pytest.mark.parametrize("status", [402, 429])
+def test_google_sign_in_required_names_the_sign_in_not_only_a_plan(status: int):
+    """Cloud refuses a free-plan run from a sign-in not recorded as Google with the plain
+    "subscription required" message; only ``error.reason`` says a Google sign-in would do."""
+    call = _emit_submit(_GOOGLE_SIGN_IN_BODY, status=status)
+
+    assert call["code"] == "cloud_payment_required"
+    assert call["details"]["reason"] == "CLOUD_SUBSCRIPTION_REQUIRED"
+    assert call["details"]["cause"] == "google_sign_in_required"
+    hint = call["hint"]
+    assert "comfy cloud login" in hint and "Google" in hint
+    assert "paid plan" in hint, "subscribing is still a way through"
+    assert "retrying will not help" in hint
+
+
+def test_google_sign_in_cause_read_from_the_whole_body_when_details_omit_it():
+    """``run``'s poll passes the body only as ``scope_body``."""
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    renderer = _FakeRenderer()
+    emit_status_error(
+        renderer,
+        status=402,
+        retry_after=None,
+        operation="poll",
+        message="Cloud server error while polling (HTTP 402): Payment Required",
+        hint=None,
+        details={"status": 402, "prompt_id": "p-1"},
+        scope_body=_GOOGLE_SIGN_IN_BODY,
+        is_cloud=True,
+    )
+    call = renderer.calls[0]
+    assert call["code"] == "cloud_payment_required"
+    assert call["details"]["cause"] == "google_sign_in_required"
+    assert "Google" in call["hint"]
+
+
+def test_subscription_required_without_a_reason_keeps_the_plan_hint():
+    body = '{"error":{"type":"CLOUD_SUBSCRIPTION_REQUIRED","message":"A cloud subscription is required to queue workflows."}}'
+    call = _emit_submit(body, status=402)
+
+    assert "cause" not in call["details"]
+    assert "Google" not in call["hint"]
+    assert "needs a plan that allows it" in call["hint"]
+
+
+def test_free_tier_api_key_hint_says_the_sign_in_must_be_google():
+    """The free allowance needs a Google sign-in, so "sign in instead of the key" alone can still be refused."""
+    call = _emit_submit(
+        '{"error":{"type":"FREE_TIER_NOT_ALLOWED","message":"API key authentication is not available for free tier accounts"}}',
+        status=403,
+    )
+    assert call["code"] == "cloud_api_key_not_allowed"
+    assert "Google" in call["hint"] and "comfy cloud login" in call["hint"]
+
+
+def test_google_sign_in_hint_names_the_env_credentials_that_outrank_a_sign_in():
+    """An env token or key is sent before a stored session, so a fresh Google sign-in alone is refused again."""
+    hint = _emit_submit(_GOOGLE_SIGN_IN_BODY, status=402)["hint"]
+    assert "COMFY_CLOUD_AUTH_TOKEN" in hint and "COMFY_CLOUD_API_KEY" in hint
+
+
+def test_deeply_nested_body_keeps_the_callers_diagnostic():
+    """The cause is read before the status branch, so a 500 with a pathologically nested body must still render."""
+    call = _emit_submit("[" * 100_000, status=500)
+    assert call["hint"] == "check the workflow is valid"
+
+
+def test_overlong_reason_is_not_emitted_as_a_cause():
+    body = '{"error":{"type":"CLOUD_SUBSCRIPTION_REQUIRED","message":"m","reason":"' + "x" * 5000 + '"}}'
+    call = _emit_submit(body, status=402)
+    assert "cause" not in call["details"]

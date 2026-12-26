@@ -4009,9 +4009,14 @@ def test_wait_cmd_error_row_carries_structured_failure(monkeypatch, capsys, stru
         "exception_message": "model input mismatch",
         "traceback": ["frame-1", "frame-2", "frame-3"],
         "current_inputs": {"widget": "dummy-private-marker"},
+        "text_outputs": {"7": ["dummy live workflow text"]},
+        "arbitrary_metadata": {"private": "dummy live metadata"},
     }
     public_failure = {
-        **{key: value for key, value in failure.items() if key not in ("current_inputs", "traceback")},
+        "node_id": "5",
+        "node_type": "KSampler",
+        "exception_type": "RuntimeError",
+        "exception_message": "model input mismatch",
         "traceback": ["frame-2", "frame-3"],
     }
     monkeypatch.setattr(
@@ -4033,6 +4038,147 @@ def test_wait_cmd_error_row_carries_structured_failure(monkeypatch, capsys, stru
     # record that supplied it.
     assert failure["current_inputs"] == {"widget": "dummy-private-marker"}
     assert failure["traceback"] == ["frame-1", "frame-2", "frame-3"]
+
+
+def test_wait_cmd_cloud_mixed_summary_projects_flat_code_as_node_diagnostics(monkeypatch):
+    """Cloud's flat ``execution_error.code`` is node metadata, not an envelope."""
+    import jsonschema
+    from typer.testing import CliRunner
+
+    from comfy_cli.output import Renderer, set_renderer
+    from comfy_cli.output.renderer import OutputMode
+
+    failure = {
+        "code": "GPU_OOM",
+        "node_id": "5",
+        "node_type": "KSampler",
+        "exception_type": "RuntimeError",
+        "exception_message": "model input mismatch",
+        "traceback": ["frame-1", "frame-2", "frame-3"],
+        "current_inputs": {"widget": "dummy-private-marker"},
+        "arbitrary_metadata": {"private": "dummy cloud metadata"},
+    }
+
+    class _MixedCloudClient(_CompletedCloudClient):
+        def get_job_status(self, prompt_id):
+            if prompt_id == "failed-prompt":
+                return {"status": "failed", "execution_error": failure}
+            assert prompt_id == "completed-prompt"
+            return {"status": "success"}
+
+        def get_history(self, prompt_id):
+            assert prompt_id == "completed-prompt"
+            return dict(_CLOUD_RECORD)
+
+    client = _MixedCloudClient()
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: client)
+
+    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs wait"))
+    result = CliRunner().invoke(
+        jobs_mod.app,
+        [
+            "wait",
+            "completed-prompt",
+            "failed-prompt",
+            "--where",
+            "cloud",
+            "--poll-interval",
+            "0.01",
+            "--timeout",
+            "5",
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    env = _last_json(result.stdout)
+    summary = env["error"]["details"]
+    schema_path = Path(jobs_mod.__file__).resolve().parents[1] / "schemas" / "jobs_wait.json"
+    jsonschema.Draft202012Validator(json.loads(schema_path.read_text())).validate(summary)
+    assert (summary["completed"], summary["failed"]) == (1, 1)
+    assert [row["prompt_id"] for row in summary["jobs"]] == ["completed-prompt", "failed-prompt"]
+    assert summary["jobs"][0]["ok"] is True
+    assert summary["jobs"][1]["execution_error"] == {
+        "node_id": "5",
+        "node_type": "KSampler",
+        "exception_type": "RuntimeError",
+        "exception_message": "model input mismatch",
+        "traceback": ["frame-2", "frame-3"],
+    }
+    assert failure["code"] == "GPU_OOM"
+    assert failure["traceback"] == ["frame-1", "frame-2", "frame-3"]
+    assert failure["current_inputs"] == {"widget": "dummy-private-marker"}
+
+
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        pytest.param(
+            {
+                "node_id": {"malformed": True},
+                "node_type": "KSampler",
+                "exception_message": "boom",
+                "traceback": {"malformed": "frame"},
+                "details": {"arbitrary": "metadata"},
+            },
+            {"node_type": "KSampler", "exception_message": "boom"},
+            id="malformed-live-record",
+        ),
+        pytest.param(
+            {
+                "code": "execution_error",
+                "message": "boom",
+                "hint": "inspect the node",
+                "details": {
+                    "node_id": 7,
+                    "exception_type": "RuntimeError",
+                    "traceback_tail": ["frame-1", "frame-2", "frame-3"],
+                    "text_outputs": {"7": ["dummy cached text"]},
+                },
+            },
+            {
+                "code": "execution_error",
+                "message": "boom",
+                "hint": "inspect the node",
+                "details": {
+                    "node_id": 7,
+                    "exception_type": "RuntimeError",
+                    "traceback_tail": ["frame-2", "frame-3"],
+                },
+            },
+            id="cached-flat-details",
+        ),
+        pytest.param(
+            {
+                "code": "execution_error",
+                "message": "boom",
+                "details": {
+                    "error": {
+                        "node_id": "7",
+                        "exception_message": "decode failed",
+                        "traceback": "one frame",
+                        "current_inputs": {"api_key": "dummy"},
+                    },
+                    "workflow": {"private": "dummy"},
+                },
+            },
+            {
+                "code": "execution_error",
+                "message": "boom",
+                "details": {
+                    "error": {
+                        "node_id": "7",
+                        "exception_message": "decode failed",
+                        "traceback": ["one frame"],
+                    }
+                },
+            },
+            id="legacy-cached-nested-error",
+        ),
+    ],
+)
+def test_wait_error_projection_handles_live_cached_and_malformed_shapes(record, expected):
+    assert jobs_mod._wait_error_for_export(record) == expected
 
 
 def test_wait_cmd_cached_error_row_carries_recorded_failure(monkeypatch, capsys):
@@ -4088,6 +4234,91 @@ def test_wait_cmd_cached_error_row_carries_recorded_failure(monkeypatch, capsys)
     # The persisted object is input, not an export buffer.
     assert recorded_error["details"]["error"]["current_inputs"] == {"widget": "dummy-cached-private-marker"}
     assert recorded_error["details"]["error"]["traceback"] == ["frame-1", "frame-2", "frame-3"]
+
+
+def test_wait_cached_writer_error_exports_only_diagnostics_without_mutating_status(monkeypatch, capsys):
+    """The real writer keeps the full snapshot; only wait projects its cause."""
+    import jsonschema
+
+    from comfy_cli import jobs_state
+    from comfy_cli.command import job_watcher
+    from comfy_cli.output import Renderer, set_renderer
+    from comfy_cli.output.renderer import OutputMode
+
+    state = jobs_state.new(
+        prompt_id="partial-failure",
+        client_id="client",
+        workflow="workflow.json",
+        where="local",
+        host="127.0.0.1",
+        port=8188,
+    )
+    snapshot = {
+        "prompt_id": state.prompt_id,
+        "status": "error",
+        "outputs": [],
+        "outputs_by_node": {},
+        "outputs_by_item": {},
+        "text_outputs": {"4": ["dummy saved workflow text"]},
+        "workflow": {"4": {"inputs": {"prompt": "dummy saved workflow input"}}},
+        "error": {
+            "node_id": "7",
+            "node_type": "VAEDecode",
+            "exception_type": "RuntimeError",
+            "exception_message": "decode failed",
+            "traceback": ["frame-1", "frame-2", "frame-3"],
+            "current_inputs": {"api_key": "dummy-private-input"},
+            "arbitrary_metadata": {"private": "dummy nested metadata"},
+        },
+        "host": "127.0.0.1",
+        "port": 8188,
+    }
+    assert job_watcher.apply_local_snapshot(state, snapshot) is True
+    jobs_state.write(state)
+    state_path = jobs_state.state_path(state.prompt_id)
+    persisted_before = state_path.read_text()
+    assert "dummy saved workflow text" in persisted_before
+    assert "dummy saved workflow input" in persisted_before
+    assert jobs_state.read(state.prompt_id).status == "error"
+
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: False)
+    status_result = _invoke_status(state.prompt_id, "--host", "127.0.0.1", "--port", "8188")
+    assert status_result.exit_code == 0, status_result.output
+    status_data = _last_json(status_result.stdout)["data"]
+    assert status_data["status"] == "error"
+    assert status_data["error"] == jobs_state.read(state.prompt_id).error
+    assert status_data["error"]["details"]["text_outputs"] == snapshot["text_outputs"]
+
+    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs wait"))
+    with pytest.raises(typer.Exit) as exc_info:
+        jobs_mod.wait_cmd([state.prompt_id], host="127.0.0.1", port=8188, poll_interval=0.01, timeout=5)
+    assert exc_info.value.exit_code == 1
+
+    env = json.loads([line for line in capsys.readouterr().out.splitlines() if line.strip()][-1])
+    summary = env["error"]["details"]
+    schema_path = Path(jobs_mod.__file__).resolve().parents[1] / "schemas" / "jobs_wait.json"
+    jsonschema.Draft202012Validator(json.loads(schema_path.read_text())).validate(summary)
+    row = summary["jobs"][0]
+    assert row["error"] == {
+        "code": "execution_error",
+        "message": "ComfyUI reported an execution error.",
+        "details": {
+            "error": {
+                "node_id": "7",
+                "node_type": "VAEDecode",
+                "exception_type": "RuntimeError",
+                "exception_message": "decode failed",
+                "traceback": ["frame-2", "frame-3"],
+            }
+        },
+    }
+    rendered = json.dumps(row)
+    assert "dummy saved workflow text" not in rendered
+    assert "dummy saved workflow input" not in rendered
+    assert "dummy-private-input" not in rendered
+    assert "dummy nested metadata" not in rendered
+    assert state_path.read_text() == persisted_before
+    assert jobs_state.read(state.prompt_id).status == "error"
 
 
 @pytest.mark.parametrize(

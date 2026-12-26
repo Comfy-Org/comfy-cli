@@ -486,8 +486,12 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "(HTTP 402, or a legacy HTTP 429 with a plan-refusal type: free generations used up, subscription "
         "required, a partner node or model that needs a paid plan). Not throttling and not a problem with "
         "the workflow; nothing was queued. `details.status` is the HTTP status, `details.reason` the "
-        "server's refusal type when it sent one, and `details.body` its message.",
-        "do not retry or edit the workflow: tell the user the server's message; running it needs a plan that allows it",
+        "server's refusal type when it sent one, and `details.body` its message. `details.cause` is the body's "
+        "`error.reason` when it sent one: `google_sign_in_required` means the free allowance needs a Google sign-in "
+        "and this sign-in is not recorded as Google, though the server's message says only that a subscription is required.",
+        "do not retry or edit the workflow: tell the user the server's message; running it needs a plan that allows it, "
+        "or, when `details.cause` is `google_sign_in_required`, `comfy cloud login` with Google "
+        "(with `COMFY_CLOUD_AUTH_TOKEN` and `COMFY_CLOUD_API_KEY` unset: either outranks a sign-in)",
     ),
     ErrorCode(
         "cloud_poll_payment_required",
@@ -506,7 +510,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "already submitted and this refusal does not establish its outcome. `details.status` is 403, "
         "`details.reason` is `FREE_TIER_NOT_ALLOWED`; on submit `details.body` is the server's message, "
         "while polling read it from `message`.",
-        "do not retry or edit the workflow: sign in with `comfy cloud login` instead of the API key (unset "
+        "do not retry or edit the workflow: sign in with Google through `comfy cloud login` instead of the API key (unset "
         "COMFY_CLOUD_API_KEY if it is set, since it outranks a sign-in), or move the workspace to a paid plan",
     ),
     ErrorCode(
