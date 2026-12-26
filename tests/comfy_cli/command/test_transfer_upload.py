@@ -48,7 +48,7 @@ class _FakeOpener:
 
 
 def _local_target() -> Target:
-    return Target(kind="local", base_url="http://127.0.0.1:8188")
+    return Target(kind="local", base_url="http://127.0.0.1:8188", path_prefix="/api")
 
 
 def _cloud_target(**kw) -> Target:
@@ -71,7 +71,7 @@ def test_upload_file_posts_multipart_and_returns_response_dict(asset, monkeypatc
     assert result == {"name": "deadbeef.png", "subfolder": "sub", "type": "input"}
     assert len(opener.requests) == 1
     req = opener.requests[0]
-    assert req.full_url == "http://127.0.0.1:8188/upload/image"
+    assert req.full_url == "http://127.0.0.1:8188/api/upload/image"
     assert req.get_method() == "POST"
     body = req.data
     assert b'name="image"; filename="frame.png"' in body
@@ -278,7 +278,7 @@ class TestUploadHostPortRouting:
 
         transfer.execute_upload([str(asset)], where="local", host="10.0.0.5", port=9999)
 
-        assert opener.requests[0].full_url == "http://10.0.0.5:9999/upload/image"
+        assert opener.requests[0].full_url == "http://10.0.0.5:9999/api/upload/image"
 
     def test_no_flags_keeps_the_loopback_default(self, asset, monkeypatch):
         opener = _FakeOpener()
@@ -286,7 +286,7 @@ class TestUploadHostPortRouting:
 
         transfer.execute_upload([str(asset)], where="local")
 
-        assert opener.requests[0].full_url == "http://127.0.0.1:8188/upload/image"
+        assert opener.requests[0].full_url == "http://127.0.0.1:8188/api/upload/image"
 
     def test_no_flags_still_honors_comfy_local_url(self, asset, monkeypatch):
         monkeypatch.setenv("COMFY_LOCAL_URL", "http://192.168.1.9:8189")
@@ -295,7 +295,7 @@ class TestUploadHostPortRouting:
 
         transfer.execute_upload([str(asset)], where="local")
 
-        assert opener.requests[0].full_url == "http://192.168.1.9:8189/upload/image"
+        assert opener.requests[0].full_url == "http://192.168.1.9:8189/api/upload/image"
 
     def test_flags_beat_comfy_local_url(self, asset, monkeypatch):
         monkeypatch.setenv("COMFY_LOCAL_URL", "http://192.168.1.9:8189")
@@ -304,7 +304,7 @@ class TestUploadHostPortRouting:
 
         transfer.execute_upload([str(asset)], where="local", host="10.0.0.5", port=9999)
 
-        assert opener.requests[0].full_url == "http://10.0.0.5:9999/upload/image"
+        assert opener.requests[0].full_url == "http://10.0.0.5:9999/api/upload/image"
 
     def test_host_only_flag_keeps_the_env_port(self, asset, monkeypatch):
         # host and port resolve independently, so --host alone must not drop
@@ -315,7 +315,7 @@ class TestUploadHostPortRouting:
 
         transfer.execute_upload([str(asset)], where="local", host="10.0.0.5")
 
-        assert opener.requests[0].full_url == "http://10.0.0.5:8189/upload/image"
+        assert opener.requests[0].full_url == "http://10.0.0.5:8189/api/upload/image"
 
     def test_ipv6_host_is_bracketed_in_the_url(self, asset, monkeypatch):
         opener = _FakeOpener()
@@ -323,7 +323,7 @@ class TestUploadHostPortRouting:
 
         transfer.execute_upload([str(asset)], where="local", host="::1", port=8189)
 
-        assert opener.requests[0].full_url == "http://[::1]:8189/upload/image"
+        assert opener.requests[0].full_url == "http://[::1]:8189/api/upload/image"
 
     def test_cloud_target_ignores_host_and_port(self, asset, monkeypatch):
         # Belt-and-braces behind the CLI guard below: even if the pair reached a

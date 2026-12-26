@@ -284,7 +284,7 @@ class WorkflowExecution:
             data["extra_data"][jobs_state.BORROWED_CLIENT_ID_KEY] = True
         else:
             data["extra_data"].pop(jobs_state.BORROWED_CLIENT_ID_KEY, None)
-        req = request.Request(f"http://{self.host}:{self.port}/prompt", json.dumps(data).encode("utf-8"))
+        req = request.Request(f"http://{self.host}:{self.port}/api/prompt", json.dumps(data).encode("utf-8"))
         req.add_header("Comfy-Usage-Source", "comfy-cli")
         try:
             # No-redirect, not ``plain_urlopen``: ``extra_data`` can carry a
@@ -504,7 +504,7 @@ class WorkflowExecution:
 
     def _view_url(self, filename: str, subfolder: str, file_type: str) -> str:
         params = {"filename": filename, "subfolder": subfolder, "type": file_type}
-        return f"http://{self.host}:{self.port}/view?{urllib.parse.urlencode(params)}"
+        return f"http://{self.host}:{self.port}/api/view?{urllib.parse.urlencode(params)}"
 
     def _text_mode_workspace_path(self) -> str | None:
         # workspace_manager.get_workspace_path() can print a warning and

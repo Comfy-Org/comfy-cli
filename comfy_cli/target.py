@@ -172,7 +172,9 @@ def local_target(host: str | None = None, port: int | None = None) -> Target:
     return Target(
         kind="local",
         base_url=f"http://{url_host}:{resolved_port}",
-        path_prefix="",
+        # Core 0.50 deprecated the unprefixed routes (#1369): the /api form
+        # has been served for years and no longer warns.
+        path_prefix="/api",
         history_path="history",
         jobs_path=None,
         auth_token=None,

@@ -109,7 +109,7 @@ def check_comfy_server_running(port=8188, host="localhost", timeout: float = 5.0
     import requests
 
     try:
-        response = requests.get(f"http://{_bracket_host(host)}:{port}/history", timeout=timeout)
+        response = requests.get(f"http://{_bracket_host(host)}:{port}/api/history", timeout=timeout)
         return response.status_code == 200
     except requests.exceptions.RequestException:
         return False
