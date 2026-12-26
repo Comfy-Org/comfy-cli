@@ -3619,13 +3619,43 @@ def _print_snapshot_warnings(renderer, snap: dict) -> None:
             renderer.console().print(f"[yellow]⚠ {sanitize_markup(str(w['message']))}[/yellow]")
 
 
+def _emit_cloud_check_refused(prompt_id: str, e) -> None:
+    """Render a refused status check of a cloud job with the same verdicts as ``run --wait``'s poll.
+
+    The job was accepted (we hold its id), so a 402 gets ``cloud_poll_payment_required``
+    rather than "nothing was queued", a 429 says the job may still be running, and every
+    other status keeps ``cloud_http_error`` with the job id. Unhandled, the ``HTTPError``
+    became ``internal_error`` with a "report as a comfy-cli bug" hint and no reason.
+    """
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    emit_status_error(
+        get_renderer(),
+        status=e.status,
+        retry_after=e.retry_after,
+        operation="poll",
+        message=f"Cloud server refused the status check for job {prompt_id} (HTTP {e.status}): {e.message}",
+        hint=f"the job was accepted; do not re-run it. Check it again with `comfy jobs status {prompt_id}`",
+        details={"status": e.status, "prompt_id": prompt_id},
+        rate_limited_next_step=f"check it again with `comfy jobs status {prompt_id}`; the job was accepted and may still be running",
+        scope_body=e.body,
+        www_authenticate=getattr(e, "www_authenticate", None),
+        is_cloud=True,
+        submitted_prompt_id=prompt_id,
+    )
+
+
 def _cloud_status_snapshot(prompt_id: str) -> dict | None:
     """Compose a cloud snapshot from /api/jobs/<id> + /api/history_v2/<id>."""
     from comfy_cli import jobs_state
-    from comfy_cli.comfy_client import _group_outputs, extract_text_outputs
+    from comfy_cli.comfy_client import HTTPError, _group_outputs, extract_text_outputs
 
     client = _cloud_client()
-    status = client.get_job_status(prompt_id)
+    try:
+        status = client.get_job_status(prompt_id)
+    except HTTPError as e:
+        _emit_cloud_check_refused(prompt_id, e)
+        raise typer.Exit(code=1) from e
     if status is None:
         return None
     raw = (status.get("status") or "").lower()

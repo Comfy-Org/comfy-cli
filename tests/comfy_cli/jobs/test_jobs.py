@@ -6530,3 +6530,54 @@ def test_jobs_status_running_snapshot_writes_nothing(monkeypatch: pytest.MonkeyP
     after = jobs_state.read("still-running")
     assert after.status == "queued"
     assert after.updated_at == before.updated_at
+
+
+class _RefusingCloudClient(_FakeCloudClient):
+    """A cloud client whose status check of an accepted job is refused."""
+
+    def __init__(self, err):
+        super().__init__({})
+        self._err = err
+
+    def get_job_status(self, prompt_id):
+        raise self._err
+
+
+_PAYMENT_BODY = json.dumps({"error": {"type": "payment_required", "message": "Out of credits"}})
+_GOOGLE_BODY = json.dumps(
+    {"error": {"type": "payment_required", "reason": "google_sign_in_required", "message": "Sign in with Google"}}
+)
+_FREE_TIER_BODY = json.dumps({"error": {"type": "FREE_TIER_NOT_ALLOWED", "message": "Free plan cannot use API keys"}})
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "code"),
+    [
+        (402, _PAYMENT_BODY, "cloud_poll_payment_required"),
+        (402, _GOOGLE_BODY, "cloud_poll_payment_required"),
+        (401, "", "cloud_http_error"),
+        (403, _FREE_TIER_BODY, "cloud_api_key_not_allowed"),
+        (429, "", "cloud_rate_limited"),
+    ],
+)
+def test_refused_cloud_status_check_names_the_accepted_job(monkeypatch, capsys, status, body, code):
+    """A refused status check of an accepted cloud job is a refusal, not a comfy-cli bug.
+
+    Unhandled, the client's HTTPError reached the top-level handler as
+    ``internal_error`` "report as a comfy-cli bug", with no reason and no job id,
+    on `jobs status`, `jobs wait` and `jobs watch`, which all read this snapshot.
+    """
+    from comfy_cli.comfy_client import HTTPError
+    from comfy_cli.output.renderer import OutputMode, Renderer, set_renderer
+
+    err = HTTPError(status, f"HTTP {status}", body)
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _RefusingCloudClient(err))
+    set_renderer(Renderer(mode=OutputMode.JSON, command="jobs status"))
+    with pytest.raises(typer.Exit) as exc:
+        jobs_mod._cloud_status_snapshot("job-s73-1")
+    assert exc.value.exit_code == 1
+    env = _last_json(capsys.readouterr().out)
+    assert env["ok"] is False
+    assert env["error"]["code"] == code
+    assert env["error"]["details"].get("prompt_id") == "job-s73-1" or "job-s73-1" in env["error"]["message"]
+    assert "nothing was queued" not in json.dumps(env)
