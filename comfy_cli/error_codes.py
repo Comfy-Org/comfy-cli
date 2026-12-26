@@ -490,6 +490,15 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "do not retry or edit the workflow: tell the user the server's message; running it needs a plan that allows it",
     ),
     ErrorCode(
+        "cloud_poll_payment_required",
+        "Comfy Cloud only: the cloud refused a poll of an already-submitted job because the account's plan "
+        "does not allow it (HTTP 402). Unlike `cloud_payment_required`, the job was queued: `details.prompt_id` "
+        "names it, and this refusal does not establish its outcome. `details.status` is 402 and `details.reason` "
+        "the server's refusal type when it sent one; the server's message is in `message`.",
+        "do not re-run the workflow, which would queue a second job: tell the user the server's message, and once "
+        "the plan allows it check the job with `comfy jobs status <prompt_id> --where cloud`",
+    ),
+    ErrorCode(
         "cloud_api_key_not_allowed",
         "Comfy Cloud only: the cloud refused an API-key request because the account is on the free tier "
         "(HTTP 403 `FREE_TIER_NOT_ALLOWED`). The workflow is not the problem and a signed-in session on the same "

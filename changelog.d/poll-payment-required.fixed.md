@@ -1,0 +1,1 @@
+- `comfy run --wait` no longer says "nothing was queued" when Comfy Cloud refuses a poll with HTTP 402 after the job was accepted. The refusal now has its own code, `cloud_poll_payment_required`, which names the submitted job and says not to re-run it, and the job record keeps the same verdict.

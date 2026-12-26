@@ -83,6 +83,9 @@ Throttling is not a verdict on the workflow, so do not edit it. Wait `details.re
 ### `cloud_payment_required` (HTTP 402, or a legacy typed 429, from cloud)
 The cloud refused the submit because the account's plan does not allow the run: free generations used up, a subscription required, or a partner node or model that needs a paid plan (`details.reason`, when the server sent a type). The cloud answers this with HTTP 402; older deployments sent a 429 whose body type is a plan refusal, so `details.status` is 402 or 429. Either way it is not throttling and not a problem with the workflow, and nothing was queued. Do not retry or edit the workflow: tell the user the server's message (`message`, `details.body`).
 
+### `cloud_poll_payment_required` (HTTP 402 while polling, from cloud)
+The cloud refused a poll of a job it had already accepted, because the account's plan does not allow it. The job was queued (`details.prompt_id`), so do not re-run the workflow: that would queue a second job. Do not retry the poll either. Tell the user the server's message (`message`), and once the plan allows it check the job with `comfy jobs status <prompt_id> --where cloud`.
+
 ### `cloud_api_key_not_allowed` (HTTP 403 `FREE_TIER_NOT_ALLOWED`, from cloud)
 The account is on the free tier and the request used an API key, which the free tier does not allow. The workflow is fine and a signed-in session on the same account can still use the free allowance. Do not retry or edit the workflow: sign in with `comfy cloud login` (unset `COMFY_CLOUD_API_KEY` first if it is set, since it outranks a sign-in), or move the workspace to a paid plan. On submit nothing was queued; if it arrived while polling, the job was already submitted, so check `comfy jobs status <prompt_id> --where cloud` after signing in.
 

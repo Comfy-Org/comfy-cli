@@ -3048,6 +3048,45 @@ class TestPollRateLimitedIsNotTerminal:
         assert status == "error"
         assert error["code"] == rendered["code"] == code
 
+    def test_poll_402_names_the_submitted_job_instead_of_promising_nothing_was_queued(
+        self, monkeypatch, workflow_file, capsys
+    ):
+        """A plan refusal while polling must not say "nothing was queued": the submit already returned a job id."""
+        from comfy_cli import jobs_state as jobs_state_mod
+        from comfy_cli.comfy_client import HTTPError
+
+        base = _fake_client()
+
+        class Refused(base):
+            def wait_for_completion(self, prompt_id, **k):
+                raise HTTPError(
+                    402,
+                    "Payment Required",
+                    '{"error":{"message":"Subscription required","type":"CLOUD_SUBSCRIPTION_REQUIRED"}}',
+                )
+
+        _install_cloud_stubs(monkeypatch, client_cls=Refused)
+        writes: list[tuple] = []
+        monkeypatch.setattr(
+            jobs_state_mod, "write", lambda state: writes.append((state.status, state.error)) or "/tmp/state.json"
+        )
+        lines, exit_code = _cloud_capture(capsys, workflow_file, wait=True, timeout=5)
+
+        assert exit_code == 1
+        rendered = _envelope(lines)["error"]
+        assert rendered["code"] == "cloud_poll_payment_required"
+        assert "nothing was queued" not in rendered["hint"]
+        assert "cloud-pid" in rendered["hint"]
+        assert "do not re-run" in rendered["hint"]
+        assert rendered["details"]["prompt_id"] == "cloud-pid"
+        assert rendered["details"]["status"] == 402
+        assert rendered["details"]["reason"] == "CLOUD_SUBSCRIPTION_REQUIRED"
+        assert "Subscription required" in rendered["message"]
+        # The job record keeps the same verdict, so `comfy jobs status` does not fall back to a generic error.
+        _, error = writes[-1]
+        assert error["code"] == "cloud_poll_payment_required"
+        assert error["details"]["prompt_id"] == "cloud-pid"
+
 
 # ---------------------------------------------------------------------------
 # --output-node-ids → partial_execution_targets

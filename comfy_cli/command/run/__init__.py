@@ -1340,6 +1340,7 @@ def execute_cloud(
         emit_status_error,
         free_tier_refusal,
         insufficient_scope_error,
+        poll_payment_required_error,
     )
     from comfy_cli.target import resolve_target
 
@@ -1801,6 +1802,11 @@ def execute_cloud(
                         details={"status": e.status, "prompt_id": submit.prompt_id},
                     )
                     or free_tier_refusal("poll", e.status, e.body, {"status": e.status, "prompt_id": submit.prompt_id})
+                    or (
+                        poll_payment_required_error(submit.prompt_id, e.status, e.body, {"status": e.status})
+                        if e.status == 402
+                        else None
+                    )
                     or {"code": "cloud_http_error", "message": str(e)}
                 )
             jobs_state.write(state)
@@ -1819,6 +1825,7 @@ def execute_cloud(
                 scope_body=e.body,
                 www_authenticate=getattr(e, "www_authenticate", None),
                 is_cloud=target.is_cloud,
+                submitted_prompt_id=submit.prompt_id,
             )
             raise typer.Exit(code=1) from e
         except KeyboardInterrupt:

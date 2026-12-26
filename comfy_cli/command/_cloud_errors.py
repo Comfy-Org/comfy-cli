@@ -282,6 +282,38 @@ def payment_required_error(
     }
 
 
+def poll_payment_required_error(prompt_id: str, status: int, body: str | None, details: dict) -> dict:
+    """The envelope for a plan refusal (402) that arrives while polling an accepted job.
+
+    The submit already returned ``prompt_id``, so ``cloud_payment_required``'s
+    "nothing was queued" would be false here, and re-running would queue a
+    second job. Its own code, because ADR-AUTOMATION-0003 forbids widening a
+    registered code's meaning. Mirrors Cloud MCP, which withholds its "nothing
+    was submitted" assurance from any failure at or after dispatch and names
+    the task id instead.
+    """
+    import shlex
+
+    reason, server_message = _typed_error({"body": body})
+    label = f"HTTP {status}, {reason}" if reason else f"HTTP {status}"
+    out_details = {**details, "status": status, "prompt_id": prompt_id}
+    if reason:
+        out_details["reason"] = reason
+    return {
+        "code": "cloud_poll_payment_required",
+        "message": (
+            f"Comfy Cloud refused the poll for job {prompt_id} ({label}): "
+            f"{server_message or 'the account plan does not allow this'}"
+        ),
+        "hint": (
+            f"job {prompt_id} was already submitted, so do not re-run it: this is not throttling, so retrying the "
+            "poll will not help; tell the user the server's message, and once the plan allows it check the job with "
+            f"`comfy jobs status {shlex.quote(prompt_id)} --where cloud`"
+        ),
+        "details": out_details,
+    }
+
+
 def free_tier_api_key_error(operation: str, server_message: str | None, details: dict) -> dict:
     """The envelope for a 403 ``FREE_TIER_NOT_ALLOWED``: a FREE-tier account sent an API key.
 
@@ -406,6 +438,7 @@ def emit_status_error(
     scope_body: str | None = None,
     www_authenticate: tuple[str, ...] | str | None = None,
     is_cloud: bool,
+    submitted_prompt_id: str | None = None,
 ) -> None:
     """Emit the envelope for a cloud HTTP status that has no caller-specific code.
 
@@ -424,6 +457,9 @@ def emit_status_error(
     job exists, so follow it rather than re-running).
     ``scope_body`` / ``www_authenticate`` let a caller whose ``details`` omit
     the body (``run``'s poll) still have a 403 ``insufficient_scope`` detected.
+    ``submitted_prompt_id`` marks a poll of an accepted job: a 402 there gets
+    ``cloud_poll_payment_required``, which names the job instead of promising
+    nothing was queued.
     """
     project_error = project_refusal_error(
         status, scope_body if scope_body is not None else details.get("body"), details, is_cloud=is_cloud
@@ -441,6 +477,13 @@ def emit_status_error(
         renderer.error(**scope_error)
         return
     if status == 402:
+        if submitted_prompt_id:
+            renderer.error(
+                **poll_payment_required_error(
+                    submitted_prompt_id, 402, scope_body if scope_body is not None else details.get("body"), details
+                )
+            )
+            return
         renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details))
         return
     if status == 403:
