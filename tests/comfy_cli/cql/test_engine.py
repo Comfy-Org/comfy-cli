@@ -3498,10 +3498,13 @@ class TestComboNormalizationAndSuggestions:
         p = self._port()
         assert p.canonical_combo("realisticVisionV60B1.safetensors") is None
 
-    def test_canonical_ambiguous_basename_returns_none(self):
+    @pytest.mark.parametrize(
+        "choices", [["a/dup.safetensors", "b/dup.safetensors"], ["a/dup.safetensors", r"b\dup.safetensors"]]
+    )
+    def test_canonical_ambiguous_basename_returns_none(self, choices):
         from comfy_cli.cql.engine import Port
 
-        p = Port(name="ckpt_name", type="COMBO", enum_values=["a/dup.safetensors", "b/dup.safetensors"])
+        p = Port(name="ckpt_name", type="COMBO", enum_values=choices)
         assert p.canonical_combo("dup.safetensors") is None  # two matches → don't guess
 
     def test_suggest_returns_close_options(self):
@@ -3515,6 +3518,16 @@ class TestComboNormalizationAndSuggestions:
         assert w and w[0]["code"] == "unknown_enum_value"
         assert "did_you_mean" in w[0]
         assert "v1-5-pruned.safetensors" in w[0]["did_you_mean"]
+
+    def test_validate_catalog_suggests_windows_model_paths_by_filename(self):
+        from comfy_cli.cql.engine import Port
+
+        installed = r"Models\Checkpoint Collection\Production\model_x.safetensors"
+        port = Port(name="ckpt_name", type="COMBO", enum_values=[installed])
+
+        [warning] = port.validate_catalog(r"Different Library\Archived\Exports\model_x.safetensors")
+        assert warning["code"] == "unknown_enum_value"
+        assert warning["did_you_mean"] == [installed]
 
 
 # ===========================================================================
