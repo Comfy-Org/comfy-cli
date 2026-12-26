@@ -372,8 +372,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ErrorCode(
         "where_unsupported",
         "The `--where` target uses a reserved form (`details.reason` is `reserved` and `details.form` names it), "
-        "comes from a saved default that does not yet accept deployment targets (`details.reason` is "
-        "`not_yet_supported`), or names a target this command cannot serve (`details.command`, `details.source`, "
+        "or names a target this command cannot serve (`details.command`, `details.source`, "
         "and `details.supported`). Nothing ran and no network request was made.",
         "use one of `details.supported` (such as `--where local` or `--where cloud`), or use `comfy deploy` for "
         "deployment management",
@@ -887,7 +886,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "A `workflow validate` finding: a link row of a canvas workflow reads an output slot its source node "
         "does not have, or targets an input slot its node does not have while an input that could take the "
         "value sits empty. The UI→API lowering drops such a row, so the value it was drawn to carry reaches "
-        "nothing. `node_id` addresses the target (`70/2011` inside a subgraph).",
+        "nothing. `node_id` addresses the target (`70:2011` inside a subgraph).",
         "re-wire it with the `connect` the hint names (it works between two nodes inside one subgraph too) — "
         "don't retype the value the link was meant to carry",
     ),
@@ -924,6 +923,14 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "unknown class_type, missing node, bad slot/widget name, or malformed address.",
         "run `comfy workflow print <file>` to see every node, edge and widget value with its id in one read "
         "(`comfy workflow slots <file>` for exact `<node_id>.<input>` addresses, `comfy nodes search` for class names)",
+    ),
+    ErrorCode(
+        "workflow_node_address_ambiguous",
+        "A node address reads more than one way in this workflow: the text spells both a root node's own id and "
+        "an interior node under a host (`70:1` is root node `70:1` and interior `1` of instance `70`). "
+        "Nothing was changed. `details.paths` carries the competing readings as segment arrays.",
+        "rename one of the two nodes in the ComfyUI editor, or address the interior node from a host whose id "
+        "does not collide — `comfy workflow ls-nodes <file>` lists both",
     ),
     ErrorCode(
         "unknown_enum_value",

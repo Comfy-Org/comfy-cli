@@ -158,6 +158,7 @@ class DeploymentCatalogResult:
     coverage: str  # "complete" | "partial" | "unavailable"
     object_info: dict[str, Any]
     raw_bytes: bytes | None = None
+    builder_url: str | None = None
 
     @property
     def catalog_evidence(self) -> dict[str, Any]:
@@ -506,6 +507,7 @@ def load_deployment_catalog(
         coverage=coverage,
         object_info=parsed,
         raw_bytes=raw_bytes,
+        builder_url=builder_url,
     )
     _LAST_DEPLOYMENT_CATALOG.set(resolved)
     return resolved

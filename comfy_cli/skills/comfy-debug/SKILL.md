@@ -178,6 +178,7 @@ Pretty mode hides the envelope behind a rendered panel. If the rendered output i
 2. `comfy --json which`              → resolved workspace path + how it was picked
 3. `comfy --json cloud whoami`        → cloud session state + base URL
 4. Server logs:
+   - Deployment: `comfy logs --where deployment:<id> --tail 100` reads the captured ComfyUI log.
    - Local: whatever stdout `comfy launch` was attached to (foreground), or the journal/console for `comfy launch --background`
    - Cloud: check the Comfy Cloud dashboard or server logs
 5. The bundled `comfy` skill — re-read it; the right command for what you're trying to do is almost certainly already documented there.

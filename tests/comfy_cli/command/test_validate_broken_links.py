@@ -106,8 +106,8 @@ def test_a_healthy_link_is_clean(tmp_path, capsys):
 def test_interior_rows_are_addressed_through_the_instance():
     errors, _warnings = broken_link_findings(_interior_workflow())
     (err,) = errors
-    assert err["node_id"] == "70/2011"
-    assert "`connect 70/2005.0 70/2011.text`" in err["hint"]
+    assert err["node_id"] == "70:2011"
+    assert "`connect 70:2005.0 70:2011.text`" in err["hint"]
 
 
 def test_interior_link_class_requires_a_catalog_match():
@@ -126,7 +126,7 @@ def test_a_rewired_leftover_row_is_not_an_error():
     from comfy_cli import workflow_ops
 
     wf, _op = workflow_ops.connect(
-        copy.deepcopy(_interior_workflow()), _graph(), "70/2005", "STRING", "70/2011", "text"
+        copy.deepcopy(_interior_workflow()), _graph(), "70:2005", "STRING", "70:2011", "text"
     )
     errors, warnings = broken_link_findings(wf)
     assert errors == [] and warnings == []

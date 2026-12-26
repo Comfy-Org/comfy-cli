@@ -40,9 +40,7 @@ ComfyUI instance when a deployment cannot serve a call.
   `deployment_id`, `release_id`, `prompt_id`, `catalog`).
 - Commands that address a single machine (`system-stats`, `free`) refuse
   `deployment:<id>` with `where_unsupported` and point to `comfy deploy status`.
-  Routed Support commands whose deployment implementation has not yet landed
-  refuse with `where_unsupported` and `details.reason = "not_yet_supported"`
-  rather than falling back to `local` or `cloud`. Ignore commands (`workflow
+  Ignore commands (`workflow
   compose`, `decompose`, `define-subgraph`, `fragment ls/show/validate`,
   `insert-workflow`, `ls-nodes`, `notes`, `set-node-field`, `set-slot`, `slots`,
   `vary`, `preview`, `cloud *`, `auth *`, `build *`, `deploy *`, `templates
@@ -127,22 +125,13 @@ ComfyUI instance when a deployment cannot serve a call.
 
 - Legacy `dep_` deployments without a published DNS hostname remain unroutable
   over hostname-mode gateway endpoints and are refused at origin validation.
-- Implementation lands in four separately safe waves:
-  1. Target parsing, reserved-form and unsupported-command refusals, Ignore
-     command bypass, and environment-keyed origin validation (landed).
-  2. Release catalogue source in `resilient_load_object_info`, `nodes` readers,
-     `validate`, `workflow validate`, and `workflow check` (this wave).
-  3. Deployment `run`, `jobs status`, `jobs wait`, and `download` with gateway
-     receipt fields and unknown-outcome submission handling.
-  4. User documentation and bundled skills for `--where deployment:<id>`.
-  Remaining routed Support commands (`run`, `jobs *`, `download`, `upload`,
-  `workflow add-node/set-widget/print/clear/reset-doc/apply/capture/foreach`,
-  `workflow list/get/save/delete`, `workflow models`, `models *`, `assets *`,
-  `templates check/get`, `run-template`, `run-cli`, `generate`, `logs`,
-  `set-default`, `setup`, `project init`, and saved deployment defaults) stay
-  explicitly refused with `details.reason = "not_yet_supported"` until their
-  wave lands, pinned by
-  `tests/comfy_cli/command/test_where_deployment_refusals.py`.
+- `set-default`, `setup` and `project init` store the full `deployment:<id>`
+  value. Both `defaults.where` and `where_default` use normal target precedence.
+  Job commands and uploads use the deployment host. Schema-based edits,
+  validation, templates and model listings use the Release catalogue. Listings
+  also include ready added models and available workspace models. Library
+  operations and saved workflows use the authenticated Cloud workspace,
+  returning the account and workspace IDs. Logs use the deployment capture.
   Target-independent calls (`workflow clear` and `workflow reset-doc` without
   an explicit `--where` flag, `set-default` calls that do not persist
   `--where`, and interactive `setup` without `--where`) ignore ambient

@@ -1658,14 +1658,14 @@ def test_interior_edit_keeps_a_forked_instance_printable_and_executable(object_i
     expected = convert_ui_to_api(copy.deepcopy(wf), object_info)
     assert expected["77:9"]["inputs"]["steps"] == expected["37:9"]["inputs"]["steps"] == 30
     expected["37:9"]["inputs"]["steps"] = 23
-    edited, _ = workflow_ops.set_widget(wf, graph, "37/9", "steps", 23)
+    edited, _ = workflow_ops.set_widget(wf, graph, "37:9", "steps", 23)
     assert len(edited["definitions"]["subgraphs"]) == 2
     # The private copy must still expand and honor the instance's promoted
     # caption. Keep the sibling, save connection and every other input intact.
     assert convert_ui_to_api(copy.deepcopy(edited), object_info) == expected
     records = {n["id"]: n for n in render_py(edited, graph).nodes}
-    assert records["37/9"]["widgets"]["steps"] == 23
-    assert records["77/9"]["widgets"]["steps"] == 30
+    assert records["37:9"]["widgets"]["steps"] == 23
+    assert records["77:9"]["widgets"]["steps"] == 30
 
 
 @pytest.mark.parametrize("name", ["sg-short", "sg-" + "g" * 32, "sg-" + "a" * 33])

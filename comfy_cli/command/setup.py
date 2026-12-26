@@ -46,13 +46,12 @@ def execute(
     renderer = get_renderer()
     console = renderer.console()
 
-    # api_key implies cloud
-    if api_key and not where:
-        where = "cloud"
-
     from comfy_cli import where as where_module
 
     global_flag = where_module.get_global_flag()
+    if api_key and not where and not global_flag:
+        where = "cloud"
+
     # Validate explicit --where / global --where early (ignoring ambient COMFY_WHERE / saved config)
     if where is not None or global_flag is not None:
         try:
@@ -68,7 +67,7 @@ def execute(
             hint = (
                 None
                 if isinstance(e, where_module.WhereError) and "targets" in e.details
-                else "use --where local or --where cloud"
+                else "use --where local, --where cloud, or --where deployment:<id>"
             )
             raise where_module.where_error_exit(
                 e,
@@ -76,18 +75,11 @@ def execute(
                 supported=("local", "cloud"),
                 hint=hint,
             ) from e
-        if decision.is_deployment:
-            # Saving a deployment default in setup is deferred to the saved-defaults slice.
-            where_module.refuse_deployment_target(
-                decision,
-                command="setup",
-                supported=("local", "cloud"),
-            )
         where = decision.raw
     elif non_interactive:
         renderer.error(
             code="setup_missing_where",
-            message="--non-interactive requires --where (local or cloud)",
+            message="--non-interactive requires --where (local, cloud or deployment:<id>)",
             hint="comfy setup --non-interactive --where cloud --api-key sk-...",
         )
         raise typer.Exit(code=1)
@@ -109,9 +101,9 @@ def execute(
         pprint(f"\n  [dim]Routing:[/dim] [bold cyan]{where}[/bold cyan]")
 
     # ------------------------------------------------------------------
-    # 3. Authenticate (cloud only)
+    # 3. Authenticate for Cloud and deployments
     # ------------------------------------------------------------------
-    if where == "cloud":
+    if where == "cloud" or where.startswith("deployment:"):
         console.print()
         if api_key:
             ok = _auth_api_key_direct(api_key)
@@ -625,7 +617,17 @@ def _do_verify(console, where: str) -> None:
     pprint(f"  [bold {BRAND_ACCENT}]⑥ Verify connection[/bold {BRAND_ACCENT}]")
     pprint()
 
-    if where == "cloud":
+    if where.startswith("deployment:"):
+        from comfy_cli.cql.loader import load_deployment_catalog
+        from comfy_cli.deploy_api_errors import DeployAPIError
+
+        try:
+            catalog = load_deployment_catalog(where.partition(":")[2])
+        except DeployAPIError as exc:
+            pprint(f"  [bold red]✗[/bold red] Deployment verification failed ({exc.code})")
+            return
+        pprint(f"  [bold green]✓[/bold green] Deployment reachable, Release catalogue {catalog.coverage}")
+    elif where == "cloud":
         _verify_cloud(console)
     else:
         _verify_local(console)
@@ -701,10 +703,10 @@ def _print_done(console, where: str) -> None:
 
     header = gradient_text("You're all set!", bold=True)
 
-    if where == "cloud":
+    if where == "cloud" or where.startswith("deployment:"):
         next_steps = Text.assemble(
             ("  comfy run --workflow my.json", "bold white"),
-            ("     submit to cloud\n", "dim"),
+            (f"     submit to {where}\n", "dim"),
             ("  comfy nodes show KSampler", "bold white"),
             ("      inspect any node\n", "dim"),
             ("  comfy jobs ls", "bold white"),

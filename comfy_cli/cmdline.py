@@ -2436,7 +2436,7 @@ def upload(
     files: Annotated[list[str], typer.Argument(help="Local file paths to upload.")],
     where: Annotated[
         str | None,
-        typer.Option("--where", show_default=False, help="Routing target: 'local' or 'cloud'."),
+        typer.Option("--where", show_default=False, help="Routing target: 'local', 'cloud' or 'deployment:<id>'."),
     ] = None,
     overwrite: Annotated[
         bool,
@@ -2468,13 +2468,18 @@ def upload(
     try:
         decision = where_module.resolve(flag=where, config_value=config.get(where_module.CONFIG_KEY_WHERE_DEFAULT))
     except ValueError as e:
-        raise where_module.where_error_exit(e, command="upload", supported=("local", "cloud")) from e
+        raise where_module.where_error_exit(e, command="upload", supported=("local", "cloud", "deployment")) from e
 
     where_module.refuse_host_port_for_deployment(
-        decision, host=host, port=port, command="upload", supported=("local", "cloud")
+        decision, host=host, port=port, command="upload", supported=("local", "cloud", "deployment")
     )
-    # Deployment-targeted `upload` is deferred to the remaining Support-commands slice.
-    where_module.refuse_deployment_target(decision, command="upload", supported=("local", "cloud"))
+    if decision.is_deployment:
+        from comfy_cli.deployment_target import load_context
+
+        renderer.where = None
+        context = load_context(decision, renderer=renderer, command="upload")
+        transfer_inner.execute_upload(files, deployment=context)
+        return
 
     effective_where = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     # Routing is decided, so every error envelope from here down can name the
@@ -2648,8 +2653,8 @@ def run_cli(
         typer.Option("--no-cleanup", help="Keep the temporary demo workflow file after the run."),
     ] = False,
 ):
-    # Deployment-targeted `run-cli` is deferred to the remaining Support-commands slice.
-    where_module.refuse_ambient_deployment_target(command="run-cli", supported=("local",))
+    # The demo's children inherit the resolved target, including saved defaults.
+    where_module.ambient_deployment(command="run-cli", supported=("local", "deployment"))
     effective_pause = 0.0 if no_pause else pause_seconds
     raise typer.Exit(
         code=run_cli_inner.execute(pause_seconds=effective_pause, no_cleanup=no_cleanup, show_agent=show_agent)
@@ -2817,7 +2822,7 @@ def logs(
     ] = 200,
     where: Annotated[
         str | None,
-        typer.Option("--where", show_default=False, help="Routing target. Only 'local' is supported."),
+        typer.Option("--where", show_default=False, help="Routing target: 'local' or 'deployment:<id>'."),
     ] = None,
     port: Annotated[
         int | None,
@@ -2841,7 +2846,9 @@ def setup(
     where: Annotated[
         str | None,
         typer.Option(
-            "--where", show_default=False, help="Routing target: 'local' or 'cloud'. Skips the interactive prompt."
+            "--where",
+            show_default=False,
+            help="Routing target: 'local', 'cloud', or 'deployment:<id>'. Skips the interactive prompt.",
         ),
     ] = None,
     api_key: Annotated[
@@ -2898,7 +2905,7 @@ def set_default(
         typer.Option(
             "--where",
             show_default=False,
-            help="Persist the default routing mode: 'local' or 'cloud'. "
+            help="Persist the default routing mode: 'local', 'cloud', or 'deployment:<id>'. "
             "Once set, every command honors it without a per-invocation flag.",
         ),
     ] = None,
@@ -2917,7 +2924,7 @@ def set_default(
     changed_where = False
 
     global_flag = where_module.get_global_flag()
-    if where is not None:
+    if where is not None or global_flag is not None:
         try:
             decision = where_module.resolve(
                 flag=where,
@@ -2931,7 +2938,7 @@ def set_default(
             hint = (
                 None
                 if isinstance(e, where_module.WhereError) and "targets" in e.details
-                else "use --where local or --where cloud"
+                else "use --where local, --where cloud, or --where deployment:<id>"
             )
             raise where_module.where_error_exit(
                 e,
@@ -2939,31 +2946,9 @@ def set_default(
                 supported=("local", "cloud"),
                 hint=hint,
             ) from e
-        if decision.is_deployment:
-            # Persisting a deployment default is deferred to the saved-defaults slice.
-            where_module.refuse_deployment_target(
-                decision,
-                command="set-default",
-                supported=("local", "cloud"),
-            )
-        config.set(where_module.CONFIG_KEY_WHERE_DEFAULT, decision.raw)
-        changed_where = True
-    elif global_flag is not None:
-        try:
-            global_decision = where_module.resolve(
-                flag=None,
-                global_flag=global_flag,
-                env={},
-                project_value=None,
-            )
-        except ValueError as e:
-            raise where_module.where_error_exit(e, command="set-default", supported=("local", "cloud")) from e
-        if global_decision.is_deployment:
-            where_module.refuse_deployment_target(
-                global_decision,
-                command="set-default",
-                supported=("local", "cloud"),
-            )
+        if where is not None or decision.is_deployment:
+            config.set(where_module.CONFIG_KEY_WHERE_DEFAULT, decision.raw)
+            changed_where = True
 
     if clear_where:
         config.set(where_module.CONFIG_KEY_WHERE_DEFAULT, "")

@@ -233,11 +233,13 @@ and the result carries the receipt fields `requested_target`,
 IDs are read from the service's records, never copied from the requested
 string. A submit whose response is lost fails once with
 `deploy_job_submit_unknown` and `job_created: "unknown"`; it is never
-resubmitted. `run`, `jobs status`, `jobs wait`, `download`, every `nodes`
-reader and workflow validation accept a deployment target; other routed
-commands refuse it with `where_unsupported`, commands whose result does
-not depend on the target ignore it, and `--host`/`--port` cannot be
-combined with it. The local/cloud targets emit
+resubmitted. Jobs, transfers, node readers, schema-based edits, validation,
+templates, model folders and captured logs accept deployment targets.
+Library and saved workflow results also include `workspace_id` and
+`account_id`. Save a target with `set-default`, `setup` or `project init`.
+`free` and `system-stats` refuse it with `where_unsupported`. Target-independent
+commands ignore it. Omit `--host` and `--port` when targeting deployments.
+The local/cloud targets emit
 the **same event dialect** and the same envelope framing, but the targets are
 not the same machine and a few things genuinely cannot match. The complete
 list of differences:
@@ -1010,6 +1012,7 @@ removed. Read a code inside `data.warnings[]` as a warning either way.
 | `unknown_enum_value` finding (the `set-widget` error's `details`, `validate` findings) | `best_match` (str, optional) | The ONE option sharing the rejected value's leading token (`'16:9 (Landscape)'` → `'16:9 (Widescreen)'`). It is also first in `did_you_mean`. It is never auto-applied, and is absent for filenames and ambiguous tokens |
 | `unknown_enum_value` / `no_options_available` (the `set-widget` / `apply` error's `details` on `--where cloud`) | `library` (str, optional) | What the workspace's Comfy Cloud model library said about a refused model file value: no upload by that name, the upload's name when it sits under another folder, several uploads that fit, or that the library could not be read. Also leads the hint (`foreach` puts it in its `workflow_edit_invalid` hint). A value the library holds is not refused at all, since Cloud's dropdowns never list a workspace's uploads |
 | `unknown_dynamic_sub_input` warning (`set-slot`) | `revealed_by` (array of str, optional) | The options of the dynamic combo that reveal the requested sub-widget (`model.prompt_expansion_mode` → `["MiniMax H3 Max", "MiniMax H3 Max Turbo"]`). Set the selector to one of them first |
+| `workflow_node_address_ambiguous` error (`set-widget` / `set-node-field` / `connect` / `disconnect` / `delete-node` / `delete-nodes` / `apply` / `foreach`, and `slots --node`) | `node` (str), `paths` (array of arrays of str), `interpretations` (array of str) | The address text reads more than one way in this workflow — a root node whose id is literally `70:1` alongside interior node `1` of instance `70`. `paths` carries each reading as the node ids it walks through, `interpretations` the same readings in prose. No delimiter or precedence rule can separate them, so nothing was changed (in an atomic batch either); rename one of the two nodes. An id that merely CONTAINS `:` or `/` resolves as one segment and is not affected |
 | `workflow ls-nodes` rows | `ui_only` (true, optional) | A frontend-only node (Reroute, Note, MarkdownNote, PrimitiveNode, GetNode, SetNode). It is readable on the canvas but cannot be added with `add-node` or shown with `nodes show` |
 | `workflow ls-nodes` rows | `subgraph` (true, optional) | A subgraph instance: its `type` is the definition uuid, not a node class |
 

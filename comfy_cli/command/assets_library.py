@@ -1162,9 +1162,7 @@ def run_upload(
     renderer = get_renderer()
     from comfy_cli import where as where_module
 
-    early_decision = where_module.resolve_default_or_exit(where, command=command, supported=("cloud",))
-    # Deployment-targeted library uploads are deferred to the remaining Support-commands slice.
-    where_module.refuse_deployment_target(early_decision, command=command, supported=("cloud",))
+    where_module.resolve_default_or_exit(where, command=command, supported=("cloud", "deployment"))
     refusal = _local_refusal(file)
     if refusal is not None:
         raise refuse(*refusal)
@@ -1696,7 +1694,7 @@ def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, fol
     return typer.Exit(code=1)
 
 
-def run_import(url: str, folder: str, *, shown_url: str, command: str) -> None:
+def run_import(url: str, folder: str, *, shown_url: str, command: str, where: str = "cloud") -> None:
     """Import the model at ``url`` into ``folder`` of the Comfy Cloud model library, server side.
 
     POST /api/assets/download answers 200 with the asset when Comfy Cloud
@@ -1732,7 +1730,11 @@ def run_import(url: str, folder: str, *, shown_url: str, command: str) -> None:
         )
 
     where_module.cloud_preflight_or_exit()
-    target = cloud_target_or_local_error("cloud", renderer)
+    target = (
+        cloud_target_or_local_error(where, renderer)
+        if where == "cloud"
+        else cloud_target_or_local_error(where, renderer, command=command)
+    )
     sign_in = (
         DataPlaneToken.for_target_token(
             target.auth_token, base_url=target.base_url, allow_clear=True, same_account=True

@@ -1947,6 +1947,8 @@ def execute_deployment(
     workflow: str | None,
     *,
     decision,
+    context=None,
+    output_dir: str = "outputs",
     wait: bool = False,
     verbose: bool = False,
     timeout: int = 120,
@@ -1979,7 +1981,7 @@ def execute_deployment(
 
     renderer = get_renderer()
     renderer.where = None
-    context = deployment_target.load_context(decision, renderer=renderer, command="run")
+    context = context or deployment_target.load_context(decision, renderer=renderer, command="run")
     catalog = context.catalog
     object_info: dict = catalog.object_info or {}
 
@@ -2067,12 +2069,12 @@ def execute_deployment(
     # Input files go through deploy run's asset resolution: a probe by
     # content hash, and an upload only for hashes named by --allow-upload.
     submit_workflow = parsed_workflow
-    if preloaded is None and workflow is not None:
+    if workflow is not None or preloaded is not None:
         from comfy_cli.command.deploy_run_assets import AssetResolveContext, resolve_assets
-        from comfy_cli.command.deploy_workflow import load_deploy_workflow, resolve_asset_roots
+        from comfy_cli.command.deploy_workflow import resolve_asset_roots, scan_workflow_inputs
 
         try:
-            plan = load_deploy_workflow(Path(workflow), asset_roots=resolve_asset_roots(None))
+            plan = scan_workflow_inputs(parsed_workflow, asset_roots=resolve_asset_roots(None))
             assets = resolve_assets(
                 plan,
                 AssetResolveContext(
@@ -2190,7 +2192,7 @@ def execute_deployment(
         )
         raise typer.Exit(code=130 if status == "cancelled" else 1)
     outputs = download_job_outputs(
-        OutputDownloadRequest(tuple(watched.outputs), context.endpoint_origin, context.token, Path("outputs")),
+        OutputDownloadRequest(tuple(watched.outputs), context.endpoint_origin, context.token, Path(output_dir)),
         renderer,
     )
     renderer.emit(

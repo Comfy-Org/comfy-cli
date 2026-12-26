@@ -2,7 +2,7 @@
 
 When interior links of a subgraph point at an input slot their target nodes
 no longer have, the inputs they should feed sit empty. The repair is a
-re-wire inside the definition (`70/2005.0` -> `70/2011.text_prompt`), but
+re-wire inside the definition (`70:2005.0` -> `70:2011.text_prompt`), but
 connect used to refuse every interior address ("a link cannot cross a
 subgraph boundary").
 
@@ -122,7 +122,7 @@ def _node(wf: dict, nid: int) -> dict:
 
 def test_connect_two_interior_nodes_wires_inside_the_definition(tmp_path, capsys):
     path = _write(tmp_path, _workflow())
-    env = _run(["connect", str(path), "70/2005.STRING", "70/2011.text"], capsys)
+    env = _run(["connect", str(path), "70:2005.STRING", "70:2011.text"], capsys)
     assert env["ok"] is True, env
     op = env["data"]["op"]
     assert op["op"] == "connect"
@@ -143,7 +143,7 @@ def test_connect_two_interior_nodes_wires_inside_the_definition(tmp_path, capsys
 
 def test_interior_connect_into_a_link_input_by_slot_name(tmp_path, capsys):
     path = _write(tmp_path, _workflow())
-    env = _run(["connect", str(path), "70/2012.CLIP", "70/2011.clip"], capsys)
+    env = _run(["connect", str(path), "70:2012.CLIP", "70:2011.clip"], capsys)
     assert env["ok"] is True, env
     assert env["data"]["op"]["to_slot"] == 0
 
@@ -152,8 +152,8 @@ def test_interior_connect_replaces_the_incumbent_link(tmp_path, capsys):
     import json
 
     path = _write(tmp_path, _workflow())
-    first = _run(["connect", str(path), "70/2005.STRING", "70/2011.text", "--base-version", "1"], capsys)
-    second = _run(["connect", str(path), "70/2005.STRING", "70/2011.text", "--base-version", "2"], capsys)
+    first = _run(["connect", str(path), "70:2005.STRING", "70:2011.text", "--base-version", "1"], capsys)
+    second = _run(["connect", str(path), "70:2005.STRING", "70:2011.text", "--base-version", "2"], capsys)
     first_id, second_id = first["data"]["op"]["link_id"], second["data"]["op"]["link_id"]
     wf = json.loads(path.read_text())
     ids = [lk["id"] for lk in _sg(wf)["links"]]
@@ -166,10 +166,10 @@ def test_disconnect_interior_link_removes_both_endpoint_references(tmp_path, cap
     import json
 
     path = _write(tmp_path, _workflow())
-    connected = _run(["connect", str(path), "70/2005.STRING", "70/2011.text"], capsys)
+    connected = _run(["connect", str(path), "70:2005.STRING", "70:2011.text"], capsys)
     link_id = connected["data"]["op"]["link_id"]
 
-    disconnected = _run(["disconnect", str(path), "70/2011.text"], capsys)
+    disconnected = _run(["disconnect", str(path), "70:2011.text"], capsys)
 
     assert disconnected["ok"] is True, disconnected
     op = disconnected["data"]["op"]
@@ -184,8 +184,8 @@ def test_disconnect_interior_link_removes_both_endpoint_references(tmp_path, cap
 def test_interior_disconnect_op_replays_to_the_same_document():
     base = _workflow()
     graph = _graph()
-    wired, _ = workflow_ops.connect(copy.deepcopy(base), graph, "70/2005", "STRING", "70/2011", "text")
-    out, op = workflow_ops.disconnect(copy.deepcopy(wired), graph, "70/2011", "text")
+    wired, _ = workflow_ops.connect(copy.deepcopy(base), graph, "70:2005", "STRING", "70:2011", "text")
+    out, op = workflow_ops.disconnect(copy.deepcopy(wired), graph, "70:2011", "text")
 
     replayed = workflow_ops.apply_op(copy.deepcopy(wired), op, graph)
 
@@ -204,7 +204,7 @@ def test_delete_interior_node_removes_it_and_its_definition_links(tmp_path, caps
     _node(base, 2011)["inputs"][0]["link"] = 9002
     path = _write(tmp_path, base)
 
-    env = _run(["delete-node", str(path), "70/2012"], capsys)
+    env = _run(["delete-node", str(path), "70:2012"], capsys)
 
     assert env["ok"] is True, env
     op = env["data"]["op"]
@@ -236,7 +236,7 @@ def test_delete_interior_node_scrubs_its_links_from_the_boundary_slots(tmp_path,
     _node(base, 2005)["inputs"][0]["link"] = 9103
     path = _write(tmp_path, base)
 
-    env = _run(["delete-node", str(path), "70/2011"], capsys)
+    env = _run(["delete-node", str(path), "70:2011"], capsys)
 
     assert env["ok"] is True, env
     result = _sg(json.loads(path.read_text()))
@@ -259,7 +259,7 @@ def test_delete_interior_node_refuses_a_promoted_widget_source_without_writing(t
     legacy = copy.deepcopy(_workflow())
     legacy["nodes"][0]["properties"] = {"proxyWidgets": [["2012", "ckpt_name"]]}
 
-    for workflow, target in ((base, "70/2011"), (legacy, "70/2012")):
+    for workflow, target in ((base, "70:2011"), (legacy, "70:2012")):
         path = _write(tmp_path, workflow)
         before = path.read_bytes()
 
@@ -273,8 +273,8 @@ def test_delete_interior_node_refuses_a_promoted_widget_source_without_writing(t
 def test_interior_set_widget_after_interior_delete_is_a_no_op_in_either_order():
     base = _workflow()
     graph = _graph()
-    _, delete = workflow_ops.delete_node(copy.deepcopy(base), graph, "70/2012", actor="a", base_version=1)
-    _, write = workflow_ops.set_widget(copy.deepcopy(base), graph, "70/2012", "ckpt_name", "b.safetensors", actor="b")
+    _, delete = workflow_ops.delete_node(copy.deepcopy(base), graph, "70:2012", actor="a", base_version=1)
+    _, write = workflow_ops.set_widget(copy.deepcopy(base), graph, "70:2012", "ckpt_name", "b.safetensors", actor="b")
 
     results = []
     for ops in ((delete, write), (write, delete)):
@@ -290,7 +290,7 @@ def test_interior_set_widget_after_interior_delete_is_a_no_op_in_either_order():
 def test_interior_delete_op_replays_to_the_same_document():
     base = _workflow()
     graph = _graph()
-    out, op = workflow_ops.delete_node(copy.deepcopy(base), graph, "70/2012", actor="agent", base_version=4)
+    out, op = workflow_ops.delete_node(copy.deepcopy(base), graph, "70:2012", actor="agent", base_version=4)
 
     replayed = workflow_ops.apply_op(copy.deepcopy(base), copy.deepcopy(op), graph)
 
@@ -302,7 +302,7 @@ def test_delete_interior_node_refuses_a_shared_definition_without_writing(tmp_pa
     path = _write(tmp_path, _workflow(instances=2))
     before = path.read_bytes()
 
-    env = _run(["delete-node", str(path), "70/2012"], capsys)
+    env = _run(["delete-node", str(path), "70:2012"], capsys)
 
     assert env["ok"] is False
     assert "shares its definition" in env["error"]["message"]
@@ -315,9 +315,9 @@ def test_interior_grown_reconnect_and_disconnect_share_path_register():
     wired, reconnect = workflow_ops.connect(
         copy.deepcopy(base),
         _graph(),
-        "70/2005",
+        "70:2005",
         "STRING",
-        "70/2011",
+        "70:2011",
         "text",
         actor="agent",
         base_version=5,
@@ -325,7 +325,7 @@ def test_interior_grown_reconnect_and_disconnect_share_path_register():
     _, disconnect = workflow_ops.disconnect(
         copy.deepcopy(wired),
         _graph(),
-        "70/2011",
+        "70:2011",
         "text",
         actor="human",
         base_version=9,
@@ -349,9 +349,9 @@ def test_interior_grown_disconnect_follows_identity_after_slot_shift():
     base = _workflow()
     _node(base, 2011)["inputs"][1]["grow_id"] = 7001
     wired, _ = workflow_ops.connect(
-        copy.deepcopy(base), _graph(), "70/2005", "STRING", "70/2011", "text", base_version=5
+        copy.deepcopy(base), _graph(), "70:2005", "STRING", "70:2011", "text", base_version=5
     )
-    _, disconnect = workflow_ops.disconnect(copy.deepcopy(wired), _graph(), "70/2011", "text", base_version=9)
+    _, disconnect = workflow_ops.disconnect(copy.deepcopy(wired), _graph(), "70:2011", "text", base_version=9)
     link_id = disconnect["link_id"]
     shifted = copy.deepcopy(wired)
     _node(shifted, 2011)["inputs"].insert(0, {"name": "new", "type": "STRING", "link": None})
@@ -377,7 +377,7 @@ def test_disconnect_interior_link_from_boundary_is_refused(tmp_path, capsys):
     _node(wf, 2011)["inputs"][1]["link"] = 8001
     path = _write(tmp_path, wf)
 
-    env = _run(["disconnect", str(path), "70/2011.text"], capsys)
+    env = _run(["disconnect", str(path), "70:2011.text"], capsys)
 
     assert env["ok"] is False
     assert "crosses the subgraph boundary" in env["error"]["message"]
@@ -388,7 +388,7 @@ def test_disconnect_shared_interior_definition_is_refused(tmp_path, capsys):
     _node(wf, 2011)["inputs"][1]["link"] = 9001
     path = _write(tmp_path, wf)
 
-    env = _run(["disconnect", str(path), "70/2011.text"], capsys)
+    env = _run(["disconnect", str(path), "70:2011.text"], capsys)
 
     assert env["ok"] is False
     assert "2 instances" in env["error"]["message"]
@@ -405,7 +405,7 @@ def test_disconnect_legacy_name_keyed_shared_definition_is_refused(tmp_path, cap
     definition["links"][0]["target_slot"] = 1
     path = _write(tmp_path, wf)
 
-    env = _run(["disconnect", str(path), "70/2011.text"], capsys)
+    env = _run(["disconnect", str(path), "70:2011.text"], capsys)
 
     assert env["ok"] is False
     assert "2 instances" in env["error"]["message"]
@@ -413,8 +413,8 @@ def test_disconnect_legacy_name_keyed_shared_definition_is_refused(tmp_path, cap
 
 def test_replayed_disconnect_refuses_a_definition_that_became_shared():
     graph = _graph()
-    wired, _ = workflow_ops.connect(copy.deepcopy(_workflow()), graph, "70/2005", "STRING", "70/2011", "text")
-    _, disconnect = workflow_ops.disconnect(copy.deepcopy(wired), graph, "70/2011", "text", base_version=9)
+    wired, _ = workflow_ops.connect(copy.deepcopy(_workflow()), graph, "70:2005", "STRING", "70:2011", "text")
+    _, disconnect = workflow_ops.disconnect(copy.deepcopy(wired), graph, "70:2011", "text", base_version=9)
     shared = copy.deepcopy(wired)
     shared["nodes"].append({"id": 71, "type": SG, "pos": [0, 0], "inputs": [], "outputs": []})
 
@@ -425,8 +425,8 @@ def test_replayed_disconnect_refuses_a_definition_that_became_shared():
 
 def test_replayed_disconnect_does_not_remove_a_new_boundary_link():
     graph = _graph()
-    wired, _ = workflow_ops.connect(copy.deepcopy(_workflow()), graph, "70/2005", "STRING", "70/2011", "text")
-    _, disconnect = workflow_ops.disconnect(copy.deepcopy(wired), graph, "70/2011", "text", base_version=9)
+    wired, _ = workflow_ops.connect(copy.deepcopy(_workflow()), graph, "70:2005", "STRING", "70:2011", "text")
+    _, disconnect = workflow_ops.disconnect(copy.deepcopy(wired), graph, "70:2011", "text", base_version=9)
     definition = _sg(wired)
     link = next(row for row in definition["links"] if row["id"] == disconnect["link_id"])
     link["origin_id"] = -10
@@ -440,9 +440,11 @@ def test_replayed_disconnect_does_not_remove_a_new_boundary_link():
 
 def test_interior_connect_type_mismatch_is_refused(tmp_path, capsys):
     path = _write(tmp_path, _workflow())
-    env = _run(["connect", str(path), "70/2012.MODEL", "70/2011.clip"], capsys)
+    env = _run(["connect", str(path), "70:2012.MODEL", "70:2011.clip"], capsys)
     assert env["ok"] is False
     assert "type mismatch" in env["error"]["message"]
+    assert env["error"]["code"] == "workflow_edit_invalid"
+    assert env["error"]["details"]["errors"] == [{"code": "edge_type_mismatch"}]
 
 
 def test_crossing_the_boundary_is_still_refused(tmp_path, capsys):
@@ -451,14 +453,14 @@ def test_crossing_the_boundary_is_still_refused(tmp_path, capsys):
         {"id": 9, "type": "EmptyLatentImage", "inputs": [], "outputs": [{"name": "LATENT", "type": "LATENT"}]}
     )
     path = _write(tmp_path, wf)
-    env = _run(["connect", str(path), "9.LATENT", "70/2011.text"], capsys)
+    env = _run(["connect", str(path), "9.LATENT", "70:2011.text"], capsys)
     assert env["ok"] is False
     assert "inside subgraph 70" in env["error"]["message"]
 
 
 def test_a_shared_definition_is_refused(tmp_path, capsys):
     path = _write(tmp_path, _workflow(instances=2))
-    env = _run(["connect", str(path), "70/2005.STRING", "70/2011.text"], capsys)
+    env = _run(["connect", str(path), "70:2005.STRING", "70:2011.text"], capsys)
     assert env["ok"] is False
     assert "2 instances" in env["error"]["message"]
 
@@ -466,7 +468,7 @@ def test_a_shared_definition_is_refused(tmp_path, capsys):
 def test_the_op_replays_to_the_same_document():
     wf = _workflow()
     graph = _graph()
-    out, op = workflow_ops.connect(copy.deepcopy(wf), graph, "70/2005", "STRING", "70/2011", "text")
+    out, op = workflow_ops.connect(copy.deepcopy(wf), graph, "70:2005", "STRING", "70:2011", "text")
     replayed = workflow_ops.apply_op(copy.deepcopy(wf), op, graph)
     assert replayed["definitions"] == out["definitions"]
     assert workflow_ops._write_target(op) == ("input", ("70",), "2011", 1)
@@ -482,8 +484,8 @@ def test_print_before_and_after_the_rewire():
     graph = _graph()
     before = render_py(copy.deepcopy(wf), graph)
     (stale,) = [w for w in before.warnings if "link 9001" in w]
-    assert "`connect 70/2005.0 70/2011.<input>`" in stale
-    out, _op = workflow_ops.connect(wf, graph, "70/2005", "STRING", "70/2011", "text")
+    assert "`connect 70:2005.0 70:2011.<input>`" in stale
+    out, _op = workflow_ops.connect(wf, graph, "70:2005", "STRING", "70:2011", "text")
     after = render_py(out, graph)
     (leftover,) = [w for w in after.warnings if "link 9001" in w]
     assert "nothing needs re-wiring" in leftover and "'text'" in leftover
@@ -498,7 +500,7 @@ def test_replacing_a_boundary_link_drops_it_from_the_boundary_input():
         {"id": 8001, "origin_id": -10, "origin_slot": 0, "target_id": 2011, "target_slot": 1, "type": "STRING"}
     )
     _node(wf, 2011)["inputs"][1]["link"] = 8001
-    out, op = workflow_ops.connect(wf, _graph(), "70/2005", "STRING", "70/2011", "text")
+    out, op = workflow_ops.connect(wf, _graph(), "70:2005", "STRING", "70:2011", "text")
     assert _sg(out)["inputs"][0]["linkIds"] == [8002]
     assert 8001 not in [lk["id"] for lk in _sg(out)["links"]]
 
@@ -533,7 +535,7 @@ def test_a_definition_shared_through_its_ancestor_is_refused(tmp_path, capsys):
     # would rewire both, so connect must refuse as for a flat shared def.
     path = _write(tmp_path, _nested_workflow(outer_instances=2))
     before = path.read_text()
-    env = _run(["connect", str(path), "80/300/2005.STRING", "80/300/2011.text"], capsys)
+    env = _run(["connect", str(path), "80:300/2005.STRING", "80:300/2011.text"], capsys)
     assert env["ok"] is False, env
     assert "2 instances" in env["error"]["message"]
     assert path.read_text() == before
@@ -541,7 +543,7 @@ def test_a_definition_shared_through_its_ancestor_is_refused(tmp_path, capsys):
 
 def test_a_nested_single_instance_definition_is_wired(tmp_path, capsys):
     path = _write(tmp_path, _nested_workflow(outer_instances=1))
-    env = _run(["connect", str(path), "80/300/2005.STRING", "80/300/2011.text"], capsys)
+    env = _run(["connect", str(path), "80:300/2005.STRING", "80:300/2011.text"], capsys)
     assert env["ok"] is True, env
     assert env["data"]["op"]["path"] == ["80", "300"]
 
