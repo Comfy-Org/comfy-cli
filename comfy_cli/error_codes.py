@@ -685,6 +685,11 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "pass `--key <KEY>`",
     ),
     ErrorCode(
+        "auth_key_required",
+        "`comfy auth set` was called without `--key` and with no interactive terminal to prompt the token on.",
+        "pass `--key <KEY>`, or run from an interactive terminal to enter the token hidden",
+    ),
+    ErrorCode(
         "auth_not_found",
         "Tried to remove a provider with no stored key.",
         "`comfy auth list` to see what's stored",
