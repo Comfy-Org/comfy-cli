@@ -90,8 +90,9 @@ def test_gather_jobs_combines_queue_and_history(monkeypatch: pytest.MonkeyPatch)
         raise AssertionError(f"unexpected url: {url}")
 
     monkeypatch.setattr(jobs_mod, "_http_get_json", fake_get)
-    rows = jobs_mod._gather_jobs("h", 8188, limit=10)
+    rows, failed_reads = jobs_mod._gather_jobs("h", 8188, limit=10)
 
+    assert failed_reads == []
     assert any(r.prompt_id == "running-id" and r.status == "running" for r in rows)
     assert any(r.prompt_id == "pending-id" and r.status == "pending" and r.queue_position == 1 for r in rows)
     completed = [r for r in rows if r.prompt_id == "abc-1"]
@@ -1175,6 +1176,7 @@ def test_ls_where_cloud_scopes_state_rows_to_cloud(capsys, monkeypatch):
     data = _ls_payload(capsys, limit=100, where="cloud")
     assert data["where"] == "cloud"
     assert data["scope"] == "cloud"
+    assert data["server"] == {"queried": True, "reachable": False, "error": None}
     assert _ls_ids(data) == {"job-cloud"}
 
 
@@ -1233,6 +1235,36 @@ def test_ls_unreachable_server_is_not_an_empty_queue(capsys, monkeypatch):
     assert idle["count"] == 0
     assert idle["server"] == {"queried": True, "reachable": True, "error": None}
     _validate_ls_payload(idle)
+
+
+@pytest.mark.parametrize(
+    ("probe", "failing", "reachable", "ids"),
+    [
+        (True, ("/queue", "/history"), False, set()),
+        (True, ("/queue",), True, {"done-id"}),
+        # The probe requests /history, so it fails too.
+        (False, ("/history",), True, {"running-id"}),
+    ],
+)
+def test_ls_failed_reads_are_not_an_empty_queue(capsys, monkeypatch, probe, failing, reachable, ids):
+    """A server that answers the probe but not the reads is not idle either,
+    and what one read returned is listed even if the other one failed."""
+
+    def fake_get(url, timeout=10.0):
+        if url.endswith(failing):
+            raise RuntimeError("HTTP 500")
+        if url.endswith("/queue"):
+            return {"queue_running": [[0, "running-id", {}, {}, {}]], "queue_pending": []}
+        return {"done-id": {"status": {"completed": True}}}
+
+    monkeypatch.delenv("COMFY_WHERE", raising=False)
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: probe)
+    monkeypatch.setattr(jobs_mod, "_http_get_json", fake_get)
+
+    data = _ls_payload(capsys)
+    assert _ls_ids(data) == ids
+    assert data["server"] == {"queried": True, "reachable": reachable, "error": "server_read_failed"}
+    _validate_ls_payload(data)
 
 
 def test_ls_unreachable_server_keeps_the_state_rows(capsys, monkeypatch):

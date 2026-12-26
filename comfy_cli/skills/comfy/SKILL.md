@@ -1121,9 +1121,9 @@ comfy --json jobs watch <prompt_id> # blocks until terminal; emits NDJSON with -
 listing shows local state-file rows only, a `--where cloud` listing cloud
 ones. The payload's `scope` field says which view you got (`local` /
 `cloud` / `all`); pass `--all` for the union of everything this CLI
-submitted. `server.reachable: false` means ComfyUI is not running and the
-listing has only what this CLI saved, so a `count` of 0 does not mean the
-queue is empty.
+submitted. `server.reachable: false` means nothing could be read from the
+server and the listing has only what this CLI saved. A `count` of 0 means the
+queue is empty only when `server.reachable` is true and `server.error` is null.
 
 Terminal envelopes (`run --wait`, `jobs status`, `jobs watch`) carry the
 flat `outputs` list plus grouped views of the same artifacts:

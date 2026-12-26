@@ -589,12 +589,18 @@ def _media_item_count(outputs: Any) -> int:
     )
 
 
-def _gather_jobs(host: str, port: int, *, limit: int) -> list[JobRow]:
-    """Pull running + pending + recent history; merge into a single ordered list."""
+def _gather_jobs(host: str, port: int, *, limit: int) -> tuple[list[JobRow], list[str]]:
+    """Pull running + pending + recent history; merge into a single ordered list.
+
+    The two reads are independent: one that fails adds no rows, and is named in
+    the second return value (``"queue"``, ``"history"``).
+    """
     rows: list[JobRow] = []
+    failed_reads: list[str] = []
     try:
         queue = _http_get_json(f"http://{host}:{port}/queue")
     except RuntimeError:
+        failed_reads.append("queue")
         queue = {"queue_running": [], "queue_pending": []}
 
     for i, entry in enumerate(queue.get("queue_running") or []):
@@ -625,6 +631,7 @@ def _gather_jobs(host: str, port: int, *, limit: int) -> list[JobRow]:
     try:
         history = _http_get_json(f"http://{host}:{port}/history")
     except RuntimeError:
+        failed_reads.append("history")
         history = {}
     if not isinstance(history, dict):
         history = {}
@@ -658,7 +665,7 @@ def _gather_jobs(host: str, port: int, *, limit: int) -> list[JobRow]:
                 outputs=output_count,
             )
         )
-    return rows
+    return rows, failed_reads
 
 
 def _safe_queue_entry(entry: Any) -> tuple[str, Any]:
@@ -794,19 +801,26 @@ def ls_cmd(
                 server["reachable"] = True
             except typer.Exit:
                 # Preflight surfaced an error envelope already. Fall through
-                # to state-only view; the local files are still useful.
-                server["queried"] = False
-        elif _server_or_error(h, p, raise_on_missing=False):
-            server["reachable"] = True
-            server_rows = _gather_jobs(h, p, limit=limit)
+                # to state-only view; the local files are still useful. With
+                # --json, that envelope is the only one the caller gets.
+                server["reachable"] = False
         else:
-            server.update(reachable=False, error="server_not_running")
+            server_rows, failed_reads = _gather_jobs(h, p, limit=limit)
+            server["reachable"] = len(failed_reads) < 2
+            if server["reachable"]:
+                server["error"] = "server_read_failed" if failed_reads else None
+            else:
+                # Probe only now, so that it can't disagree with the reads.
+                running = _server_or_error(h, p, raise_on_missing=False)
+                server["error"] = "server_read_failed" if running else "server_not_running"
 
     rows = _merge_jobs(state_rows, server_rows)[:limit]
 
     if renderer.is_pretty():
-        if server["reachable"] is False:
+        if server["error"] == "server_not_running":
             renderer.warn(f"ComfyUI not running on {h}:{p}, listing only the jobs saved by this CLI.")
+        elif server["error"] == "server_read_failed":
+            renderer.warn(f"Could not read all jobs from ComfyUI on {h}:{p}, the list may be incomplete.")
         _render_jobs_pretty(rows, host=h if target_where != "cloud" else "cloud.comfy.org", port=p)
     renderer.emit(
         {
@@ -857,7 +871,7 @@ def _watch_ls(*, host, port, limit, where, local_only, state_where=None, orphane
                     client = _cloud_client()
                     server_rows = [_cloud_job_to_row(j) for j in client.list_jobs(limit=limit)]
                 else:
-                    server_rows = _gather_jobs(h, p, limit=limit)
+                    server_rows, _ = _gather_jobs(h, p, limit=limit)
             except (RuntimeError, Exception):  # noqa: BLE001 — best effort, keep refreshing
                 pass
         rows = _merge_jobs(state_rows, server_rows)[:limit]
