@@ -332,7 +332,13 @@ def payment_required_error(
 
 
 def poll_payment_required_error(
-    prompt_id: str, status: int, body: str | None, details: dict, *, cloud_project: str | None = None
+    prompt_id: str,
+    status: int,
+    body: str | None,
+    details: dict,
+    *,
+    cloud_project: str | None = None,
+    accepted: bool = True,
 ) -> dict:
     """The envelope for a plan refusal (402) that arrives while polling an accepted job.
 
@@ -349,6 +355,10 @@ def poll_payment_required_error(
     project and report ``prompt_not_found``. A body whose ``error.reason`` is
     :data:`GOOGLE_SIGN_IN_REQUIRED` keeps the sign-in guidance of
     :func:`payment_required_error`.
+
+    ``accepted=False`` is a check of an id this machine did not submit (typed by
+    the user): the refusal does not prove such a job exists, so the hint names
+    the job without claiming it was submitted or forbidding a re-run.
     """
     import shlex
 
@@ -381,7 +391,8 @@ def poll_payment_required_error(
             f"{server_message or 'the account plan does not allow this'}"
         ),
         "hint": (
-            f"job {prompt_id} was already submitted, so do not re-run it: this is not throttling, so retrying the "
+            (f"job {prompt_id} was already submitted, so do not re-run it: " if accepted else "")
+            + "this is not throttling, so retrying the "
             f"poll will not help; {unblock} check the job with `{status_command}`"
         ),
         "details": out_details,
@@ -514,6 +525,7 @@ def emit_status_error(
     is_cloud: bool,
     submitted_prompt_id: str | None = None,
     cloud_project: str | None = None,
+    submission_known: bool = True,
 ) -> None:
     """Emit the envelope for a cloud HTTP status that has no caller-specific code.
 
@@ -536,6 +548,8 @@ def emit_status_error(
     ``cloud_poll_payment_required``, which names the job instead of promising
     nothing was queued, and ``cloud_project`` (the project the job was
     submitted to, if any) keeps its follow-up command asking that project.
+    ``submission_known=False`` says that id was typed rather than submitted
+    here, so the 402 hint does not claim the job was accepted.
     """
     project_error = project_refusal_error(
         status, scope_body if scope_body is not None else details.get("body"), details, is_cloud=is_cloud
@@ -564,6 +578,7 @@ def emit_status_error(
                     scope_body if scope_body is not None else details.get("body"),
                     details,
                     cloud_project=cloud_project,
+                    accepted=submission_known,
                 )
             )
             return

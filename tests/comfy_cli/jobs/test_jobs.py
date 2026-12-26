@@ -6581,3 +6581,74 @@ def test_refused_cloud_status_check_names_the_accepted_job(monkeypatch, capsys, 
     assert env["error"]["code"] == code
     assert env["error"]["details"].get("prompt_id") == "job-s73-1" or "job-s73-1" in env["error"]["message"]
     assert "nothing was queued" not in json.dumps(env)
+
+
+def _refused_check_envelope(monkeypatch, capsys, client, prompt_id):
+    from comfy_cli.output.renderer import OutputMode, Renderer, set_renderer
+
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: client)
+    set_renderer(Renderer(mode=OutputMode.JSON, command="jobs status"))
+    with pytest.raises(typer.Exit) as exc:
+        jobs_mod._cloud_status_snapshot(prompt_id)
+    assert exc.value.exit_code == 1
+    return _last_json(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("status", [402, 429])
+def test_refused_check_claims_acceptance_only_for_a_job_submitted_here(monkeypatch, capsys, status):
+    """`jobs status/wait/watch` take typed ids: a refused read does not show the job exists.
+
+    "accepted, do not re-run" is said only when this machine holds the submit
+    record `comfy run` writes; a typed id gets no such claim.
+    """
+    from comfy_cli import jobs_state
+    from comfy_cli.comfy_client import HTTPError
+
+    body = _PAYMENT_BODY if status == 402 else ""
+    typed = _refused_check_envelope(
+        monkeypatch, capsys, _RefusingCloudClient(HTTPError(status, f"HTTP {status}", body)), "typed-id"
+    )
+    assert "accepted" not in typed["hint"] and "already submitted" not in typed["hint"]
+    assert "re-run" not in typed["hint"]
+
+    jobs_state.write(jobs_state.new(prompt_id="ours", client_id="c", workflow="w", where="cloud"))
+    ours = _refused_check_envelope(
+        monkeypatch, capsys, _RefusingCloudClient(HTTPError(status, f"HTTP {status}", body)), "ours"
+    )
+    assert "accepted" in ours["hint"] or "already submitted" in ours["hint"]
+
+
+@pytest.mark.parametrize("status", [401, 402, 429])
+def test_refused_check_follow_up_keeps_the_cloud_target_and_project(monkeypatch, capsys, status):
+    """The suggested follow-up must ask the same place: `--where cloud` and the selected project."""
+    from comfy_cli.comfy_client import HTTPError
+
+    monkeypatch.setattr("comfy_cli.cloud_project._flag_value", "proj-7")
+    body = _PAYMENT_BODY if status == 402 else ""
+    err = _refused_check_envelope(
+        monkeypatch, capsys, _RefusingCloudClient(HTTPError(status, f"HTTP {status}", body)), "job-p"
+    )
+    assert "comfy jobs status job-p --where cloud --cloud-project proj-7" in err["hint"]
+    assert err["details"]["cloud_project"] == "proj-7"
+
+
+class _HistoryRefusingCloudClient(_FakeCloudClient):
+    """Status reads `completed`; the history read is refused."""
+
+    def __init__(self, err):
+        super().__init__({"status": "completed"})
+        self._err = err
+
+    def get_history(self, prompt_id):
+        raise self._err
+
+
+def test_refused_history_read_of_a_completed_job_is_a_refusal(monkeypatch, capsys):
+    """The completed branch's history read gets the same verdict as a refused status read."""
+    from comfy_cli.comfy_client import HTTPError
+
+    err = _refused_check_envelope(
+        monkeypatch, capsys, _HistoryRefusingCloudClient(HTTPError(402, "HTTP 402", _PAYMENT_BODY)), "done-1"
+    )
+    assert err["code"] == "cloud_poll_payment_required"
+    assert err["details"]["prompt_id"] == "done-1"

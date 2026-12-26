@@ -3622,26 +3622,52 @@ def _print_snapshot_warnings(renderer, snap: dict) -> None:
 def _emit_cloud_check_refused(prompt_id: str, e) -> None:
     """Render a refused status check of a cloud job with the same verdicts as ``run --wait``'s poll.
 
-    The job was accepted (we hold its id), so a 402 gets ``cloud_poll_payment_required``
-    rather than "nothing was queued", a 429 says the job may still be running, and every
-    other status keeps ``cloud_http_error`` with the job id. Unhandled, the ``HTTPError``
-    became ``internal_error`` with a "report as a comfy-cli bug" hint and no reason.
+    A 402 gets ``cloud_poll_payment_required`` rather than "nothing was queued",
+    a 429 says to check again, and every other status keeps ``cloud_http_error``
+    with the job id. Unhandled, the ``HTTPError`` became ``internal_error`` with a
+    "report as a comfy-cli bug" hint and no reason.
+
+    ``jobs status/wait/watch`` take typed ids, so "the job was accepted, do not
+    re-run it" is said only when this machine holds the job's submit record
+    (``jobs_state``, written by ``comfy run``); a refused read of any other id
+    does not show the job exists. The follow-up command keeps ``--where cloud``
+    and the resolved project, so following it asks the same place.
     """
+    import shlex
+
+    from comfy_cli import jobs_state
+    from comfy_cli.cloud_project import get_project_id
     from comfy_cli.command._cloud_errors import emit_status_error
 
+    project = get_project_id()
+    check = f"comfy jobs status {shlex.quote(prompt_id)} --where cloud" + (
+        f" --cloud-project {shlex.quote(project)}" if project else ""
+    )
+    known = jobs_state.read(prompt_id) is not None
+    if known:
+        hint = f"the job was accepted; do not re-run it. Check it again with `{check}`"
+        next_step = f"check it again with `{check}`; the job was accepted and may still be running"
+    else:
+        hint = f"the refusal does not show whether job {prompt_id} exists. Check it again with `{check}`"
+        next_step = f"check it again with `{check}`"
+    details: dict = {"status": e.status, "prompt_id": prompt_id}
+    if project:
+        details["cloud_project"] = project
     emit_status_error(
         get_renderer(),
         status=e.status,
         retry_after=e.retry_after,
         operation="poll",
         message=f"Cloud server refused the status check for job {prompt_id} (HTTP {e.status}): {e.message}",
-        hint=f"the job was accepted; do not re-run it. Check it again with `comfy jobs status {prompt_id}`",
-        details={"status": e.status, "prompt_id": prompt_id},
-        rate_limited_next_step=f"check it again with `comfy jobs status {prompt_id}`; the job was accepted and may still be running",
+        hint=hint,
+        details=details,
+        rate_limited_next_step=next_step,
         scope_body=e.body,
         www_authenticate=getattr(e, "www_authenticate", None),
         is_cloud=True,
         submitted_prompt_id=prompt_id,
+        cloud_project=project,
+        submission_known=known,
     )
 
 
@@ -3684,7 +3710,11 @@ def _cloud_status_snapshot(prompt_id: str) -> dict | None:
     targeted_warnings: list[dict] | None = None
     record: Any = None
     if state == "completed":
-        record = client.get_history(prompt_id)
+        try:
+            record = client.get_history(prompt_id)
+        except HTTPError as e:
+            _emit_cloud_check_refused(prompt_id, e)
+            raise typer.Exit(code=1) from e
         if record:
             # The raw map, for `_nothing_to_show_note`'s own census — see there
             # for why WHICH note is chosen cannot be decided on the extracted
