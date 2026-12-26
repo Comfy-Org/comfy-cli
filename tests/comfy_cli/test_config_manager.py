@@ -274,3 +274,169 @@ class TestRemoveBackground:
         # the key already gone; it must not raise.
         config_mgr.clear_background_process()
         assert config_mgr.background is None
+
+
+class TestWriteMergesForeignKeys:
+    def test_another_process_key_survives_this_write(self, config_mgr):
+        """write_config publishes this object's memory; a key another comfy
+        process wrote since this one loaded used to be erased by that write."""
+        config_mgr.config["DEFAULT"]["mine"] = "1"
+        config_mgr.write_config()
+        # another process writes its own key directly to the file
+        with open(config_mgr.get_config_file_path(), "a", encoding="utf-8") as f:
+            f.write("theirs = 2\n")
+        # this process changes only its own key in memory and saves
+        config_mgr.config["DEFAULT"]["mine"] = "1b"
+        config_mgr.write_config()
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk["DEFAULT"]["mine"] == "1b", "this process's change lands"
+        assert on_disk["DEFAULT"]["theirs"] == "2", "the other process's key survives"
+
+    def test_this_process_key_wins_over_the_same_key_on_disk(self, config_mgr):
+        """A key both touched resolves to memory, not to the on-disk value."""
+        config_mgr.config["DEFAULT"]["shared"] = "mine"
+        config_mgr.write_config()
+        with open(config_mgr.get_config_file_path(), "w", encoding="utf-8") as f:
+            f.write("[DEFAULT]\nshared = theirs\n")
+        config_mgr.write_config()
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk["DEFAULT"]["shared"] == "mine"
+
+    def test_a_removed_key_resurrects_here_and_why_removals_use_update(self, config_mgr):
+        """The merge is one-directional (memory wins), so a key this process
+        dropped from memory comes back from disk on the next write_config -
+        pinned so the contract is explicit: removals belong to
+        update({key: None}), which re-reads under the lock and writes the file
+        without the key."""
+        config_mgr.config["DEFAULT"]["gone"] = "1"
+        config_mgr.write_config()
+        # the caller removes it from memory directly, without update()
+        del config_mgr.config["DEFAULT"]["gone"]
+        config_mgr.write_config()
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert "gone" in on_disk["DEFAULT"], "write_config publishes the snapshot; the disk key survives it"
+
+        # the documented path for a removal
+        config_mgr.update({"gone": None})
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert "gone" not in on_disk["DEFAULT"], "update removes it for good"
+
+    def test_a_concurrent_removal_on_disk_does_not_survive_this_snapshot(self, config_mgr):
+        """The mirror image, pinned with it: a value another process CHANGED on
+        disk after this one read it loses to this process's memory, which is
+        why consent-style keys (tracking opt-out, cleared endpoint) are written
+        through update(), not write_config."""
+        config_mgr.config["DEFAULT"]["tracking_enabled"] = "true"
+        config_mgr.write_config()
+        with open(config_mgr.get_config_file_path(), "w", encoding="utf-8") as f:
+            f.write("[DEFAULT]\ntracking_enabled = false\n")
+        config_mgr.write_config()
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk["DEFAULT"]["tracking_enabled"] == "true", "memory wins; update() is the cross-process write"
+
+    def test_a_foreign_percent_survives_the_merge_escaped(self, config_mgr):
+        """The merge must read the other process's value RAW: ``items()``
+        interpolates, so a foreign ``50%%`` would come back as ``50%`` and
+        the re-write would then raise instead of saving (review finding)."""
+        config_mgr.config["DEFAULT"]["mine"] = "1"
+        config_mgr.write_config()
+        with open(config_mgr.get_config_file_path(), "a", encoding="utf-8") as f:
+            f.write("foreign = 50%%\n")
+
+        config_mgr.config["DEFAULT"]["mine"] = "2"
+        config_mgr.write_config()  # must not raise
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk["DEFAULT"].get("foreign", raw=True) == "50%%", "the file keeps the escape"
+        assert on_disk["DEFAULT"]["foreign"] == "50%"
+        # the foreign value is written THROUGH, not adopted into memory: a
+        # long-lived singleton holding another process's value would write it
+        # back over that process's later change
+        assert "foreign" not in config_mgr.config["DEFAULT"], "the singleton does not adopt it"
+
+    def test_an_adopted_key_does_not_overwrite_a_later_change_by_its_owner(self, config_mgr):
+        """The SingletonShape: launch saves twice, and another process writes
+        in between. If the first save copied the foreign value into this
+        object's memory, the second save would write that stale copy back
+        over the owner's change - undoing a tracking opt-out (review
+        finding, with a repro on 0962d66b)."""
+        config_mgr.config["DEFAULT"]["mine"] = "1"
+        config_mgr.write_config()
+        # a concurrent process sets the consent key; our first save writes it
+        # through, WITHOUT adopting it
+        with open(config_mgr.get_config_file_path(), "a", encoding="utf-8") as f:
+            f.write("tracking_enabled = True\n")
+        config_mgr.write_config()
+        # the OWNING process turns tracking off - it has its own singleton, so
+        # it rewrites the file directly (this object's memory never sees that
+        # write, which is exactly what the stale snapshot would clobber)
+        with open(config_mgr.get_config_file_path(), "w", encoding="utf-8") as f:
+            f.write("[DEFAULT]\nmine = 1\ntracking_enabled = False\n")
+        # our second save must not resurrect the value we merely wrote through
+        config_mgr.config["DEFAULT"]["mine"] = "2"
+        config_mgr.write_config()
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk["DEFAULT"]["tracking_enabled"] == "False", "the opt-out survives our second save"
+        assert on_disk["DEFAULT"]["mine"] == "2"
+
+    def test_a_path_with_interpolation_syntax_does_not_break_the_save(self, config_mgr):
+        """Membership is tested, never the value: a workspace path carrying
+        %(name)s syntax must not make write_config raise - a setdefault on an
+        existing option would read it through interpolation (review finding)."""
+        config_mgr.config["DEFAULT"]["mine"] = "1"
+        config_mgr.write_config()
+        with open(config_mgr.get_config_file_path(), "a", encoding="utf-8") as f:
+            f.write("background_log = /tmp/Comfy%(missing)s/log.txt\n")
+
+        config_mgr.config["DEFAULT"]["mine"] = "2"
+        config_mgr.write_config()  # must not raise InterpolationMissingOptionError
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk.get("DEFAULT", "background_log", raw=True) == "/tmp/Comfy%(missing)s/log.txt"
+
+    def test_a_hand_edited_bare_percent_does_not_break_the_save(self, tmp_path):
+        """A hand-edited ``external = 100%`` LOADS (nothing validates on
+        read), so it reaches memory - and the merge overlay must write it
+        back unchanged. Assigning it into an interpolating parser runs
+        before_set, which refuses a bare ``%``; background launch calls
+        write_config before Popen (review finding on 59fab5be)."""
+        config_dir = tmp_path / "comfy-cli"
+        config_dir.mkdir()
+        (config_dir / "config.ini").write_text("[DEFAULT]\nexternal = 100%\n", encoding="utf-8")
+        config_mgr = _make_config_manager(config_dir)
+        assert config_mgr.config.get("DEFAULT", "external", raw=True) == "100%", "it loads"
+
+        config_mgr.config["DEFAULT"]["mine"] = "2"
+        config_mgr.write_config()  # must not raise ValueError
+
+        on_disk = configparser.ConfigParser()
+        on_disk.read(config_mgr.get_config_file_path(), encoding="utf-8")
+        assert on_disk.get("DEFAULT", "external", raw=True) == "100%", "the bare percent round-trips"
+        assert on_disk.get("DEFAULT", "mine", raw=True) == "2"
+
+    def test_a_named_section_keeps_its_own_options_only(self, config_mgr):
+        # suite pattern: everything after construction addresses the real
+        # config path (the fixture's patch lives only for cls())
+        path = config_mgr.get_config_file_path()
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("[other]\nown = 1\n")
+        config_mgr.config["DEFAULT"]["only_default_key"] = "v1"
+        config_mgr.write_config()
+
+        text = open(path, encoding="utf-8").read()
+        assert "[other]" in text and "own = 1" in text, "the named section survives"
+        assert "only_default_key = v1" in text
+        assert text.count("only_default_key = v1") == 1, "DEFAULT is not flattened into the named section"

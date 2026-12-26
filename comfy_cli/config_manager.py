@@ -66,8 +66,54 @@ class ConfigManager:
 
         The bytes land in a sibling temp file and replace ``config.ini`` only
         when the write finishes, so a full disk cannot leave an empty file.
+
+        The on-disk state is re-read under the lock first and its FOREIGN
+        ``DEFAULT`` keys - ones this process never touched, written by another
+        comfy process since this one loaded - are merged in: this object's own
+        keys win, and a key the other process ADDED survives instead of being
+        erased by this write. Only ``DEFAULT`` is merged, which is every
+        section the config writer produces.
+
+        The merge is one-directional: memory wins. A key this process REMOVED
+        from memory and then saved here comes back from disk, so removals
+        belong to ``update({key: None})``, which re-reads under the lock and
+        writes the file without the key - and a value another process changed
+        on disk after this one read it (a tracking opt-out, a cleared endpoint)
+        likewise loses to this process's memory, so writers of those keys use
+        ``update`` rather than ``write_config``. ``write_config`` publishes a
+        snapshot; ``update`` is the cross-process write.
         """
-        self._replace_config_file(self.config)
+        from comfy_cli import locking
+
+        path = Path(self.get_config_file_path())
+        with locking.file_lock(path.with_name("config.ini.lock")):
+            fresh = _parser_from_path(path)
+            # This object's own keys win; keys only ANOTHER process wrote are
+            # written through without being adopted into this object's memory.
+            # Adopting one (a setdefault) would copy that process's value into
+            # a long-lived singleton, and this process's next save would then
+            # write the stale copy back over the owner's later change - a
+            # background launch's second save could undo a tracking opt-out
+            # made in between. Membership is tested, never the value: reading
+            # an existing value runs interpolation, and a legitimate workspace
+            # path carrying %(name)s syntax must not make the save raise.
+            #
+            # The overlay is built and written through a RAW parser: assigning
+            # into a ConfigParser runs BasicInterpolation.before_set, which
+            # validates ``%`` and refuses a hand-edited value such as
+            # ``external = 100%`` - a file that loads and that ``main``'s write
+            # path round-trips unchanged - so background launch would die
+            # before Popen on a value it did not write.
+            merged = configparser.RawConfigParser()
+            merged["DEFAULT"] = dict(fresh.items("DEFAULT", raw=True))
+            # ``items(section)`` merges DEFAULT into every named section, so
+            # copying through it would FLATTEN DEFAULT into them; main writes
+            # the explicitly stored options only, and so does this copy.
+            for section, options in fresh._sections.items():
+                merged[section] = dict(options)
+            for option in self.config["DEFAULT"]:
+                merged["DEFAULT"][option] = self.config["DEFAULT"].get(option, raw=True)
+            self._replace_config_file(merged)
 
     def update(self, changes: dict[str, str | None]) -> None:
         """Change only ``changes`` in the config file that is on disk now.
