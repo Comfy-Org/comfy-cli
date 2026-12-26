@@ -100,6 +100,14 @@ class NodeSpec:
     fixed: dict[str, Any] = field(default_factory=dict)
     image_params: dict[str, str] = field(default_factory=dict)  # flag -> node input key
     media_port: int = 0
+    # The emitted node's ``model`` combo when it is a CLOSED enum (the Gemini
+    # image nodes). An explicit ``--model`` outside it used to fall back to
+    # the alias's default silently, so the emitted workflow ran a different
+    # model than the request named. None - the default - means the combo is
+    # open (the partner API nodes take any model id), where every value is
+    # legitimate. `test_emit_model_variants.py` validates the emitted graph
+    # against the recorded partner catalog, which is what these values are.
+    model_enum: frozenset[str] | None = None
     # Node input to set to "{width}:{height}" when the user passes both flags —
     # for nodes that take an aspect ratio where the proxy schema takes w/h.
     aspect_from_wh: str | None = None
@@ -143,6 +151,8 @@ MODEL_NODE_MAP: dict[str, NodeSpec] = {
     # Google Gemini Flash Image (nano-banana). Node: GeminiImageNode.
     "nano-banana": NodeSpec(
         node_class="GeminiImageNode",
+        # The recorded partner catalog offers exactly one model on this node.
+        model_enum=frozenset({"gemini-2.5-flash-image"}),
         endpoint="vertexai/gemini/{model}",
         param_map={
             "prompt": "prompt",
@@ -396,7 +406,22 @@ def build_workflow(model: str, values: dict[str, Any], *, output_prefix: str = "
     the result to disk.
     """
     _alias, ns = _resolve_model(model, values)
-    ns = ns.model_variants.get(values.get("model"), ns)
+    # An explicit ``--model`` the emitted node's combo does not offer used to
+    # fall back to the alias's default: the workflow silently ran a DIFFERENT
+    # model than the request named (and for the Gemini image nodes, a value
+    # the combo does not contain at all). Where the combo is a closed enum,
+    # refuse with the emittable set instead - an emitted workflow must never
+    # carry a model the partner node cannot run. An open combo (None) takes
+    # any model id, so the request's value passes through as before.
+    requested = values.get("model")
+    if (
+        requested is not None
+        and ns.model_enum is not None
+        and requested not in ns.model_enum
+        and requested not in ns.model_variants
+    ):
+        raise UnsupportedModelError(requested, sorted(set(ns.model_enum) | set(ns.model_variants)))
+    ns = ns.model_variants.get(requested, ns)
 
     node_inputs: dict[str, Any] = dict(ns.fixed)
 
