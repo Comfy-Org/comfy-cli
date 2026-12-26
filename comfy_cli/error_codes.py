@@ -490,7 +490,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "`error.reason` when it sent one: `google_sign_in_required` means the free allowance needs a Google sign-in "
         "and this sign-in is not recorded as Google, though the server's message says only that a subscription is required.",
         "do not retry or edit the workflow: tell the user the server's message; running it needs a plan that allows it, "
-        "or, when `details.cause` is `google_sign_in_required`, `comfy cloud login` with Google",
+        "or, when `details.cause` is `google_sign_in_required`, `comfy cloud login` with Google "
+        "(with `COMFY_CLOUD_AUTH_TOKEN` and `COMFY_CLOUD_API_KEY` unset: either outranks a sign-in)",
     ),
     ErrorCode(
         "cloud_api_key_not_allowed",

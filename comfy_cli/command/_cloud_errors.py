@@ -247,7 +247,7 @@ def _typed_error(details: dict) -> tuple[str | None, str | None]:
         return None, None
     try:
         err = json.loads(body).get("error")
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
         return None, None
     if not isinstance(err, dict):
         return None, None
@@ -266,6 +266,7 @@ def _typed_error(details: dict) -> tuple[str | None, str | None]:
 # "a subscription is required" message, so without it the refusal reads as a
 # paywall to a free-plan user who only needs to sign in with Google.
 GOOGLE_SIGN_IN_REQUIRED = "google_sign_in_required"
+_MAX_CAUSE_LEN = 64
 
 
 def _refusal_cause(details: dict) -> str | None:
@@ -275,12 +276,16 @@ def _refusal_cause(details: dict) -> str | None:
         return None
     try:
         err = json.loads(body).get("error")
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
+        # RecursionError: a deeply nested body. This runs for every status, so
+        # it must not stop the caller's own diagnostic for a 500.
         return None
     if not isinstance(err, dict):
         return None
     cause = err.get("reason")
-    return cause if isinstance(cause, str) and cause else None
+    # A refusal type is a short token; a longer string is not one and would
+    # otherwise reach the envelope unbounded.
+    return cause if isinstance(cause, str) and cause and len(cause) <= _MAX_CAUSE_LEN else None
 
 
 def payment_required_error(
@@ -307,8 +312,9 @@ def payment_required_error(
         hint = (
             "this is not throttling, so retrying will not help and nothing was queued: the free allowance needs "
             "a Google sign-in, and this sign-in is not recorded as Google (an older sign-in may not be, even if it "
-            "used Google). Tell the user to run `comfy cloud login` and sign in with Google, or move the workspace "
-            "to a paid plan"
+            "used Google). Tell the user to run `comfy cloud login` and sign in with Google (unset "
+            "COMFY_CLOUD_AUTH_TOKEN and COMFY_CLOUD_API_KEY if set, since either outranks a sign-in), or move the "
+            "workspace to a paid plan"
         )
     else:
         hint = (

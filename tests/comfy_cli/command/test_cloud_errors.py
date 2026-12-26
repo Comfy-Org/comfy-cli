@@ -798,3 +798,21 @@ def test_free_tier_api_key_hint_says_the_sign_in_must_be_google():
     )
     assert call["code"] == "cloud_api_key_not_allowed"
     assert "Google" in call["hint"] and "comfy cloud login" in call["hint"]
+
+
+def test_google_sign_in_hint_names_the_env_credentials_that_outrank_a_sign_in():
+    """An env token or key is sent before a stored session, so a fresh Google sign-in alone is refused again."""
+    hint = _emit_submit(_GOOGLE_SIGN_IN_BODY, status=402)["hint"]
+    assert "COMFY_CLOUD_AUTH_TOKEN" in hint and "COMFY_CLOUD_API_KEY" in hint
+
+
+def test_deeply_nested_body_keeps_the_callers_diagnostic():
+    """The cause is read before the status branch, so a 500 with a pathologically nested body must still render."""
+    call = _emit_submit("[" * 100_000, status=500)
+    assert call["hint"] == "check the workflow is valid"
+
+
+def test_overlong_reason_is_not_emitted_as_a_cause():
+    body = '{"error":{"type":"CLOUD_SUBSCRIPTION_REQUIRED","message":"m","reason":"' + "x" * 5000 + '"}}'
+    call = _emit_submit(body, status=402)
+    assert "cause" not in call["details"]
