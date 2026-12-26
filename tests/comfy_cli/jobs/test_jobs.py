@@ -145,6 +145,23 @@ def test_snapshot_missing_returns_none(monkeypatch: pytest.MonkeyPatch):
     assert jobs_mod._snapshot("h", 8188, "ghost") is None
 
 
+def test_snapshot_deadline_keeps_the_per_request_timeout_cap(monkeypatch: pytest.MonkeyPatch):
+    """A long wait budget must not turn one stalled request into a long stall."""
+    timeouts = []
+
+    def fake_get(url, *, timeout=10.0):
+        timeouts.append(timeout)
+        if url.endswith("/queue"):
+            return {"queue_running": [], "queue_pending": []}
+        return {}
+
+    monkeypatch.setattr(jobs_mod, "_http_get_json", fake_get)
+    monkeypatch.setattr(jobs_mod.time, "monotonic", lambda: 100.0)
+
+    assert jobs_mod._snapshot("h", 8188, "ghost", deadline=160.0) is None
+    assert timeouts == [10.0, 10.0]
+
+
 class TestLocalSnapshotGroupedOutputs:
     """Local-path parity with the cloud snapshot: `_snapshot` exposes the
     node-keyed /history outputs grouped by producing node and — when the
@@ -3875,6 +3892,261 @@ def test_wait_cmd_any_error_exits_one(monkeypatch):
     assert r.exit_code == 1, r.output
 
 
+def test_wait_cmd_passes_one_total_deadline_to_local_snapshots(monkeypatch):
+    """Each HTTP poll shares the command deadline instead of taking 10s per request."""
+    from typer.testing import CliRunner
+
+    deadlines = []
+
+    def snapshot(host, port, prompt_id, *, deadline=None):
+        deadlines.append(deadline)
+        return {"prompt_id": prompt_id, "status": "running", "outputs": []}
+
+    monkeypatch.setattr(jobs_mod, "_snapshot", snapshot)
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: True)
+
+    result = CliRunner().invoke(
+        jobs_mod.app,
+        ["wait", "a", "b", "--where", "local", "--poll-interval", "0", "--timeout", "0"],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert len(deadlines) == 2
+    assert deadlines[0] is not None
+    assert deadlines[0] == deadlines[1]
+
+
+def test_wait_cmd_all_discovers_only_jobs_for_the_resolved_local_target(monkeypatch, tmp_path):
+    """`--all --port 8188` must not wait forever on another local server's job."""
+    from typer.testing import CliRunner
+
+    from comfy_cli import jobs_state
+
+    current = jobs_state.new(
+        prompt_id="current-target",
+        client_id="client",
+        workflow="workflow.json",
+        where="local",
+        host="127.0.0.1",
+        port=8188,
+    )
+    other = jobs_state.new(
+        prompt_id="other-target",
+        client_id="client",
+        workflow="workflow.json",
+        where="local",
+        host="127.0.0.1",
+        port=8199,
+    )
+    states = {current.prompt_id: current, other.prompt_id: other}
+    reads = {current.prompt_id: 0, other.prompt_id: 0}
+    for prompt_id in states:
+        (tmp_path / f"{prompt_id}.json").touch()
+
+    def read(prompt_id):
+        reads[prompt_id] += 1
+        state = states[prompt_id]
+        # Discovery sees both records in flight. By the time polling starts,
+        # each watcher has recorded its terminal result.
+        state.status = "running" if reads[prompt_id] == 1 else "completed"
+        return state
+
+    monkeypatch.setattr(jobs_state, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(jobs_state, "read", read)
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: False)
+
+    result = CliRunner().invoke(
+        jobs_mod.app,
+        [
+            "wait",
+            "--all",
+            "--where",
+            "local",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8188",
+            "--poll-interval",
+            "0",
+            "--timeout",
+            "0",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert reads == {"current-target": 2, "other-target": 1}
+
+
+def test_wait_all_skips_unrelated_malformed_status_before_terminal_check(monkeypatch, tmp_path):
+    """Routing an unrelated record away must not inspect its malformed status."""
+    from comfy_cli import jobs_state
+
+    cloud = jobs_state.new(
+        prompt_id="unrelated-cloud",
+        client_id="client",
+        workflow="workflow.json",
+        where="cloud",
+    )
+    cloud.status = []
+    (tmp_path / "unrelated-cloud.json").touch()
+
+    monkeypatch.setattr(jobs_state, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(jobs_state, "read", lambda prompt_id: cloud)
+
+    assert jobs_mod._gather_waitable_ids(False, host="127.0.0.1", port=8188) == []
+
+
+@pytest.mark.parametrize("structured_key", ["error", "execution_error"])
+def test_wait_cmd_error_row_carries_structured_failure(monkeypatch, capsys, structured_key):
+    """The wait result must diagnose the failed node without a status call."""
+    from comfy_cli.output import Renderer, set_renderer
+    from comfy_cli.output.renderer import OutputMode
+
+    failure = {
+        "node_id": "5",
+        "node_type": "KSampler",
+        "exception_type": "RuntimeError",
+        "exception_message": "model input mismatch",
+        "traceback": ["frame-1", "frame-2", "frame-3"],
+        "current_inputs": {"widget": "dummy-private-marker"},
+    }
+    public_failure = {
+        **{key: value for key, value in failure.items() if key not in ("current_inputs", "traceback")},
+        "traceback": ["frame-2", "frame-3"],
+    }
+    monkeypatch.setattr(
+        jobs_mod,
+        "_wait_fetch_snapshot",
+        lambda pid, **kw: {"prompt_id": pid, "status": "error", "outputs": [], structured_key: failure},
+    )
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: True)
+
+    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs wait"))
+    with pytest.raises(typer.Exit) as exc_info:
+        jobs_mod.wait_cmd(["failed-prompt"], poll_interval=0.01, timeout=5)
+    assert exc_info.value.exit_code == 1
+
+    env = json.loads([ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1])
+    assert env["error"]["details"]["failed"] == 1
+    assert env["error"]["details"]["jobs"][0][structured_key] == public_failure
+    # Exporting a wait result must not rewrite the live snapshot or cached
+    # record that supplied it.
+    assert failure["current_inputs"] == {"widget": "dummy-private-marker"}
+    assert failure["traceback"] == ["frame-1", "frame-2", "frame-3"]
+
+
+def test_wait_cmd_cached_error_row_carries_recorded_failure(monkeypatch, capsys):
+    """The state-file fallback keeps the same error object as jobs status."""
+    from comfy_cli import jobs_state
+    from comfy_cli.output import Renderer, set_renderer
+    from comfy_cli.output.renderer import OutputMode
+
+    recorded_error = {
+        "code": "execution_error",
+        "message": "ComfyUI reported an execution error.",
+        "details": {
+            "error": {
+                "node_id": "7",
+                "node_type": "VAEDecode",
+                "exception_message": "boom",
+                "traceback": ["frame-1", "frame-2", "frame-3"],
+                "current_inputs": {"widget": "dummy-cached-private-marker"},
+            }
+        },
+    }
+    state = jobs_state.new(
+        prompt_id="cached-failure",
+        client_id="client",
+        workflow="workflow.json",
+        where="local",
+        host="127.0.0.1",
+        port=8188,
+    )
+    state.status = "error"
+    state.error = recorded_error
+    monkeypatch.setattr(jobs_state, "read", lambda pid: state)
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: False)
+
+    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs wait"))
+    with pytest.raises(typer.Exit) as exc_info:
+        jobs_mod.wait_cmd(["cached-failure"], poll_interval=0.01, timeout=5)
+    assert exc_info.value.exit_code == 1
+
+    env = json.loads([ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1])
+    row = env["error"]["details"]["jobs"][0]
+    assert row["error_message"] == recorded_error["message"]
+    assert row["error"]["code"] == "execution_error"
+    assert row["error"]["message"] == "ComfyUI reported an execution error."
+    assert row["error"]["details"]["error"] == {
+        "node_id": "7",
+        "node_type": "VAEDecode",
+        "exception_message": "boom",
+        "traceback": ["frame-2", "frame-3"],
+    }
+    rendered = json.dumps(row)
+    assert "dummy-cached-private-marker" not in rendered
+    # The persisted object is input, not an export buffer.
+    assert recorded_error["details"]["error"]["current_inputs"] == {"widget": "dummy-cached-private-marker"}
+    assert recorded_error["details"]["error"]["traceback"] == ["frame-1", "frame-2", "frame-3"]
+
+
+@pytest.mark.parametrize(
+    ("where", "record_host", "record_port"),
+    [
+        ("cloud", None, None),
+        ("local", "127.0.0.1", 8199),
+    ],
+)
+def test_wait_cached_fallback_rejects_a_record_for_another_target(monkeypatch, where, record_host, record_port):
+    """A down local server must not borrow a same-id record from elsewhere."""
+    from comfy_cli import jobs_state
+
+    state = jobs_state.new(
+        prompt_id="shared-prompt",
+        client_id="client",
+        workflow="workflow.json",
+        where=where,
+        host=record_host,
+        port=record_port,
+    )
+    state.status = "error"
+    state.error = {"code": "execution_error", "message": "wrong target"}
+    monkeypatch.setattr(jobs_state, "read", lambda pid: state)
+
+    assert (
+        jobs_mod._wait_fetch_snapshot("shared-prompt", cloud=False, host="127.0.0.1", port=8188, server_up=False)
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("record_host", "record_port"),
+    [
+        ("127.0.0.1", 8188),
+        (None, None),
+    ],
+)
+def test_wait_cached_fallback_accepts_current_and_legacy_records_for_target(monkeypatch, record_host, record_port):
+    """Pre-target-metadata local records remain a compatible fallback."""
+    from comfy_cli import jobs_state
+
+    state = jobs_state.new(
+        prompt_id="local-prompt",
+        client_id="client",
+        workflow="workflow.json",
+        where="local",
+        host=record_host,
+        port=record_port,
+    )
+    state.status = "error"
+    state.error = {"code": "execution_error", "message": "local failure"}
+    monkeypatch.setattr(jobs_state, "read", lambda pid: state)
+
+    snap = jobs_mod._wait_fetch_snapshot("local-prompt", cloud=False, host="127.0.0.1", port=8188, server_up=False)
+    assert snap["status"] == "error"
+    assert snap["error"]["message"] == "local failure"
+
+
 def test_wait_cmd_no_ids_errors():
     from typer.testing import CliRunner
 
@@ -3900,7 +4172,13 @@ def test_wait_summary_validates_against_jobs_wait_schema():
         "elapsed_seconds": 1.5,
         "jobs": [
             {"prompt_id": "a", "status": "completed", "ok": True, "outputs": ["u"]},
-            {"prompt_id": "b", "status": "error", "ok": False, "error_message": "boom"},
+            {
+                "prompt_id": "b",
+                "status": "error",
+                "ok": False,
+                "error_message": "boom",
+                "error": {"node_id": "5", "exception_message": "boom"},
+            },
         ],
     }
     jsonschema.Draft202012Validator(schema).validate(summary)

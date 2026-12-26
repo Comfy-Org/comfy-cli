@@ -1676,9 +1676,9 @@ def _snapshot(host: str, port: int, prompt_id: str, *, deadline: float | None = 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError("snapshot deadline expired")
-        # urllib applies this timeout to the connected socket too, so the
-        # capped response-body read cannot outlive the same remaining budget.
-        return _http_get_json(url, timeout=remaining)
+        # Preserve the ordinary per-request cap while ensuring the request
+        # cannot outlive the wait command's shared deadline.
+        return _http_get_json(url, timeout=min(10.0, remaining))
 
     # First: is it in the queue?
     try:
@@ -1870,8 +1870,32 @@ def _render_status_pretty(snap: dict, *, host: str, port: int) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _wait_error_for_export(record: dict) -> dict:
+    """Copy and sanitize a structured failure before a wait row exports it.
+
+    Live local/cloud snapshots carry the execution-error record directly.
+    State files written by older releases carry the same record under the
+    persisted envelope's ``details.error``.  Handle those two known shapes
+    without recursively rewriting unrelated failure metadata.
+    """
+    exported = execution_errors.trim_record(record)
+    details = exported.get("details")
+    if not isinstance(details, dict) or not isinstance(details.get("error"), dict):
+        return exported
+    exported_details = dict(details)
+    exported_details["error"] = execution_errors.trim_record(details["error"])
+    exported["details"] = exported_details
+    return exported
+
+
 def _wait_fetch_snapshot(
-    prompt_id: str, *, cloud: bool, host: str | None, port: int | None, server_up: bool
+    prompt_id: str,
+    *,
+    cloud: bool,
+    host: str | None,
+    port: int | None,
+    server_up: bool,
+    deadline: float | None = None,
 ) -> dict | None:
     """Best-effort single-job status snapshot for the wait loop.
 
@@ -1881,16 +1905,17 @@ def _wait_fetch_snapshot(
     if cloud:
         return _cloud_status_snapshot(prompt_id)
     if server_up and host is not None and port is not None:
-        snap = _snapshot(host, port, prompt_id)
+        snap = (
+            _snapshot(host, port, prompt_id, deadline=deadline)
+            if deadline is not None
+            else _snapshot(host, port, prompt_id)
+        )
         if snap is not None:
             _record_terminal_snapshot(prompt_id, snap, host=host, port=port)
             return snap
-    from comfy_cli import jobs_state
-
-    try:
-        st = jobs_state.read(prompt_id)
-    except ValueError:
-        st = None
+    if host is None or port is None:
+        return None
+    st = _state_file_for_local_target(prompt_id, host=host, port=port)
     if st is None:
         return None
     err_msg = st.error.get("message") if isinstance(st.error, dict) else None
@@ -1899,6 +1924,10 @@ def _wait_fetch_snapshot(
         "status": st.status,
         "outputs": list(st.outputs or []),
         "error_message": err_msg,
+        # Match `jobs status`'s state-file fallback: this is the persisted
+        # error envelope, including its already-redacted structured cause when
+        # the watcher recorded one.
+        "error": st.error,
     }
 
 
@@ -1932,11 +1961,10 @@ def _wait_loop(prompt_ids, fetch, *, poll_interval: float, deadline: float, rend
     return snapshots, pending
 
 
-def _gather_waitable_ids(cloud: bool) -> list[str]:
-    """Every non-terminal locally-tracked prompt_id whose ``where`` matches routing."""
+def _gather_waitable_ids(cloud: bool, *, host: str | None, port: int | None) -> list[str]:
+    """Every non-terminal tracked prompt_id for the resolved wait target."""
     from comfy_cli import jobs_state
 
-    want = "cloud" if cloud else "local"
     out: list[str] = []
     try:
         paths = sorted(jobs_state.state_dir().glob("*.json"))
@@ -1944,7 +1972,17 @@ def _gather_waitable_ids(cloud: bool) -> list[str]:
         return out
     for path in paths:
         st = jobs_state.read(path.stem)
-        if st is None or st.where != want or st.is_terminal:
+        if st is None:
+            continue
+        if cloud:
+            if st.where != "cloud":
+                continue
+        elif host is None or port is None:
+            if st.where != "local":
+                continue
+        elif not _record_answers_for_local_target(st, path.stem, host=host, port=port):
+            continue
+        if st.is_terminal:
             continue
         out.append(st.prompt_id)
     return out
@@ -2005,9 +2043,14 @@ def wait_cmd(
     deployment = where_label == "deployment"
     deployment_decision = _deployment_decision(where, command="jobs wait") if deployment else None
 
+    h: str | None = None
+    p: int | None = None
     ids = list(prompt_ids or [])
     if wait_all:
-        ids.extend(_gather_waitable_ids(cloud))
+        if not cloud and not deployment:
+            with report_usage_error(renderer, command="jobs wait"):
+                h, p = _resolve_host_port(host, port)
+        ids.extend(_gather_waitable_ids(cloud, host=h, port=p))
     ids = list(dict.fromkeys(ids))  # de-dup, preserve order
     if not ids:
         renderer.error(
@@ -2017,24 +2060,31 @@ def wait_cmd(
         )
         raise typer.Exit(code=2)
 
-    h: str | None = None
-    p: int | None = None
     server_up = False
     if cloud:
         cloud_preflight_or_exit()
     elif not deployment:
-        with report_usage_error(renderer, command="jobs wait"):
-            h, p = _resolve_host_port(host, port)
+        if h is None or p is None:
+            with report_usage_error(renderer, command="jobs wait"):
+                h, p = _resolve_host_port(host, port)
         server_up = _server_or_error(h, p, raise_on_missing=False)
 
     start = time.time()
     deadline = start + timeout
+    snapshot_deadline = time.monotonic() + max(0.0, timeout)
 
     def fetch(pid: str) -> dict | None:
         if deployment:
             assert deployment_decision is not None
             return _deployment_snapshot(pid, deployment_decision)
-        return _wait_fetch_snapshot(pid, cloud=cloud, host=h, port=p, server_up=server_up)
+        return _wait_fetch_snapshot(
+            pid,
+            cloud=cloud,
+            host=h,
+            port=p,
+            server_up=server_up,
+            deadline=snapshot_deadline,
+        )
 
     if renderer.is_pretty():
         renderer.console().print(
@@ -2055,6 +2105,16 @@ def wait_cmd(
             row["outputs"] = snap["outputs"]
         if snap.get("error_message"):
             row["error_message"] = snap["error_message"]
+        if status == "error":
+            # Keep each snapshot's published structured-error key: local
+            # /history snapshots call it `error`, while cloud job details call
+            # it `execution_error`.  The row is the complete result of a wait,
+            # so dropping either one forces a second `jobs status` call to find
+            # the failed node and exception.  Redact local `current_inputs`
+            # before this machine-readable error envelope reaches logs.
+            for key in ("error", "execution_error"):
+                if isinstance(snap.get(key), dict):
+                    row[key] = _wait_error_for_export(snap[key])
         if snap.get("note"):
             # Without this the row is a bare `completed` with no `outputs`, and
             # the caller has to go and ask `jobs status` the same question it
