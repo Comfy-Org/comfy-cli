@@ -648,7 +648,18 @@ class TestFormatResults:
             }
         ]
 
-    @pytest.mark.parametrize("commit", ["not-an-object", {"oid": 123}])
+    @pytest.mark.parametrize(
+        "commit",
+        [
+            "not-an-object",
+            {"oid": "short"},
+            {"oid": "g" * 40},
+            {"oid": 0},
+            {"oid": False},
+            {"oid": []},
+            {"oid": {}},
+        ],
+    )
     def test_rejects_malformed_indexed_file_commit(self, commit):
         search = {
             "results": {
@@ -663,6 +674,27 @@ class TestFormatResults:
 
         with pytest.raises(SearchUnavailableError):
             _format_results(search)
+
+    def test_valid_indexed_commit_ignores_malformed_unused_branch_fallback(self):
+        search = {
+            "results": {
+                "results": [
+                    {
+                        "repository": {
+                            "name": "github.com/Comfy-Org/ComfyUI",
+                            "defaultBranch": "gitserver metadata unavailable",
+                        },
+                        "file": {"path": "nodes.py", "commit": {"oid": "a" * 40}},
+                    }
+                ]
+            }
+        }
+
+        [result] = _format_results(search)
+
+        assert result["branch"] == ""
+        assert result["commit"] == "a" * 40
+        assert result["provenance"] == "indexed_commit"
 
     def test_empty_results(self, empty_search):
         assert _format_results(empty_search) == []
