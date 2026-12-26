@@ -1210,6 +1210,63 @@ def test_ls_orphaned_stays_unfiltered(capsys, monkeypatch):
     assert _ls_ids(data) == {"orphan-local", "orphan-cloud"}
 
 
+def _validate_ls_payload(data: dict) -> None:
+    import jsonschema
+
+    schema_path = Path(__file__).parents[3] / "comfy_cli" / "schemas" / "jobs.json"
+    jsonschema.Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8"))).validate(data)
+
+
+def test_ls_unreachable_server_is_not_an_empty_queue(capsys, monkeypatch):
+    """A stopped ComfyUI and one with nothing queued both list 0 jobs, so the
+    payload has to say which one it is."""
+    monkeypatch.delenv("COMFY_WHERE", raising=False)
+
+    down = _ls_payload(capsys)
+    assert down["count"] == 0
+    assert down["server"] == {"queried": True, "reachable": False, "error": "server_not_running"}
+    _validate_ls_payload(down)
+
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(jobs_mod, "_http_get_json", lambda url, **kwargs: {})
+    idle = _ls_payload(capsys)
+    assert idle["count"] == 0
+    assert idle["server"] == {"queried": True, "reachable": True, "error": None}
+    _validate_ls_payload(idle)
+
+
+def test_ls_unreachable_server_keeps_the_state_rows(capsys, monkeypatch):
+    _seed_three_targets()
+    monkeypatch.delenv("COMFY_WHERE", raising=False)
+
+    data = _ls_payload(capsys, limit=100)
+    assert data["server"]["reachable"] is False
+    assert _ls_ids(data) == {"job-local", "job-legacy"}
+
+
+@pytest.mark.parametrize("flags", [{"local_only": True}, {"orphaned": True}])
+def test_ls_without_a_server_query_says_so(capsys, monkeypatch, flags):
+    monkeypatch.delenv("COMFY_WHERE", raising=False)
+
+    data = _ls_payload(capsys, **flags)
+    assert data["server"] == {"queried": False, "reachable": None, "error": None}
+    _validate_ls_payload(data)
+
+
+def test_ls_cloud_reports_the_server_as_read(capsys, monkeypatch):
+    class _Client:
+        def list_jobs(self, *, limit):
+            return []
+
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+    monkeypatch.setattr(jobs_mod, "_cloud_client", _Client)
+
+    data = _ls_payload(capsys, where="cloud")
+    assert data["count"] == 0
+    assert data["server"] == {"queried": True, "reachable": True, "error": None}
+    _validate_ls_payload(data)
+
+
 def _watch_kwargs(monkeypatch, **kwargs) -> dict:
     """Run ``jobs ls --watch`` under a pretty renderer with ``_watch_ls``
     stubbed, and return the kwargs the live path would have been driven with."""

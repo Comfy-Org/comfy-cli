@@ -779,6 +779,10 @@ def ls_cmd(
     state_rows = _gather_local_state_files(limit=limit, orphaned_only=orphaned, where=state_where)
 
     server_rows: list[JobRow] = []
+    # Says whether the server was read, so that "server down" and "server up,
+    # nothing queued" are not the same payload. The state-file rows are listed
+    # either way, so an unreachable server is not an error here.
+    server: dict[str, Any] = {"queried": not local_only, "reachable": None, "error": None}
     with report_usage_error(renderer, command="jobs ls"):
         h, p = _resolve_host_port(host, port)
     if not local_only:
@@ -787,21 +791,22 @@ def ls_cmd(
                 cloud_preflight_or_exit()
                 client = _cloud_client()
                 server_rows = [_cloud_job_to_row(j) for j in client.list_jobs(limit=limit)]
+                server["reachable"] = True
             except typer.Exit:
                 # Preflight surfaced an error envelope already. Fall through
                 # to state-only view; the local files are still useful.
-                pass
+                server["queried"] = False
+        elif _server_or_error(h, p, raise_on_missing=False):
+            server["reachable"] = True
+            server_rows = _gather_jobs(h, p, limit=limit)
         else:
-            try:
-                _server_or_error(h, p, raise_on_missing=False)
-                server_rows = _gather_jobs(h, p, limit=limit)
-            except RuntimeError:
-                # Server unreachable — that's fine, state files cover us.
-                pass
+            server.update(reachable=False, error="server_not_running")
 
     rows = _merge_jobs(state_rows, server_rows)[:limit]
 
     if renderer.is_pretty():
+        if server["reachable"] is False:
+            renderer.warn(f"ComfyUI not running on {h}:{p}, listing only the jobs saved by this CLI.")
         _render_jobs_pretty(rows, host=h if target_where != "cloud" else "cloud.comfy.org", port=p)
     renderer.emit(
         {
@@ -811,6 +816,7 @@ def ls_cmd(
             # Which state-file view the caller got: the resolved target, or
             # "all" when the union view was requested (--all/--orphaned).
             "scope": state_where or "all",
+            "server": server,
             "count": len(rows),
             "jobs": [_row_to_dict(r) for r in rows],
         },
