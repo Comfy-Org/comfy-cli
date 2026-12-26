@@ -763,6 +763,67 @@ def _stream_http_one(
                 pass
 
 
+_REMOTE_NAME_MAX = 200  # UTF-8 bytes; caps an untrusted name before ENAMETOOLONG
+# Windows also recognizes the superscript-digit device names (COM¹ opens
+# COM1), so they are reserved alongside their ASCII spellings.
+_WINDOWS_RESERVED = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+    | {f"COM{c}" for c in "¹²³"}
+    | {f"LPT{c}" for c in "¹²³"}
+)
+
+
+def _sanitize_remote_filename(remote_name: str) -> str | None:
+    """A filesystem-safe bare filename from an untrusted ``?filename=`` param.
+
+    For ``--keep-names`` (#1340): the name is user-visible, so it keeps more
+    than the extension whitelist allows — brackets, spaces and unicode are
+    legitimate in model filenames — but path separators, ``..`` components,
+    hidden names, control/ANSI bytes and a too-long name are refused
+    (``None``), falling back to the default ``<prompt8>_<idx>`` naming.
+    """
+    name = Path(remote_name).name
+    if not name or name in (".", "..") or name.startswith("."):
+        return None
+    # A lone surrogate (a POSIX name pathlib decoded permissively) has no UTF-8
+    # form; every check below would raise on encode.
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if "/" in name or chr(92) in name:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return None
+    # Windows: these characters are invalid (":" opens an NTFS alternate data
+    # stream), a trailing dot/space is silently dropped, and device names are
+    # reserved whatever the extension.
+    if any(ch in '<>:"|?*' for ch in name) or name.endswith((".", " ")):
+        return None
+    if name.split(".", 1)[0].strip().upper() in _WINDOWS_RESERVED:
+        return None
+    # Cap in UTF-8 bytes, not characters: NAME_MAX is 255 bytes, so 120 CJK
+    # characters (360 bytes) would raise ENAMETOOLONG outside the NDJSON contract.
+    if len(name.encode("utf-8")) > _REMOTE_NAME_MAX:
+        stem, dot, ext = name.rpartition(".")
+        if not dot:
+            stem, ext = name, ""
+        budget = _REMOTE_NAME_MAX - len((dot + ext).encode("utf-8"))
+        if budget < 1:
+            return None
+        trimmed = stem.encode("utf-8")[:budget].decode("utf-8", "ignore").rstrip(". ")
+        if not trimmed:
+            return None
+        name = trimmed + dot + ext
+        # Trimming can surface a reserved stem the full name hid ("CON" +
+        # spaces + "x.png" trims to "CON.png").
+        if name.split(".", 1)[0].strip().upper() in _WINDOWS_RESERVED:
+            return None
+    return name
+
+
 def _download_one_url(
     url: str,
     idx: int,
@@ -774,6 +835,7 @@ def _download_one_url(
     is_local_job: bool,
     auth_hdrs: dict[str, str],
     renderer,
+    keep_names: bool = False,
 ) -> dict[str, Any]:
     """Fetch or copy one output URL and return its saved-file entry dict.
 
@@ -789,15 +851,30 @@ def _download_one_url(
     # `?filename=` query param, so read the real suffix off the on-disk
     # file rather than mislabeling everything `.png`; real URLs carry the
     # name in the query param.
+    filename_param = None
     if local_source is not None:
         ext = _sanitize_ext(local_source.suffix) or ".png"
     else:
         parsed = urllib.parse.urlparse(url)
         qs = urllib.parse.parse_qs(parsed.query)
-        remote_name = qs.get("filename", ["output.png"])[0]
+        filename_param = qs.get("filename")
+        remote_name = filename_param[0] if filename_param else "output.png"
         ext = _sanitize_ext(Path(remote_name).suffix) or ".png"
     node_id, item = annotations[idx]
-    if item is not None:
+    kept_name = None
+    if keep_names:
+        # --keep-names (#1340): the save node's own filename, from the view
+        # URL's query (or the on-disk file for a local job), instead of the
+        # positional `<prompt8>_<idx>` name. Sanitized bare name only; the
+        # collision-safe path below still refuses to overwrite. A view URL
+        # without `?filename=` has no server name to keep, so it takes the
+        # positional name like the refusals do.
+        source_name = local_source.name if local_source is not None else remote_name
+        if local_source is not None or filename_param:
+            kept_name = _sanitize_remote_filename(source_name)
+    if kept_name is not None:
+        local_name = kept_name
+    elif item is not None:
         safe_item = _sanitize_item_name(item)
         n = item_counters.get(safe_item, 0)
         item_counters[safe_item] = n + 1
@@ -875,6 +952,7 @@ def execute_download(
     out_dir: str | None = None,
     where: str | None = None,
     url_only: bool = False,
+    keep_names: bool = False,
 ) -> list[str]:
     """Download all outputs from a completed job to a local directory.
 
@@ -1068,6 +1146,7 @@ def execute_download(
             is_local_job=is_local_job,
             auth_hdrs=auth_hdrs if same_origin(url, target.base_url) else {},
             renderer=renderer,
+            keep_names=keep_names,
         )
         saved_files.append(entry)
         saved_paths.append(entry["path"])
