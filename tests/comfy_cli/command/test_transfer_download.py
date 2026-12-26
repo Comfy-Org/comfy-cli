@@ -136,6 +136,49 @@ def _run_download(fake_target, tmp_path, capsys) -> tuple[list[str], dict]:
     return paths, envelope["data"]
 
 
+@pytest.mark.parametrize(
+    ("recorded_where", "host", "port", "where", "expected"),
+    [
+        ("local", "render-box", 8190, "local", "http://render-box:8190"),
+        ("local", "[::1]", 8190, "local", "http://[::1]:8190"),
+        ("local", None, None, "local", "http://configured-box:8189"),
+        ("local", "render-box", None, "local", "http://configured-box:8189"),
+        ("local", "bad/host", 8190, "local", "http://configured-box:8189"),
+        ("local", "render-box", 0, "local", "http://configured-box:8189"),
+        ("local", "render-box", "8190", "local", "http://configured-box:8189"),
+        ("cloud", "render-box", 8190, "local", "http://configured-box:8189"),
+        ("local", "render-box", 8190, "cloud", "https://cloud.example.com"),
+    ],
+)
+def test_download_history_target(monkeypatch, fake_target, recorded_where, host, port, where, expected):
+    monkeypatch.setenv("COMFY_LOCAL_URL", "http://configured-box:8189")
+    state = jobs_state.new(
+        prompt_id=PROMPT_ID,
+        client_id=None,
+        workflow="/abs/workflow.json",
+        where=recorded_where,
+        host=host,
+        port=port,
+    )
+    assert jobs_state.write(state) is not None
+    # The async state is still queued with no cached output URLs.
+    assert state.status == "queued"
+    assert not state.outputs
+
+    if where == "cloud":
+        monkeypatch.setattr(transfer, "resolve_target", lambda **_: fake_target)
+    with patch.object(comfy_client.Client, "get_history", autospec=True, return_value=RECORD) as history:
+        urls = transfer.execute_download(PROMPT_ID, where=where, url_only=True)
+
+    history.assert_called_once()
+    client, prompt_id = history.call_args.args
+    assert prompt_id == PROMPT_ID
+    assert client.target.base_url == expected
+    assert urls and all(url.startswith(expected + "/") for url in urls)
+    if where == "cloud":
+        assert client.target is fake_target
+
+
 class TestItemNamedDownloads:
     def test_files_named_by_item_with_per_item_counter(self, fake_target, tmp_path, capsys):
         _write_state(fake_target, record=RECORD, item_map=ITEM_MAP)
