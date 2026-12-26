@@ -599,6 +599,71 @@ class TestFormatResults:
         assert match["preview"] == "class LoadImage:"
         assert match["url"] == f"{first['file_url']}#L42"
 
+    def test_prefers_indexed_file_commit_without_default_branch(self):
+        """Search remains usable when Sourcegraph's gitserver cannot resolve
+        repository metadata but the exact indexed revision is available on
+        the FileMatch itself."""
+        search = {
+            "results": {
+                "results": [
+                    {
+                        "__typename": "FileMatch",
+                        "repository": {"name": "github.com/kijai/ComfyUI-KJNodes"},
+                        "file": {
+                            "path": "nodes/image_nodes.py",
+                            "commit": {
+                                "oid": "ec4924dd88922022476d40156d0c7f6ba857ec19",
+                                "abbreviatedOID": "ec4924d",
+                            },
+                        },
+                        "lineMatches": [{"preview": "class Example:", "lineNumber": 9}],
+                    }
+                ]
+            }
+        }
+
+        results = _format_results(search)
+
+        assert results == [
+            {
+                "repository": "kijai/ComfyUI-KJNodes",
+                "file": "nodes/image_nodes.py",
+                "file_url": (
+                    "https://github.com/kijai/ComfyUI-KJNodes/blob/"
+                    "ec4924dd88922022476d40156d0c7f6ba857ec19/nodes/image_nodes.py"
+                ),
+                "branch": "",
+                "commit": "ec4924dd88922022476d40156d0c7f6ba857ec19",
+                "provenance": "indexed_commit",
+                "matches": [
+                    {
+                        "line": 10,
+                        "preview": "class Example:",
+                        "url": (
+                            "https://github.com/kijai/ComfyUI-KJNodes/blob/"
+                            "ec4924dd88922022476d40156d0c7f6ba857ec19/nodes/image_nodes.py#L10"
+                        ),
+                    }
+                ],
+            }
+        ]
+
+    @pytest.mark.parametrize("commit", ["not-an-object", {"oid": 123}])
+    def test_rejects_malformed_indexed_file_commit(self, commit):
+        search = {
+            "results": {
+                "results": [
+                    {
+                        "repository": {"name": "github.com/Comfy-Org/ComfyUI"},
+                        "file": {"path": "nodes.py", "commit": commit},
+                    }
+                ]
+            }
+        }
+
+        with pytest.raises(SearchUnavailableError):
+            _format_results(search)
+
     def test_empty_results(self, empty_search):
         assert _format_results(empty_search) == []
 

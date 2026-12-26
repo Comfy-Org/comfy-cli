@@ -490,6 +490,14 @@ def _format_results(search: dict) -> list[dict]:
         if not clean_name or not file_path:
             continue
 
+        indexed_commit = file_info.get("commit")
+        if indexed_commit is not None and not isinstance(indexed_commit, dict):
+            raise SearchUnavailableError("code search returned a malformed indexed commit entry")
+        indexed_commit = indexed_commit or {}
+        indexed_commit_hash = indexed_commit.get("oid") or ""
+        if not isinstance(indexed_commit_hash, str):
+            raise SearchUnavailableError("code search returned a malformed indexed commit oid")
+
         default_branch = repo_info.get("defaultBranch")
         if default_branch is not None and not isinstance(default_branch, dict):
             raise SearchUnavailableError("code search returned a malformed defaultBranch entry")
@@ -509,7 +517,10 @@ def _format_results(search: dict) -> list[dict]:
         commit = (target or {}).get("commit") or {}
         if not isinstance(commit, dict):
             raise SearchUnavailableError("code search returned a malformed commit entry")
-        commit_hash = commit.get("oid") or ""
+        default_branch_commit_hash = commit.get("oid") or ""
+        if not isinstance(default_branch_commit_hash, str):
+            raise SearchUnavailableError("code search returned a malformed commit oid")
+        commit_hash = indexed_commit_hash or default_branch_commit_hash
         ref = commit_hash or branch_name
 
         encoded_path = quote(file_path, safe="/")
@@ -544,7 +555,7 @@ def _format_results(search: dict) -> list[dict]:
                 "file_url": file_url,
                 "branch": branch_name,
                 "commit": commit_hash,
-                "provenance": "default_branch_head",
+                "provenance": "indexed_commit" if indexed_commit_hash else "default_branch_head",
                 "matches": matches,
             }
         )
