@@ -2145,7 +2145,13 @@ def wait_cmd(
             # before this machine-readable error envelope reaches logs.
             for key in ("error", "execution_error"):
                 if isinstance(snap.get(key), dict):
-                    row[key] = _wait_error_for_export(snap[key])
+                    # ``execution_error`` is the cloud detail endpoint's flat
+                    # node record.  A scalar field named ``code`` there is
+                    # upstream diagnostic metadata, not proof that the object
+                    # is one of our persisted local envelopes.  The snapshot
+                    # key supplies the provenance that the object alone cannot.
+                    projector = _wait_node_error_for_export if key == "execution_error" else _wait_error_for_export
+                    row[key] = projector(snap[key])
         if snap.get("note"):
             # Without this the row is a bare `completed` with no `outputs`, and
             # the caller has to go and ask `jobs status` the same question it

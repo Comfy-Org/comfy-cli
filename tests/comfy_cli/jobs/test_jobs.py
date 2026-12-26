@@ -4040,6 +4040,76 @@ def test_wait_cmd_error_row_carries_structured_failure(monkeypatch, capsys, stru
     assert failure["traceback"] == ["frame-1", "frame-2", "frame-3"]
 
 
+def test_wait_cmd_cloud_mixed_summary_projects_flat_code_as_node_diagnostics(monkeypatch):
+    """Cloud's flat ``execution_error.code`` is node metadata, not an envelope."""
+    import jsonschema
+    from typer.testing import CliRunner
+
+    from comfy_cli.output import Renderer, set_renderer
+    from comfy_cli.output.renderer import OutputMode
+
+    failure = {
+        "code": "GPU_OOM",
+        "node_id": "5",
+        "node_type": "KSampler",
+        "exception_type": "RuntimeError",
+        "exception_message": "model input mismatch",
+        "traceback": ["frame-1", "frame-2", "frame-3"],
+        "current_inputs": {"widget": "dummy-private-marker"},
+        "arbitrary_metadata": {"private": "dummy cloud metadata"},
+    }
+
+    class _MixedCloudClient(_CompletedCloudClient):
+        def get_job_status(self, prompt_id):
+            if prompt_id == "failed-prompt":
+                return {"status": "failed", "execution_error": failure}
+            assert prompt_id == "completed-prompt"
+            return {"status": "success"}
+
+        def get_history(self, prompt_id):
+            assert prompt_id == "completed-prompt"
+            return dict(_CLOUD_RECORD)
+
+    client = _MixedCloudClient()
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: client)
+
+    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs wait"))
+    result = CliRunner().invoke(
+        jobs_mod.app,
+        [
+            "wait",
+            "completed-prompt",
+            "failed-prompt",
+            "--where",
+            "cloud",
+            "--poll-interval",
+            "0.01",
+            "--timeout",
+            "5",
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    env = _last_json(result.stdout)
+    summary = env["error"]["details"]
+    schema_path = Path(jobs_mod.__file__).resolve().parents[1] / "schemas" / "jobs_wait.json"
+    jsonschema.Draft202012Validator(json.loads(schema_path.read_text())).validate(summary)
+    assert (summary["completed"], summary["failed"]) == (1, 1)
+    assert [row["prompt_id"] for row in summary["jobs"]] == ["completed-prompt", "failed-prompt"]
+    assert summary["jobs"][0]["ok"] is True
+    assert summary["jobs"][1]["execution_error"] == {
+        "node_id": "5",
+        "node_type": "KSampler",
+        "exception_type": "RuntimeError",
+        "exception_message": "model input mismatch",
+        "traceback": ["frame-2", "frame-3"],
+    }
+    assert failure["code"] == "GPU_OOM"
+    assert failure["traceback"] == ["frame-1", "frame-2", "frame-3"]
+    assert failure["current_inputs"] == {"widget": "dummy-private-marker"}
+
+
 @pytest.mark.parametrize(
     ("record", "expected"),
     [

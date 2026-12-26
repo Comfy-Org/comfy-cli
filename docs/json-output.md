@@ -345,10 +345,21 @@ run `comfy jobs status <prompt_id> --where cloud` again.
 A failed `comfy jobs wait` row also carries the structured node exception that
 the status snapshot returned: local rows use `error`, matching local
 `jobs status`, and cloud rows use `execution_error`, matching cloud
-`jobs status`. Both are diagnostic subsets: they retain the outer error code,
-message and hint, the node and exception fields, and at most two trailing
-traceback frames. They omit `current_inputs`, saved workflow text and inputs,
-and arbitrary nested metadata. `jobs status` remains the full record view.
+`jobs status`. Both are diagnostic subsets: they retain the node and exception
+fields and at most two trailing traceback frames. A persisted local error
+envelope also retains its outer code, message and hint. A cloud
+`execution_error` remains a flat node-diagnostic subset even when the upstream
+record contains a scalar field named `code`; that field is not a CLI error
+envelope discriminator. Both row forms omit `current_inputs`, saved workflow
+text and inputs, and arbitrary nested metadata. `jobs status` remains the full
+record view.
+
+The diagnostic objects in `jobs_wait.json` are closed so the schema shipped by
+a CLI version can check that version's producer does not leak unbounded fields.
+That producer check does not change the dialect's forward-compatibility rule:
+consumers ignore unknown optional fields, and strict validators use the schema
+shipped by the CLI version whose output they read rather than pinning an older
+copy.
 
 ## Event reference
 
