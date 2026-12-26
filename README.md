@@ -474,6 +474,26 @@ the bisect tool can help you pinpoint the custom node that causes the issue.
   - It asks before uploading, unless you pass `--yes`.
   - It refuses a name that the folder already holds with different bytes in your workspace's model library (any member's upload), since a second file under that name would change what the name loads in every workflow.
 
+### Troubleshooting workflow conversion
+
+If a UI-format workflow produces an unexpected input value, preview the
+converted prompt with `comfy run --workflow ./workflow.json --print-prompt`.
+This does not queue a job.
+
+A saved node can contain both a positional `widgets_values` array and a
+`widgets_values_named` map. When both contain a value for the same widget, the
+named value takes precedence. For example, editing a Boolean to `true` in the
+array will not fix the converted prompt if the map still holds an old value for
+that widget.
+
+1. Open the workflow in ComfyUI, set the intended value, and save it again.
+   You can also export it with **File → Export (API)** and run that export
+   directly.
+2. If you edit the UI-format JSON by hand, update both entries for the widget
+   when both exist.
+3. Preview the prompt again and check the affected node's `inputs` before
+   running the workflow.
+
 ### Running on Comfy Cloud (`--where cloud`)
 
 Comfy Cloud runs your workflow on Comfy's GPUs — no local ComfyUI install and no GPU required. The same verbs you use locally take `--where cloud`; the only extra step is signing in once.
