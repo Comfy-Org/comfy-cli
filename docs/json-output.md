@@ -345,8 +345,10 @@ run `comfy jobs status <prompt_id> --where cloud` again.
 A failed `comfy jobs wait` row also carries the structured node exception that
 the status snapshot returned: local rows use `error`, matching local
 `jobs status`, and cloud rows use `execution_error`, matching cloud
-`jobs status`. Both omit `current_inputs` because node inputs can contain
-credentials.
+`jobs status`. Both are diagnostic subsets: they retain the outer error code,
+message and hint, the node and exception fields, and at most two trailing
+traceback frames. They omit `current_inputs`, saved workflow text and inputs,
+and arbitrary nested metadata. `jobs status` remains the full record view.
 
 ## Event reference
 

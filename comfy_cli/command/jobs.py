@@ -1870,20 +1870,51 @@ def _render_status_pretty(snap: dict, *, host: str, port: int) -> None:
 # ---------------------------------------------------------------------------
 
 
+_WAIT_NODE_ERROR_FIELDS = ("node_id", "node_type", "exception_type", "exception_message")
+
+
+def _wait_node_error_for_export(record: dict) -> dict:
+    """Select scalar node diagnostics and a bounded traceback from ``record``."""
+    exported = {
+        key: value
+        for key in _WAIT_NODE_ERROR_FIELDS
+        if key in record and ((value := record[key]) is None or isinstance(value, (str, int, float, bool)))
+    }
+    for key in ("traceback", "traceback_tail"):
+        value = record.get(key)
+        frames = [value] if isinstance(value, str) else value
+        if isinstance(frames, (list, tuple)):
+            exported[key] = [str(frame) for frame in frames[-2:]]
+    return exported
+
+
 def _wait_error_for_export(record: dict) -> dict:
-    """Copy and sanitize a structured failure before a wait row exports it.
+    """Project a structured failure to the diagnostics a wait row exports.
 
     Live local/cloud snapshots carry the execution-error record directly.
     State files written by older releases carry the same record under the
-    persisted envelope's ``details.error``.  Handle those two known shapes
-    without recursively rewriting unrelated failure metadata.
+    persisted envelope's ``details.error``.  State files written today also
+    keep the full failure snapshot in ``details``.  Select fields at this
+    output boundary so workflow text, inputs and arbitrary metadata stay in
+    storage and the full ``jobs status`` view, not in a wait result.
     """
-    exported = execution_errors.trim_record(record)
-    details = exported.get("details")
-    if not isinstance(details, dict) or not isinstance(details.get("error"), dict):
+    details = record.get("details")
+    is_envelope = any(key in record for key in ("code", "message", "hint")) or (
+        isinstance(details, dict) and isinstance(details.get("error"), dict)
+    )
+    if not is_envelope:
+        return _wait_node_error_for_export(record)
+
+    exported = {
+        key: value
+        for key in ("code", "message", "hint")
+        if key in record and ((value := record[key]) is None or isinstance(value, (str, int, float, bool)))
+    }
+    if not isinstance(details, dict):
         return exported
-    exported_details = dict(details)
-    exported_details["error"] = execution_errors.trim_record(details["error"])
+    exported_details = _wait_node_error_for_export(details)
+    if isinstance(details.get("error"), dict):
+        exported_details["error"] = _wait_node_error_for_export(details["error"])
     exported["details"] = exported_details
     return exported
 
