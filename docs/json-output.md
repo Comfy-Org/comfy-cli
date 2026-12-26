@@ -351,8 +351,17 @@ envelope also retains its outer code, message and hint. A cloud
 `execution_error` remains a flat node-diagnostic subset even when the upstream
 record contains a scalar field named `code`; that field is not a CLI error
 envelope discriminator. Both row forms omit `current_inputs`, saved workflow
-text and inputs, and arbitrary nested metadata. `jobs status` remains the full
-record view.
+text and inputs, and arbitrary nested metadata. Building the row does not
+mutate the status snapshot it received.
+
+`jobs status` is the broader place to inspect backend diagnostics, not a
+lossless archive of the upstream error record. Cloud status removes
+`current_inputs` before publication, and local state-file errors remove it
+before persistence. The Cloud watcher persists a classified
+`code`/`message`/`hint`/`details` envelope containing normalized diagnostic
+fields, selected job metadata and at most two trailing traceback frames. A
+later status read cannot recover fields removed at those publication or
+persistence boundaries.
 
 The diagnostic objects in `jobs_wait.json` are closed so the schema shipped by
 a CLI version can check that version's producer does not leak unbounded fields.

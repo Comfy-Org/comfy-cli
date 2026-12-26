@@ -34,8 +34,8 @@ Machine-readable commands use the CLI-wide versioned renderer dialect:
 
 ### Bounded `jobs wait` failure rows
 
-`jobs wait` is a summary boundary, not another full stored-state view. Failed
-rows project their source record without mutating it:
+`jobs wait` is a summary boundary, not another stored-state or status view.
+Failed rows project the snapshot they receive without mutating that input:
 
 - The snapshot key supplies provenance. A cloud `execution_error` is always a
   flat node-diagnostic record, even when the upstream record contains a scalar
@@ -46,9 +46,14 @@ rows project their source record without mutating it:
   `traceback` or `traceback_tail`. Persisted local envelope details may carry
   those fields directly or under the legacy `details.error` key.
 - `current_inputs`, saved workflow content and arbitrary metadata do not cross
-  this boundary. The full, unchanged record remains in stored state and in
-  `jobs status`; wait aggregation, row order, statuses and exit semantics are
-  unaffected by projection.
+  this boundary. `jobs status` is the broader diagnostic surface, but it is not
+  a lossless upstream archive: Cloud status redacts `current_inputs` before
+  publication, persisted local errors redact it before storage, and the Cloud
+  watcher stores a classified `code`/`message`/`hint`/`details` envelope with
+  normalized diagnostic fields, selected job metadata and at most two trailing
+  traceback frames. Data removed by those earlier boundaries cannot be
+  recovered through `jobs wait` or a later status read. Wait aggregation, row
+  order, statuses and exit semantics are unaffected by projection.
 
 The diagnostic `$defs` in `jobs_wait.json` are closed producer-conformance and
 disclosure checks for the schema shipped with a particular CLI version. They
@@ -98,8 +103,10 @@ Draft 2020-12 summary validity, non-mutation, two-frame limit and failure exit.
 ## Known limits and revisit triggers
 
 The wait projection deliberately cannot reproduce every field a local server
-or Cloud may add to an execution-error record; callers needing the complete
-record use `jobs status`. Revisit the allowlist and schema together when an
-upstream diagnostic becomes necessary for automated recovery, when the
-two-frame tail is insufficient for a demonstrated workflow, or when stored
-state and status stop being the durable full-record views.
+or Cloud may add to an execution-error record. Callers use `jobs status` for the
+broader backend-specific diagnostic view, subject to the redaction,
+classification and retention boundaries above. Revisit the allowlist and
+schema together when a safe upstream diagnostic becomes necessary for
+automated recovery, when the two-frame tail is insufficient for a demonstrated
+workflow, or when a supported recovery workflow needs a separately retained
+diagnostic artifact beyond those backend-specific views.
