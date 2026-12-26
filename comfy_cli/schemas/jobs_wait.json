@@ -4,6 +4,43 @@
   "title": "comfy jobs wait --json data payload",
   "description": "Summary of a multi-job wait: aggregate counts plus the terminal state of each prompt_id waited on.",
   "type": "object",
+  "$defs": {
+    "nodeErrorDiagnostics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "node_id": {"type": ["string", "number", "boolean", "null"]},
+        "node_type": {"type": ["string", "number", "boolean", "null"]},
+        "exception_type": {"type": ["string", "number", "boolean", "null"]},
+        "exception_message": {"type": ["string", "number", "boolean", "null"]},
+        "traceback": {"type": "array", "maxItems": 2, "items": {"type": "string"}},
+        "traceback_tail": {"type": "array", "maxItems": 2, "items": {"type": "string"}}
+      }
+    },
+    "errorEnvelopeDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "node_id": {"type": ["string", "number", "boolean", "null"]},
+        "node_type": {"type": ["string", "number", "boolean", "null"]},
+        "exception_type": {"type": ["string", "number", "boolean", "null"]},
+        "exception_message": {"type": ["string", "number", "boolean", "null"]},
+        "traceback": {"type": "array", "maxItems": 2, "items": {"type": "string"}},
+        "traceback_tail": {"type": "array", "maxItems": 2, "items": {"type": "string"}},
+        "error": {"$ref": "#/$defs/nodeErrorDiagnostics"}
+      }
+    },
+    "errorEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": {"type": ["string", "number", "boolean", "null"]},
+        "message": {"type": ["string", "number", "boolean", "null"]},
+        "hint": {"type": ["string", "number", "boolean", "null"]},
+        "details": {"$ref": "#/$defs/errorEnvelopeDetails"}
+      }
+    }
+  },
   "required": ["total", "completed", "failed", "cancelled", "timed_out", "elapsed_seconds", "jobs"],
   "additionalProperties": true,
   "properties": {
@@ -29,12 +66,15 @@
           "outputs": {"type": "array", "items": {"type": "string"}},
           "error_message": {"type": "string"},
           "error": {
-            "type": "object",
-            "description": "Local failed job only: the structured execution_error record from live /history, or the persisted error envelope from the state-file fallback. current_inputs is redacted."
+            "description": "Local failed job only: bounded diagnostics from the live execution_error record or persisted error envelope. Saved workflow content, node inputs and arbitrary metadata are omitted.",
+            "anyOf": [
+              {"$ref": "#/$defs/nodeErrorDiagnostics"},
+              {"$ref": "#/$defs/errorEnvelope"}
+            ]
           },
           "execution_error": {
-            "type": "object",
-            "description": "Cloud failed job only: the structured execution_error record from /api/jobs/<id>. current_inputs is redacted."
+            "description": "Cloud failed job only: bounded node and exception diagnostics from /api/jobs/<id>. Node inputs and arbitrary metadata are omitted.",
+            "$ref": "#/$defs/nodeErrorDiagnostics"
           }
         }
       }
