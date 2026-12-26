@@ -1816,6 +1816,9 @@ def test_cloud_route_load_failure_emits_envelope(tmp_path, capsys):
 # --------------------------------------------------------------------------
 
 
+_DEEPLY_NESTED_402 = '{"error":{"type":"CLOUD_SUBSCRIPTION_REQUIRED","extra":' + "[" * 100_000 + "]" * 100_000 + "}}"
+
+
 class _FakeTarget:
     base_url = "https://api.comfy.org"
     is_cloud = True
@@ -3086,6 +3089,140 @@ class TestPollRateLimitedIsNotTerminal:
         _, error = writes[-1]
         assert error["code"] == "cloud_poll_payment_required"
         assert error["details"]["prompt_id"] == "cloud-pid"
+
+    @staticmethod
+    def _poll_402(monkeypatch, body, *, project=None):
+        """Install a client whose poll answers 402 with ``body``; return (FakeClient, recorded writes)."""
+        from comfy_cli import jobs_state as jobs_state_mod
+        from comfy_cli.comfy_client import HTTPError
+
+        base = _fake_client()
+
+        class Refused(base):
+            def wait_for_completion(self, prompt_id, **k):
+                raise HTTPError(402, "Payment Required", body)
+
+        _install_cloud_stubs(monkeypatch, client_cls=Refused)
+        if project is not None:
+            monkeypatch.setattr(_FakeTarget, "project_id", project)
+        writes: list[tuple] = []
+        monkeypatch.setattr(
+            jobs_state_mod, "write", lambda state: writes.append((state.status, state.error)) or "/tmp/state.json"
+        )
+        return Refused, writes
+
+    def test_deeply_nested_body_overflows_this_interpreters_parser(self):
+        """Guards the deep-nesting case below: it only proves the fix while the body still overflows."""
+        import json
+
+        with pytest.raises(RecursionError):
+            json.loads(_DEEPLY_NESTED_402)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # Nesting past the parser's recursion limit. 1,200 levels is enough on 3.10/3.11 (the
+            # CodeRabbit repro); 3.12+ parse that, so use the depth `test_cloud_errors.py` uses.
+            _DEEPLY_NESTED_402,
+            "<html>402</html>",
+            '{"error":["not","an","object"]}',
+            '{"error":{"type":[],"message":{},"reason":[]}}',
+            "",
+        ],
+        ids=["deep-nesting", "not-json", "error-not-object", "unhashable-fields", "empty"],
+    )
+    def test_poll_402_with_a_malformed_body_still_saves_the_submitted_job_verdict(
+        self, monkeypatch, workflow_file, capsys, body
+    ):
+        """A malformed 402 poll body degrades to the default message; it must not escape before the record is saved."""
+        client_cls, writes = self._poll_402(monkeypatch, body)
+        lines, exit_code = _cloud_capture(capsys, workflow_file, wait=True, timeout=5)
+
+        assert exit_code == 1
+        rendered = _envelope(lines)["error"]
+        assert rendered["code"] == "cloud_poll_payment_required"
+        assert "the account plan does not allow this" in rendered["message"]
+        assert "cause" not in rendered["details"]
+        status, error = writes[-1]
+        assert status == "error"
+        assert error["code"] == "cloud_poll_payment_required"
+        assert error["details"]["prompt_id"] == "cloud-pid"
+        # The refusal names the job already queued; nothing is submitted again.
+        assert len(client_cls.submitted) == 1
+
+    def test_poll_402_follow_up_asks_the_explicit_cloud_project(self, monkeypatch, workflow_file, capsys):
+        """`--cloud-project` on the run reaches the 402 hint, rendered and saved, so the status check asks that project."""
+        from typer.testing import CliRunner
+
+        import comfy_cli.target as target_mod
+        from comfy_cli import cloud_project as cloud_project_mod
+        from comfy_cli.cmdline import app
+
+        client_cls, writes = self._poll_402(
+            monkeypatch, '{"error":{"message":"Subscription required","type":"CLOUD_SUBSCRIPTION_REQUIRED"}}'
+        )
+        monkeypatch.delenv("COMFY_CLOUD_PROJECT_ID", raising=False)
+        # Synthetic credential: it only passes the CLI's sign-in preflight; the client is stubbed.
+        monkeypatch.setenv("COMFY_CLOUD_API_KEY", "synthetic-test-key")
+        monkeypatch.setattr(cloud_project_mod, "saved_project_id", lambda: None)
+
+        class _ProjectTarget(_FakeTarget):
+            pass
+
+        def resolve(**_kw):
+            target = _ProjectTarget()
+            target.project_id = cloud_project_mod.get_project_id()
+            return target
+
+        monkeypatch.setattr(target_mod, "resolve_target", resolve)
+        result = CliRunner().invoke(
+            app,
+            ["--json", "run", "--workflow", str(workflow_file), "--where", "cloud", "--wait", "--cloud-project", "p'x"],
+        )
+
+        assert result.exit_code == 1, result.output
+        rendered = _envelope(_parse_lines(result.stdout))["error"]
+        expected = "comfy jobs status cloud-pid --where cloud --cloud-project 'p'\"'\"'x'"
+        assert rendered["code"] == "cloud_poll_payment_required"
+        assert expected in rendered["hint"]
+        assert rendered["details"]["cloud_project"] == "p'x"
+        _, error = writes[-1]
+        assert error["code"] == "cloud_poll_payment_required"
+        assert expected in error["hint"]
+        assert error["details"]["cloud_project"] == "p'x"
+        assert len(client_cls.submitted) == 1
+
+    def test_poll_402_without_a_project_keeps_the_default_project_command(self, monkeypatch, workflow_file, capsys):
+        """No project selected: the follow-up names none, rather than an empty or stale one."""
+        _, writes = self._poll_402(monkeypatch, '{"error":{"type":"CLOUD_SUBSCRIPTION_REQUIRED"}}')
+        lines, _ = _cloud_capture(capsys, workflow_file, wait=True, timeout=5)
+
+        rendered = _envelope(lines)["error"]
+        assert "`comfy jobs status cloud-pid --where cloud`" in rendered["hint"]
+        assert "cloud_project" not in rendered["details"]
+        assert writes[-1][1]["hint"] == rendered["hint"]
+
+    def test_poll_402_google_sign_in_cause_keeps_the_sign_in_guidance(self, monkeypatch, workflow_file, capsys):
+        """`google_sign_in_required` on a poll keeps #1382's sign-in step without promising nothing was queued."""
+        client_cls, writes = self._poll_402(
+            monkeypatch,
+            '{"error":{"message":"Subscription required","type":"CLOUD_SUBSCRIPTION_REQUIRED",'
+            '"reason":"google_sign_in_required"}}',
+            project="p-x",
+        )
+        lines, _ = _cloud_capture(capsys, workflow_file, wait=True, timeout=5)
+
+        rendered = _envelope(lines)["error"]
+        assert rendered["code"] == "cloud_poll_payment_required"
+        assert rendered["details"]["cause"] == "google_sign_in_required"
+        assert "comfy cloud login" in rendered["hint"] and "Google" in rendered["hint"]
+        assert "nothing was queued" not in rendered["hint"]
+        assert "do not re-run" in rendered["hint"]
+        assert "--cloud-project p-x" in rendered["hint"]
+        _, error = writes[-1]
+        assert error["details"]["cause"] == "google_sign_in_required"
+        assert error["hint"] == rendered["hint"]
+        assert len(client_cls.submitted) == 1
 
 
 # ---------------------------------------------------------------------------

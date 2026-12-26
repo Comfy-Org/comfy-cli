@@ -1803,7 +1803,13 @@ def execute_cloud(
                     )
                     or free_tier_refusal("poll", e.status, e.body, {"status": e.status, "prompt_id": submit.prompt_id})
                     or (
-                        poll_payment_required_error(submit.prompt_id, e.status, e.body, {"status": e.status})
+                        poll_payment_required_error(
+                            submit.prompt_id,
+                            e.status,
+                            e.body,
+                            {"status": e.status},
+                            cloud_project=target.project_id,
+                        )
                         if e.status == 402
                         else None
                     )
@@ -1826,6 +1832,7 @@ def execute_cloud(
                 www_authenticate=getattr(e, "www_authenticate", None),
                 is_cloud=target.is_cloud,
                 submitted_prompt_id=submit.prompt_id,
+                cloud_project=target.project_id,
             )
             raise typer.Exit(code=1) from e
         except KeyboardInterrupt:

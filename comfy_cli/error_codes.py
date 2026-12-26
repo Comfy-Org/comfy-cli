@@ -497,10 +497,14 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "cloud_poll_payment_required",
         "Comfy Cloud only: the cloud refused a poll of an already-submitted job because the account's plan "
         "does not allow it (HTTP 402). Unlike `cloud_payment_required`, the job was queued: `details.prompt_id` "
-        "names it, and this refusal does not establish its outcome. `details.status` is 402 and `details.reason` "
-        "the server's refusal type when it sent one; the server's message is in `message`.",
-        "do not re-run the workflow, which would queue a second job: tell the user the server's message, and once "
-        "the plan allows it check the job with `comfy jobs status <prompt_id> --where cloud`",
+        "names it, and this refusal does not establish its outcome. `details.status` is 402, `details.reason` "
+        "the server's refusal type and `details.cause` its `error.reason` when it sent them, and "
+        "`details.cloud_project` the project the job was submitted to when one was selected; the server's message "
+        "is in `message`.",
+        "do not re-run the workflow, which would queue a second job: tell the user the server's message (or, when "
+        "`details.cause` is `google_sign_in_required`, to run `comfy cloud login` with Google), and once the plan "
+        "allows it check the job with `comfy jobs status <prompt_id> --where cloud`, adding "
+        "`--cloud-project <details.cloud_project>` when it is set",
     ),
     ErrorCode(
         "cloud_api_key_not_allowed",
