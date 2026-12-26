@@ -3917,6 +3917,39 @@ def _original_targets(spec: dict, aliases: set[str]):
             yield resolve_ref(ref, {})
 
 
+_BATCH_PATH_EXAMPLES: dict[str, str] = {
+    "connect": '"from": "70:22.<output>", "to": "70:23.<input>"',
+    "disconnect": '"to": "70:22.<input>"',
+    "set_widget": '"node": "70:22"',
+    "set_dynamic_group_rows": '"node": "70:22"',
+    "delete_node": '"node": "70:22"',
+}
+
+
+def _reject_spec_path(spec: dict, index: int) -> None:
+    """Reject a ``path`` key on batch specs before preflight or mutation."""
+    if "path" not in spec:
+        return
+    kind = spec.get("op")
+    if kind == "add_node":
+        raise ValueError(
+            f"spec #{index} (add_node): `path` is unsupported. The CLI can only add nodes at the top level. "
+            "To add a node inside a subgraph, use the ComfyUI editor."
+        )
+    if kind == "set_node_field":
+        raise ValueError(
+            f"spec #{index} (set_node_field): `path` is unsupported in batch specs (including `[]` and `null`). "
+            "Omit `path`; `set_node_field` only edits top-level nodes."
+        )
+    example = _BATCH_PATH_EXAMPLES.get(kind) if isinstance(kind, str) else None
+    if example is not None:
+        raise ValueError(
+            f"spec #{index} ({kind}): `path` is unsupported in batch specs (including `[]` and `null`). "
+            f"Omit `path` for a top-level node, or encode the interior address in the target field "
+            f"(for example {example}; legacy `70/22` is also accepted)."
+        )
+
+
 def apply_specs(
     workflow: dict, graph, specs: list, *, actor: str = "cli", base_version: int = 0
 ) -> tuple[dict, list, dict]:
@@ -3973,6 +4006,7 @@ def apply_specs(
             for i, spec in enumerate(specs):
                 if not isinstance(spec, dict):
                     continue
+                _reject_spec_path(spec, i)
                 if spec.get("op") == "add_node" and isinstance(spec.get("as"), str):
                     declared.add(spec["as"])
                 if targets := list(_original_targets(spec, declared)):
@@ -3985,16 +4019,12 @@ def apply_specs(
         for i, spec in enumerate(specs):
             if not isinstance(spec, dict) or "op" not in spec:
                 raise ValueError(f"spec #{i} must be an object with an 'op' field")
+            _reject_spec_path(spec, i)
             kind = spec["op"]
             # A missing required field surfaces as a bare KeyError (just the key name);
             # wrap it so the batch/recipe caller learns WHICH spec and op are malformed.
             try:
                 if kind == "add_node":
-                    if "path" in spec:
-                        raise ValueError(
-                            f"spec #{i} (add_node): `path` is unsupported. The CLI can only add nodes at the top level. "
-                            "To add a node inside a subgraph, use the ComfyUI editor."
-                        )
                     # `add_node(text=None)` means "omitted" (empty note). A recipe that
                     # spells out `"text": null` is malformed, not shorthand for "" — the
                     # documented rule is that non-string text raises. Catch it here
