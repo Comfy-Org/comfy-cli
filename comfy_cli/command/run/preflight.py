@@ -63,7 +63,7 @@ def fetch_object_info(host, port, timeout):
     red panel in pretty mode) and raise ``typer.Exit(code=1)``.
     """
     renderer = get_renderer()
-    url = f"http://{host}:{port}/object_info"
+    url = f"http://{host}:{port}/api/object_info"
     try:
         with plain_urlopen(url, timeout=timeout) as resp:
             body = resp.read(_MAX_OBJECT_INFO_BYTES)

@@ -335,7 +335,7 @@ def _probe_local_server(host: str, port: int) -> str:
 
     try:
         # ``host`` arrives already bracketed from _resolve_watch_target.
-        resp = requests.get(f"http://{host}:{port}/history?max_items=1", timeout=_PROBE_TIMEOUT_S)
+        resp = requests.get(f"http://{host}:{port}/api/history?max_items=1", timeout=_PROBE_TIMEOUT_S)
     except requests.exceptions.Timeout:
         # Listed before ConnectionError: ConnectTimeout subclasses both, and a
         # timeout is never evidence that nothing is listening.

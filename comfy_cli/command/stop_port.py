@@ -342,7 +342,7 @@ def _read_capped(resp: Any, *, limit: int, deadline: float) -> tuple[bytes, bool
 
 def probe_system_stats(port: int, *, host: str = "127.0.0.1", timeout: float = HTTP_PROBE_TIMEOUT) -> Probe:
     """``GET http://<host>:<port>/system_stats`` with a short, bounded timeout."""
-    url = f"http://{host}:{port}/system_stats"
+    url = f"http://{host}:{port}/api/system_stats"
     deadline = time.monotonic() + timeout
     try:
         with _open_url(url, timeout) as resp:

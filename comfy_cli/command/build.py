@@ -557,7 +557,7 @@ def detect_comfy_version_from_server(base_url: str) -> str | None:
     at the data root. Returns None if no server answers (fast-fail) or the field
     is absent."""
     try:
-        resp = requests.get(base_url.rstrip("/") + "/system_stats", timeout=2)
+        resp = requests.get(base_url.rstrip("/") + "/api/system_stats", timeout=2)
         resp.raise_for_status()
         version = resp.json().get("system", {}).get("comfyui_version")
     except (requests.RequestException, ValueError):

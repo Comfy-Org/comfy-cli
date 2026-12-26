@@ -148,8 +148,11 @@ def _folder_paths_body(host: str | None = None, port: int | None = None) -> dict
     if not is_loopback_host(bare_host):
         return None
     target = local_target(bare_host, port)
+    # Built without the /api prefix on purpose: /internal is its own route
+    # namespace on the server, not part of the deprecated unprefixed API
+    # surface, so Target.url() would 404 it (issue #1369 follow-up).
     _, body = request_json(
-        target.url("internal", "folder_paths"),
+        f"{target.base_url}/internal/folder_paths",
         target,
         timeout=_FOLDER_PATHS_SOCKET_TIMEOUT_S,
         max_bytes=_MAX_FOLDER_PATHS_BYTES,
