@@ -1,3 +1,4 @@
-- Searching for a model by name returns its curated row even when the row is over the 8,192-byte
-  knowledge ceiling. The row's longest lists are shortened and it carries `trimmed: true`; before,
-  the whole row was dropped and the search came back with no guidance.
+- Model searches keep named matches ahead of incidental results when space runs out.
+  If shortening a named model's lists makes its guidance fit within 8,192 bytes,
+  the search returns the shortened row with `trimmed: true`. Rows that still exceed
+  the limit can be omitted.
