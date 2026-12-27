@@ -453,3 +453,51 @@ def test_a_task_poll_that_keeps_failing_does_not_show_the_token(monkeypatch, jso
 
     assert rc == 1 and env["error"]["details"]["status"] == 502
     assert "SECRET" not in json_renderer.machine_stream.getvalue() + json_renderer.pretty_stream.getvalue()
+
+
+class _Interrupt:
+    """A task-poll answer that interrupts the wait the way a person or an agent's timeout does."""
+
+    def __init__(self, how: str):
+        self.how = how
+
+    def __call__(self):
+        import os
+        import signal
+
+        if self.how == "SIGINT":
+            raise KeyboardInterrupt
+        os.kill(os.getpid(), signal.SIGTERM)
+        return {"id": _TASK, "status": "running"}
+
+
+@pytest.mark.parametrize(("how", "exit_code"), [("SIGINT", 130), ("SIGTERM", 143)])
+def test_an_interrupted_wait_names_the_task_and_how_to_resume(monkeypatch, json_renderer, how, exit_code):
+    import signal
+
+    before = signal.getsignal(signal.SIGTERM)
+    routes = dict(_ROUTES)
+    poll = _Interrupt(how)
+    cloud = _Cloud(routes)
+    real = cloud.__call__
+
+    def fake(req, timeout=None):
+        if "/api/tasks/" in req.full_url:
+            cloud.calls.append((req.get_method(), "/api/tasks/" + _TASK, None))
+            return _Resp(200, poll())
+        return real(req, timeout)
+
+    _patch_open(monkeypatch, fake)
+    result = runner.invoke(models.app, ["download", "--url", _HF_URL, "--where", "cloud", "--type", "loras"])
+    lines = json_renderer.machine_stream.getvalue().strip().splitlines()
+    assert len(lines) == 1, f"expected one envelope, got {lines!r} (exc={result.exception!r})"
+    env = json.loads(lines[0])
+
+    assert result.exit_code == exit_code
+    assert env["ok"] is False and env["command"] == "model download"
+    assert env["error"]["code"] == "model_import_interrupted"
+    assert env["error"]["details"] == {"task_id": _TASK, "url": _HF_URL, "type": "loras", "signal": how}
+    assert "same command again" in env["error"]["hint"]
+    # Only one import was started, and the wait's SIGTERM handler is gone again.
+    assert cloud.paths().count("/api/assets/download") == 1
+    assert signal.getsignal(signal.SIGTERM) is before

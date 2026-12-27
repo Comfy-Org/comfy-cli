@@ -15,6 +15,10 @@ history.
 
 ## [Unreleased]
 
+### Fixed
+
+- `comfy model download --where cloud` stopped with Ctrl-C or SIGTERM while waiting on the import now reports `model_import_interrupted` (exit 130 or 143) with the task id, and says that running the same command again re-attaches to the import. Before, it exited with nothing on stdout, so a `--json` caller lost the task.
+
 ## [1.33.0] - 2026-12-22
 
 [Full notes](https://github.com/Comfy-Org/comfy-cli/releases/tag/v1.33.0) · 22 commits since v1.32.0. Breaking changes are marked **Breaking** under Changed.

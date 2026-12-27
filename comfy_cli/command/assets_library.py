@@ -1694,6 +1694,49 @@ def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, fol
     return typer.Exit(code=1)
 
 
+class _StoppedWaiting(Exception):
+    """SIGTERM while waiting on an import task, raised so the wait can report it."""
+
+
+def _wait_for_import(
+    renderer, target, task_id: str, sign_in, *, redact, shown_url: str, folder: str, command: str
+) -> dict:
+    """``_wait_for_task`` for an import, reporting an interrupted wait instead of exiting silently.
+
+    Ctrl-C or SIGTERM (an agent's tool timeout) stops only the wait: the import
+    goes on in Comfy Cloud. Without this the process died with nothing on
+    stdout, so a ``--json`` caller lost the task and the way back to it. Comfy
+    Cloud keys an import task on the user and the source url, so running the
+    same command again re-attaches to the running task rather than starting a
+    second download; the envelope says so.
+    """
+    import signal
+    import threading
+
+    def on_term(signum, frame):
+        raise _StoppedWaiting()
+
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        previous = signal.signal(signal.SIGTERM, on_term)
+    try:
+        return _wait_for_task(renderer, target, task_id, sign_in, reporter=_ImportReporter(renderer), redact=redact)
+    except (KeyboardInterrupt, _StoppedWaiting) as e:
+        name, exit_code = ("SIGINT", 130) if isinstance(e, KeyboardInterrupt) else ("SIGTERM", 143)
+        renderer.error(
+            code="model_import_interrupted",
+            message="Stopped waiting; Comfy Cloud is still importing the model.",
+            hint="run the same command again to keep waiting: it re-attaches to this import, "
+            "it does not start a second download",
+            details={"task_id": task_id, "url": shown_url, "type": folder, "signal": name},
+            command=command,
+        )
+        raise typer.Exit(code=exit_code) from None
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
 def run_import(url: str, folder: str, *, shown_url: str, command: str, where: str = "cloud") -> None:
     """Import the model at ``url`` into ``folder`` of the Comfy Cloud model library, server side.
 
@@ -1783,7 +1826,9 @@ def run_import(url: str, folder: str, *, shown_url: str, command: str, where: st
                 f"Comfy Cloud is downloading the model. Task id: {task_id}\n"
                 "Ctrl-C stops waiting; the download goes on in Comfy Cloud."
             )
-        task = _wait_for_task(renderer, target, task_id, sign_in, reporter=_ImportReporter(renderer), redact=hide)
+        task = _wait_for_import(
+            renderer, target, task_id, sign_in, redact=hide, shown_url=shown_url, folder=folder, command=command
+        )
         result = task.get("result") if isinstance(task.get("result"), dict) else {}
         if task["status"] != "completed" or result.get("success") is False:
             reason = task.get("error_message") or result.get("error") or f"the task ended {task['status']}"
