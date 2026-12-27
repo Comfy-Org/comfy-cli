@@ -22,8 +22,12 @@ def _clean_where(monkeypatch: pytest.MonkeyPatch, tmp_path):
 
     monkeypatch.setattr("comfy_cli.command.custom_nodes.command.execute_cm_cli", _must_not_run)
     where_module.set_global_flag(None)
+    # `--workspace` shares a process-wide exclusivity group with `--recent`/`--here`;
+    # an earlier test in this process can leave a name in it.
+    cmdline.g_exclusivity.reset_for_testing()
     yield
     where_module.set_global_flag(None)
+    cmdline.g_exclusivity.reset_for_testing()
 
 
 def _invoke(argv: list[str], env: dict[str, str] | None = None):
