@@ -15,6 +15,10 @@ history.
 
 ## [Unreleased]
 
+### Fixed
+
+- `comfy model downloads`, `download-status` and `download-cancel` refuse an explicit `--where cloud` or `--where deployment:<id>` with `where_unsupported` instead of answering about this machine (`--where cloud model downloads` reported 0 downloads while a cloud import ran). The hint names the way back to a cloud import: run the same `model download --where cloud` again. Their `download_not_found` envelopes now name the leaf in `command`.
+
 ## [1.33.0] - 2026-12-22
 
 [Full notes](https://github.com/Comfy-Org/comfy-cli/releases/tag/v1.33.0) · 22 commits since v1.32.0. Breaking changes are marked **Breaking** under Changed.

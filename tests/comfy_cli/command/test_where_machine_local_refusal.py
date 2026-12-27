@@ -170,3 +170,59 @@ def test_models_folder_and_outdated_refuse_an_explicit_remote_target(tmp_path, a
 @pytest.mark.parametrize("leaf", ["list-folders", "search", "show", "download", "upload"])
 def test_target_routed_model_leaves_are_not_refused_here(leaf):
     assert leaf not in where_module.MACHINE_LOCAL_MODEL_COMMANDS
+
+
+@pytest.mark.parametrize("target", ["cloud", "deployment:dep-1"])
+@pytest.mark.parametrize(
+    ("argv", "command"),
+    [
+        (["model", "downloads"], "model downloads"),
+        (["model", "download-status", "task-1"], "model download-status"),
+        (["model", "download-cancel", "task-1"], "model download-cancel"),
+    ],
+)
+def test_download_record_leaves_refuse_an_explicit_remote_target(tmp_path, argv, command, target):
+    # `--where cloud model downloads` answered ok with "0 downloads" while a cloud import ran,
+    # and `download-status <cloud task id>` said download_not_found with no way back to it.
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "main.py").write_text("")
+    result = _invoke(["--json", "--workspace", str(ws), "--where", target, *argv])
+    assert result.exit_code == 1, result.stdout
+    env = json.loads(result.stdout)
+    assert env["ok"] is False and env["where"] is None
+    err = env["error"]
+    assert err["code"] == "where_unsupported"
+    assert err["details"]["command"] == command
+    assert err["details"]["supported"] == ["local"]
+    assert err["hint"] == where_module.DOWNLOAD_RECORD_HINT
+    assert "model download --where cloud" in err["hint"]
+
+
+@pytest.mark.parametrize("where", [[], ["--where", "local"]])
+@pytest.mark.parametrize(
+    ("argv", "command"),
+    [
+        (["model", "download-status", "nope"], "model download-status"),
+        (["model", "download-cancel", "nope"], "model download-cancel"),
+    ],
+)
+def test_download_record_leaves_still_read_this_machine(tmp_path, where, argv, command):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "main.py").write_text("")
+    result = _invoke(["--json", "--workspace", str(ws), *where, *argv])
+    assert result.exit_code == 1, result.stdout
+    env = json.loads(result.stdout)
+    assert env["error"]["code"] == "download_not_found"
+    # The envelope names the leaf, not just the `model` group.
+    assert env["command"] == command
+
+
+def test_download_records_list_is_not_refused_without_a_remote_target(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "main.py").write_text("")
+    result = _invoke(["--json", "--workspace", str(ws), "--where", "local", "model", "downloads"])
+    assert result.exit_code == 0, result.stdout
+    assert json.loads(result.stdout)["data"]["total"] == 0
