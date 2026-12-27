@@ -3639,15 +3639,19 @@ def _emit_cloud_check_refused(prompt_id: str, e) -> None:
     from comfy_cli.cloud_project import get_project_id
     from comfy_cli.command._cloud_errors import emit_status_error
 
+    # The same id ``get_job_status`` sent: it strips surrounding whitespace, and
+    # ``jobs_state`` rejects an id it would not have written.
+    prompt_id = (prompt_id or "").strip()
     project = get_project_id()
     check = f"comfy jobs status {shlex.quote(prompt_id)} --where cloud" + (
         f" --cloud-project {shlex.quote(project)}" if project else ""
     )
     try:
         known = jobs_state.read(prompt_id) is not None
-    except OSError:
-        # An unreadable state dir (read-only config root) leaves the id unknown;
-        # it must not replace the server's refusal with an internal error.
+    except (OSError, ValueError):
+        # An unreadable state dir (read-only config root) or an id no submit
+        # record could carry leaves the id unknown; it must not replace the
+        # server's refusal with an internal error.
         known = False
     if known:
         hint = f"the job was accepted; do not re-run it. Check it again with `{check}`"

@@ -585,16 +585,19 @@ def emit_status_error(
     cause = _refusal_cause({"body": scope_body if scope_body is not None else details.get("body")})
     if status == 402:
         if submitted_prompt_id:
-            renderer.error(
-                **poll_payment_required_error(
-                    submitted_prompt_id,
-                    402,
-                    scope_body if scope_body is not None else details.get("body"),
-                    details,
-                    cloud_project=cloud_project,
-                    accepted=submission_known,
-                )
+            envelope = poll_payment_required_error(
+                submitted_prompt_id,
+                402,
+                scope_body if scope_body is not None else details.get("body"),
+                details,
+                cloud_project=cloud_project,
+                accepted=submission_known,
             )
+            if not submission_known:
+                # ``cloud_poll_payment_required`` is registered as "the job was
+                # queued"; a refused read of a typed id does not establish that.
+                envelope["code"] = "cloud_http_error"
+            renderer.error(**envelope)
             return
         renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details, cause))
         return
