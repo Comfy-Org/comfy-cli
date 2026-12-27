@@ -3643,7 +3643,12 @@ def _emit_cloud_check_refused(prompt_id: str, e) -> None:
     check = f"comfy jobs status {shlex.quote(prompt_id)} --where cloud" + (
         f" --cloud-project {shlex.quote(project)}" if project else ""
     )
-    known = jobs_state.read(prompt_id) is not None
+    try:
+        known = jobs_state.read(prompt_id) is not None
+    except OSError:
+        # An unreadable state dir (read-only config root) leaves the id unknown;
+        # it must not replace the server's refusal with an internal error.
+        known = False
     if known:
         hint = f"the job was accepted; do not re-run it. Check it again with `{check}`"
         next_step = f"check it again with `{check}`; the job was accepted and may still be running"

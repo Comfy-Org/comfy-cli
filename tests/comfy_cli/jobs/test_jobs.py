@@ -6652,3 +6652,43 @@ def test_refused_history_read_of_a_completed_job_is_a_refusal(monkeypatch, capsy
     )
     assert err["code"] == "cloud_poll_payment_required"
     assert err["details"]["prompt_id"] == "done-1"
+
+
+def test_project_refusal_of_a_job_submitted_here_keeps_the_project(monkeypatch, capsys):
+    """A refused project for a known job must not advise dropping the project; a typed id keeps the generic advice."""
+    from comfy_cli import jobs_state
+    from comfy_cli.comfy_client import HTTPError
+
+    monkeypatch.setattr("comfy_cli.cloud_project._flag_value", "proj-7")
+    body = json.dumps({"code": "permission_denied", "message": "Not a member"})
+
+    typed = _refused_check_envelope(
+        monkeypatch, capsys, _RefusingCloudClient(HTTPError(403, "HTTP 403", body)), "typed"
+    )
+    assert typed["code"] == "cloud_project_refused"
+    assert "drop `--cloud-project`" in typed["hint"]
+    assert "already submitted" not in typed["hint"]
+
+    jobs_state.write(jobs_state.new(prompt_id="ours", client_id="c", workflow="w", where="cloud"))
+    ours = _refused_check_envelope(monkeypatch, capsys, _RefusingCloudClient(HTTPError(403, "HTTP 403", body)), "ours")
+    assert ours["code"] == "cloud_project_refused"
+    assert "already submitted" in ours["hint"]
+    assert "drop `--cloud-project`" not in ours["hint"].replace("do not drop the project", "")
+    assert "--cloud-project proj-7" in ours["hint"]
+
+
+def test_unreadable_submit_record_keeps_the_server_refusal(monkeypatch, capsys):
+    """An OSError reading the submit record (read-only config root) leaves the id unknown, not an internal error."""
+    from comfy_cli import jobs_state
+    from comfy_cli.comfy_client import HTTPError
+
+    def unreadable(prompt_id):
+        raise PermissionError("read-only config root")
+
+    monkeypatch.setattr(jobs_state, "read", unreadable)
+    err = _refused_check_envelope(
+        monkeypatch, capsys, _RefusingCloudClient(HTTPError(402, "HTTP 402", _PAYMENT_BODY)), "job-ro"
+    )
+    assert err["code"] == "cloud_poll_payment_required"
+    assert err["details"]["prompt_id"] == "job-ro"
+    assert "accepted" not in err["hint"]

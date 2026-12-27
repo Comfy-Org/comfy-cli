@@ -441,10 +441,20 @@ def free_tier_refusal(operation: str, status: int, body: str | None, details: di
     return free_tier_api_key_error(operation, server_message, details)
 
 
-def project_refusal_error(status: int, body: str | None, details: dict, *, is_cloud: bool, redact=None) -> dict | None:
+def project_refusal_error(
+    status: int,
+    body: str | None,
+    details: dict,
+    *,
+    is_cloud: bool,
+    redact=None,
+    submitted_prompt_id: str | None = None,
+) -> dict | None:
     """The ``cloud_project_refused`` envelope fields when a Cloud ``body`` refuses the selected project, else None.
 
     ``redact`` scrubs the decoded server message (see :func:`comfy_cli.cloud_project.refusal`).
+    ``submitted_prompt_id`` names a job known to be accepted in that project, so the
+    advice keeps the project instead of dropping it.
     """
     from comfy_cli.cloud_project import get_project_id, refusal
 
@@ -452,7 +462,7 @@ def project_refusal_error(status: int, body: str | None, details: dict, *, is_cl
     refused = refusal(status, body, redact) if project_id else None
     if refused is None:
         return None
-    return cloud_project_refused_error(project_id, *refused, details)
+    return cloud_project_refused_error(project_id, *refused, details, submitted_prompt_id=submitted_prompt_id)
 
 
 def peek_project_refusal(
@@ -552,7 +562,11 @@ def emit_status_error(
     here, so the 402 hint does not claim the job was accepted.
     """
     project_error = project_refusal_error(
-        status, scope_body if scope_body is not None else details.get("body"), details, is_cloud=is_cloud
+        status,
+        scope_body if scope_body is not None else details.get("body"),
+        details,
+        is_cloud=is_cloud,
+        submitted_prompt_id=submitted_prompt_id if submission_known else None,
     )
     if project_error is not None:
         renderer.error(**project_error)
