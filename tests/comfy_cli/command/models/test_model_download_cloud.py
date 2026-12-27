@@ -488,3 +488,14 @@ def test_the_global_where_local_flag_stays_local(monkeypatch, json_renderer, glo
 
     assert rc == 1 and env["error"]["code"] == "hf_not_a_file"
     assert cloud.calls == []
+
+
+@pytest.mark.parametrize(("target", "args"), [("deployment:dep-1", ["--host", "127.0.0.1"]), ("bogus:x", [])])
+def test_a_global_where_refusal_names_the_global_flag(monkeypatch, json_renderer, global_where, target, args):
+    """Honouring the global flag must not relabel it as the leaf's own `--where`."""
+    global_where(target)
+    env, rc, cloud = _import(monkeypatch, json_renderer, ["--url", _HF_URL, *args], {})
+
+    assert rc != 0 and env["ok"] is False, env
+    assert env["error"]["details"]["source"] == "global_flag", env["error"]
+    assert cloud.calls == []

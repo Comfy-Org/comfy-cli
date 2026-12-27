@@ -699,16 +699,19 @@ def _download_cloud_target(where: str | None, *, host: str | None = None, port: 
     """Keep the local default unless an explicit cloud flag or a deployment selects the library."""
     from comfy_cli import where as where_module
 
-    if where is None and where_module.get_global_flag() is not None:
-        # `comfy --where cloud model download` names the target as explicitly as
-        # the leaf's own flag; only ambient COMFY_WHERE/saved defaults stay local.
-        where = where_module.get_global_flag()
-    if where is None:
+    global_flag = where_module.get_global_flag()
+    if where is None and global_flag is None:
+        # Only ambient COMFY_WHERE/saved defaults stay local; `comfy --where cloud
+        # model download` names the target as explicitly as the leaf's own flag.
         decision = where_module.ambient_deployment(
             command="model download", supported=("local", "cloud", "deployment"), host=host, port=port
         )
         return decision.raw if decision else None
 
+    # resolve() reads the global flag itself when the leaf has none, so the
+    # refusal keeps naming `global_flag` as the source.
+    source = "flag" if where is not None else "global_flag"
+    raw = where if where is not None else global_flag
     try:
         decision = where_module.resolve(flag=where)
     except where_module.WhereUnsupportedError as exc:
@@ -722,10 +725,10 @@ def _download_cloud_target(where: str | None, *, host: str | None = None, port: 
             hint="use --where local or --where cloud",
             details=where_module.refusal_details(
                 command="model download",
-                target=where.strip() or where,
-                source="flag",
+                target=raw.strip() or raw,
+                source=source,
                 supported=("local", "cloud"),
-                extra={"where": where},
+                extra={"where": raw},
             ),
         ) from None
     except ValueError as e:
@@ -735,10 +738,10 @@ def _download_cloud_target(where: str | None, *, host: str | None = None, port: 
             hint="use --where local or --where cloud",
             details=where_module.refusal_details(
                 command="model download",
-                target=where.strip() or where,
-                source="flag",
+                target=raw.strip() or raw,
+                source=source,
                 supported=("local", "cloud"),
-                extra={"where": where},
+                extra={"where": raw},
             ),
         ) from None
     if decision.is_deployment:
