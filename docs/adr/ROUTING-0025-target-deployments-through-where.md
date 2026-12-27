@@ -48,6 +48,21 @@ ComfyUI instance when a deployment cannot serve a call.
   `discover`, `project status`, and local install/process management commands)
   ignore ambient deployment targets without error, falling through to remaining
   non-deployment defaults before auto-detect.
+- Commands that act on the ComfyUI installed on this machine (`install`,
+  `update`, `launch`, `stop`, `standalone`, `outdated`, `manager *`,
+  `extension *`, `model list`, `model remove`, and the `node` leaves that read
+  or change installed packs) refuse an explicit global
+  `--where cloud` or `--where deployment:<id>` with `where_unsupported`
+  (`supported: [local]`) instead of running locally. An ambient target is still
+  ignored, as above.
+- `model downloads`, `model download-status` and `model download-cancel` read or
+  stop this machine's download records, so they refuse an explicit remote
+  `--where` the same way. A Comfy Cloud import keeps no record here: its task is
+  keyed in Comfy Cloud on the user and the source url, so the refusal's hint
+  sends the caller back to the same `model download --where cloud`, which
+  re-attaches. Routing `download-status <task id> --where cloud` to the cloud
+  task was rejected: it would be a second resume path with a different id
+  space, and the hosted MCP's `import_model` already resumes by url.
 - `--host` and `--port` together with a deployment target are refused before any
   network call.
 - Deployment host origin validation derives its default trusted DNS suffix from

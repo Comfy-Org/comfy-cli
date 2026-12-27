@@ -17,6 +17,7 @@ history.
 
 ### Fixed
 
+- `comfy model downloads`, `download-status` and `download-cancel` refuse an explicit `--where cloud` or `--where deployment:<id>` with `where_unsupported` instead of answering about this machine (`--where cloud model downloads` reported 0 downloads while a cloud import ran). The hint names the way back to a cloud import: run the same `model download --where cloud` again. Their `download_not_found` envelopes now name the leaf in `command`.
 - `comfy --json model list` and `comfy --json model remove` now put one `envelope/1` on stdout. `model list` used to print its table there; it now returns `data.models`, each with `name`, `path`, `type` and `size_bytes`. `model remove` used to print plain text and exit 0 even when it deleted nothing; it now returns `data.deleted`, `data.not_found` and `data.invalid`. Where nothing can answer its prompts, it exits 1 with `model_remove_needs_names` (no `--model-names`), `model_remove_needs_confirm` (no `--confirm`, nothing deleted) or `model_remove_not_found` (none of the names is a model file). Without `--json`, both commands behave as before.
 
 ## [1.33.0] - 2026-12-22

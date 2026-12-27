@@ -53,6 +53,15 @@ workspace_manager = WorkspaceManager()
 registry_api = RegistryAPI()
 
 
+@app.callback()
+def _node_group(ctx: typer.Context) -> None:
+    """Refuse an explicit remote --where on leaves that act on this machine's custom nodes."""
+    from comfy_cli import where as where_module
+
+    if ctx.invoked_subcommand in where_module.MACHINE_LOCAL_NODE_COMMANDS:
+        where_module.refuse_explicit_remote_flag(ctx, command=f"node {ctx.invoked_subcommand}")
+
+
 # Enum for show command target
 class ShowTarget(str, Enum):
     INSTALLED = "installed"
