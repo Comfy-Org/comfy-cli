@@ -555,3 +555,55 @@ def test_a_global_where_refusal_names_the_global_flag(monkeypatch, json_renderer
     assert rc != 0 and env["ok"] is False, env
     assert env["error"]["details"]["source"] == "global_flag", env["error"]
     assert cloud.calls == []
+
+
+@pytest.mark.parametrize("phase", ["install", "poll", "restore"])
+def test_sigterm_survives_recovery_and_restores_handler(monkeypatch, phase):
+    import signal
+    from unittest.mock import Mock
+
+    import typer
+
+    from comfy_cli.command import assets_library
+
+    previous = signal.SIG_DFL
+    current = previous
+    fired = False
+
+    def interrupt():
+        nonlocal fired
+        if not fired:
+            fired = True
+            current(signal.SIGTERM, None)
+
+    def replace(sig, handler):
+        nonlocal current
+        old = current
+        if handler is previous and phase == "restore":
+            interrupt()
+        current = handler
+        if handler is not previous and phase == "install":
+            interrupt()
+        return old
+
+    def poll(*args, **kwargs):
+        if phase == "poll":
+            try:
+                interrupt()
+            except Exception:
+                return {}  # Best-effort recovery, as in OAuth refresh.
+        return {}
+
+    monkeypatch.setattr(signal, "getsignal", lambda sig: current)
+    monkeypatch.setattr(signal, "signal", replace)
+    monkeypatch.setattr(assets_library, "_wait_for_task", poll)
+    renderer = Mock()
+    with pytest.raises(typer.Exit) as exc:
+        assets_library._wait_for_import(
+            renderer, None, _TASK, None, redact=None, shown_url=_HF_URL, folder="loras", command="model download"
+        )
+    assert exc.value.exit_code == 143
+    assert current is previous
+    renderer.error.assert_called_once()
+    assert renderer.error.call_args.kwargs["code"] == "model_import_interrupted"
+    assert renderer.error.call_args.kwargs["details"]["task_id"] == _TASK

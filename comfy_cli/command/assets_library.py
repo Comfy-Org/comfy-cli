@@ -1694,7 +1694,7 @@ def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, fol
     return typer.Exit(code=1)
 
 
-class _StoppedWaiting(Exception):
+class _StoppedWaiting(BaseException):
     """SIGTERM while waiting on an import task, raised so the wait can report it."""
 
 
@@ -1716,12 +1716,19 @@ def _wait_for_import(
     def on_term(signum, frame):
         raise _StoppedWaiting()
 
-    previous = None
-    if threading.current_thread() is threading.main_thread():
-        previous = signal.signal(signal.SIGTERM, on_term)
+    previous = signal.getsignal(signal.SIGTERM) if threading.current_thread() is threading.main_thread() else None
     try:
-        return _wait_for_task(renderer, target, task_id, sign_in, reporter=_ImportReporter(renderer), redact=redact)
+        try:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, on_term)
+            return _wait_for_task(renderer, target, task_id, sign_in, reporter=_ImportReporter(renderer), redact=redact)
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
     except (KeyboardInterrupt, _StoppedWaiting) as e:
+        # A signal can interrupt restoration itself before the old handler takes effect.
+        if previous is not None and signal.getsignal(signal.SIGTERM) is on_term:
+            signal.signal(signal.SIGTERM, previous)
         name, exit_code = ("SIGINT", 130) if isinstance(e, KeyboardInterrupt) else ("SIGTERM", 143)
         renderer.error(
             code="model_import_interrupted",
@@ -1732,9 +1739,6 @@ def _wait_for_import(
             command=command,
         )
         raise typer.Exit(code=exit_code) from None
-    finally:
-        if previous is not None:
-            signal.signal(signal.SIGTERM, previous)
 
 
 def run_import(url: str, folder: str, *, shown_url: str, command: str, where: str = "cloud") -> None:
