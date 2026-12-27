@@ -1,0 +1,95 @@
+"""An explicit remote ``--where`` on a command that acts on this machine is refused, not run here."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from comfy_cli import cmdline
+from comfy_cli import where as where_module
+
+
+@pytest.fixture(autouse=True)
+def _clean_where(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    monkeypatch.delenv("COMFY_WHERE", raising=False)
+    monkeypatch.setenv("COMFY_SECRETS_PATH", str(tmp_path / "secrets.json"))
+
+    def _must_not_run(*args: Any, **kwargs: Any):
+        pytest.fail("a refused command reached its local implementation")
+
+    monkeypatch.setattr("comfy_cli.command.custom_nodes.command.execute_cm_cli", _must_not_run)
+    where_module.set_global_flag(None)
+    yield
+    where_module.set_global_flag(None)
+
+
+def _invoke(argv: list[str], env: dict[str, str] | None = None):
+    run_env = {"NO_COLOR": "1", "COMFY_OUTPUT": "json", "AI_AGENT": "1", **(env or {})}
+    return CliRunner().invoke(cmdline.app, argv, env=run_env)
+
+
+REFUSED = [
+    (["node", "install", "comfyui-impact-pack"], "node install"),
+    (["node", "registry-install", "comfyui-impact-pack"], "node registry-install"),
+    (["node", "uninstall", "x"], "node uninstall"),
+    (["node", "show", "installed"], "node show"),
+    (["node", "save-snapshot"], "node save-snapshot"),
+    (["launch"], "launch"),
+    (["stop"], "stop"),
+    (["update", "comfy"], "update"),
+    (["manager", "disable"], "manager"),
+    (["extension", "list"], "extension"),
+]
+
+
+@pytest.mark.parametrize("target", ["cloud", "deployment:dep-1"])
+@pytest.mark.parametrize(("argv", "command"), REFUSED)
+def test_explicit_remote_target_is_refused_before_any_local_action(argv, command, target):
+    result = _invoke(["--json", "--where", target, *argv])
+    assert result.exit_code == 1, result.stdout
+    env = json.loads(result.stdout)
+    assert env["ok"] is False
+    assert env["where"] is None
+    err = env["error"]
+    assert err["code"] == "where_unsupported"
+    assert err["hint"] == "omit --where, or pass --where local"
+    assert err["details"]["command"] == command
+    assert err["details"]["requested_target"] == target
+    assert err["details"]["source"] == "global_flag"
+    assert err["details"]["supported"] == ["local"]
+
+
+def test_explicit_local_target_is_not_refused(monkeypatch: pytest.MonkeyPatch):
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        "comfy_cli.command.custom_nodes.command.execute_cm_cli", lambda args, *a, **k: calls.append(args)
+    )
+    result = _invoke(["--json", "--where", "local", "node", "save-snapshot"])
+    assert calls, result.stdout
+
+
+@pytest.mark.parametrize("ambient", ["cloud", "deployment:dep-env-1"])
+def test_ambient_target_is_still_ignored(monkeypatch: pytest.MonkeyPatch, ambient):
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        "comfy_cli.command.custom_nodes.command.execute_cm_cli", lambda args, *a, **k: calls.append(args)
+    )
+    result = _invoke(["--json", "node", "save-snapshot"], env={"COMFY_WHERE": ambient})
+    assert calls, result.stdout
+
+
+@pytest.mark.parametrize("argv", [["node", "install", "--help"], ["launch", "--help"], ["manager", "--help"]])
+def test_help_is_not_refused(argv):
+    result = _invoke(["--where", "cloud", *argv])
+    assert result.exit_code == 0, result.stdout
+    assert "where_unsupported" not in result.stdout
+
+
+@pytest.mark.parametrize("leaf", ["registry-list", "validate", "pack", "publish", "init", "scaffold"])
+def test_target_independent_node_leaves_are_not_refused(leaf):
+    assert leaf not in where_module.MACHINE_LOCAL_NODE_COMMANDS
+    result = _invoke(["--where", "cloud", "node", leaf, "--help"])
+    assert result.exit_code == 0

@@ -595,6 +595,85 @@ def refuse_deployment_target(
     raise typer.Exit(code=1)
 
 
+#: Top-level commands that install, start, stop or configure the ComfyUI on
+#: this machine. An explicit global ``--where cloud`` or ``--where
+#: deployment:<id>`` cannot be honoured by them, so it is refused rather than
+#: silently run here (ROUTING-0025: no silent fallback to ``local``). Ambient
+#: targets (``COMFY_WHERE``, saved defaults) are still ignored.
+MACHINE_LOCAL_COMMANDS = frozenset({"install", "update", "launch", "stop", "standalone", "manager", "extension"})
+
+#: ``comfy node`` leaves that read or change this machine's custom nodes.
+#: The rest (``init``, ``scaffold``, ``pack``, ``publish``, ``validate``,
+#: ``registry-list``, ``check-compatibility``, ``deps-in-workflow``,
+#: ``update-cache``) do not depend on a run target.
+MACHINE_LOCAL_NODE_COMMANDS = frozenset(
+    {
+        "install",
+        "uninstall",
+        "update",
+        "enable",
+        "disable",
+        "fix",
+        "reinstall",
+        "registry-install",
+        "install-deps",
+        "restore-dependencies",
+        "restore-snapshot",
+        "save-snapshot",
+        "uv-sync",
+        "show",
+        "simple-show",
+        "deps",
+        "bisect",
+    }
+)
+
+
+#: ``ctx.meta`` key under which the root group records the unparsed subcommand argv.
+SUBCOMMAND_ARGS_META_KEY = "comfy_cli.subcommand_args"
+
+
+def _ctx_requests_help(ctx: Any) -> bool:
+    meta = getattr(ctx, "meta", None) or {}
+    remaining = meta.get(SUBCOMMAND_ARGS_META_KEY) or []
+    return "--help" in remaining
+
+
+def refuse_explicit_remote_flag(ctx: Any, *, command: str) -> None:
+    """Refuse an explicit global ``--where cloud|deployment:<id>`` on a machine-local command.
+
+    Only the global flag is checked: it is the one target a caller asked for
+    by name. ``--help`` and shell completion pass through.
+    """
+    flag = get_global_flag()
+    if not flag or getattr(ctx, "resilient_parsing", False) or _ctx_requests_help(ctx):
+        return
+    try:
+        target, _, raw = parse_target(flag, source="global_flag")
+    except ValueError:
+        return  # already refused by the root callback
+    if target is WhereTarget.LOCAL:
+        return
+    import typer
+
+    from comfy_cli.output import get_renderer
+
+    renderer = get_renderer()
+    renderer.where = None
+    details = refusal_details(command=command, target=raw, source="global_flag", supported=("local",))
+    # A group callback runs before the leaf's context exists, so the active
+    # click path names only the group; keep the leaf the caller typed.
+    details["command"] = command
+    renderer.error(
+        code="where_unsupported",
+        message=f"`{command}` acts on the ComfyUI installed on this machine and cannot run on {raw}",
+        hint="omit --where, or pass --where local",
+        details=details,
+        command=command,
+    )
+    raise typer.Exit(code=1)
+
+
 def ambient_deployment(
     *,
     command: str,
