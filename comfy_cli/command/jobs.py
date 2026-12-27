@@ -2191,7 +2191,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
     # 1. Existence probe, BEFORE mutating anything — the queue delete in step 2
     #    would erase the only evidence that a pending prompt ever existed.
     try:
-        queue = _http_get_json(f"{base}/queue")
+        queue = _http_get_json(f"{base}/api/queue")
         queue_reachable_pre = True
     except RuntimeError:
         queue = {}
@@ -2213,7 +2213,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
         # id into the path so a hostile value can't escape the segment — same
         # defense in depth as the cloud path.
         try:
-            history = _http_get_json(f"{base}/history/{urllib.parse.quote(prompt_id, safe='')}")
+            history = _http_get_json(f"{base}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
             found = isinstance(history, dict) and bool(history)
         except RuntimeError:
             # Unreachable is not "absent" — absence of evidence isn't evidence
@@ -2232,7 +2232,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
     # 2. Remove from the pending queue (no-op if not pending).
     queue_body = json.dumps({"delete": [prompt_id]}).encode("utf-8")
     queue_req = urllib.request.Request(
-        f"{base}/queue", data=queue_body, method="POST", headers={"Content-Type": "application/json"}
+        f"{base}/api/queue", data=queue_body, method="POST", headers={"Content-Type": "application/json"}
     )
     queue_ok = True
     try:
@@ -2252,7 +2252,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
     #    (missing it = silent cancel failure) or a different prompt can take
     #    over the running slot (interrupting it = cancelling A instead of B).
     try:
-        queue_now = _http_get_json(f"{base}/queue")
+        queue_now = _http_get_json(f"{base}/api/queue")
         queue_reachable = True
         if not isinstance(queue_now, dict):
             queue_now = {}
@@ -2266,7 +2266,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
 
     interrupt_ok = True
     if is_running:
-        interrupt_req = urllib.request.Request(f"{base}/interrupt", method="POST")
+        interrupt_req = urllib.request.Request(f"{base}/api/interrupt", method="POST")
         try:
             with plain_urlopen(interrupt_req, timeout=10) as resp:
                 _ = resp.read()
