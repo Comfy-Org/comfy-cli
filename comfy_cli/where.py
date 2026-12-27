@@ -631,11 +631,22 @@ MACHINE_LOCAL_NODE_COMMANDS = frozenset(
 )
 
 #: ``comfy model`` leaves that read or delete files in this machine's models
-#: folder. The rest either route by target themselves (``download``,
-#: ``list-folder(s)``, ``search``, ``show``, ``upload``) or read this
-#: machine's background-download records (``downloads``, ``download-status``,
-#: ``download-cancel``) and are left to a separate decision.
+#: folder. The rest route by target themselves (``download``,
+#: ``list-folder(s)``, ``search``, ``show``, ``upload``).
 MACHINE_LOCAL_MODEL_COMMANDS = frozenset({"list", "remove"})
+
+#: ``comfy model`` leaves that read or stop this machine's download records.
+#: A Comfy Cloud import keeps no record here: its task lives in Comfy Cloud,
+#: keyed on the user and the source url, so the way back to one is the same
+#: ``model download --where cloud`` again. A deployment downloads nothing.
+MACHINE_LOCAL_DOWNLOAD_RECORD_COMMANDS = frozenset({"downloads", "download-status", "download-cancel"})
+
+#: The hint a refused download-record leaf gives instead of the generic one.
+DOWNLOAD_RECORD_HINT = (
+    "download records are this machine's: omit --where, or pass --where local. "
+    "A Comfy Cloud import has no record here; run the same `comfy model download --where cloud --url <url> "
+    "--type <folder>` again to check on it (it re-attaches, it does not download twice)"
+)
 
 
 #: ``ctx.meta`` key under which the root group records the unparsed subcommand argv.
@@ -680,7 +691,7 @@ def _ctx_requests_help(ctx: Any) -> bool:
     return bool(opts.get("help"))
 
 
-def refuse_explicit_remote_flag(ctx: Any, *, command: str) -> None:
+def refuse_explicit_remote_flag(ctx: Any, *, command: str, hint: str = "omit --where, or pass --where local") -> None:
     """Refuse an explicit global ``--where cloud|deployment:<id>`` on a machine-local command.
 
     Only the global flag is checked: it is the one target a caller asked for
@@ -708,7 +719,7 @@ def refuse_explicit_remote_flag(ctx: Any, *, command: str) -> None:
     renderer.error(
         code="where_unsupported",
         message=f"`{command}` acts on the ComfyUI installed on this machine and cannot run on {raw}",
-        hint="omit --where, or pass --where local",
+        hint=hint,
         details=details,
         command=command,
     )

@@ -49,6 +49,10 @@ def _model_group(ctx: typer.Context) -> None:
 
     if ctx.invoked_subcommand in where_module.MACHINE_LOCAL_MODEL_COMMANDS:
         where_module.refuse_explicit_remote_flag(ctx, command=f"model {ctx.invoked_subcommand}")
+    elif ctx.invoked_subcommand in where_module.MACHINE_LOCAL_DOWNLOAD_RECORD_COMMANDS:
+        where_module.refuse_explicit_remote_flag(
+            ctx, command=f"model {ctx.invoked_subcommand}", hint=where_module.DOWNLOAD_RECORD_HINT
+        )
 
 
 workspace_manager = WorkspaceManager()
@@ -2829,6 +2833,7 @@ def download_status(
             message=f"No download with id {download_id!r}.",
             hint="list the known downloads with `comfy model downloads`",
             details={"id": download_id},
+            command="model download-status",
         )
         raise typer.Exit(code=1)
 
@@ -2885,6 +2890,7 @@ def download_cancel(
             message=f"No download with id {download_id!r}.",
             hint="list the known downloads with `comfy model downloads`",
             details={"id": download_id},
+            command="model download-cancel",
         )
         raise typer.Exit(code=1)
 
