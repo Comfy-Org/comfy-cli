@@ -6530,3 +6530,195 @@ def test_jobs_status_running_snapshot_writes_nothing(monkeypatch: pytest.MonkeyP
     after = jobs_state.read("still-running")
     assert after.status == "queued"
     assert after.updated_at == before.updated_at
+
+
+class _RefusingCloudClient(_FakeCloudClient):
+    """A cloud client whose status check of an accepted job is refused."""
+
+    def __init__(self, err):
+        super().__init__({})
+        self._err = err
+
+    def get_job_status(self, prompt_id):
+        raise self._err
+
+
+_PAYMENT_BODY = json.dumps({"error": {"type": "payment_required", "message": "Out of credits"}})
+_GOOGLE_BODY = json.dumps(
+    {"error": {"type": "payment_required", "reason": "google_sign_in_required", "message": "Sign in with Google"}}
+)
+_FREE_TIER_BODY = json.dumps({"error": {"type": "FREE_TIER_NOT_ALLOWED", "message": "Free plan cannot use API keys"}})
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "code"),
+    [
+        (402, _PAYMENT_BODY, "cloud_poll_payment_required"),
+        (402, _GOOGLE_BODY, "cloud_poll_payment_required"),
+        (401, "", "cloud_http_error"),
+        (403, _FREE_TIER_BODY, "cloud_api_key_not_allowed"),
+        (429, "", "cloud_rate_limited"),
+    ],
+)
+def test_refused_cloud_status_check_names_the_accepted_job(monkeypatch, capsys, status, body, code):
+    """A refused status check of an accepted cloud job is a refusal, not a comfy-cli bug.
+
+    Unhandled, the client's HTTPError reached the top-level handler as
+    ``internal_error`` "report as a comfy-cli bug", with no reason and no job id,
+    on `jobs status`, `jobs wait` and `jobs watch`, which all read this snapshot.
+    """
+    from comfy_cli import jobs_state
+    from comfy_cli.comfy_client import HTTPError
+    from comfy_cli.output.renderer import OutputMode, Renderer, set_renderer
+
+    jobs_state.write(jobs_state.new(prompt_id="job-s73-1", client_id="c", workflow="w", where="cloud"))
+    err = HTTPError(status, f"HTTP {status}", body)
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _RefusingCloudClient(err))
+    set_renderer(Renderer(mode=OutputMode.JSON, command="jobs status"))
+    with pytest.raises(typer.Exit) as exc:
+        jobs_mod._cloud_status_snapshot("job-s73-1")
+    assert exc.value.exit_code == 1
+    env = _last_json(capsys.readouterr().out)
+    assert env["ok"] is False
+    assert env["error"]["code"] == code
+    assert env["error"]["details"].get("prompt_id") == "job-s73-1" or "job-s73-1" in env["error"]["message"]
+    assert "nothing was queued" not in json.dumps(env)
+
+
+def _refused_check_envelope(monkeypatch, capsys, client, prompt_id):
+    from comfy_cli.output.renderer import OutputMode, Renderer, set_renderer
+
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: client)
+    set_renderer(Renderer(mode=OutputMode.JSON, command="jobs status"))
+    with pytest.raises(typer.Exit) as exc:
+        jobs_mod._cloud_status_snapshot(prompt_id)
+    assert exc.value.exit_code == 1
+    return _last_json(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("status", [402, 429])
+def test_refused_check_claims_acceptance_only_for_a_job_submitted_here(monkeypatch, capsys, status):
+    """`jobs status/wait/watch` take typed ids: a refused read does not show the job exists.
+
+    "accepted, do not re-run" is said only when this machine holds the submit
+    record `comfy run` writes; a typed id gets no such claim.
+    """
+    from comfy_cli import jobs_state
+    from comfy_cli.comfy_client import HTTPError
+
+    body = _PAYMENT_BODY if status == 402 else ""
+    typed = _refused_check_envelope(
+        monkeypatch, capsys, _RefusingCloudClient(HTTPError(status, f"HTTP {status}", body)), "typed-id"
+    )
+    assert "accepted" not in typed["hint"] and "already submitted" not in typed["hint"]
+    assert "re-run" not in typed["hint"]
+    if status == 402:
+        # `cloud_poll_payment_required` is registered as "the job was queued".
+        assert typed["code"] == "cloud_http_error"
+        assert typed["details"]["prompt_id"] == "typed-id"
+
+    jobs_state.write(jobs_state.new(prompt_id="ours", client_id="c", workflow="w", where="cloud"))
+    ours = _refused_check_envelope(
+        monkeypatch, capsys, _RefusingCloudClient(HTTPError(status, f"HTTP {status}", body)), "ours"
+    )
+    assert "accepted" in ours["hint"] or "already submitted" in ours["hint"]
+    if status == 402:
+        assert ours["code"] == "cloud_poll_payment_required"
+
+
+@pytest.mark.parametrize("status", [401, 402, 429])
+def test_refused_check_follow_up_keeps_the_cloud_target_and_project(monkeypatch, capsys, status):
+    """The suggested follow-up must ask the same place: `--where cloud` and the selected project."""
+    from comfy_cli.comfy_client import HTTPError
+
+    monkeypatch.setattr("comfy_cli.cloud_project._flag_value", "proj-7")
+    body = _PAYMENT_BODY if status == 402 else ""
+    err = _refused_check_envelope(
+        monkeypatch, capsys, _RefusingCloudClient(HTTPError(status, f"HTTP {status}", body)), "job-p"
+    )
+    assert "comfy jobs status job-p --where cloud --cloud-project proj-7" in err["hint"]
+    assert err["details"]["cloud_project"] == "proj-7"
+
+
+class _HistoryRefusingCloudClient(_FakeCloudClient):
+    """Status reads `completed`; the history read is refused."""
+
+    def __init__(self, err):
+        super().__init__({"status": "completed"})
+        self._err = err
+
+    def get_history(self, prompt_id):
+        raise self._err
+
+
+def test_refused_history_read_of_a_completed_job_is_a_refusal(monkeypatch, capsys):
+    """The completed branch's history read gets the same verdict as a refused status read."""
+    from comfy_cli import jobs_state
+    from comfy_cli.comfy_client import HTTPError
+
+    jobs_state.write(jobs_state.new(prompt_id="done-1", client_id="c", workflow="w", where="cloud"))
+    err = _refused_check_envelope(
+        monkeypatch, capsys, _HistoryRefusingCloudClient(HTTPError(402, "HTTP 402", _PAYMENT_BODY)), "done-1"
+    )
+    assert err["code"] == "cloud_poll_payment_required"
+    assert err["details"]["prompt_id"] == "done-1"
+
+
+def test_project_refusal_of_a_job_submitted_here_keeps_the_project(monkeypatch, capsys):
+    """A refused project for a known job must not advise dropping the project; a typed id keeps the generic advice."""
+    from comfy_cli import jobs_state
+    from comfy_cli.comfy_client import HTTPError
+
+    monkeypatch.setattr("comfy_cli.cloud_project._flag_value", "proj-7")
+    body = json.dumps({"code": "permission_denied", "message": "Not a member"})
+
+    typed = _refused_check_envelope(
+        monkeypatch, capsys, _RefusingCloudClient(HTTPError(403, "HTTP 403", body)), "typed"
+    )
+    assert typed["code"] == "cloud_project_refused"
+    assert "drop `--cloud-project`" in typed["hint"]
+    assert "already submitted" not in typed["hint"]
+
+    jobs_state.write(jobs_state.new(prompt_id="ours", client_id="c", workflow="w", where="cloud"))
+    ours = _refused_check_envelope(monkeypatch, capsys, _RefusingCloudClient(HTTPError(403, "HTTP 403", body)), "ours")
+    assert ours["code"] == "cloud_project_refused"
+    assert "already submitted" in ours["hint"]
+    assert "drop `--cloud-project`" not in ours["hint"].replace("do not drop the project", "")
+    assert "--cloud-project proj-7" in ours["hint"]
+
+
+def test_unreadable_submit_record_keeps_the_server_refusal(monkeypatch, capsys):
+    """An OSError reading the submit record (read-only config root) leaves the id unknown, not an internal error."""
+    from comfy_cli import jobs_state
+    from comfy_cli.comfy_client import HTTPError
+
+    def unreadable(prompt_id):
+        raise PermissionError("read-only config root")
+
+    monkeypatch.setattr(jobs_state, "read", unreadable)
+    err = _refused_check_envelope(
+        monkeypatch, capsys, _RefusingCloudClient(HTTPError(402, "HTTP 402", _PAYMENT_BODY)), "job-ro"
+    )
+    assert err["code"] == "cloud_http_error"
+    assert err["details"]["prompt_id"] == "job-ro"
+    assert "accepted" not in err["hint"]
+
+
+def test_refused_check_looks_up_the_id_the_server_was_sent(monkeypatch, capsys):
+    """`get_job_status` strips whitespace; the submit-record lookup must use the same id and never raise."""
+    from comfy_cli import jobs_state
+    from comfy_cli.comfy_client import HTTPError
+
+    jobs_state.write(jobs_state.new(prompt_id="ours", client_id="c", workflow="w", where="cloud"))
+    padded = _refused_check_envelope(
+        monkeypatch, capsys, _RefusingCloudClient(HTTPError(402, "HTTP 402", _PAYMENT_BODY)), "  ours  "
+    )
+    assert padded["code"] == "cloud_poll_payment_required"
+    assert padded["details"]["prompt_id"] == "ours"
+
+    # An id no submit record could carry is unknown, not an internal error.
+    odd = _refused_check_envelope(
+        monkeypatch, capsys, _RefusingCloudClient(HTTPError(402, "HTTP 402", _PAYMENT_BODY)), "a.b"
+    )
+    assert odd["code"] == "cloud_http_error"
+    assert "accepted" not in odd["hint"]
