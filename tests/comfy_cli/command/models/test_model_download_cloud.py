@@ -453,3 +453,38 @@ def test_a_task_poll_that_keeps_failing_does_not_show_the_token(monkeypatch, jso
 
     assert rc == 1 and env["error"]["details"]["status"] == 502
     assert "SECRET" not in json_renderer.machine_stream.getvalue() + json_renderer.pretty_stream.getvalue()
+
+
+@pytest.fixture
+def global_where():
+    from comfy_cli import where as where_module
+
+    yield where_module.set_global_flag
+    where_module.set_global_flag(None)
+
+
+def test_the_global_where_cloud_flag_imports_like_the_leaf_flag(monkeypatch, json_renderer, global_where):
+    """`comfy --where cloud model download` downloaded into the local models folder."""
+    global_where("cloud")
+    env, rc, cloud = _import(monkeypatch, json_renderer, ["--url", _HF_URL, "--type", "loras"], dict(_ROUTES))
+
+    assert rc == 0 and env["ok"] is True and env["where"] == "cloud"
+    assert cloud.calls[1] == ("POST", "/api/assets/download", {"source_url": _HF_URL, "tags": ["models", "loras"]})
+
+
+def test_the_global_where_cloud_flag_refuses_local_only_options(monkeypatch, json_renderer, global_where):
+    global_where("cloud")
+    args = ["--url", _HF_URL, "--type", "loras", "--filename", "x.safetensors"]
+    env, rc, cloud = _import(monkeypatch, json_renderer, args, {})
+
+    assert rc == 1 and env["error"]["code"] == "model_download_option_conflict"
+    assert cloud.calls == []
+
+
+def test_the_global_where_local_flag_stays_local(monkeypatch, json_renderer, global_where):
+    global_where("local")
+    monkeypatch.setattr(assets_library, "run_import", lambda *a, **k: pytest.fail("routed to cloud"))
+    env, rc, cloud = _import(monkeypatch, json_renderer, ["--url", "https://huggingface.co/org/repo"], {})
+
+    assert rc == 1 and env["error"]["code"] == "hf_not_a_file"
+    assert cloud.calls == []

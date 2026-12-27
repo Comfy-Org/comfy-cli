@@ -699,6 +699,10 @@ def _download_cloud_target(where: str | None, *, host: str | None = None, port: 
     """Keep the local default unless an explicit cloud flag or a deployment selects the library."""
     from comfy_cli import where as where_module
 
+    if where is None and where_module.get_global_flag() is not None:
+        # `comfy --where cloud model download` names the target as explicitly as
+        # the leaf's own flag; only ambient COMFY_WHERE/saved defaults stay local.
+        where = where_module.get_global_flag()
     if where is None:
         decision = where_module.ambient_deployment(
             command="model download", supported=("local", "cloud", "deployment"), host=host, port=port
