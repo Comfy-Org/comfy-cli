@@ -713,12 +713,19 @@ def _download_cloud_target(where: str | None, *, host: str | None = None, port: 
     """Keep the local default unless an explicit cloud flag or a deployment selects the library."""
     from comfy_cli import where as where_module
 
-    if where is None:
+    global_flag = where_module.get_global_flag()
+    if where is None and global_flag is None:
+        # Only ambient COMFY_WHERE/saved defaults stay local; `comfy --where cloud
+        # model download` names the target as explicitly as the leaf's own flag.
         decision = where_module.ambient_deployment(
             command="model download", supported=("local", "cloud", "deployment"), host=host, port=port
         )
         return decision.raw if decision else None
 
+    # resolve() reads the global flag itself when the leaf has none, so the
+    # refusal keeps naming `global_flag` as the source.
+    source = "flag" if where is not None else "global_flag"
+    raw = where if where is not None else global_flag
     try:
         decision = where_module.resolve(flag=where)
     except where_module.WhereUnsupportedError as exc:
@@ -732,10 +739,10 @@ def _download_cloud_target(where: str | None, *, host: str | None = None, port: 
             hint="use --where local or --where cloud",
             details=where_module.refusal_details(
                 command="model download",
-                target=where.strip() or where,
-                source="flag",
+                target=raw.strip() or raw,
+                source=source,
                 supported=("local", "cloud"),
-                extra={"where": where},
+                extra={"where": raw},
             ),
         ) from None
     except ValueError as e:
@@ -745,10 +752,10 @@ def _download_cloud_target(where: str | None, *, host: str | None = None, port: 
             hint="use --where local or --where cloud",
             details=where_module.refusal_details(
                 command="model download",
-                target=where.strip() or where,
-                source="flag",
+                target=raw.strip() or raw,
+                source=source,
                 supported=("local", "cloud"),
-                extra={"where": where},
+                extra={"where": raw},
             ),
         ) from None
     if decision.is_deployment:
@@ -3078,6 +3085,9 @@ def remove(
 ):
     """Remove one or more downloaded models, either by specifying them directly or through an interactive selection."""
     model_dir = get_workspace() / relative_path
+    if get_renderer().is_json():
+        _remove_json(model_dir, model_names, confirm)
+        return
     available_models = list_models(model_dir)
 
     if not available_models:
@@ -3126,6 +3136,70 @@ def remove(
         typer.echo("Deletion canceled.")
 
 
+def _remove_json(model_dir: pathlib.Path, model_names: list[str] | None, confirm: bool) -> None:
+    """`model remove` under `--json`: exactly one envelope on stdout, never a prompt.
+
+    The pretty path prints plain text and asks questions; under `--json` stdout
+    belongs to the envelope and nothing can answer a prompt. So the selection
+    prompt and the confirmation prompt become refusals, every name is accounted
+    for in `data`, and a call that deleted nothing exits 1 instead of 0, because
+    an exit-0 call with no envelope reads as a successful delete to a caller
+    that synthesizes success from the exit code.
+    """
+    renderer = get_renderer()
+    command = "model remove"
+    if not model_names:
+        renderer.error(
+            code="model_remove_needs_names",
+            message="`model remove` needs --model-names when nothing can answer the selection prompt.",
+            hint="list the files with `comfy --json model list`, then pass --model-names <path> --confirm",
+            details={"model_dir": str(model_dir), "missing": ["--model-names"]},
+            command=command,
+        )
+        raise typer.Exit(code=1)
+
+    model_dir_resolved = model_dir.resolve()
+    to_delete: list[tuple[str, pathlib.Path]] = []
+    invalid: list[str] = []
+    not_found: list[str] = []
+    for name in model_names:
+        model_path = (model_dir / name).resolve()
+        if not model_path.is_relative_to(model_dir_resolved):
+            invalid.append(name)
+        elif model_path.is_file():
+            to_delete.append((name, model_path))
+        else:
+            not_found.append(name)
+
+    details = {"model_dir": str(model_dir), "not_found": not_found, "invalid": invalid}
+    if not to_delete:
+        renderer.error(
+            code="model_remove_not_found",
+            message="None of the named models is a file under the model directory; nothing was deleted.",
+            hint="list the files with `comfy --json model list` and pass their `path` values",
+            details=details,
+            command=command,
+        )
+        raise typer.Exit(code=1)
+
+    if not confirm:
+        renderer.error(
+            code="model_remove_needs_confirm",
+            message="`model remove` needs --confirm when nothing can answer the confirmation prompt. "
+            "Nothing was deleted.",
+            hint="ask the person to approve deleting the files named, then pass --confirm",
+            details={**details, "would_delete": [str(path) for _, path in to_delete], "missing": ["--confirm"]},
+            command=command,
+        )
+        raise typer.Exit(code=1)
+
+    deleted = []
+    for _, model_path in to_delete:
+        model_path.unlink()
+        deleted.append(str(model_path))
+    renderer.emit({**details, "deleted": deleted}, command="model remove", changed=True)
+
+
 def list_models(path: pathlib.Path) -> list[pathlib.Path]:
     """List all model files recursively in the specified directory."""
     if not path.is_dir():
@@ -3150,6 +3224,23 @@ def list_command(
     """Display a list of all models currently downloaded in a table format."""
     model_dir = get_workspace() / relative_path
     models = list_models(model_dir)
+
+    renderer = get_renderer()
+    if renderer.is_json():
+        # `ui.display_table` writes to stdout, which belongs to the envelope here.
+        rows = []
+        for model in models:
+            rel = model.relative_to(model_dir)
+            rows.append(
+                {
+                    "name": model.name,
+                    "path": rel.as_posix(),
+                    "type": rel.parent.as_posix() if len(rel.parts) > 1 else "",
+                    "size_bytes": model.stat().st_size,
+                }
+            )
+        renderer.emit({"model_dir": str(model_dir), "models": rows}, command="model list")
+        return
 
     if not models:
         typer.echo("No models found.")
