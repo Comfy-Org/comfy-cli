@@ -332,7 +332,13 @@ def payment_required_error(
 
 
 def poll_payment_required_error(
-    prompt_id: str, status: int, body: str | None, details: dict, *, cloud_project: str | None = None
+    prompt_id: str,
+    status: int,
+    body: str | None,
+    details: dict,
+    *,
+    cloud_project: str | None = None,
+    accepted: bool = True,
 ) -> dict:
     """The envelope for a plan refusal (402) that arrives while polling an accepted job.
 
@@ -349,6 +355,10 @@ def poll_payment_required_error(
     project and report ``prompt_not_found``. A body whose ``error.reason`` is
     :data:`GOOGLE_SIGN_IN_REQUIRED` keeps the sign-in guidance of
     :func:`payment_required_error`.
+
+    ``accepted=False`` is a check of an id this machine did not submit (typed by
+    the user): the refusal does not prove such a job exists, so the hint names
+    the job without claiming it was submitted or forbidding a re-run.
     """
     import shlex
 
@@ -381,7 +391,8 @@ def poll_payment_required_error(
             f"{server_message or 'the account plan does not allow this'}"
         ),
         "hint": (
-            f"job {prompt_id} was already submitted, so do not re-run it: this is not throttling, so retrying the "
+            (f"job {prompt_id} was already submitted, so do not re-run it: " if accepted else "")
+            + "this is not throttling, so retrying the "
             f"poll will not help; {unblock} check the job with `{status_command}`"
         ),
         "details": out_details,
@@ -430,10 +441,20 @@ def free_tier_refusal(operation: str, status: int, body: str | None, details: di
     return free_tier_api_key_error(operation, server_message, details)
 
 
-def project_refusal_error(status: int, body: str | None, details: dict, *, is_cloud: bool, redact=None) -> dict | None:
+def project_refusal_error(
+    status: int,
+    body: str | None,
+    details: dict,
+    *,
+    is_cloud: bool,
+    redact=None,
+    submitted_prompt_id: str | None = None,
+) -> dict | None:
     """The ``cloud_project_refused`` envelope fields when a Cloud ``body`` refuses the selected project, else None.
 
     ``redact`` scrubs the decoded server message (see :func:`comfy_cli.cloud_project.refusal`).
+    ``submitted_prompt_id`` names a job known to be accepted in that project, so the
+    advice keeps the project instead of dropping it.
     """
     from comfy_cli.cloud_project import get_project_id, refusal
 
@@ -441,7 +462,7 @@ def project_refusal_error(status: int, body: str | None, details: dict, *, is_cl
     refused = refusal(status, body, redact) if project_id else None
     if refused is None:
         return None
-    return cloud_project_refused_error(project_id, *refused, details)
+    return cloud_project_refused_error(project_id, *refused, details, submitted_prompt_id=submitted_prompt_id)
 
 
 def peek_project_refusal(
@@ -514,6 +535,7 @@ def emit_status_error(
     is_cloud: bool,
     submitted_prompt_id: str | None = None,
     cloud_project: str | None = None,
+    submission_known: bool = True,
 ) -> None:
     """Emit the envelope for a cloud HTTP status that has no caller-specific code.
 
@@ -536,9 +558,15 @@ def emit_status_error(
     ``cloud_poll_payment_required``, which names the job instead of promising
     nothing was queued, and ``cloud_project`` (the project the job was
     submitted to, if any) keeps its follow-up command asking that project.
+    ``submission_known=False`` says that id was typed rather than submitted
+    here, so the 402 hint does not claim the job was accepted.
     """
     project_error = project_refusal_error(
-        status, scope_body if scope_body is not None else details.get("body"), details, is_cloud=is_cloud
+        status,
+        scope_body if scope_body is not None else details.get("body"),
+        details,
+        is_cloud=is_cloud,
+        submitted_prompt_id=submitted_prompt_id if submission_known else None,
     )
     if project_error is not None:
         renderer.error(**project_error)
@@ -557,15 +585,19 @@ def emit_status_error(
     cause = _refusal_cause({"body": scope_body if scope_body is not None else details.get("body")})
     if status == 402:
         if submitted_prompt_id:
-            renderer.error(
-                **poll_payment_required_error(
-                    submitted_prompt_id,
-                    402,
-                    scope_body if scope_body is not None else details.get("body"),
-                    details,
-                    cloud_project=cloud_project,
-                )
+            envelope = poll_payment_required_error(
+                submitted_prompt_id,
+                402,
+                scope_body if scope_body is not None else details.get("body"),
+                details,
+                cloud_project=cloud_project,
+                accepted=submission_known,
             )
+            if not submission_known:
+                # ``cloud_poll_payment_required`` is registered as "the job was
+                # queued"; a refused read of a typed id does not establish that.
+                envelope["code"] = "cloud_http_error"
+            renderer.error(**envelope)
             return
         renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details, cause))
         return

@@ -622,6 +622,26 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "ask the person to approve uploading the file named, then pass `--yes --expected-sha256 <sha256>`",
     ),
     ErrorCode(
+        "model_remove_needs_names",
+        "`model remove` was run under `--json` without `--model-names`, where nothing can answer its "
+        "selection prompt. Nothing was deleted. `details.model_dir` is the directory it would have listed.",
+        "list the files with `comfy --json model list`, then pass --model-names <path> --confirm",
+    ),
+    ErrorCode(
+        "model_remove_not_found",
+        "`model remove` under `--json` found none of the names in `--model-names` as a file under the model "
+        "directory, so nothing was deleted. `details.not_found` lists names that are not files there and "
+        "`details.invalid` names that resolve outside it.",
+        "list the files with `comfy --json model list` and pass their `path` values",
+    ),
+    ErrorCode(
+        "model_remove_needs_confirm",
+        "`model remove` was run under `--json` without `--confirm`, where nothing can answer its confirmation "
+        "prompt. Nothing was deleted. `details.would_delete` lists the files it would have deleted; "
+        "`details.not_found` and `details.invalid` the names it would have skipped.",
+        "ask the person to approve deleting the files named, then pass --confirm",
+    ),
+    ErrorCode(
         "asset_upload_refused",
         "Comfy Cloud refused a model upload; the message is the server's. `details.server_code` is its "
         "code, e.g. FEATURE_DISABLED (uploads are off for this workspace), MODEL_STORAGE_LIMIT_REACHED "
