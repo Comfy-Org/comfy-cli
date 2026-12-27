@@ -49,8 +49,9 @@ ComfyUI instance when a deployment cannot serve a call.
   ignore ambient deployment targets without error, falling through to remaining
   non-deployment defaults before auto-detect.
 - Commands that act on the ComfyUI installed on this machine (`install`,
-  `update`, `launch`, `stop`, `standalone`, `manager *`, `extension *`, and the
-  `node` leaves that read or change installed packs) refuse an explicit global
+  `update`, `launch`, `stop`, `standalone`, `outdated`, `manager *`,
+  `extension *`, `model list`, `model remove`, and the `node` leaves that read
+  or change installed packs) refuse an explicit global
   `--where cloud` or `--where deployment:<id>` with `where_unsupported`
   (`supported: [local]`) instead of running locally. An ambient target is still
   ignored, as above.

@@ -600,7 +600,9 @@ def refuse_deployment_target(
 #: deployment:<id>`` cannot be honoured by them, so it is refused rather than
 #: silently run here (ROUTING-0025: no silent fallback to ``local``). Ambient
 #: targets (``COMFY_WHERE``, saved defaults) are still ignored.
-MACHINE_LOCAL_COMMANDS = frozenset({"install", "update", "launch", "stop", "standalone", "manager", "extension"})
+MACHINE_LOCAL_COMMANDS = frozenset(
+    {"install", "update", "launch", "stop", "standalone", "manager", "extension", "outdated"}
+)
 
 #: ``comfy node`` leaves that read or change this machine's custom nodes.
 #: The rest (``init``, ``scaffold``, ``pack``, ``publish``, ``validate``,
@@ -627,6 +629,13 @@ MACHINE_LOCAL_NODE_COMMANDS = frozenset(
         "bisect",
     }
 )
+
+#: ``comfy model`` leaves that read or delete files in this machine's models
+#: folder. The rest either route by target themselves (``download``,
+#: ``list-folder(s)``, ``search``, ``show``, ``upload``) or read this
+#: machine's background-download records (``downloads``, ``download-status``,
+#: ``download-cancel``) and are left to a separate decision.
+MACHINE_LOCAL_MODEL_COMMANDS = frozenset({"list", "remove"})
 
 
 #: ``ctx.meta`` key under which the root group records the unparsed subcommand argv.

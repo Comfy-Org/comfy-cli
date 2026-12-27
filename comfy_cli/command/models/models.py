@@ -41,6 +41,16 @@ logger = logging.getLogger(__name__)
 
 app = typer.Typer()
 
+
+@app.callback()
+def _model_group(ctx: typer.Context) -> None:
+    """Refuse an explicit remote --where on leaves that act on this machine's models folder."""
+    from comfy_cli import where as where_module
+
+    if ctx.invoked_subcommand in where_module.MACHINE_LOCAL_MODEL_COMMANDS:
+        where_module.refuse_explicit_remote_flag(ctx, command=f"model {ctx.invoked_subcommand}")
+
+
 workspace_manager = WorkspaceManager()
 config_manager = ConfigManager()
 

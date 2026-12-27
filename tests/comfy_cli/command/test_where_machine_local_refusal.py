@@ -117,3 +117,32 @@ def test_help_after_a_positional_is_still_cli_help():
     result = _invoke(["--where", "cloud", "launch", "extra-arg", "--help"])
     assert result.exit_code == 0, result.stdout
     assert "where_unsupported" not in result.stdout
+
+
+@pytest.mark.parametrize("target", ["cloud", "deployment:dep-1"])
+@pytest.mark.parametrize(
+    ("argv", "command"),
+    [
+        (["model", "list"], "model list"),
+        (["model", "remove", "--model-names", "checkpoints/keep.safetensors", "--confirm"], "model remove"),
+        (["outdated"], "outdated"),
+    ],
+)
+def test_models_folder_and_outdated_refuse_an_explicit_remote_target(tmp_path, argv, command, target):
+    # `--where cloud model remove` deleted the file in this machine's models folder.
+    ws = tmp_path / "ws"
+    (ws / "models" / "checkpoints").mkdir(parents=True)
+    kept = ws / "models" / "checkpoints" / "keep.safetensors"
+    kept.write_bytes(b"")
+    (ws / "main.py").write_text("")
+    result = _invoke(["--json", "--workspace", str(ws), "--where", target, *argv])
+    assert result.exit_code == 1, result.stdout
+    err = json.loads(result.stdout)["error"]
+    assert err["code"] == "where_unsupported"
+    assert err["details"]["command"] == command
+    assert kept.exists()
+
+
+@pytest.mark.parametrize("leaf", ["list-folders", "search", "show", "download", "upload"])
+def test_target_routed_model_leaves_are_not_refused_here(leaf):
+    assert leaf not in where_module.MACHINE_LOCAL_MODEL_COMMANDS
