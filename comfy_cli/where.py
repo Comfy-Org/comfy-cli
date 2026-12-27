@@ -660,8 +660,18 @@ def _ctx_requests_help(ctx: Any) -> bool:
         import click
 
         cmd = ctx.command.get_command(ctx, name)
-        sub = click.Context(cmd, info_name=name, parent=ctx, resilient_parsing=True)
-        opts, _, _ = cmd.make_parser(sub).parse_args(leaf_args)
+        parent = ctx
+        while True:
+            sub = click.Context(cmd, info_name=name, parent=parent, resilient_parsing=True)
+            opts, rest, _ = cmd.make_parser(sub).parse_args(leaf_args)
+            if opts.get("help") or not hasattr(cmd, "get_command") or not rest:
+                break
+            # A group's parser stops at its subcommand's name; follow it so
+            # `manager disable --help` is read by the leaf that owns it.
+            name, leaf_args, parent = rest[0], rest[1:], sub
+            cmd = cmd.get_command(sub, name)
+            if cmd is None:
+                return False
     except Exception:
         # Unparseable argv: the leaf will report the usage error itself.
         # Only a --help before the `--` separator counts.

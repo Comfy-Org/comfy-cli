@@ -92,6 +92,26 @@ def test_help_is_not_refused(argv):
     assert "where_unsupported" not in result.stdout
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [["manager", "disable", "--help"], ["extension", "list", "--help"], ["node", "bisect", "start", "--help"]],
+)
+def test_help_on_a_nested_leaf_is_not_refused(argv):
+    # A group's parser stops at the nested leaf's name; its --help is still help.
+    result = _invoke(["--where", "cloud", *argv])
+    assert result.exit_code == 0, result.stdout
+    assert "where_unsupported" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("argv", "command"), [(["manager", "disable"], "manager"), (["extension", "list"], "extension")]
+)
+def test_a_nested_leaf_without_help_is_still_refused(argv, command):
+    result = _invoke(["--json", "--where", "cloud", *argv])
+    assert result.exit_code == 1, result.stdout
+    assert json.loads(result.stdout)["error"]["code"] == "where_unsupported"
+
+
 @pytest.mark.parametrize("leaf", ["registry-list", "validate", "pack", "publish", "init", "scaffold"])
 def test_target_independent_node_leaves_are_not_refused(leaf):
     assert leaf not in where_module.MACHINE_LOCAL_NODE_COMMANDS
