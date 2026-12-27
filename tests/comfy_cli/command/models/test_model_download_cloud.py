@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -471,7 +472,14 @@ class _Interrupt:
         return {"id": _TASK, "status": "running"}
 
 
-@pytest.mark.parametrize(("how", "exit_code"), [("SIGINT", 130), ("SIGTERM", 143)])
+@pytest.mark.parametrize(
+    ("how", "exit_code"),
+    [
+        ("SIGINT", 130),
+        # On Windows os.kill(SIGTERM) is TerminateProcess: it would end the test run, not raise.
+        pytest.param("SIGTERM", 143, marks=pytest.mark.skipif(sys.platform == "win32", reason="no catchable SIGTERM")),
+    ],
+)
 def test_an_interrupted_wait_names_the_task_and_how_to_resume(monkeypatch, json_renderer, how, exit_code):
     import signal
 
