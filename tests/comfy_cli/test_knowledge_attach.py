@@ -616,6 +616,38 @@ class TestCaps:
         assert k["models"] == []
         assert "capabilities_available" in k
 
+    def test_a_typed_model_row_too_long_is_shortened_not_dropped(self, monkeypatch):
+        """Searching for a model by name used to return no row when that row was
+        over the ceiling by itself. The vocabulary still outlives the row's tails."""
+        full = _attach(queries=["testvid"])["knowledge"]
+        assert [m["id"] for m in full["models"]] == ["testvid"] and full["picks"] == []
+        monkeypatch.setattr(knowledge, "MAX_BLOCK_BYTES", knowledge._block_bytes(full) - 1)
+        k = _attach(queries=["testvid"])["knowledge"]
+        assert knowledge._block_bytes(k) <= knowledge.MAX_BLOCK_BYTES
+        assert k["hit_ids"] == ["testvid"]
+        assert k["models"][0]["trimmed"] is True
+        assert k["models"][0]["best_for"] == full["models"][0]["best_for"]
+        assert k["capabilities_available"] == full["capabilities_available"]
+
+    def test_named_model_survives_byte_limit_before_listed_law_row(self, monkeypatch):
+        both = _attach(queries=["lipco-3"], models=["testvid"])["knowledge"]
+        monkeypatch.setattr(knowledge, "MAX_BLOCK_BYTES", knowledge._block_bytes(both) - 1)
+        k = _attach(queries=["lipco-3"], models=["testvid"])["knowledge"]
+        assert k["hit_ids"] == ["lipco-3"]
+        assert knowledge._block_bytes(k) <= knowledge.MAX_BLOCK_BYTES
+
+    def test_named_model_survives_count_limit_before_reverse_match(self, monkeypatch):
+        monkeypatch.setattr(knowledge, "MAX_MODELS", 1)
+        k = _attach(queries=["lipco-3"], nodes=["TestvidImage2VideoNode"])["knowledge"]
+        assert k["hit_ids"] == ["lipco-3"]
+
+    def test_typed_rows_past_the_first_are_dropped_before_the_first_is_shortened(self, monkeypatch):
+        both = _attach(queries=["testvid", "lipco-3"])["knowledge"]
+        assert [m["id"] for m in both["models"]] == ["testvid", "lipco-3"]
+        monkeypatch.setattr(knowledge, "MAX_BLOCK_BYTES", knowledge._block_bytes(both) - 1)
+        k = _attach(queries=["testvid", "lipco-3"])["knowledge"]
+        assert k["models"] == both["models"][:1]
+
     def test_byte_ceiling_can_empty_the_block(self, monkeypatch):
         monkeypatch.setattr(knowledge, "MAX_BLOCK_BYTES", 10)
         assert "knowledge" not in _attach(queries=["testvid"])
