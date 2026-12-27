@@ -1418,7 +1418,7 @@ def _add_model_fits(bundle: Bundle, block: dict) -> None:
             del entry["fits"]
 
 
-def _fit(block: dict, *, keep_row: bool = False) -> None:
+def _fit(block: dict, *, keep_row: bool = False, trim_row: bool = False) -> None:
     """Drop whole entries until the block fits MAX_BLOCK_BYTES.
 
     Read alongside :func:`_hit_ids`, which names what survives each pass.
@@ -1426,6 +1426,9 @@ def _fit(block: dict, *, keep_row: bool = False) -> None:
     Models first, then picks, and ``capabilities_available`` last: it is the
     only thing that tells an agent which search terms reach a ranked table, so
     it outlives the answers to the current query.
+
+    ``trim_row`` is for a query that named a model. The last row is then
+    shortened before it is dropped, still ahead of the picks and the vocabulary.
 
     ``keep_row`` is for a call that named a template and asked for nothing
     else. Its first model row is the whole answer, and the search
@@ -1450,6 +1453,10 @@ def _fit(block: dict, *, keep_row: bool = False) -> None:
             if _trim_row(block["models"][0]):
                 continue
         if block["models"]:
+            # A row can exceed the ceiling by itself, so popping the last one
+            # would answer a query that names the model with nothing.
+            if trim_row and len(block["models"]) == 1 and _trim_row(block["models"][0]):
+                continue
             block["models"].pop()
         elif block["picks"]:
             block["picks"].pop()
@@ -1599,6 +1606,7 @@ def attach(
         # misses the name, and a curator ranking gaps needs to see FLF2V.
         uncurated = [q for q in query_list if _lookup(bundle, [q]) == ([], [])]
         query_resolved = bool(model_hits or cap_hits)
+        query_named_model = bool(model_hits)
         listed_hits, listed_caps = _lookup(bundle, [m for m in models if isinstance(m, str) and m.strip()])
         seen = {mid for mid, _ in model_hits}
         for mid, matched_on in listed_hits:
@@ -1674,7 +1682,7 @@ def attach(
         matched_ids = _hit_ids(block)
         # A call that named a template and typed no query asked about that one
         # template, so its row is kept ahead of the search vocabulary.
-        _fit(block, keep_row=template_answered and not query_list)
+        _fit(block, keep_row=template_answered and not query_list, trim_row=query_named_model)
         if _block_bytes(block) > MAX_BLOCK_BYTES:
             # Terms long enough to overrun on their own, after _fit shed all it
             # can. The record is the last thing left to give up.
