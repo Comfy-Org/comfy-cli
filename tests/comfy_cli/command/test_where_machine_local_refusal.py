@@ -93,3 +93,27 @@ def test_target_independent_node_leaves_are_not_refused(leaf):
     assert leaf not in where_module.MACHINE_LOCAL_NODE_COMMANDS
     result = _invoke(["--where", "cloud", "node", leaf, "--help"])
     assert result.exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("argv", "command"),
+    [
+        (["launch", "--", "--help"], "launch"),
+        (["launch", "--background", "--", "--help"], "launch"),
+        (["node", "install", "x", "--", "--help"], "node install"),
+    ],
+)
+def test_a_forwarded_help_token_is_not_cli_help(argv, command):
+    # After `--` the token is an argument for ComfyUI or a node name, so the
+    # explicit remote target is still refused rather than run here.
+    result = _invoke(["--json", "--where", "cloud", *argv])
+    assert result.exit_code == 1, result.stdout
+    err = json.loads(result.stdout)["error"]
+    assert err["code"] == "where_unsupported"
+    assert err["details"]["command"] == command
+
+
+def test_help_after_a_positional_is_still_cli_help():
+    result = _invoke(["--where", "cloud", "launch", "extra-arg", "--help"])
+    assert result.exit_code == 0, result.stdout
+    assert "where_unsupported" not in result.stdout

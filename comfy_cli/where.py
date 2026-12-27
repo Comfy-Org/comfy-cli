@@ -634,9 +634,31 @@ SUBCOMMAND_ARGS_META_KEY = "comfy_cli.subcommand_args"
 
 
 def _ctx_requests_help(ctx: Any) -> bool:
+    """True when the subcommand's own parser would read ``--help`` as its help flag.
+
+    A raw token test is not enough: ``launch -- --help`` forwards ``--help``
+    to ComfyUI, and an option may take ``--help`` as its value.
+    """
     meta = getattr(ctx, "meta", None) or {}
-    remaining = meta.get(SUBCOMMAND_ARGS_META_KEY) or []
-    return "--help" in remaining
+    remaining = list(meta.get(SUBCOMMAND_ARGS_META_KEY) or [])
+    if "--help" not in remaining:
+        return False
+    name = getattr(ctx, "invoked_subcommand", None)
+    try:
+        # The root group records its argv; a nested group sees the same list,
+        # so the leaf's arguments start after the leaf's own name.
+        leaf_args = remaining[remaining.index(name) + 1 :]
+        import click
+
+        cmd = ctx.command.get_command(ctx, name)
+        sub = click.Context(cmd, info_name=name, parent=ctx, resilient_parsing=True)
+        opts, _, _ = cmd.make_parser(sub).parse_args(leaf_args)
+    except Exception:
+        # Unparseable argv: the leaf will report the usage error itself.
+        # Only a --help before the `--` separator counts.
+        head = remaining[: remaining.index("--")] if "--" in remaining else remaining
+        return "--help" in head
+    return bool(opts.get("help"))
 
 
 def refuse_explicit_remote_flag(ctx: Any, *, command: str) -> None:
