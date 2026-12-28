@@ -22,7 +22,10 @@ import urllib.request
 import uuid
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from comfy_cli.deployment_target import DeploymentContext
 
 import typer
 
@@ -30,7 +33,7 @@ from comfy_cli import jobs_state
 from comfy_cli.comfy_client import Client, Unauthenticated, extract_output_entries, extract_text_outputs
 from comfy_cli.credentials import DataPlaneToken
 from comfy_cli.host_port import report_usage_error, validate_host
-from comfy_cli.http import NoRedirectHandler, build_http_only_opener
+from comfy_cli.http import NoRedirectHandler, build_http_only_opener, same_origin
 from comfy_cli.http import target_auth_headers as _auth_headers
 from comfy_cli.output import get_renderer
 from comfy_cli.output import rprint as pprint
@@ -71,8 +74,9 @@ def _default_out_dir() -> str:
 # ---------------------------------------------------------------------------
 
 
-# Stripped on every download redirect so auth never crosses origins.
-_AUTH_HEADERS_TO_STRIP = frozenset({"authorization", "x-api-key", "x-comfy-api-key", "cookie"})
+# Stripped on every download redirect so auth, and the cloud project it is
+# scoped to, never cross origins.
+_AUTH_HEADERS_TO_STRIP = frozenset({"authorization", "x-api-key", "x-comfy-api-key", "cookie", "x-comfy-project-id"})
 _MAX_REDIRECTS = 5
 
 
@@ -400,6 +404,31 @@ def _upload_file(path: Path, target: Any, *, overwrite: bool) -> dict:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+def upload_deployment_input(path: Path, context: DeploymentContext, *, command: str) -> dict[str, Any]:
+    """Resolve an explicitly requested input by hash on the validated deployment host."""
+    from comfy_cli import where
+    from comfy_cli.command.deploy_types import server_shape_error
+    from comfy_cli.deploy_api_errors import DeployAPIError
+    from comfy_cli.deploy_assets import AssetResolveRequest, DeployAssetClient
+
+    client = DeployAssetClient(context.endpoint_origin, context.token)
+    try:
+        resolved = client.resolve_asset(AssetResolveRequest(path, path.name))
+        asset_id = resolved.asset.get("id")
+        if not isinstance(asset_id, str) or not asset_id:
+            raise server_shape_error("the deployment returned an asset without an id")
+    except DeployAPIError as exc:
+        where.emit_deployment_preflight_error(
+            get_renderer(), exc, decision=context.decision, command=command, catalog_result=context.catalog
+        )
+        raise typer.Exit(code=1) from exc
+    return {
+        "name": resolved.asset.get("file_path") or path.name,
+        "asset_id": asset_id,
+        "uploaded": bool(resolved.uploaded),
+    }
+
+
 def execute_upload(
     files: list[str],
     *,
@@ -407,6 +436,7 @@ def execute_upload(
     overwrite: bool = False,
     host: str | None = None,
     port: int | None = None,
+    deployment: DeploymentContext | None = None,
 ) -> list[str]:
     """Upload one or more local files to the ComfyUI server's input directory.
 
@@ -436,12 +466,8 @@ def execute_upload(
             host = validate_host(host)
         if port is not None and not (1 <= port <= 65535):
             raise typer.BadParameter(f"invalid port: {port} is out of range (1-65535)")
-    target = resolve_target(where=where, host=host, port=port)
-    # Same defence-in-depth as the validation above: ``cmdline.upload`` already
-    # stamps the renderer with its own resolved target (it has to — its
-    # `host_flag_cloud` rejection fires before we're called), but a direct
-    # caller like comfy-mcp never goes through that path, so stamp here too.
-    renderer.where = target.kind
+    target = None if deployment else resolve_target(where=where, host=host, port=port)
+    renderer.where = target.kind if target else None
 
     uploads: list[dict[str, Any]] = []
     cloud_names: list[str] = []
@@ -469,7 +495,10 @@ def execute_upload(
             )
             raise typer.Exit(code=1)
         try:
-            result = _upload_file(path, target, overwrite=overwrite)
+            if deployment:
+                result = upload_deployment_input(path, deployment, command="upload")
+            else:
+                result = _upload_file(path, target, overwrite=overwrite)
         except urllib.error.HTTPError as e:
             status = e.code
             renderer.error(
@@ -514,6 +543,7 @@ def execute_upload(
             {
                 "local_path": str(path.resolve()),
                 "cloud_name": cloud_name,
+                **({"asset_id": result["asset_id"], "uploaded": result["uploaded"]} if deployment else {}),
                 "subfolder": subfolder,
                 "type": file_type,
             }
@@ -523,7 +553,12 @@ def execute_upload(
         if renderer.is_pretty():
             pprint(f"✓ uploaded {filename} → {cloud_name} ({file_type})")
 
-    renderer.emit({"uploads": uploads}, command="upload")
+    payload = {"uploads": uploads}
+    if deployment:
+        from comfy_cli.where import attach_deployment_target_fields
+
+        attach_deployment_target_fields(payload, decision=deployment.decision, catalog_result=deployment.catalog)
+    renderer.emit(payload, command="upload")
     return cloud_names
 
 
@@ -1031,7 +1066,7 @@ def execute_download(
             item_counters=item_counters,
             short_id=short_id,
             is_local_job=is_local_job,
-            auth_hdrs=auth_hdrs,
+            auth_hdrs=auth_hdrs if same_origin(url, target.base_url) else {},
             renderer=renderer,
         )
         saved_files.append(entry)

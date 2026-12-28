@@ -61,18 +61,50 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login || github.event.issue.user.login }}
           BASE_ALLOWLIST: action@github.com,actions-user,ampagent,claude,comfy-pr-bot,GitHub Action,github-actions,github-actions[bot],Glary Bot,Glary-Bot,*[bot]
-        # For each commit emit the GitHub login when the author/committer email resolves to a GitHub account
-        # otherwise fall back to the raw git name.
+        # Emit only identities GitHub itself resolved to an account. A commit's git
+        # `name` is free-form metadata chosen by whoever made the commit, so it is
+        # attacker-controlled on a `pull_request_target` PR; a login is not.
         run: |
-          if ! commit_authors=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}/commits" --paginate \
-            --jq '.[] | (.author.login // .commit.author.name // empty), (.committer.login // .commit.committer.name // empty)'); then
+          if ! commit_logins=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}/commits" --paginate \
+            --jq '.[] | (.author.login // empty), (.committer.login // empty)'); then
             echo "Failed to fetch pull request commits" >&2
             exit 1
           fi
-          # A raw git name is committer-controlled. One containing `*` or `,`
-          # would inject a wildcard or extra entries into this comma-separated
-          # list, so drop it; that committer then has to sign like anyone else.
-          others=$(printf '%s\n' "$commit_authors" | sort -u | grep -vix "${PR_AUTHOR}" | grep -v '[*,]' | paste -sd, - || true)
+          # Why logins only, and never the git `name` fallback this step used to have:
+          # the CLA action splits `allowlist` on "," and turns any entry containing "*"
+          # into an unanchored regex, so a derived name of "*" matched every committer
+          # and satisfied the CLA with no signature. Filtering those two characters was
+          # not enough. The action also `.trim()`s each entry, and JS `trim()` strips
+          # Unicode whitespace such as U+00A0, which `grep -vix` does not treat as equal
+          # to the author -- so a commit name of "<author>\u00A0" survived the author
+          # filter and then trimmed back to the author's own login inside the action.
+          # More fundamentally, ANY accepted name is an allowlist entry, so an author
+          # committing under an email not linked to their account was allowlisted by
+          # their ordinary display name and never had to sign.
+          #
+          # A login cannot contain ",", "*" or whitespace, and GitHub assigns it rather
+          # than the committer, so restricting to resolved logins closes all three at
+          # once. An unresolved identity now contributes nothing, which means the CLA
+          # action sees an unsigned committer and asks for a signature: the safe default.
+          #
+          # `|| true` is load-bearing on both greps: the default shell is `bash -e`, an
+          # assignment takes the exit status of its command substitution, and each grep
+          # exits 1 on a legitimate PR -- the author filter when the author is the only
+          # committer, the charset filter when nothing resolved. It also keeps this step
+          # working if the shell is ever changed to `bash -eo pipefail`.
+          resolved=$(printf '%s\n' "$commit_logins" | sed '/^$/d' | sort -u)
+          candidates=$(printf '%s\n' "$resolved" | grep -vix "${PR_AUTHOR}" || true)
+          # Defense in depth: accept only a syntactically valid GitHub login, so a future
+          # change to the jq above cannot reintroduce free-form text into the allowlist.
+          others=$(printf '%s\n' "$candidates" | grep -xE '[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9]){0,38}' | paste -sd, - || true)
+          # Say that nothing resolved, never which values were skipped. A skipped value
+          # is attacker-controlled and this is a `pull_request_target` job, so echoing
+          # one into a workflow command would let a crafted name inject annotations:
+          # "%0A"/"%0D" escapes are decoded by the runner, and an interior raw CR can
+          # start a further command such as `::add-mask::` or `::stop-commands::`.
+          if [ -z "$resolved" ]; then
+            echo "::notice::No commit author or committer resolved to a GitHub account; the CLA check will ask for a signature."
+          fi
           if [ -n "$others" ]; then
             echo "allowlist=${BASE_ALLOWLIST},${others}" >> "$GITHUB_OUTPUT"
           else

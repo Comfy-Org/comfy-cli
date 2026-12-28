@@ -63,6 +63,8 @@ class Renderer:
     _throttle: dict[str, float] = field(default_factory=dict, repr=False)
     _envelope_emitted: bool = field(default=False, repr=False)
     _exit_code: int = field(default=0, repr=False)
+    # Set only after a routed command has resolved a deployment. One renderer per invocation.
+    deployment_receipt: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
     def pretty_stream(self) -> TextIO:
@@ -396,6 +398,15 @@ class Renderer:
         changed: bool | None,
         error: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
+        if self.deployment_receipt:
+            where = None
+            if isinstance(data, dict):
+                data = {**data, **self.deployment_receipt}
+            if error:
+                error = {
+                    **error,
+                    "details": {"phase": "preflight", **(error.get("details") or {}), **self.deployment_receipt},
+                }
         env: dict[str, Any] = {
             # Contract discriminator + version first: NDJSON consumers pick
             # out the final line by `type` and negotiate shape on `schema`.

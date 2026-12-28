@@ -155,7 +155,7 @@ def test_release_surface_replaces_version_and_uses_one_target_spelling() -> None
 
     # Then
     assert "version" not in command.commands
-    assert set(release.commands) == {"create", "ls", "show", "logs", "manifest", "delete"}
+    assert set(release.commands) == {"create", "ls", "show", "logs", "manifest", "catalog", "delete"}
     assert {"--target", "--follow", "-f"} <= options
     assert options.isdisjoint({"--os", "--gpu"})
 
@@ -2271,6 +2271,7 @@ def test_stopped_log_follow_reads_after_terminal_status_on_the_wire(
         assert terminal["ok"] is True
         assert terminal["data"] == {
             "releaseId": "release-1",
+            "release": "release:release-1",
             "os": "linux",
             "gpu": "cpu",
             "log": expected_log,

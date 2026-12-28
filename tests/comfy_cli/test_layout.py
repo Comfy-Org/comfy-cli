@@ -882,3 +882,165 @@ def test_mixed_height_unwired_batches_keep_rows_and_wrap():
     assert right - left <= layout._WRAP_W
     rects = [layout.occupied(n["pos"], n["size"]) for n in wf["nodes"]]
     assert not any(layout._overlaps(a, b, 0) for i, a in enumerate(rects) for b in rects[i + 1 :])
+
+
+@pytest.mark.parametrize("flow", [2, 8], ids=["beside-flow", "below-flow"])
+def test_mixed_height_loose_nodes_in_a_wired_batch_keep_rows_level(flow):
+    # #1227 review: loose columns stacked by their own heights, so a tall node pushed
+    # its column's next node out of line with the rest of that row.
+    sizes = {"Tall": [270, 598], "Short": [270, 138]}
+
+    class _NoCatalog:
+        def node(self, _ct):
+            return None
+
+        def widget_order(self, _ct):
+            return []
+
+    specs = [{"op": "add_node", "class_type": "Short", "as": f"c{i}"} for i in range(flow)]
+    specs += [{"op": "add_node", "class_type": "Tall" if i == 1 else "Short", "as": f"l{i}"} for i in range(9)]
+    specs += [{"op": "connect", "from": f"c{i}.o0", "to": f"c{i + 1}.i0"} for i in range(flow - 1)]
+    out = layout.assign_positions({"nodes": []}, _NoCatalog(), specs, unknown_size_resolver=sizes.get)
+    ys = [s["at"][1] for s in out if s.get("op") == "add_node" and s["as"].startswith("l")]
+    assert len(set(ys)) == 2
+
+
+# --- dynamic-combo nodes: planner footprint == persisted footprint ------------------
+# Most partner nodes pick their model with a dynamic combo. add_node sizes and persists
+# such a node with the default option's sub-widgets expanded; the planner used to count
+# only the selector, so it reserved 48-72px too little height and stacked the next node
+# over the lower rows.
+
+
+def _seedream_graph():
+    import json
+    from pathlib import Path
+
+    from comfy_cli.cql.engine import Graph
+
+    fixture = Path(__file__).parent / "fixtures" / "object_info_bytedance_seedream_v2.json"
+    object_info = json.loads(fixture.read_text(encoding="utf-8"))
+    object_info["ImageSink"] = {
+        "input": {"required": {"images": ["IMAGE"], "more": ["IMAGE"]}},
+        "output": [],
+        "output_name": [],
+        "name": "ImageSink",
+        "display_name": "ImageSink",
+        "category": "test",
+        "output_node": True,
+    }
+    return Graph.from_object_info(object_info)
+
+
+def test_planner_sizes_a_dynamic_combo_node_like_add_node_persists_it():
+    from comfy_cli import workflow_ops
+
+    graph = _seedream_graph()
+    cls = "ByteDanceSeedreamNodeV2"
+    assert len(graph.widget_order_default(cls)) > len(graph.widget_order(cls)), (
+        "precondition: the fixture's dynamic combo expands sub-widgets on a fresh node"
+    )
+    _, op = workflow_ops.add_node({"nodes": [], "links": [], "last_node_id": 0, "last_link_id": 0}, graph, cls)
+    persisted = op["node"]["size"]
+
+    # Two Seedream nodes feeding one sink share depth 0, so they stack in one column.
+    specs = [
+        {"op": "add_node", "class_type": cls, "as": "a"},
+        {"op": "add_node", "class_type": cls, "as": "b"},
+        {"op": "add_node", "class_type": "ImageSink", "as": "s"},
+        {"op": "connect", "from": "a.0", "to": "s.images"},
+        {"op": "connect", "from": "b.0", "to": "s.more"},
+    ]
+    out = layout.assign_positions({"nodes": []}, graph, specs)
+    a, b = out[0]["at"], out[1]["at"]
+    assert a[0] == b[0], f"precondition: same-depth nodes share a column, got {a} and {b}"
+    upper, lower = sorted((a, b), key=lambda p: p[1])
+    gap = (lower[1] - layout.TITLE_H) - (upper[1] + persisted[1])
+    assert gap >= layout.ROW_GAP, f"stacked partner nodes must clear ROW_GAP at their saved size; got {gap}px"
+
+
+@pytest.mark.parametrize("flow,loose", [(3, 6), (3, 9), (4, 4), (4, 16)])
+def test_wide_block_after_loose_rows_beside_a_flow_stays_inside_wrap_width(flow, loose):
+    # #1244: loose columns beside a flow wrap into rows that start right of the flow. The
+    # last loose row was the whole anchor row, so its left edge sat mid-graph and a wide
+    # next block went beside it (or wrapped to it) and ended past _WRAP_W, even with
+    # uniform heights. The wrap now measures from the leftmost row stacked above.
+    sizes = {"S": [270, 138], "W": [2020, 138]}
+
+    class _NoCatalog:
+        def node(self, _ct):
+            return None
+
+        def widget_order(self, _ct):
+            return []
+
+    specs = [{"op": "add_node", "class_type": "S", "as": f"c{i}"} for i in range(flow)]
+    specs += [{"op": "add_node", "class_type": "S", "as": f"l{i}"} for i in range(loose)]
+    specs += [{"op": "connect", "from": f"c{i}.o0", "to": f"c{i + 1}.i0"} for i in range(flow - 1)]
+    wf: dict = {"nodes": []}
+    for batch in (specs, [{"op": "add_node", "class_type": "W", "as": "w"}]):
+        out = layout.assign_positions(wf, _NoCatalog(), batch, unknown_size_resolver=sizes.get)
+        for s in out:
+            if s.get("op") == "add_node":
+                wf["nodes"].append({"id": len(wf["nodes"]) + 1, "pos": s["at"], "size": sizes[s["class_type"]]})
+    left = min(n["pos"][0] for n in wf["nodes"])
+    right = max(n["pos"][0] + n["size"][0] for n in wf["nodes"])
+    assert right - left <= layout._WRAP_W
+    assert wf["nodes"][-1]["pos"][0] == left  # the wide block starts a new row at the left edge
+    rects = [layout.occupied(n["pos"], n["size"]) for n in wf["nodes"]]
+    assert not any(layout._overlaps(a, b, 0) for i, a in enumerate(rects) for b in rects[i + 1 :])
+
+
+def test_free_spot_wraps_to_the_left_edge_of_the_rows_stacked_above():
+    # Row 1: a flow node at x=0 and a loose node one column gap right of it. Row 2: one
+    # loose node under the loose one. A 2020px block cannot fit beside it, so it wraps to
+    # x=0, not to the loose column at x=350.
+    seed = [_node(1, (0, 0), (270, 138)), _node(2, (350, 0), (270, 138)), _node(3, (350, 208), (270, 138))]
+    x, _ = layout.free_spot(seed, 2020)
+    assert x == 0
+    # A small block still goes beside the last node.
+    assert layout.free_spot(seed, 210)[0] == 350 + 270 + layout.COL_GAP
+
+
+def test_free_spot_walks_up_past_a_short_node_in_a_level_row():
+    # #1261 review: row 1 is a 300px-tall flow node, a 58px node and a 300px node, tops
+    # level. The anchor sits under the short node, 282px below its bottom but one row gap
+    # below the row's tallest node, so row 1 still counts and the wrap starts at x=0.
+    seed = [
+        _node(1, (0, 0), (270, 300)),
+        _node(2, (350, 0), (270, 58)),
+        _node(3, (700, 0), (270, 300)),
+        _node(4, (350, 370), (270, 58)),
+    ]
+    assert layout.free_spot(seed, 2020)[0] == 0
+
+
+def test_free_spot_counts_a_row_above_that_ends_just_left_of_the_anchor_row():
+    # #1261 review: the row above ends one column gap left of the anchor row; it is
+    # still the row above, so a 2020px block wraps to its left edge.
+    seed = [_node(1, (0, 0), (270, 138)), _node(2, (350, 208), (270, 138))]
+    assert layout.free_spot(seed, 2020)[0] == 0
+
+
+def test_free_spot_keeps_the_anchor_row_edge_under_a_stack_already_past_the_wrap():
+    # #1261 review: a hand-built stack wider than _WRAP_W must not pull a small node off
+    # the anchor's row toward its far-left edge.
+    seed = [
+        _node(1, (-3000, 0), (270, 138)),
+        *[_node(i + 2, (-3000 + 350 * (i + 1), 0), (270, 138)) for i in range(9)],
+        _node(20, (500, 208), (270, 138)),
+    ]
+    assert layout.free_spot(seed, 210) == (500 + 270 + layout.COL_GAP, 208)
+
+
+def test_free_spot_accounts_for_rows_beyond_the_first_32():
+    seed = [
+        _node(1, (0, 0), (270, 138)),
+        *[_node(i + 2, (350, 208 * i), (270, 138)) for i in range(34)],
+    ]
+    assert layout.free_spot(seed, 2020) == (0, 208 * 34)
+
+
+def test_free_spot_keeps_anchor_row_when_upper_row_extends_past_both_edges():
+    seed = [_node(1, (-1000, 0), (4000, 138)), _node(2, (1000, 208), (270, 138))]
+    assert layout.free_spot(seed, 210) == (1000 + 270 + layout.COL_GAP, 208)

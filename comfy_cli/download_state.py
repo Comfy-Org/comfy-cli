@@ -92,6 +92,15 @@ STATE_SCHEMA = "download-state/1"
 
 STATE_DIRNAME = ".comfy-downloads"
 
+# Moves the per-download state directory out of the workspace, for installs
+# whose workspace the invoking user cannot write (a system-wide ComfyUI owned
+# by a service user, comfy-cli#1285). Like CLAIMS_DIR_ENV it names a PARENT:
+# the state still lives in a `.comfy-downloads` leaf beneath it, because
+# `claim_holder_state_file` only trusts a record pointer inside a directory of
+# that name. A relative or empty value is ignored rather than resolved against
+# the current directory, which a background worker does not share.
+STATE_DIR_ENV = "COMFY_DOWNLOAD_STATE_DIR"
+
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 ACTIVE_STATUSES = frozenset({"starting", "downloading"})
 
@@ -130,9 +139,34 @@ def new_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def state_override() -> Path | None:
+    """The parent named by ``$COMFY_DOWNLOAD_STATE_DIR``, or None when unset or relative.
+
+    ``~`` is expanded, as :data:`CLAIMS_DIR_ENV` does.
+    """
+    override = os.path.expanduser(os.environ.get(STATE_DIR_ENV, "").strip())
+    if override and Path(override).is_absolute():
+        return Path(override)
+    return None
+
+
+def state_base(workspace: Path) -> Path:
+    """Where download state lives, without creating it.
+
+    ``$COMFY_DOWNLOAD_STATE_DIR/.comfy-downloads`` when that variable holds an
+    absolute path, else ``<workspace>/.comfy-downloads``.
+    """
+    override = state_override()
+    if override is not None:
+        return override / STATE_DIRNAME
+    return Path(workspace) / STATE_DIRNAME
+
+
 def state_dir(workspace: Path) -> Path:
-    """Return ``<workspace>/.comfy-downloads`` and ensure it exists, owner-only."""
-    base = Path(workspace) / STATE_DIRNAME
+    """Return :func:`state_base` and ensure it exists, owner-only."""
+    base = state_base(workspace)
+    if state_override() is not None and sys.platform != "win32":
+        return _ensure_override_leaf(base)
     base.mkdir(parents=True, exist_ok=True, mode=STATE_DIR_MODE)
     if sys.platform != "win32":
         # mkdir's mode is masked by the umask, and the directory may predate
@@ -140,6 +174,67 @@ def state_dir(workspace: Path) -> Path:
         with contextlib.suppress(OSError):
             base.chmod(STATE_DIR_MODE)
     return base
+
+
+def _ensure_override_leaf(base: Path) -> Path:
+    """Create a private override leaf; validate it before restoring owner permissions."""
+    base.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(FileExistsError):
+        base.mkdir(mode=STATE_DIR_MODE)
+    # The override may live in a shared parent, and the directory at this path
+    # may have been replaced since mkdir returned. Validate it through a
+    # descriptor that cannot follow a symlink, and only then restore owner
+    # permissions the umask removed (umask 0200 would leave it 0500 and every
+    # state write would fail). A shared replacement is refused untouched.
+    try:
+        fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if isinstance(exc, NotADirectoryError) or exc.errno == errno.ELOOP:
+            raise _foreign_state_dir_error(base) from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise _foreign_state_dir_error(base)
+        if stat.S_IMODE(st.st_mode) != STATE_DIR_MODE:
+            os.fchmod(fd, STATE_DIR_MODE)
+    finally:
+        os.close(fd)
+    # The path must still name the directory that was validated.
+    current = os.lstat(base)
+    if (current.st_dev, current.st_ino) != (st.st_dev, st.st_ino):
+        raise _foreign_state_dir_error(base)
+    return base
+
+
+def _checked_state_base(workspace: Path) -> Path:
+    """:func:`state_base` for readers, refusing a foreign override leaf without creating it."""
+    base = state_base(workspace)
+    if state_override() is not None and sys.platform != "win32" and os.path.lexists(base):
+        _refuse_foreign_state_dir(base)
+    return base
+
+
+def _refuse_foreign_state_dir(base: Path) -> None:
+    """Refuse an override leaf another user could read or rewrite.
+
+    The override parent is the user's choice and may be shared (``/tmp``), so a
+    ``.comfy-downloads`` already there may be someone else's directory or a
+    symlink to one. Its records hold presigned URLs, and a forged record would
+    steer the worker's ``dest`` and ``download-cancel``'s pid. The in-workspace
+    default is not checked: a service-owned workspace is the normal case there.
+    """
+    st = os.lstat(base)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise _foreign_state_dir_error(base)
+
+
+def _foreign_state_dir_error(base: Path) -> PermissionError:
+    return PermissionError(
+        errno.EACCES,
+        f"{STATE_DIR_ENV} state directory is not a private directory owned by the current user",
+        str(base),
+    )
 
 
 def state_path(workspace: Path, download_id: str) -> Path:
@@ -366,6 +461,8 @@ def claims_dir(fallback_state_dir: Path | None = None) -> Path:
     if sys.platform != "win32":
         with contextlib.suppress(OSError):
             base.chmod(STATE_DIR_MODE)
+        if state_override() is not None:
+            _refuse_foreign_state_dir(base)
     return base
 
 
@@ -928,8 +1025,11 @@ def _sort_key(state: DownloadState) -> tuple[str, str]:
 
 
 def list_all(workspace: Path) -> list[DownloadState]:
-    """Every readable state file, newest ``started_at`` first."""
-    base = Path(workspace) / STATE_DIRNAME
+    """Every readable state file, newest ``started_at`` first.
+
+    Raises :class:`PermissionError` when the override leaf is not the user's own.
+    """
+    base = _checked_state_base(workspace)
     if not base.is_dir():
         return []
     states = [s for s in (read_path(p) for p in sorted(base.glob("*.json"))) if s is not None]
@@ -1131,12 +1231,20 @@ def prune(workspace: Path) -> int:
     # `mkdir`, and the sweep's record and lock calls can raise too. That `OSError`
     # would escape `prune` and land in a download, which is exactly what the
     # contract above promises never happens.
-    default_dir = Path(workspace) / STATE_DIRNAME
+    # The override leaf is validated before any sweep: the sweep resolves claim
+    # payloads against it, and a foreign leaf is left entirely alone.
+    try:
+        base = _checked_state_base(workspace)
+    except OSError:
+        return 0
     with contextlib.suppress(OSError):
-        _sweep_claims(workspace_claims_dir(workspace), default_dir, sweep_tmp=True)
+        _sweep_claims(workspace_claims_dir(workspace), base, sweep_tmp=True)
     with contextlib.suppress(OSError):
-        _sweep_claims(global_state_dir(), default_dir)
-    base = Path(workspace) / STATE_DIRNAME
+        _sweep_claims(global_state_dir(), base)
+    if state_override() is not None:
+        # `claims_dir`'s fallback when the global directory is unavailable.
+        with contextlib.suppress(OSError):
+            _sweep_claims(base / CLAIMS_DIRNAME, base)
     try:
         if not base.is_dir():
             return 0

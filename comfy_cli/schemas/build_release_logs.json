@@ -8,6 +8,13 @@
   "additionalProperties": true,
   "properties": {
     "releaseId": {"type": "string", "description": "The release the log belongs to."},
+    "release": {"type": "string", "pattern": "^release:.+", "description": "The release, as release:<id>."},
+    "tail": {
+      "type": "object",
+      "required": ["lines", "omittedLines"],
+      "description": "Present with --tail: `log` holds only the last `lines` lines (at most 64 KiB), and `omittedLines` were left out.",
+      "properties": {"lines": {"type": "integer", "minimum": 1}, "omittedLines": {"type": "integer", "minimum": 0}}
+    },
     "os": {"type": "string", "enum": ["linux", "windows", "mac"]},
     "gpu": {"type": "string", "enum": ["nvidia", "amd", "cpu", "mps"]},
     "log": {"type": "string"},

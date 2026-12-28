@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import re
 import shlex
+from contextvars import ContextVar
 from typing import Annotated, Any
 
 import typer
@@ -49,29 +51,65 @@ IncludeDeprecatedOpt = Annotated[
 # ---------------------------------------------------------------------------
 
 
-def _resolved_where(where: str | None) -> str:
-    """Apply the full precedence chain: per-command flag > env > config > default."""
+_NODES_SUPPORTED = ("local", "cloud", "deployment")
+_ACTIVE_NODES_DECISION: ContextVar[Any] = ContextVar("comfy_active_nodes_decision", default=None)
+
+
+def _nodes_command_name() -> str:
     from comfy_cli import where as where_module
 
-    # Mirror comfy_cli.target.resolve_target()'s defensive fallback: a corrupt
-    # config must not take the whole `comfy nodes *` surface down with a
-    # traceback before the structured renderer ever runs (resolve_default reads
-    # the persisted where_default defensively for the same reason).
+    cmd = where_module.active_command_name("nodes")
+    if cmd and cmd != "nodes" and not cmd.startswith("nodes "):
+        return f"nodes {cmd}"
+    return cmd or "nodes"
+
+
+def _resolve_nodes_decision(where: str | None, *, command: str = "nodes"):
+    from comfy_cli import where as where_module
+
     try:
-        decision = where_module.resolve_default(flag=where)
+        return where_module.resolve_default(flag=where)
+    except where_module.WhereUnsupportedError as exc:
+        raise where_module.where_error_exit(exc, command=command, supported=_NODES_SUPPORTED) from exc
     except ValueError:
-        # An invalid persisted where_default shouldn't be fatal; fall back to
-        # the flag (if valid) or auto-detect with the bad config value dropped.
         try:
-            decision = where_module.resolve(flag=where, config_value=None)
+            return where_module.resolve(flag=where, config_value=None)
         except ValueError as exc:
-            # The flag/env/project value itself is bad, so dropping the config
-            # changed nothing and no further fallback can make it valid. Emit
-            # the shared `where_invalid` envelope and exit, exactly as
-            # `resolve_default_or_exit` does for the non-recovering verbs —
-            # a machine consumer must read `error.code`, not a stack trace.
-            raise where_module.where_invalid_exit(exc) from exc
-    return decision.target.value  # "local" | "cloud"
+            raise where_module.where_error_exit(exc, command=command, supported=_NODES_SUPPORTED) from exc
+
+
+def _resolved_where(where: str | None) -> str:
+    """Apply the full precedence chain: per-command flag > global flag > env > project > config > default."""
+    cmd = _nodes_command_name()
+    decision = _resolve_nodes_decision(where, command=cmd)
+    return decision.target.value  # "local" | "cloud" | "deployment"
+
+
+def _attach_nodes_target_fields(payload: dict[str, Any]) -> None:
+    from comfy_cli import where as where_module
+    from comfy_cli.cql.loader import last_deployment_catalog
+
+    decision = _ACTIVE_NODES_DECISION.get()
+    if decision is not None and decision.is_deployment:
+        where_module.attach_deployment_target_fields(
+            payload,
+            decision=decision,
+            catalog_result=last_deployment_catalog(),
+        )
+
+
+def _nodes_error_details(base: dict[str, Any], *, decision: Any = None) -> dict[str, Any]:
+    from comfy_cli import where as where_module
+    from comfy_cli.cql.loader import last_deployment_catalog
+
+    active = decision if decision is not None else _ACTIVE_NODES_DECISION.get()
+    if active is not None and active.is_deployment:
+        return where_module.deployment_preflight_details(
+            active,
+            catalog_result=last_deployment_catalog(),
+            extra=base,
+        )
+    return base
 
 
 def _get_graph(
@@ -83,27 +121,59 @@ def _get_graph(
 ) -> Graph:
     """Load the Graph for ``comfy nodes`` commands.
 
-    Routing follows the standard precedence: explicit ``--where`` > env
-    (``COMFY_WHERE``) > config (``where_default``) > local default. The
-    ``--input <path>`` flag short-circuits everything (offline mode). For a
-    live local target the address is resolved with ``resolve_host_port`` —
-    ``--host``/``--port`` > ``COMFY_LOCAL_URL`` > ``config.background`` >
-    127.0.0.1:8188 — so discovery reads the same server ``comfy run`` submits to.
-
-    ``on_stale``, if provided, is forwarded to ``resilient_load_object_info``
-    and fired when a stale-cache fallback occurs (see loader for signature).
+    Routing follows the standard precedence: explicit ``--where`` > global
+    ``--where`` > env (``COMFY_WHERE``) > project > config (``where_default``) >
+    local default.
     """
+    from comfy_cli import where as where_module
     from comfy_cli.cql import model_assets
+    from comfy_cli.cql.loader import clear_last_deployment_catalog, last_deployment_catalog, resilient_load_object_info
+    from comfy_cli.deploy_api_errors import DeployAPIError
 
+    _ACTIVE_NODES_DECISION.set(None)
+    clear_last_deployment_catalog()
     model_assets.use_where(where)
-    mode = _resolved_where(where)
-    # Every `comfy nodes` verb routes through here, so this is the one place
-    # the target is decided — stamp it on the renderer so the envelopes emitted
-    # downstream (the `cql_no_graph` error below included) carry `where`
-    # instead of `null`. `--input` reads a dump instead of talking to the
-    # backend, but `mode` still says which catalog the dump is interpreted as,
-    # which is what `where` reports (see the field's schema description).
-    get_renderer().where = mode
+    cmd = _nodes_command_name()
+    decision = _resolve_nodes_decision(where, command=cmd)
+    _ACTIVE_NODES_DECISION.set(decision)
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command=cmd, supported=_NODES_SUPPORTED
+    )
+    mode = decision.target.value
+    get_renderer().where = decision.envelope_where
+    if decision.is_deployment:
+        try:
+            raw = resilient_load_object_info(
+                mode=decision.raw,
+                host=host,
+                port=port,
+                input_path=input_path,
+                on_stale=on_stale,
+            )
+            graph = Graph.from_object_info(raw)
+            graph._try_default_annotations()
+            return graph
+        except DeployAPIError as e:
+            where_module.emit_deployment_preflight_error(
+                get_renderer(),
+                e,
+                decision=decision,
+                command=cmd,
+                catalog_result=last_deployment_catalog(),
+            )
+            raise typer.Exit(code=1) from e
+        except LoadError as e:
+            renderer = get_renderer()
+            hint, details = load_error_envelope_fields(
+                e, "pass --input <path>, or check the deployment Release catalogue"
+            )
+            renderer.error(
+                code="cql_no_graph",
+                message=str(e),
+                hint=hint,
+                details=_nodes_error_details(dict(details or {}), decision=decision),
+            )
+            raise typer.Exit(code=1) from e
     # Resolve the local server the same way `comfy run` / `comfy jobs` do —
     # flag > COMFY_LOCAL_URL > config.background > 127.0.0.1:8188. `resolve_target`
     # deliberately skips the `config.background` step (other callers must not
@@ -132,8 +202,6 @@ def _get_graph(
         # Live fetch goes through the resilient loader: auto-cache on success,
         # refresh-and-retry once, then fall back to the last cached dump (with
         # a stderr warning) when the server/session is briefly unreachable.
-        from comfy_cli.cql.loader import resilient_load_object_info
-
         raw = resilient_load_object_info(
             mode=mode,
             host=host,
@@ -398,6 +466,7 @@ def ls_cmd(
         catalog_nodes={m.id for m in graph.all_nodes()},
         qualified=any(payload["filter"].values()),
     )
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes ls")
 
 
@@ -480,7 +549,7 @@ def show_cmd(
                     "pick a real node class from `comfy nodes search <text>`; a UI-only node on an existing "
                     "canvas is only read (print/ls-nodes), never added"
                 ),
-                details={"requested": name, "ui_only": True},
+                details=_nodes_error_details({"requested": name, "ui_only": True}),
             )
             raise typer.Exit(code=1)
         if _UUID_RE.match(name.strip()):
@@ -492,23 +561,39 @@ def show_cmd(
                 ),
                 hint=(
                     "inspect the instance's editable inputs with `comfy workflow slots <file>` / `ls-nodes`; "
-                    "interior nodes are addressed `<instance>/<interior>` and written with `set-widget`."
+                    "interior nodes are addressed `<instance>:<interior>` and written with `set-widget`."
                 ),
-                details={"requested": name, "subgraph_id": True},
+                details=_nodes_error_details({"requested": name, "subgraph_id": True}),
             )
             raise typer.Exit(code=1)
         # Surface near-matches so the agent can self-correct from the error.
+        from comfy_cli.cql.loader import last_deployment_catalog
+
         all_names = [n.id for n in graph.all_nodes()]
         close = difflib.get_close_matches(name, all_names, n=5, cutoff=0.6)
+        dep_cat = last_deployment_catalog()
+        active_decision = _ACTIVE_NODES_DECISION.get()
+        if (
+            active_decision is not None
+            and active_decision.is_deployment
+            and dep_cat is not None
+            and dep_cat.coverage != "complete"
+        ):
+            miss_msg = (
+                f"Node class {name!r} has no schema in the Release catalogue "
+                f"(coverage: {dep_cat.coverage}); the deployment may still serve it."
+            )
+        else:
+            miss_msg = f"Node class {name!r} not found in the loaded environment."
         renderer.error(
             code="node_not_found",
-            message=f"Node class {name!r} not found in the loaded environment.",
+            message=miss_msg,
             hint=(
                 f"did you mean: {', '.join(close)}?"
                 if close
                 else "run `comfy nodes ls` or `comfy nodes search <text>` to find available classes."
             ),
-            details={"requested": name, "close_matches": close},
+            details=_nodes_error_details({"requested": name, "close_matches": close}),
         )
         raise typer.Exit(code=1)
 
@@ -522,6 +607,7 @@ def show_cmd(
                 "message": f"served from cache ({_stale['source']}): {_stale['reason']}",
             }
         ]
+    _attach_nodes_target_fields(payload)
 
     if select is not None:
         from comfy_cli.selector import emit_selected
@@ -594,11 +680,122 @@ def _all_tokens_in(tokens: list[str], field: str) -> bool:
     return True
 
 
+# Words that say nothing about which node is meant. Dropped only when ranking
+# partial matches; a query that matches in full never reaches this list.
+_PARTIAL_STOPWORDS = frozenset(
+    "a an and any as at be by can do for from get how i in into is it me my need node nodes of on or "
+    "please some that the this to use using want which with".split()
+)
+
+# Partial rows are suggestions, so the list stays short even under a large --limit.
+_PARTIAL_MATCH_MAX = 10
+
+
+_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
+
+
+def _partial_words(text: str) -> frozenset[str]:
+    """The words of a class name or a sentence, lowercased, plus each pair of
+    neighbours joined, so 'openpose' finds ``OpenPose`` and '4k' finds ``4K``."""
+    words = [w.lower() for w in _WORD_RE.findall(text)]
+    return frozenset(words) | {a + b for a, b in zip(words, words[1:])}
+
+
+# Endings that leave a word's meaning: 'upscaling', 'upscaler' and 'upscales'
+# are all 'upscal'. Longest first, so 'ings' is tried before 's'.
+_PARTIAL_ENDINGS = ("ings", "ing", "ers", "er", "ed", "es", "s", "e")
+
+
+def _stem(word: str) -> str:
+    """The word without one known ending, when at least four letters remain."""
+    for ending in _PARTIAL_ENDINGS:
+        if word.endswith(ending) and len(word) - len(ending) >= 4:
+            return word[: -len(ending)]
+    return word
+
+
+def _same_word(token: str, word: str) -> bool:
+    """Equal, or the same stem with another ending ('upscaling', 'upscaler').
+
+    Substrings are fine when every word of a query must match. Here one word can
+    decide, so 'ken' in ``RefTokens``, 'swap' in ``Swapcase`` and 'text' in
+    'texture' are noise: only a known ending may differ.
+    """
+    return token == word or (len(token) >= 4 and len(word) >= 4 and _stem(token) == _stem(word))
+
+
+def _partial_matches(
+    tokens: list[str], catalog: list[Any], spelled_as: list[str] | None = None
+) -> list[tuple[Any, list[str]]]:
+    """Nodes matching at least half of the query's meaningful words, best first,
+    each with the words it matched. When none do, nodes named for a rare one.
+
+    Words are weighted by rarity across the catalog, so in 'kling lipsync video'
+    a node matching the rare 'kling' and 'lipsync' outranks one matching the
+    common 'video'. A word no node contains counts towards the half that must
+    match: it is a real part of the request that nothing here answers.
+    """
+    # Catalog words are split from names without separators ('OpenPose' gives
+    # 'open', 'pose' and 'openpose'), so 'open-pose' is matched as 'openpose'.
+    # matched_words reports each word as the caller wrote it: spelled_as holds
+    # the query's words before lowercasing, one per token.
+    original = spelled_as if spelled_as is not None and len(spelled_as) == len(tokens) else tokens
+    spelled: dict[str, str] = {}
+    for t, as_written in zip(tokens, original):
+        joined = re.sub(r"[-_./]+", "", t)
+        if t not in _PARTIAL_STOPWORDS and joined:
+            spelled.setdefault(joined, as_written)
+    words = list(spelled)
+    if len(words) < 2:
+        return []
+    fields = [
+        (m, _partial_words(m.id), _partial_words(m.display_name), _partial_words(f"{m.description} {m.category or ''}"))
+        for m in catalog
+    ]
+    hits: list[tuple[Any, list[tuple[str, int]]]] = []
+    seen_in: dict[str, int] = dict.fromkeys(words, 0)
+    for m, name_w, display_w, rest_w in fields:
+        matched = []
+        for w in words:
+            # A name says what a node is; a description may only mention the word.
+            strength = next(
+                (
+                    s
+                    for s, field in ((3, name_w), (2, display_w), (1, rest_w))
+                    if w in field or any(_same_word(w, f) for f in field)
+                ),
+                0,
+            )
+            if strength:
+                matched.append((w, strength))
+                seen_in[w] += 1
+        if matched:
+            hits.append((m, matched))
+    needed = (len(words) + 1) // 2
+    # Descriptions mention plenty in passing, so a node named for something the
+    # query asked for comes before any that only describe it.
+    named = [(m, matched) for m, matched in hits if any(strength > 1 for _, strength in matched)]
+    near = [(m, matched) for m, matched in named if len(matched) >= needed] or [
+        (m, matched) for m, matched in hits if len(matched) >= needed
+    ]
+    if not near:
+        # 'openpose skeleton detector': one word is enough when it is rare
+        # enough in the catalog to be the subject of the query.
+        rare = {w for w in words if 0 < seen_in[w] <= max(1, len(catalog) // 100)}
+        near = [(m, matched) for m, matched in named if any(w in rare and s > 1 for w, s in matched)]
+    ranked = []
+    for m, matched in near:
+        score = sum(math.log(1 + len(catalog) / seen_in[w]) * (1 + strength / 3) for w, strength in matched)
+        ranked.append((-score, m.id, m, [spelled[w] for w, _ in matched]))
+    ranked.sort(key=lambda r: (r[0], r[1]))
+    return [(m, matched) for _, _, m, matched in ranked]
+
+
 @app.command(
     "search",
     help=(
         "Search node classes by name, display name, category, or description "
-        "(case-insensitive, word-order-independent; falls back to close-name matches)."
+        "(case-insensitive, word-order-independent; falls back to partial, then close-name matches)."
     ),
 )
 @tracking.track_command("nodes")
@@ -606,7 +803,9 @@ def search_cmd(
     query: Annotated[
         str,
         typer.Argument(
-            help=("Text to search for (case-insensitive, word-order-independent; falls back to close-name matches).")
+            help=(
+                "Text to search for (case-insensitive, word-order-independent; falls back to partial, then close-name matches)."
+            )
         ),
     ],
     limit: Annotated[int, typer.Option(help="Cap output to N rows.")] = 20,
@@ -698,10 +897,26 @@ def search_cmd(
         scored.append((score, m))
 
     scored.sort(key=lambda x: (x[0], x[1].id))
-    close_match = False
+    close_match = partial_match = False
+    matched_words: dict[str, list[str]] = {}
+    # A misspelt class name written with spaces ('ksampeler advanced') is nearer
+    # to that class than to everything sharing its one correct word.
+    misspelt = (
+        not scored
+        and len(tokens) > 1
+        and bool(difflib.get_close_matches(q_joined, [m.id.lower() for m in catalog], n=1, cutoff=0.85))
+    )
     if scored:
         total_matched = len(scored)
         matched = [m for _, m in scored[: max(0, limit)]]
+    elif not misspelt and (partial := _partial_matches(tokens, catalog, spelled_as=query.split())):
+        # No node has every word. Rank the ones that have most of them, and say
+        # per row which words matched, so the caller can judge the gap.
+        partial_match = True
+        total_matched = len(partial)
+        partial = partial[: max(0, min(limit, _PARTIAL_MATCH_MAX))]
+        matched = [m for m, _ in partial]
+        matched_words = {m.id: words for m, words in partial}
     else:
         # Zero hits: fall back to the closest node names, so a typo
         # ('KSampeler') still points the caller at 'KSampler'. Ids are bucketed
@@ -729,6 +944,9 @@ def search_cmd(
         # the search actually found nothing and is guessing. Always present, so
         # `data["close_match"]` is a stable check rather than a key-exists probe.
         "close_match": close_match,
+        # Same contract: true when no node matched every word of the query and
+        # the rows are the nearest partial matches.
+        "partial_match": partial_match,
         "rows": [
             {
                 "name": m.id,
@@ -742,6 +960,7 @@ def search_cmd(
                 "is_api_node": m.is_api_node,
                 **({"deprecated": True} if m.deprecated else {}),
                 **({"close_match": True} if close_match else {}),
+                **({"matched_words": matched_words[m.id]} if matched_words else {}),
             }
             for m in matched
         ],
@@ -791,6 +1010,11 @@ def search_cmd(
         # printing "no nodes match" there contradicts the JSON's `total`.
         if not total_matched:
             rprint(f"[dim]No nodes match {query_safe}.[/dim]")
+        elif not matched and partial_match:
+            rprint(
+                f"[dim]No nodes match all of {query_safe}; {total_matched} match part of it "
+                f"but --limit {limit} returned none.[/dim]"
+            )
         elif not matched and close_match:
             # Guesses, not matches — say so, or --limit 0 would report the
             # fallback's finds as real hits and undo the distinction above.
@@ -801,7 +1025,9 @@ def search_cmd(
         elif not matched:
             rprint(f"[dim]{total_matched} node(s) match {query_safe}; --limit {limit} returned none.[/dim]")
         else:
-            if close_match:
+            if partial_match:
+                rprint(f"[dim]No nodes match all of {query_safe} — showing the nearest partial matches.[/dim]")
+            elif close_match:
                 rprint(f"[dim]No nodes match {query_safe} — showing close name matches.[/dim]")
             from rich.table import Table
 
@@ -823,6 +1049,7 @@ def search_cmd(
         catalog_nodes={m.id for m in graph.all_nodes()},
         thin=(total_matched == 0),
     )
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes search")
 
 
@@ -896,6 +1123,7 @@ def upstream_cmd(
             renderer.console().print(tbl)
             tail = f" of {total_upstream}" if total_upstream != len(rows) else ""
             rprint(f"[dim]{len(rows)} upstream node(s){tail}[/dim]")
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes upstream")
 
 
@@ -954,6 +1182,7 @@ def downstream_cmd(
             renderer.console().print(tbl)
             tail = f" of {total_downstream}" if total_downstream != len(rows) else ""
             rprint(f"[dim]{len(rows)} downstream node(s){tail}[/dim]")
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes downstream")
 
 
@@ -1098,11 +1327,23 @@ def path_cmd(
     # no route exists. That proof would come from the typo, not from a walk, so
     # refuse the bound instead of emitting it.
     if max_depth < 1 or max_paths < 1:
+        from comfy_cli import where as where_module
+        from comfy_cli.cql.loader import clear_last_deployment_catalog
+
+        clear_last_deployment_catalog()
+        early_decision = _resolve_nodes_decision(where, command="nodes path")
+        where_module.refuse_host_port_for_deployment(
+            early_decision, host=host, port=port, command="nodes path", supported=_NODES_SUPPORTED
+        )
+        renderer.where = early_decision.envelope_where
         renderer.error(
             code="path_bounds_invalid",
             message="--max-depth and --max-paths must be at least 1.",
             hint="retry with `--max-depth 6 --max-paths 10`",
-            details={"max_depth": max_depth, "max_paths": max_paths},
+            details=_nodes_error_details(
+                {"max_depth": max_depth, "max_paths": max_paths},
+                decision=early_decision,
+            ),
         )
         raise typer.Exit(code=1)
 
@@ -1122,6 +1363,12 @@ def path_cmd(
     collapsed = bool(result["collapsed"])
     not_searched = bool(result["not_searched"])
 
+    from comfy_cli.cql.loader import last_deployment_catalog
+
+    active_decision = _ACTIVE_NODES_DECISION.get()
+    dep_catalog = last_deployment_catalog() if active_decision is not None and active_decision.is_deployment else None
+    catalog_complete = dep_catalog is None or dep_catalog.coverage == "complete"
+
     payload = {
         "from": from_type,
         "to": to_type,
@@ -1130,9 +1377,11 @@ def path_cmd(
         # complete, type-constrained answer. Any early stop (max_paths, the
         # internal state budget), a frontier still expanding at max_depth, an
         # intermediate state reached by a second route that was not re-explored,
-        # or a query the walk declined outright means paths may be missing, so
-        # the claim is withheld.
-        "exact": bool(exact and not truncated and not depth_limited and not collapsed and not not_searched),
+        # a query the walk declined outright, or an incomplete deployment
+        # Release catalogue means paths may be missing, so the claim is withheld.
+        "exact": bool(
+            exact and catalog_complete and not truncated and not depth_limited and not collapsed and not not_searched
+        ),
         "truncated": truncated,
         "truncated_by": result["truncated_by"],
         "depth_limited": depth_limited,
@@ -1200,6 +1449,12 @@ def path_cmd(
             rprint(f"[dim]Searched to depth {max_depth}; longer paths were not explored.[/dim]")
         elif collapsed:
             rprint("[dim]Equivalent alternate routes were collapsed; this is a sample, not every path.[/dim]")
+        elif not catalog_complete and dep_catalog is not None:
+            rprint(
+                f"[dim]Release catalogue coverage is {sanitize_markup(dep_catalog.coverage)}; "
+                "more paths may exist.[/dim]"
+            )
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes path")
 
 
@@ -1249,6 +1504,7 @@ def types_cmd(
 
         renderer.console().print(Columns([f"[cyan]{sanitize_markup(t)}[/cyan]" for t in types], expand=True))
         rprint(f"[dim]{len(types)} type(s)[/dim]")
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes types")
 
 
@@ -1344,6 +1600,7 @@ def categories_cmd(
                 tbl.add_row(sanitize_markup(p), sanitize_markup(c))
             renderer.console().print(tbl)
             rprint(f"[dim]{len(flat)} categories[/dim]")
+    _attach_nodes_target_fields(payload)
     renderer.emit(payload, command="nodes categories")
 
 
@@ -1422,6 +1679,7 @@ def widget_catalog_cmd(
             },
             *payload.get("warnings", []),
         ]
+    _attach_nodes_target_fields(payload)
 
     if select is not None:
         from comfy_cli.selector import emit_selected

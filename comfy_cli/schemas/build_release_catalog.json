@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/build_release_catalog.json",
+  "title": "comfy build release catalog --json data payload",
+  "description": "One page of the node classes in a release's catalogue (GET /v1/releases/{id}/catalog) that match --query, in the catalogue's own order, with the catalogue's coverage.",
+  "type": "object",
+  "required": ["release", "releaseId", "coverage", "query", "total", "nodes", "nextCursor", "complete"],
+  "additionalProperties": true,
+  "properties": {
+    "release": {"type": "string", "pattern": "^release:.+", "description": "The release, as release:<id>."},
+    "releaseId": {"type": "string", "minLength": 1},
+    "coverage": {
+      "enum": ["complete", "partial", "unavailable"],
+      "description": "complete: the builder served the whole catalogue, so a class absent from it is missing from the release. partial: the builder served a partial catalogue; a class it lists is present, and nothing can be said about one it does not. unavailable: no catalogue could be read (none was captured, or the builder failed after one retry); nodes is empty and proves nothing."
+    },
+    "query": {"type": ["string", "null"]},
+    "total": {"type": "integer", "minimum": 0, "description": "Node classes matching the query in the whole catalogue read."},
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["class", "displayName", "category"],
+        "additionalProperties": true,
+        "properties": {
+          "class": {"type": "string"},
+          "displayName": {"type": ["string", "null"]},
+          "category": {"type": ["string", "null"]}
+        }
+      }
+    },
+    "nextCursor": {"type": ["string", "null"], "description": "Pass as --cursor, with the same --query, for the next page; null on the last."},
+    "complete": {"type": "boolean", "description": "True when this page holds the last matches."}
+  }
+}

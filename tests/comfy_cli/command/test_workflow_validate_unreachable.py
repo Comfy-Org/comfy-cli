@@ -86,6 +86,7 @@ def test_many_pruned_nodes_fold_into_one_warning(tmp_path, capsys):
     assert w["count"] == 6
     assert sorted(w["node_ids"]) == ["2", "3", "4", "5", "6", "7"]
     assert w["node_id"] in w["node_ids"]
+    assert w["class_type"] == "Src"
     for nid in w["node_ids"]:
         assert nid in w["message"]
     assert "Src x6" in w["message"]

@@ -37,6 +37,8 @@ import uuid as _uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from comfy_cli import node_address
+
 #: LiteGraph's id for the virtual subgraph *input* node inside a definition.
 SUBGRAPH_INPUT_NODE_ID = -10
 
@@ -1082,7 +1084,7 @@ def resolve_write(
       the link to its source (a primitive's single widget, through reroutes);
       a source that is not a primitive is refused by name, because no widget
       write could take effect.
-    * ``<instance>/<inner>.<widget>`` whose interior input is fed by the
+    * ``<instance>:<inner>.<widget>`` whose interior input is fed by the
       subgraph input node (``-10``) — the same host value, so it redirects
       there (``redirected_from`` records the given address). An interior
       widget fed by another interior node is refused the same way.
@@ -1102,7 +1104,7 @@ def resolve_write(
         parent = _navigate(workflow, segments[:-1], defs)
         parent_def = defs.get(str(parent.get("type", "")))
         target_def = defs.get(str(target.get("type", "")))
-        given = f"{'/'.join(segments)}.{widget}"
+        given = f"{node_address.format_execution_id(segments)}.{widget}"
         if parent_def is not None:
             # Checked BEFORE the interior-feeder refusal below on purpose: a
             # widget a legacy entry owns is repaired by the frontend on load,
@@ -1165,7 +1167,8 @@ def resolve_write(
                 origin = link.get("origin_id")
                 origin_node = _inner_node(parent_def, origin)
                 raise ValueError(
-                    f"{given} is fed by interior node {'/'.join(segments[:-1])}/{origin} "
+                    f"{given} is fed by interior node "
+                    f"{node_address.format_execution_id([*segments[:-1], origin])} "
                     f"({origin_node.get('type') if origin_node else '?'}) — that link supplies the value, so a widget "
                     f"write there would be ignored; edit that node's own widgets instead (see `comfy workflow slots`)"
                 )
@@ -1926,7 +1929,7 @@ def planned_repair_for_interior(
     workflow: dict, instance: dict, graph, inner_id: str, widget: str, defs: dict[str, dict] | None = None
 ):
     """The repairable legacy entry whose value the interior address
-    ``<instance>/<inner>.<widget>`` would edit: the entry's own source widget,
+    ``<instance>:<inner>.<widget>`` would edit: the entry's own source widget,
     or one of a primitive's fan-out targets."""
     defs = defs if defs is not None else defs_by_id(workflow)
     sg = defs.get(str(instance.get("type", "")))

@@ -154,8 +154,12 @@ def test_atomic_write_text_preserves_existing_mode(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file-mode semantics")
-def test_atomic_write_text_new_file_uses_umask_default(tmp_path):
+def test_atomic_write_text_new_file_uses_umask_default(tmp_path, monkeypatch):
     # A new destination gets the umask-derived default, not mkstemp's hardcoded 0600.
+    # file_utils captures the umask once at import (_UMASK), so pin that too:
+    # otherwise the expected mode follows the host's umask (0002 or 0007 on
+    # many Linux setups) rather than the 0022 this test sets.
+    monkeypatch.setattr(file_utils, "_UMASK", 0o022)
     old_umask = os.umask(0o022)
     try:
         target = tmp_path / "fresh.json"
@@ -303,9 +307,13 @@ def test_atomic_write_bytes_cleans_up_tmp_on_failure(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file-mode semantics")
-def test_atomic_write_bytes_new_file_uses_umask_default(tmp_path):
+def test_atomic_write_bytes_new_file_uses_umask_default(tmp_path, monkeypatch):
     # The templates gallery cache relies on this: the old inline mkstemp left it
     # at 0600, and the switch to the umask-derived default is intended.
+    # file_utils captures the umask once at import (_UMASK), so pin that too:
+    # otherwise the expected mode follows the host's umask (0002 or 0007 on
+    # many Linux setups) rather than the 0022 this test sets.
+    monkeypatch.setattr(file_utils, "_UMASK", 0o022)
     old_umask = os.umask(0o022)
     try:
         target = tmp_path / "fresh.bin"

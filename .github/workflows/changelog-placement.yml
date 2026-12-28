@@ -23,7 +23,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           enable-cache: true
           python-version: "3.10"
@@ -33,3 +33,7 @@ jobs:
         run: uv run --locked --extra dev python scripts/check_changelog_placement.py
       - name: Test the placement checker
         run: uv run --locked --extra dev pytest tests/scripts/test_check_changelog_placement.py
+      - name: Check changelog.d fragments
+        run: uv run --locked --extra dev python scripts/fold_changelog_fragments.py --check
+      - name: Test the fragment folder
+        run: uv run --locked --extra dev pytest tests/scripts/test_fold_changelog_fragments.py

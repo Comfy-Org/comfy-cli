@@ -251,26 +251,27 @@ def _subgraph_ui_workflow() -> dict:
     }
 
 
-class TestValidateSubgraphIdTranslation:
-    """Validate errors on subgraph interiors must be keyed by the EDITABLE
-    address (`57/3` — what set-widget/slots speak), not the flattened API id
-    (`57:3` — what lowering mints). Callers only ever saw the pre-flatten ids;
-    feeding `57:3` back into the edit surface used to dead-end with
-    `node 57:3 not found in workflow`."""
+class TestValidateSubgraphExecutionIds:
+    """Validate reports a subgraph interior by its EXECUTION ID (`57:3`) — the
+    same id the lowering mints, the frontend renders, and `set-widget`/`slots`
+    accept. It used to rewrite that id to a `57/3` slash address and keep the
+    raw one in `api_node_id`, so one node carried two spellings and every
+    consumer had to know which surface wanted which. There is one now, so
+    nothing is translated and `api_node_id` is gone."""
 
-    def test_lowered_subgraph_error_uses_editable_address(self, tmp_path):
+    def test_lowered_subgraph_error_uses_the_execution_id(self, tmp_path):
         result = _run_validate(tmp_path, _subgraph_ui_workflow(), _object_info())
         assert result.exit_code == 1
         env = _envelope(result)
         missing = [e for e in env["data"]["errors"] if e["code"] == "required_input_missing"]
         assert missing, env["data"]["errors"]
         for e in missing:
-            assert e["node_id"] == "57/3", e
-            assert e["api_node_id"] == "57:3", e
+            assert e["node_id"] == "57:3", e
+            assert "api_node_id" not in e, e
 
     def test_api_format_input_keeps_raw_ids(self, tmp_path):
         # A caller that hands us an already-lowered API doc addresses THAT doc;
-        # its ids pass through untouched (no api_node_id annotation).
+        # its ids pass through untouched, exactly as a canvas input's now do.
         api = {"57:3": {"class_type": "SaveImage", "inputs": {}}}  # output node: reachable
         result = _run_validate(tmp_path, api, _object_info())
         assert result.exit_code == 1
@@ -281,24 +282,35 @@ class TestValidateSubgraphIdTranslation:
             assert e["node_id"] == "57:3", e
             assert "api_node_id" not in e, e
 
-    def test_coercible_widget_hint_uses_editable_address(self, tmp_path):
+    def test_the_reported_id_is_the_id_an_edit_takes(self, tmp_path):
+        """The acceptance property: the id validate prints resolves back."""
+        from comfy_cli import node_address
+
+        wf = _subgraph_ui_workflow()
+        result = _run_validate(tmp_path, wf, _object_info())
+        env = _envelope(result)
+        ids = {e["node_id"] for e in env["data"]["errors"]} | {w["node_id"] for w in env["data"]["warnings"]}
+        assert "57:3" in ids
+        for node_id in ids:
+            assert node_address.split_node_address(wf, str(node_id)) == ["57", "3"]
+
+    def test_coercible_widget_hint_uses_the_execution_id(self, tmp_path):
         wf = _subgraph_ui_workflow()
         wf["definitions"]["subgraphs"][0]["nodes"][0]["widgets_values"] = [123]
 
         result = _run_validate(tmp_path, wf, _object_info())
 
         # The unwired SaveImage remains invalid, but its independently useful
-        # coercion warning must name the canvas address accepted by set-widget.
+        # coercion warning must name an address `set-widget` accepts as given.
         assert result.exit_code == 1
         data = _envelope(result)["data"]
         [finding] = [w for w in data["warnings"] if w["code"] == "coercible_type"]
-        assert finding["node_id"] == "57/3"
-        assert finding["api_node_id"] == "57:3"
-        assert finding["field"] == "57/3.SaveImage.filename_prefix"
-        assert "57/3.filename_prefix" in finding["hint"]
-        assert "57:3.filename_prefix" not in finding["hint"]
+        assert finding["node_id"] == "57:3"
+        assert "api_node_id" not in finding
+        assert finding["field"] == "57:3.SaveImage.filename_prefix"
+        assert "57:3.filename_prefix" in finding["hint"]
 
-    def test_coercible_hint_translates_a_dotted_class_name(self, tmp_path):
+    def test_coercible_hint_keeps_a_dotted_class_name(self, tmp_path):
         wf = _subgraph_ui_workflow()
         wf["definitions"]["subgraphs"][0]["nodes"][0]["type"] = "Save.Image"
         wf["definitions"]["subgraphs"][0]["nodes"][0]["widgets_values"] = [123]
@@ -308,10 +320,9 @@ class TestValidateSubgraphIdTranslation:
         data = _envelope(_run_validate(tmp_path, wf, object_info))["data"]
 
         [finding] = [w for w in data["warnings"] if w["code"] == "coercible_type"]
-        assert "57/3.filename_prefix" in finding["hint"]
-        assert "57:3.filename_prefix" not in finding["hint"]
+        assert "57:3.filename_prefix" in finding["hint"]
 
-    def test_every_companion_field_uses_the_editable_address(self, tmp_path, monkeypatch):
+    def test_every_companion_field_keeps_the_execution_id(self, tmp_path, monkeypatch):
         def validate_with_companion(_graph, _workflow):
             return {
                 "valid": False,
@@ -331,9 +342,9 @@ class TestValidateSubgraphIdTranslation:
         data = _envelope(_run_validate(tmp_path, _subgraph_ui_workflow(), _object_info()))["data"]
 
         [finding] = data["errors"]
-        assert finding["node_id"] == "57/3"
-        assert finding["api_node_id"] == "57:3"
-        assert finding["field"] == "57/3.SaveImage.filename_prefix"
+        assert finding["node_id"] == "57:3"
+        assert "api_node_id" not in finding
+        assert finding["field"] == "57:3.SaveImage.filename_prefix"
 
 
 class TestValidateCLI:

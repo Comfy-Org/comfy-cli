@@ -8,6 +8,8 @@
     "count": { "type": "integer" },
     "rows": { "type": "array" },
     "query": { "type": "string" },
+    "close_match": { "type": "boolean", "description": "search: nothing matched and the rows are guesses at a misspelt class name." },
+    "partial_match": { "type": "boolean", "description": "search: no node matched every word of the query and the rows are the nearest partial matches, each listing its matched_words." },
     "filter": { "type": "object" },
     "name": { "type": "string" },
     "paths": { "type": "array" },

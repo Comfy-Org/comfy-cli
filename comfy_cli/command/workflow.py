@@ -29,7 +29,8 @@ from typing import Annotated, Any
 
 import typer
 
-from comfy_cli import tracking
+from comfy_cli import node_address, tracking
+from comfy_cli.cloud_project import CloudProjectOption
 from comfy_cli.file_utils import atomic_write_text
 
 # Aliased at module scope rather than lazy-imported: a class used in ``except``
@@ -88,6 +89,32 @@ def _load_workflow_or_fail(renderer, path: str) -> tuple[Path, dict[str, Any]]:
     return p, data
 
 
+def _deployment_edit_graph(where, *, input_path, host, port, command):
+    """Keep the shared file-only graph loader independent of ambient deployments."""
+    from comfy_cli import where as where_module
+    from comfy_cli.cql import model_assets
+
+    try:
+        decision = where_module.resolve_default(where)
+    except ValueError as exc:
+        if input_path is not None and where is None and not isinstance(exc, where_module.WhereUnsupportedError):
+            return None
+        raise where_module.where_error_exit(exc, command=command, supported=("local", "cloud", "deployment")) from exc
+    if not decision.is_deployment:
+        return None
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command=command, supported=("local", "cloud", "deployment")
+    )
+    renderer = get_renderer()
+    renderer.where = None
+    model_assets.use_where(decision.raw)
+    graph, catalog = _load_validate_graph(
+        decision, host=host, port=port, input_path=input_path, command=command, renderer=renderer
+    )
+    where_module.attach_deployment_target_fields(renderer.deployment_receipt, decision=decision, catalog_result=catalog)
+    return graph
+
+
 def _get_graph(input_path: str | None, host: str | None, port: int | None, on_stale=None, where: str | None = None):
     """Build a Graph from the resolved object_info source.
 
@@ -99,6 +126,7 @@ def _get_graph(input_path: str | None, host: str | None, port: int | None, on_st
     ``on_stale``, if provided, is fired when a stale-cache fallback occurs:
     ``on_stale(host_key, error_str)``.
     """
+    from comfy_cli import where as where_module
     from comfy_cli.cql import model_assets
     from comfy_cli.cql.engine import Graph, LoadError, load_error_envelope_fields
 
@@ -108,20 +136,8 @@ def _get_graph(input_path: str | None, host: str | None, port: int | None, on_st
         if input_path is not None:
             # Explicit offline dump — Graph.load reads + annotates it.
             return Graph.load(input_path=input_path, host=host, port=port)
-        # Live fetch: resolve mode from global routing chain, then use resilient loader.
-        from comfy_cli import where as where_module
-
-        # Honor an explicit --where (threaded from the agent edit commands).
-        # ``resolve_default_or_exit`` is main's shared wrapper and emits exactly
-        # the ``where_invalid`` envelope this hand-rolled block used to build,
-        # and it takes the flag — so the branch keeps its --where threading and
-        # drops the duplicate error handling.
-        decision = where_module.resolve_default_or_exit(where)
+        decision = where_module.resolve_for_ignore_command(where)
         mode = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
-        # Routing resolved — stamp it so the `cql_no_graph` envelope below names
-        # the catalog these verbs annotated against, matching what `nodes` does
-        # from its own `_get_graph`. The `where_invalid` raised just above stays
-        # `where: null`: it *is* the failed decision.
         renderer.where = mode
         from comfy_cli.cql.loader import resilient_load_object_info
 
@@ -218,7 +234,7 @@ def slots_cmd(
         typer.Option(
             "--node",
             show_default=False,
-            help="Only this node's slots: a node id, a subgraph instance id (with every <id>/<inner> inside it), "
+            help="Only this node's slots: a node id, a subgraph instance id (with every <id>:<inner> inside it), "
             "or the template id of a node `get_template` inserted (57 for insert:<op>:root:node:57).",
         ),
     ] = None,
@@ -320,7 +336,6 @@ def _node_slots_or_exit(renderer, workflow: dict, graph, slots: list, node: str)
     unique inserted node carrying the same template id.
     """
     from comfy_cli import workflow_ops
-    from comfy_cli.cql.engine import split_node_path
 
     if not node:
         renderer.error(
@@ -331,23 +346,42 @@ def _node_slots_or_exit(renderer, workflow: dict, graph, slots: list, node: str)
         )
         raise typer.Exit(code=1)
     node_ref = int(node) if node.lstrip("-").isdigit() else node
-    want = split_node_path(workflow, str(workflow_ops._template_id(workflow, node_ref, graph)))
+    try:
+        want = node_address.split_node_address(workflow, str(workflow_ops._template_id(workflow, node_ref, graph)))
+    except node_address.AmbiguousNodeAddress as e:
+        # A read refuses the undecidable address for the same reason an edit
+        # does: listing one of the two nodes' slots would teach the caller an
+        # address that does not mean what the listing says it means.
+        renderer.error(
+            code=e.code,
+            message=str(e),
+            hint="rename one of the two nodes in the ComfyUI editor, or name the interior node's host instead — "
+            "`comfy workflow ls-nodes <file>` lists both",
+            details={**e.details, "candidates": []},
+        )
+        raise typer.Exit(code=1) from e
     resolution_error = None
     try:
         workflow_ops._navigate_subgraph_path(workflow, want)
     except ValueError as e:
         resolution_error = e
     else:
-        # Compared by path segment: an interior id can itself contain `/`.
-        paths: dict[str, list[str]] = {}
+        # Compared by path segment: an interior id can itself contain a separator.
+        paths: dict[str, list[list[str]]] = {}
         rows = []
         for s in slots:
             iid = s.get("instance_id") if isinstance(s, dict) else None
             if not isinstance(iid, str):
                 continue
             if iid not in paths:
-                paths[iid] = split_node_path(workflow, iid)
-            if paths[iid][: len(want)] == want:
+                try:
+                    paths[iid] = node_address.node_address_interpretations(workflow, iid) or [
+                        node_address.fallback_segments(workflow, iid)
+                    ]
+                except node_address.AmbiguousNodeAddress as e:
+                    renderer.error(code=e.code, message=str(e), details=e.details)
+                    raise typer.Exit(code=1) from e
+            if any(path[: len(want)] == want for path in paths[iid]):
                 rows.append(s)
         return rows
     candidates = workflow_ops.inserted_candidates(workflow, node_ref)
@@ -405,6 +439,19 @@ def set_slot_cmd(
 
     try:
         new_workflow, warnings = graph.apply_slots(workflow, overrides_dict)
+    except node_address.AmbiguousNodeAddress as e:
+        # Its own code, like every other verb's: the TARGET is undecidable, so
+        # "see valid addresses" is the wrong instruction — both spellings are
+        # valid, which is the problem. `apply_slots` works on a copy, so the
+        # file is untouched.
+        renderer.error(
+            code=e.code,
+            message=str(e),
+            hint="rename one of the two nodes in the ComfyUI editor, or address the interior node from a host "
+            "whose id does not collide — `comfy workflow ls-nodes <file>` lists both",
+            details=e.details,
+        )
+        raise typer.Exit(code=1) from e
     except ValueError as e:
         renderer.error(
             code="workflow_slot_invalid",
@@ -618,8 +665,8 @@ def _str_or_none(value: Any) -> str | None:
 def _extract_notes(workflow: dict) -> list[dict]:
     """Collect Note/MarkdownNote nodes from the top-level graph and subgraph defs.
 
-    Note text is serialized at ``widgets_values[0]`` (the sole widget both note
-    types register — see ComfyUI_frontend ``src/extensions/core/noteNode.ts``).
+    Both note types register one widget, the text; :func:`note_text` reads it
+    from each form a save can hold it in.
 
     Every container is type-checked before it is walked: ``_is_frontend_format``
     only vouches for the top-level ``nodes`` list, so ``definitions.subgraphs``,
@@ -627,6 +674,8 @@ def _extract_notes(workflow: dict) -> list[dict]:
     for a malformed-but-parseable file. A wrong type there must degrade to "no
     notes found", never to an uncaught ``TypeError``.
     """
+    from comfy_cli.workflow_print import note_text
+
     out: list[dict] = []
 
     def _scan(nodes, subgraph):
@@ -640,14 +689,14 @@ def _extract_notes(workflow: dict) -> list[dict]:
             node_type = n.get("type")
             if not isinstance(node_type, str) or node_type not in _NOTE_NODE_TYPES:
                 continue
-            wv = n.get("widgets_values")
-            text = wv[0] if isinstance(wv, list) and wv and isinstance(wv[0], str) else ""
+            text = note_text(n)
             out.append(
                 {
                     "id": n.get("id"),
                     "type": node_type,
                     "title": _str_or_none(n.get("title")),
                     "text": text,
+                    "agent_note": isinstance(n.get("properties"), dict) and n["properties"].get("agent_note") is True,
                     "pos": n.get("pos"),
                     "size": n.get("size"),
                     "subgraph": subgraph,
@@ -758,13 +807,15 @@ def print_cmd(
     # list of plain strings (slots' is a list of objects), so it is reported
     # as one, appended to whatever the printer itself warned about.
     _stale: dict = {}
-    graph = _get_graph(
-        input_path,
-        host,
-        port,
-        on_stale=lambda key, err: _stale.update(source=key, reason=err),
-        where=where,
-    )
+    graph = _deployment_edit_graph(where, input_path=input_path, host=host, port=port, command="workflow print")
+    if graph is None:
+        graph = _get_graph(
+            input_path,
+            host,
+            port,
+            on_stale=lambda key, err: _stale.update(source=key, reason=err),
+            where=where,
+        )
     try:
         res = render_py(workflow, graph)
     except PrintUnsupported as e:
@@ -861,9 +912,28 @@ _LOCAL_TOO_LARGE_HINTS = {
     "list": "too many saved workflows on the server; prune the ComfyUI `workflows/` userdata directory "
     "(`--limit`/`--name` filter client-side, so they cannot shrink the response)",
     "get": "the saved workflow is unexpectedly large; inspect it directly on the server",
-    "save": "the workflow may still have been saved; confirm with `comfy --json --where local workflow list`",
-    "delete": "the workflow may still have been deleted; confirm with `comfy --json --where local workflow list`",
+    "save": "the workflow may still have been saved; confirm with `comfy --json --where local workflow list{addr}`",
+    "delete": "the workflow may still have been deleted; confirm with `comfy --json --where local workflow list{addr}`",
 }
+
+
+def _local_addr_flags(target=None) -> str:
+    """The ``--host``/``--port`` flags that point ``workflow list`` at ``target``.
+
+    Recovery hints tell the user to confirm an ambiguous write with ``list``; once
+    ``--host``/``--port`` can retarget save and delete, a hint naming the default
+    server would check the wrong machine, so it carries the resolved address.
+    """
+    if target is None or target.host is None:
+        return ""
+    # Unbracketed: `--host` takes a bare IPv6 literal (2+ colons, port via
+    # `--port`), and `[::1]` would need quotes that cmd.exe passes through
+    # literally while an unquoted one is a POSIX shell glob. shlex.quote leaves
+    # plain hosts and IPv6 literals bare and only quotes something unusual.
+    flags = f" --host {shlex.quote(target.host)}"
+    if target.port is not None:
+        flags += f" --port {target.port}"
+    return flags
 
 
 # Map the cloud ``--sort`` fields onto local FileInfo keys (client-side sort;
@@ -871,8 +941,20 @@ _LOCAL_TOO_LARGE_HINTS = {
 _LOCAL_SORT_KEYS = {"create_time": "created", "update_time": "modified", "name": "path"}
 
 
-def _resolve_where_target(where: str | None):
+def _resolve_where_target(
+    where: str | None,
+    host: str | None = None,
+    port: int | None = None,
+    *,
+    command: str = "workflow",
+    fixed_target: bool = False,
+):
     """Resolve the routing Target for a saved-workflow verb (cloud or local).
+
+    ``host``/``port`` pick the local ComfyUI server (``--host h[:p]``/``--port``),
+    the same flags ``comfy run`` takes. They are parsed and validated only when
+    passed, so a bare ``--where local`` resolves exactly as before. Passing either
+    with a cloud target is a usage error rather than a silently ignored flag.
 
     This is the single point where ``workflow list/get/save/delete`` decide
     local-vs-cloud, so it is also where the routed target gets stamped on the
@@ -881,10 +963,64 @@ def _resolve_where_target(where: str | None):
     (they resolve as ``where or self.where``), so the success envelopes are
     unchanged.
     """
+    from comfy_cli import where as where_module
     from comfy_cli.target import resolve_target
 
-    target = resolve_target(where=where)
-    get_renderer().where = target.kind
+    renderer = get_renderer()
+    decision = where_module.resolve_default_or_exit(
+        where,
+        global_flag=None if fixed_target else where_module._UNSET,
+        command=command,
+        supported=("local", "cloud"),
+    )
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command=command, supported=("local", "cloud")
+    )
+    if decision.is_deployment:
+        from comfy_cli.command.cloud_http import deployment_workspace
+
+        return deployment_workspace(decision, renderer, command=command)
+    if host is None and port is None:
+        target = resolve_target(where=decision.raw)
+        renderer.where = target.kind
+        return target
+
+    from comfy_cli.host_port import parse_host_port_arg, report_usage_error, validate_host, validate_port
+    from comfy_cli.target import local_target
+
+    if decision.target is where_module.WhereTarget.CLOUD:
+        renderer.where = "cloud"
+        renderer.error(
+            command=command,
+            code="invalid_argument",
+            message="--host/--port pick a local ComfyUI server; they do not apply to the cloud store",
+            hint="add `--where local`, or drop `--host`/`--port`",
+        )
+        raise typer.Exit(code=1)
+
+    # `is not None`, not truthiness: `--host ""` must reach the parser and be
+    # rejected, and an explicit `--port` wins over a port embedded in `--host`.
+    # The half that was not passed resolves exactly as a bare `--where local`
+    # does (COMFY_LOCAL_URL, then the default), never from `config.background`,
+    # so `--port` alone cannot land on a different machine than `list` reads.
+    # Stamp the route before validating, so a rejected address still reports
+    # where it was headed.
+    renderer.where = "local"
+    with report_usage_error(renderer, command=command):
+        if host is not None:
+            host, parsed_port = parse_host_port_arg(host)
+            if port is None and parsed_port is not None:
+                port = parsed_port
+            host = validate_host(host)
+            # urllib encodes the Host header as Latin-1; hand it the IDNA form.
+            if not host.isascii():
+                # Re-validate the ASCII form: IDNA maps fullwidth `％` to `%`,
+                # so `a％0d.test` would otherwise smuggle a CR into the URL.
+                host = validate_host(host.encode("idna").decode("ascii"))
+        if port is not None:
+            port = validate_port(port)
+    target = local_target(host, port)
+    renderer.where = target.kind
     return target
 
 
@@ -1000,7 +1136,7 @@ def _userdata_request(
     return status, raw
 
 
-def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | None = None) -> typer.Exit:
+def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | None = None, target=None) -> typer.Exit:
     """Map local ``/userdata`` failures to envelope codes. Returns an Exit to ``raise from``.
 
     A *reachable* server that answers with an HTTP error or an unparseable body
@@ -1015,7 +1151,9 @@ def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | 
             code="workflow_too_large",
             message=f"local ComfyUI /userdata response during {operation} exceeded the "
             f"{_USERDATA_MAX_BYTES // (1024 * 1024)} MiB cap",
-            hint=_LOCAL_TOO_LARGE_HINTS.get(operation, "the local response was unexpectedly large"),
+            hint=_LOCAL_TOO_LARGE_HINTS.get(operation, "the local response was unexpectedly large").format(
+                addr=_local_addr_flags(target)
+            ),
             details={"operation": operation, "limit_bytes": _USERDATA_MAX_BYTES},
         )
     elif isinstance(e, urllib.error.HTTPError) and e.code == 404:
@@ -1024,7 +1162,7 @@ def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | 
             message=f"no saved workflow with id {workflow_id!r}"
             if workflow_id
             else f"workflow not found ({operation})",
-            hint="list available workflows via `comfy --json --where local workflow list`",
+            hint=f"list available workflows via `comfy --json --where local workflow list{_local_addr_flags(target)}`",
             details={"workflow_id": workflow_id, "operation": operation},
         )
     elif isinstance(e, urllib.error.HTTPError) and 500 <= e.code < 600:
@@ -1049,10 +1187,16 @@ def _handle_local_http_error(renderer, e, *, operation: str, workflow_id: str | 
             details={"operation": operation},
         )
     else:
+        # `comfy launch` starts a server on THIS machine: right for loopback,
+        # wrong for a `--host` or COMFY_LOCAL_URL on another machine.
+        from comfy_cli.local_hints import LAUNCH_HINT, local_unreachable_hint
+
+        base_url = getattr(target, "base_url", None)
+        where = f" at {base_url}" if base_url else ""
         renderer.error(
             code="server_not_running",
-            message=f"could not reach local ComfyUI during {operation}: {e}",
-            hint="run `comfy launch` to start a local server",
+            message=f"could not reach local ComfyUI{where} during {operation}: {e}",
+            hint=local_unreachable_hint(e, base_url) if base_url else LAUNCH_HINT,
         )
     return typer.Exit(code=1)
 
@@ -1115,7 +1259,9 @@ def _http_request(
         raise _ResponseUnparseable() from e
 
 
-def _handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | None = None) -> typer.Exit:
+def _handle_cloud_http_error(
+    renderer, e, *, operation: str, is_cloud: bool, workflow_id: str | None = None
+) -> typer.Exit:
     """Map HTTP failures to envelope codes. Returns an Exit to ``raise from``.
 
     Thin wrapper over the shared cloud-error mapper that supplies the
@@ -1153,6 +1299,7 @@ def _handle_cloud_http_error(renderer, e, *, operation: str, workflow_id: str | 
         not_found_hint="list available workflows via `comfy --json workflow list`",
         id_label="workflow_id",
         resource_id=workflow_id,
+        is_cloud=is_cloud,
     )
 
 
@@ -1198,9 +1345,9 @@ def _local_list(renderer, target, *, name: str | None, limit: int, sort: str, or
         if e.code == 404:
             rows = []  # the workflows/ dir doesn't exist yet → no saved workflows
         else:
-            raise _handle_local_http_error(renderer, e, operation="list") from e
+            raise _handle_local_http_error(renderer, e, operation="list", target=target) from e
     except (urllib.error.URLError, OSError, json.JSONDecodeError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="list") from e
+        raise _handle_local_http_error(renderer, e, operation="list", target=target) from e
 
     rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("path"), str)]
     if name:
@@ -1258,7 +1405,7 @@ def _local_get(renderer, target, workflow_id: str, out: str | None) -> None:
     try:
         _, raw = _userdata_request(url, target)
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="get", workflow_id=workflow_id) from e
+        raise _handle_local_http_error(renderer, e, operation="get", workflow_id=workflow_id, target=target) from e
 
     try:
         # ``json.loads`` decodes bytes itself and raises ``UnicodeDecodeError`` (not a
@@ -1365,7 +1512,7 @@ def _local_save(renderer, target, workflow_file: str, name: str, description: st
             url, target, method="POST", data=text.encode("utf-8"), content_type="application/json"
         )
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="save", workflow_id=key) from e
+        raise _handle_local_http_error(renderer, e, operation="save", workflow_id=key, target=target) from e
 
     info = None
     try:
@@ -1405,7 +1552,7 @@ def _local_delete(renderer, target, workflow_id: str) -> None:
     try:
         _userdata_request(url, target, method="DELETE")
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, _ResponseTooLarge) as e:
-        raise _handle_local_http_error(renderer, e, operation="delete", workflow_id=workflow_id) from e
+        raise _handle_local_http_error(renderer, e, operation="delete", workflow_id=workflow_id, target=target) from e
 
     payload = {"workflow_id": key, "deleted": True}
     if renderer.is_pretty():
@@ -1521,14 +1668,53 @@ def _cloud_folder_name(name: str) -> str:
     of dots become one, and edge dots and spaces go: ``team/flux.json`` →
     ``team-flux``.
     """
+    stem = _cloud_segment(name, strip_json=True)[:_MAX_FOLDER_NAME].strip(" .")
+    return stem or "workflow"
+
+
+def _cloud_segment(name: str, *, strip_json: bool) -> str:
+    """``name`` made one safe path segment, unclipped; empty when nothing is left.
+
+    The rules ``_cloud_folder_name`` documents, without its length cap or its
+    ``workflow`` fallback, so a caller can clip or refuse on its own terms.
+    """
     stem = name.strip()
-    if stem.lower().endswith(".json"):
+    if strip_json and stem.lower().endswith(".json"):
         stem = stem[: -len(".json")]
     stem = _strip_terminal_controls(stem)
     stem = re.sub(r"\s+", " ", stem)
     stem = re.sub(r"[\\/,]", "-", stem)
     stem = re.sub(r"\.{2,}", ".", stem)
-    stem = stem.strip(" .")[:_MAX_FOLDER_NAME].strip(" .")
+    return stem.strip(" .")
+
+
+def _cloud_shared_folder_name(folder: str) -> str | None:
+    """The ``--folder`` value made one safe segment, or None when it cannot be used as given.
+
+    Unlike ``_cloud_folder_name`` this never invents or clips a name: a value
+    that sanitizes to nothing (``$'\\t'``, ``..``, ``/``) or runs past
+    ``_MAX_FOLDER_NAME`` is refused, so two long names cannot silently share a
+    folder and nothing lands in a ``workflow`` folder the caller never named.
+    A ``.json`` suffix is kept: it is part of the folder's name.
+    """
+    segment = _cloud_segment(folder, strip_json=False)
+    # Separators become ``-``, so ``" / "`` would otherwise name a folder ``-``.
+    if not segment.strip("- ") or len(segment) > _MAX_FOLDER_NAME:
+        return None
+    return segment
+
+
+def _cloud_shared_file_stem(name: str) -> str:
+    """The file name (no ``.json``) for ``name`` in a shared folder.
+
+    Clipped like ``_cloud_folder_name``, but from the middle: a recovery copy is
+    named ``<tab> (before agent edit <timestamp>)``, and clipping the end would
+    drop the timestamp that tells one copy from the next.
+    """
+    stem = _cloud_segment(name, strip_json=True)
+    if len(stem) > _MAX_FOLDER_NAME:
+        keep = (_MAX_FOLDER_NAME - 1) // 2
+        stem = stem[:keep].rstrip(" .") + "\u2026" + stem[-keep:].lstrip(" .")
     return stem or "workflow"
 
 
@@ -1546,7 +1732,12 @@ def _cloud_folder_is_empty(target, folder: str) -> bool:
         _, body = _http_request(target.url("userdata") + "?" + query, target)
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return True
+            from comfy_cli.command._cloud_errors import peek_project_refusal
+
+            refused, readable = peek_project_refusal(e, {}, is_cloud=target.is_cloud)
+            if refused is None:
+                return True
+            raise readable from e
         raise
     return not body
 
@@ -1708,6 +1899,7 @@ def _cloud_folder_save(
     deployment: str | None,
     workflow_links: bool,
     headers: dict[str, str] | None,
+    shared_folder: str | None = None,
 ) -> None:
     """Write the workflow as ``workflows/<new folder>/<name>.json`` and print its link.
 
@@ -1716,7 +1908,25 @@ def _cloud_folder_save(
     (``<folder>/<name>``): Cloud adds a version to a record of that name, so
     writing there would change a workflow that already exists.
     ``workflow_links``: docs/adr/SIDEBAR-0013-link-a-cloud-save-to-the-workflow-it-made.md.
+
+    With ``shared_folder`` (``--folder``) the file goes into that one folder,
+    which may already exist and hold other files; a name already taken there
+    moves on to ``<name> (2).json`` and so on instead of a new folder.
     """
+    if shared_folder is not None:
+        return _cloud_shared_folder_save(
+            renderer,
+            target,
+            path=path,
+            text=text,
+            name=name,
+            folder=shared_folder,
+            description=description,
+            deployment=deployment,
+            workflow_links=workflow_links,
+            headers=headers,
+        )
+
     import urllib.error
 
     base = _cloud_folder_name(name)
@@ -1742,9 +1952,9 @@ def _cloud_folder_save(
         except urllib.error.HTTPError as e:
             if e.code == 409:
                 continue
-            raise _handle_cloud_http_error(renderer, e, operation="save") from e
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
         except _request_errors() as e:
-            raise _handle_cloud_http_error(renderer, e, operation="save") from e
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
         saved = (folder, key, raw)
         break
     if saved is None:
@@ -1758,6 +1968,99 @@ def _cloud_folder_save(
         raise typer.Exit(code=1)
 
     folder, key, raw = saved
+    _emit_cloud_sidebar_save(
+        renderer,
+        target,
+        path=path,
+        folder=folder,
+        key=key,
+        raw=raw,
+        data=data,
+        replaced=False,
+        description=description,
+        deployment=deployment,
+        workflow_links=workflow_links,
+    )
+
+
+def _cloud_shared_folder_save(
+    renderer,
+    target,
+    *,
+    path: Path,
+    text: str,
+    name: str,
+    folder: str,
+    description: str | None,
+    deployment: str | None,
+    workflow_links: bool,
+    headers: dict[str, str] | None,
+) -> None:
+    """Write the workflow as ``workflows/<folder>/<name>.json`` into one shared folder.
+
+    The folder may already exist and hold other files; that is what
+    ``--folder`` is for (one folder of agent backups, not one folder per
+    backup). Nothing is ever replaced: the write is
+    ``overwrite=false`` and a name is used only when no live record is named
+    ``<folder>/<name>``, so a taken name moves on to ``<name> (2)``, up to
+    ``_MAX_FOLDER_TRIES``.
+    """
+    import urllib.error
+
+    base = _cloud_shared_file_stem(name)
+    data = text.encode("utf-8")
+    saved = None
+    inconclusive = 0
+    for attempt in range(1, _MAX_FOLDER_TRIES + 1):
+        stem = base if attempt == 1 else f"{base} ({attempt})"
+        key = f"{folder}/{stem}.json"
+        try:
+            records = _cloud_records_named(target, f"{folder}/{stem}")
+            if records is None:
+                # Cloud's search gave no answer; skipping is the safe choice.
+                inconclusive += 1
+                continue
+            if records:
+                continue
+            _, raw = _userdata_request(
+                _userdata_file_url(target, key, query={"overwrite": "false"}),
+                target,
+                method="POST",
+                data=data,
+                content_type="application/json",
+                headers=headers,
+            )
+        except urllib.error.HTTPError as e:
+            if e.code == 409:
+                continue
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
+        except _request_errors() as e:
+            raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
+        saved = (key, raw)
+        break
+    if saved is None:
+        details = {"folder": folder, "name": base, "tries": _MAX_FOLDER_TRIES}
+        if inconclusive:
+            details["inconclusive_lookups"] = inconclusive
+            renderer.error(
+                code="workflow_name_unavailable",
+                message=f"Cloud's workflow search gave no answer for {inconclusive} of the {_MAX_FOLDER_TRIES} "
+                f"names tried for {base!r} in the Cloud Workflows-sidebar folder {folder!r}, and the rest were "
+                "taken; nothing was saved",
+                hint="retry later: a different `--name` meets the same search",
+                details=details,
+            )
+            raise typer.Exit(code=1)
+        renderer.error(
+            code="workflow_name_unavailable",
+            message=f"the Cloud Workflows-sidebar folder {folder!r} already has files or workflows named {base!r} "
+            f"and every {base!r} (n) up to ({_MAX_FOLDER_TRIES}); nothing was saved",
+            hint="pass a different `--name`",
+            details=details,
+        )
+        raise typer.Exit(code=1)
+
+    key, raw = saved
     _emit_cloud_sidebar_save(
         renderer,
         target,
@@ -1842,6 +2145,13 @@ def _cloud_replace_save(
         _, current = _userdata_request(_userdata_file_url(target, key), target)
     except urllib.error.HTTPError as e:
         if e.code == 404:
+            from comfy_cli.command._cloud_errors import peek_project_refusal
+
+            refused, e = peek_project_refusal(e, {"status": 404, "operation": "save"}, is_cloud=target.is_cloud)
+            if refused is not None:
+                renderer.error(**refused)
+                raise typer.Exit(code=1) from e
+        if e.code == 404:
             renderer.error(
                 code="workflow_replace_missing",
                 message=f"the Cloud Workflows sidebar has no file {filename!r} to replace; nothing was saved",
@@ -1849,9 +2159,9 @@ def _cloud_replace_save(
                 details={"filename": filename},
             )
             raise typer.Exit(code=1) from e
-        raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
     except _request_errors() as e:
-        raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
 
     current_sha256 = hashlib.sha256(current).hexdigest()
     if expected_sha256 is not None and current_sha256 != expected_sha256:
@@ -1876,7 +2186,7 @@ def _cloud_replace_save(
             headers=headers,
         )
     except _request_errors() as e:
-        raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
 
     warnings: list[dict[str, str]] = []
     if name_ignored:
@@ -2096,6 +2406,14 @@ def list_cmd(
         typer.Option("--order", help="Sort direction: asc | desc."),
     ] = "desc",
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
     import urllib.parse
@@ -2120,7 +2438,7 @@ def list_cmd(
         )
         raise typer.Exit(code=1)
 
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow list")
     if not target.is_cloud:
         return _local_list(renderer, target, name=name, limit=limit, offset=offset, sort=sort, order=order_norm)
 
@@ -2140,7 +2458,7 @@ def list_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="list") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="list") from e
 
     # A non-empty body decodes here only if it was valid JSON; guard the shape the
     # way ``get``/``save`` do. An empty body is a legitimate ``None`` (→ no rows), but
@@ -2258,11 +2576,19 @@ def get_cmd(
         typer.Option("--out", "-o", show_default=False, help="Write JSON to this file instead of stdout."),
     ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow get")
     if not target.is_cloud:
         return _local_get(renderer, target, workflow_id, out)
 
@@ -2281,7 +2607,9 @@ def get_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="get", workflow_id=workflow_id) from e
+        raise _handle_cloud_http_error(
+            renderer, e, is_cloud=target.is_cloud, operation="get", workflow_id=workflow_id
+        ) from e
 
     if not isinstance(body, dict) or "workflow_json" not in body:
         renderer.error(
@@ -2369,11 +2697,47 @@ def save_cmd(
             "workflow or folder on. Default `standard`, Comfy Cloud itself.",
         ),
     ] = None,
+    sidebar_folder: Annotated[
+        str | None,
+        typer.Option(
+            "--folder",
+            show_default=False,
+            help="Cloud sidebar save only: write the file into this Workflows-sidebar folder, which may already "
+            "exist and hold other files, instead of making a new folder per save. A name already taken there "
+            "becomes `<name> (2)` and so on; nothing is replaced.",
+        ),
+    ] = None,
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
+    if sidebar_folder is not None and replace is not None:
+        renderer.error(
+            code="invalid_argument",
+            message="--folder and --replace cannot be used together",
+            hint="drop `--folder`: `--replace` keeps the file's own folder",
+        )
+        raise typer.Exit(code=1)
+    safe_folder = None
+    if sidebar_folder is not None:
+        safe_folder = _cloud_shared_folder_name(sidebar_folder)
+        if safe_folder is None:
+            renderer.error(
+                code="invalid_argument",
+                message=f"--folder {sidebar_folder!r} names no usable folder: it is empty once made one safe "
+                f"path segment, or longer than {_MAX_FOLDER_NAME} characters",
+                hint='pass a folder name such as `--folder "Agent backups"`',
+            )
+            raise typer.Exit(code=1)
     if name is None and replace is None:
         renderer.error(
             code="invalid_argument",
@@ -2397,13 +2761,22 @@ def save_cmd(
             )
             raise typer.Exit(code=1)
         expected_sha256 = expected_sha256.lower()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow save")
+    if deployment is None and renderer.deployment_receipt:
+        deployment = renderer.deployment_receipt["deployment_id"]
     if not target.is_cloud:
         if replace is not None:
             renderer.error(
                 code="invalid_argument",
                 message="--replace works only with --where cloud",
                 hint="drop `--replace`: a local save with the same `--name` already overwrites that file",
+            )
+            raise typer.Exit(code=1)
+        if sidebar_folder is not None:
+            renderer.error(
+                code="invalid_argument",
+                message="--folder works only with --where cloud",
+                hint="drop `--folder`: a local save writes `workflows/<--name>.json`",
             )
             raise typer.Exit(code=1)
         assert name is not None  # neither --name nor --replace was refused above
@@ -2501,6 +2874,7 @@ def save_cmd(
             deployment=deployment,
             workflow_links=workflow_links,
             headers=headers,
+            shared_folder=safe_folder,
         )
 
     body: dict[str, Any] = {"name": name, "workflow_json": workflow_json}
@@ -2516,7 +2890,7 @@ def save_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="save") from e
+        raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
 
     workflow_id = (resp or {}).get("id") if isinstance(resp, dict) else None
     payload = {
@@ -2525,15 +2899,26 @@ def save_cmd(
         "latest_version": (resp or {}).get("latest_version") if isinstance(resp, dict) else None,
         "source": str(path),
     }
+    warnings: list[dict[str, str]] = []
     if sidebar:
-        payload["warnings"] = [
+        warnings.append(
             {
                 "code": "api_format_saved_as_record",
                 "message": "this is an API-format workflow, which the Cloud Workflows sidebar cannot open, so it "
                 "was saved as a workflow record with no sidebar folder or link; save the editor format "
                 "(`File > Save` in ComfyUI) to get one",
             }
-        ]
+        )
+    if sidebar_folder is not None:
+        warnings.append(
+            {
+                "code": "folder_ignored",
+                "message": f"--folder {sidebar_folder!r} is ignored: this save made a workflow record, which has no "
+                "Workflows-sidebar folder",
+            }
+        )
+    if warnings:
+        payload["warnings"] = warnings
     if renderer.is_pretty():
         rprint(f"[green]✓[/green] saved {name!r} → [dim]{workflow_id}[/dim]")
         for w in payload.get("warnings", []):
@@ -2553,11 +2938,19 @@ def delete_cmd(
         typer.Argument(help="Workflow id to delete: cloud UUID, or local path under workflows/ (e.g. flux.json)."),
     ],
     where: Annotated[str | None, typer.Option("--where", show_default=False)] = None,
+    host: Annotated[
+        str | None,
+        typer.Option("--host", show_default=False, help="Local ComfyUI host, or host:port (with --where local)."),
+    ] = None,
+    port: Annotated[
+        int | None, typer.Option("--port", show_default=False, help="Local ComfyUI port (with --where local).")
+    ] = None,
+    cloud_project: CloudProjectOption = None,
 ):
     import urllib.error
 
     renderer = get_renderer()
-    target = _resolve_where_target(where)
+    target = _resolve_where_target(where, host, port, command="workflow delete")
     if not target.is_cloud:
         return _local_delete(renderer, target, workflow_id)
 
@@ -2577,7 +2970,9 @@ def delete_cmd(
         _ResponseUnparseable,
         _ResponseTooLarge,
     ) as e:
-        raise _handle_cloud_http_error(renderer, e, operation="delete", workflow_id=workflow_id) from e
+        raise _handle_cloud_http_error(
+            renderer, e, is_cloud=target.is_cloud, operation="delete", workflow_id=workflow_id
+        ) from e
 
     payload: dict[str, Any] = {"workflow_id": workflow_id, "deleted": True}
     if kept is not None:
@@ -2617,17 +3012,15 @@ _UNREACHABLE_CODE = "node_not_reachable_from_output"
 def _collapse_unreachable_warnings(warnings: list[dict], api_workflow: dict) -> list[dict]:
     """Fold more than _UNREACHABLE_PER_NODE_MAX pruned-node warnings into one.
 
-    Runs after node ids were rewritten to editable addresses, so ``node_ids``
-    speaks the same address space as every other finding; the raw API ids ride
-    alongside in ``api_node_ids`` when any id was rewritten.
+    ``node_ids`` are execution IDs, the one address space every finding and
+    every edit command speaks, so they index the lowered workflow directly.
     """
     unreachable = [w for w in warnings if w.get("code") == _UNREACHABLE_CODE]
     if len(unreachable) <= _UNREACHABLE_PER_NODE_MAX:
         return warnings
     node_ids = [str(w.get("node_id")) for w in unreachable]
-    api_ids = [str(w.get("api_node_id", w.get("node_id"))) for w in unreachable]
     by_class: dict[str, int] = {}
-    for api_id in api_ids:
+    for api_id in node_ids:
         node = api_workflow.get(api_id)
         class_type = node.get("class_type") if isinstance(node, dict) else None
         key = str(class_type) if class_type else "unknown"
@@ -2651,8 +3044,9 @@ def _collapse_unreachable_warnings(warnings: list[dict], api_workflow: dict) -> 
             "you no longer need; a node that reaches no output is skipped entirely"
         ),
     }
-    if api_ids != node_ids:
-        merged["api_node_ids"] = api_ids
+    # The singular class belongs to the representative node_id, even in a mixed group.
+    if "class_type" in unreachable[0]:
+        merged["class_type"] = unreachable[0]["class_type"]
     template_ids = {str(w.get("node_id")): w["template_node_id"] for w in unreachable if "template_node_id" in w}
     if template_ids:
         merged["template_node_ids"] = template_ids
@@ -2663,6 +3057,203 @@ def _collapse_unreachable_warnings(warnings: list[dict], api_workflow: dict) -> 
         elif w is unreachable[0]:
             out.append(merged)
     return out
+
+
+_VALIDATE_SUPPORTED = ("local", "cloud", "deployment")
+
+
+def _early_refuse_validate_where(where: str | None, *, host: str | None, port: int | None, command: str):
+    from comfy_cli import where as where_module
+
+    try:
+        decision = where_module.resolve_default(flag=where)
+    except where_module.WhereUnsupportedError as e:
+        raise where_module.where_error_exit(e, command=command, supported=_VALIDATE_SUPPORTED) from e
+    except where_module.WhereInvalidError as e:
+        if e.deployment_like or where is not None or where_module.get_global_flag() is not None:
+            raise where_module.where_error_exit(
+                e,
+                command=command,
+                supported=_VALIDATE_SUPPORTED,
+                hint="use `--where local`, `--where cloud`, or `--where deployment:<id>`",
+            ) from e
+        return None
+    except ValueError:
+        return None
+    if decision.is_deployment:
+        where_module.refuse_host_port_for_deployment(
+            decision, host=host, port=port, command=command, supported=_VALIDATE_SUPPORTED
+        )
+    return decision
+
+
+def _resolve_validate_where(where: str | None, *, host: str | None, port: int | None, command: str):
+    from comfy_cli import where as where_module
+
+    try:
+        decision = where_module.resolve_default(flag=where)
+    except where_module.WhereUnsupportedError as e:
+        raise where_module.where_error_exit(e, command=command, supported=_VALIDATE_SUPPORTED) from e
+    except ValueError as e:
+        deployment_like = isinstance(e, where_module.WhereInvalidError) and e.deployment_like
+        if deployment_like or where is not None or where_module.get_global_flag() is not None:
+            raise where_module.where_error_exit(
+                e,
+                command=command,
+                supported=_VALIDATE_SUPPORTED,
+                hint="use `--where local`, `--where cloud`, or `--where deployment:<id>`",
+            ) from e
+        return where_module.WhereResolution(target=where_module.WhereTarget.LOCAL, source="default")
+    if decision.is_deployment:
+        where_module.refuse_host_port_for_deployment(
+            decision, host=host, port=port, command=command, supported=_VALIDATE_SUPPORTED
+        )
+    return decision
+
+
+def _validate_error_details(
+    base: dict[str, Any] | None,
+    *,
+    decision: Any,
+    dep_catalog: Any = None,
+) -> dict[str, Any] | None:
+    if decision is not None and decision.is_deployment:
+        from comfy_cli import where as where_module
+
+        return where_module.deployment_preflight_details(
+            decision,
+            catalog_result=dep_catalog,
+            extra=base,
+        )
+    return base
+
+
+def _load_validate_graph(
+    decision: Any,
+    *,
+    host: str | None,
+    port: int | None,
+    input_path: str | None,
+    command: str,
+    renderer: Any,
+):
+    from comfy_cli import where as where_module
+    from comfy_cli.cql.engine import Graph, LoadError, load_error_envelope_fields
+    from comfy_cli.cql.loader import last_deployment_catalog, resilient_load_object_info
+    from comfy_cli.deploy_api_errors import DeployAPIError
+
+    try:
+        raw = resilient_load_object_info(mode=decision.raw, host=host, port=port, input_path=input_path)
+        graph = Graph.from_object_info(raw)
+        graph._try_default_annotations()
+        return graph, (last_deployment_catalog() if decision.is_deployment else None)
+    except DeployAPIError as e:
+        where_module.emit_deployment_preflight_error(
+            renderer,
+            e,
+            decision=decision,
+            command=command,
+            catalog_result=last_deployment_catalog(),
+        )
+        raise typer.Exit(code=1) from e
+    except LoadError as e:
+        hint, details = load_error_envelope_fields(e, "pass --input <object_info.json>, or start the server")
+        renderer.error(
+            command=command,
+            code="cql_no_graph",
+            message=str(e),
+            hint=hint,
+            details=_validate_error_details(
+                dict(details) if details is not None else None,
+                decision=decision,
+                dep_catalog=last_deployment_catalog() if decision.is_deployment else None,
+            ),
+        )
+        raise typer.Exit(code=1) from e
+
+
+def _validate_own_models(decision: Any, *, input_path: str | None, dep_catalog: Any):
+    from comfy_cli import cloud_own_models
+    from comfy_cli import where as where_module
+
+    if decision.is_deployment:
+        if input_path is not None or dep_catalog is None:
+            return None
+        return cloud_own_models.for_deployment(
+            dep_catalog.deployment,
+            deployment_id=decision.deployment_id,
+            endpoint_origin=dep_catalog.endpoint_origin,
+        )
+    if not cloud_own_models.offline_catalog(input_path) and decision.target is where_module.WhereTarget.CLOUD:
+        return cloud_own_models.for_cloud()
+    return None
+
+
+def _apply_deployment_coverage_filter(
+    graph: Any,
+    wf_data: dict,
+    result: dict[str, Any],
+    dep_catalog: Any,
+    *,
+    own_models: Any = None,
+) -> None:
+    """Suppress missing-node (and pending-move model-enum) claims unless catalogue coverage is complete."""
+    if dep_catalog is None or dep_catalog.coverage == "complete":
+        return
+    from comfy_cli import cloud_own_models
+
+    kept: list[dict[str, Any]] = []
+    for err in result["errors"]:
+        code = err.get("code")
+        if code == "unknown_class_type":
+            continue
+        if dep_catalog.pending_move and code in cloud_own_models.ADMITTABLE_CODES:
+            refused = cloud_own_models._refused_value(wf_data, err)
+            if (
+                refused is not None
+                and cloud_own_models.loads_a_model(graph, refused[0], refused[1])
+                and (own_models is None or own_models.place(refused[2])[0] != "unknown")
+            ):
+                continue
+        kept.append(err)
+    result["errors"] = kept
+    result["valid"] = len(kept) == 0
+    result["warnings"].append(
+        {
+            "code": "catalog_incomplete",
+            "message": (
+                f"Release catalogue coverage is {dep_catalog.coverage}; "
+                "missing nodes cannot be proven from preflight evidence."
+            ),
+            "details": dep_catalog.catalog_evidence,
+        }
+    )
+
+
+def _validate_object_info_source(
+    decision: Any,
+    *,
+    input_path: str | None,
+    is_local_fetch: bool,
+    host: str | None,
+    port: int | None,
+    dep_catalog: Any,
+) -> dict[str, Any]:
+    from comfy_cli import where as where_module
+    from comfy_cli.env_checker import _unbracket_host
+
+    if input_path is not None:
+        return {"mode": "file", "path": str(input_path)}
+    if is_local_fetch:
+        return {"mode": decision.target.value, "host": _unbracket_host(host), "port": port}
+    if decision.is_deployment:
+        return {
+            "mode": "deployment",
+            "deployment_id": where_module.attested_deployment_id(dep_catalog),
+            "release_id": dep_catalog.release_id if dep_catalog is not None else None,
+            "coverage": dep_catalog.coverage if dep_catalog is not None else "unavailable",
+        }
+    return {"mode": decision.target.value}
 
 
 def validate_api_workflow(
@@ -2686,11 +3277,11 @@ def validate_api_workflow(
     from comfy_cli import where as where_module
     from comfy_cli.command.run import is_ui_workflow
     from comfy_cli.command.run.preflight import _detect_partner_nodes
-    from comfy_cli.cql.engine import Graph, LoadError, load_error_envelope_fields
-    from comfy_cli.env_checker import _bracket_host, _unbracket_host
+    from comfy_cli.env_checker import _bracket_host
     from comfy_cli.workflow_to_api import WorkflowConversionError, convert_ui_to_api
 
     renderer = get_renderer()
+    early_decision = _early_refuse_validate_where(where, host=host, port=port, command=command)
 
     # Load workflow
     wf_path = Path(workflow).expanduser()
@@ -2700,13 +3291,18 @@ def validate_api_workflow(
             code="workflow_not_found",
             message=f"Workflow file not found: {workflow}",
             hint="check the path",
+            details=_validate_error_details(None, decision=early_decision),
         )
         raise typer.Exit(code=1)
     try:
         wf_data = json.loads(wf_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
         renderer.error(
-            command=command, code="workflow_invalid_json", message=f"Invalid JSON: {e}", hint="re-export from ComfyUI"
+            command=command,
+            code="workflow_invalid_json",
+            message=f"Invalid JSON: {e}",
+            hint="re-export from ComfyUI",
+            details=_validate_error_details(None, decision=early_decision),
         )
         raise typer.Exit(code=1) from e
     except (OSError, UnicodeDecodeError) as e:
@@ -2718,6 +3314,7 @@ def validate_api_workflow(
             code="workflow_read_error",
             message=f"Unable to read workflow file: {e}",
             hint="check file permissions and encoding",
+            details=_validate_error_details(None, decision=early_decision),
         )
         raise typer.Exit(code=1) from e
     if not isinstance(wf_data, dict):
@@ -2726,6 +3323,7 @@ def validate_api_workflow(
             code="workflow_not_api_format",
             message="Workflow must be a JSON object",
             hint="use File > Export (API)",
+            details=_validate_error_details(None, decision=early_decision),
         )
         raise typer.Exit(code=1)
 
@@ -2736,51 +3334,22 @@ def validate_api_workflow(
     # for an *explicit* bad `--where`; a bad env/project/config default has no
     # user to blame, so it drops to the local default instead of breaking the
     # command, matching the pre-existing routing behavior of `nodes`/`jobs`.
-    target = where_module.WhereTarget.LOCAL
-    try:
-        target = where_module.resolve_default(flag=where).target
-    except ValueError as e:
-        if where:
-            renderer.error(
-                command=command,
-                code="where_invalid",
-                message=str(e),
-                hint="use `--where local` or `--where cloud`",
-            )
-            raise typer.Exit(code=1) from e
-        # A bad env/project/config value with no explicit flag never breaks the
-        # command — drop to the local default, as before.
-    mode = target.value
+    decision = _resolve_validate_where(where, host=host, port=port, command=command)
+    target = decision.target
     # The catalog check's Cloud asset lookup follows the same resolved route.
     from comfy_cli.cql import model_assets
 
-    model_assets.use_where(mode)
+    model_assets.use_where(decision.raw)
     # Routing resolved — stamp it so the envelopes below (the object_info load
     # failure and the UI-conversion errors) name the target this validate ran
-    # against. The file-read errors above stay `where: null`: they precede the
-    # decision, as does the `where_invalid` envelope raised just above.
-    renderer.where = mode
+    # against (`None` for deployments). The file-read errors above stay
+    # `where: null`: they precede the decision, as does `where_invalid`.
+    renderer.where = decision.envelope_where
 
-    # Resolve the local object_info server the same way `comfy run` does —
-    # flag > COMFY_LOCAL_URL > config.background > 127.0.0.1:8188. Without the
-    # `config.background` step validate would consult whatever answers on the
-    # default port while `run` submits to the background server comfy-cli
-    # launched on another one, making the verdict meaningless for the server
-    # that will actually execute the workflow. `resolve_target` does
-    # not consult `config.background` on purpose (other callers, e.g. transfer
-    # and system, must not), so — as its docstring says — the callers that do
-    # honor it resolve upstream, here.
     is_local_fetch = input_path is None and target is where_module.WhereTarget.LOCAL
     if is_local_fetch:
         from comfy_cli.host_port import parse_host_port_arg, report_usage_error, resolve_host_port
 
-        # `host is not None` (not `if host:`): `--host ""` must reach the parser
-        # and be rejected, not be read as "no --host given". Likewise the port
-        # merge tests `is None`, so an explicit `--port 0` isn't silently
-        # overridden by a port embedded in the combined `--host h:p` form —
-        # `resolve_host_port` rejects it as out of range instead.
-        # `report_usage_error` gives JSON/NDJSON consumers a terminating
-        # envelope for that rejection instead of an empty stdout (exit stays 2).
         with report_usage_error(renderer, command=command):
             if host is not None:
                 host, parsed_port = parse_host_port_arg(host)
@@ -2788,35 +3357,17 @@ def validate_api_workflow(
                     port = parsed_port
             host, port = resolve_host_port(host, port)
 
-    try:
-        # Through the resilient loader — NOT a direct `Graph.load` — so validate
-        # honors the same chain as every other consumer: `--input` >
-        # COMFY_OBJECT_INFO_FILE > cloud TTL cache > live fetch (+forced-refresh
-        # retry) > stale cache. A direct load silently dropped the env-pinned
-        # offline catalog and every fallback for the one command an agent runs
-        # before every submit.
-        from comfy_cli.cql.loader import resilient_load_object_info
-
-        raw = resilient_load_object_info(mode=mode, host=host, port=port, input_path=input_path)
-        graph = Graph.from_object_info(raw)
-        graph._try_default_annotations()
-    except LoadError as e:
-        hint, details = load_error_envelope_fields(e, "pass --input <object_info.json>, or start the server")
-        renderer.error(
-            command=command,
-            code="cql_no_graph",
-            message=str(e),
-            hint=hint,
-            details=details,
-        )
-        raise typer.Exit(code=1) from e
+    graph, dep_catalog = _load_validate_graph(
+        decision,
+        host=host,
+        port=port,
+        input_path=input_path,
+        command=command,
+        renderer=renderer,
+    )
 
     # Detect a UI-export (frontend/canvas) workflow and lower it to API format
-    # before validating — exactly as `comfy run` does. Without this the wrapper
-    # keys (`nodes`, `links`, `groups`, `config`, …) each emit a `non_node_key`
-    # warning, zero nodes are checked, and the result is a vacuous `valid:true`.
-    # The converter reuses the object_info the graph was already built from
-    # (`graph.object_info`), so offline `--input` works and no second fetch happens.
+    # before validating — exactly as `comfy run` does.
     converted_from_ui = False
     link_errors: list[dict] = []
     link_warnings: list[dict] = []
@@ -2831,6 +3382,7 @@ def validate_api_workflow(
                 code="workflow_not_api_format",
                 message=f"Workflow is a UI export that could not be converted to API format: {e}",
                 hint="use ComfyUI's 'File > Export (API)' to save as API format",
+                details=_validate_error_details(None, decision=decision, dep_catalog=dep_catalog),
             )
             raise typer.Exit(code=1) from e
         except Exception as e:  # noqa: BLE001 — never leak a raw traceback to the agent flow
@@ -2839,7 +3391,11 @@ def validate_api_workflow(
                 code="conversion_crash",
                 message=f"Workflow conversion crashed unexpectedly: {type(e).__name__}: {e}",
                 hint="report this at https://github.com/Comfy-Org/comfy-cli/issues",
-                details={"exception_type": type(e).__name__},
+                details=_validate_error_details(
+                    {"exception_type": type(e).__name__},
+                    decision=decision,
+                    dep_catalog=dep_catalog,
+                ),
             )
             raise typer.Exit(code=1) from e
         if not converted:
@@ -2848,55 +3404,48 @@ def validate_api_workflow(
                 code="workflow_not_api_format",
                 message="Workflow is a UI export that converted to no executable nodes",
                 hint="use ComfyUI's 'File > Export (API)' to save as API format",
+                details=_validate_error_details(None, decision=decision, dep_catalog=dep_catalog),
             )
             raise typer.Exit(code=1)
-        editable_ids = _editable_node_ids(wf_data)
         from comfy_cli.link_integrity import broken_link_findings
 
         # The lowering reads each input's own `link` and never a row's slots,
         # so a broken row disappears in it; judge the canvas before it does.
-        link_errors, link_warnings = broken_link_findings(wf_data)
+        link_errors, link_warnings = broken_link_findings(wf_data, catalog=graph.object_info)
         ui_workflow = wf_data
         wf_data = converted
         converted_from_ui = True
 
-    from comfy_cli.cql.engine import full_enum_options
+    from comfy_cli import cloud_own_models
+    from comfy_cli.cql.engine import full_enum_options, record_cloud_model_assets
 
+    own_models = _validate_own_models(decision, input_path=input_path, dep_catalog=dep_catalog)
+    library_models: list[dict] = []
     with full_enum_options(full_options):
-        result = graph.validate_workflow(wf_data)
+        if own_models is not None:
+            with record_cloud_model_assets() as asset_models:
+                result = graph.validate_workflow(wf_data)
+                if not result["valid"]:
+                    library_models = cloud_own_models.admit_refused(graph, wf_data, result["errors"], own_models)
+                    if library_models:
+                        asset_models.clear()
+                        result = graph.validate_workflow(wf_data)
+                    cloud_own_models.note_refusals(graph, wf_data, result["errors"], own_models)
+            seen = {(row["node_id"], row["field"]) for row in library_models}
+            for row in asset_models:
+                if (row["node_id"], row["field"]) not in seen:
+                    library_models.append(row)
+                    seen.add((row["node_id"], row["field"]))
+        else:
+            result = graph.validate_workflow(wf_data)
 
-    # When the caller handed us a CANVAS graph, they have never seen the
-    # flattened ids the lowering mints for subgraph interiors (`57:3`) — their
-    # edit surface (slots / set-widget) speaks `57/3`. Key every issue by the
-    # editable address so a validate error can be acted on directly; keep the
-    # raw API id alongside for anyone correlating with server node_errors. An
-    # already-API input skips this: its ids address the document as given.
-    if converted_from_ui:
-        for issue in (*result["errors"], *result["warnings"]):
-            nid = str(issue.get("node_id", ""))
-            editable = editable_ids.get(nid, nid.replace(":", "/") if ":" in nid else nid)
-            if editable != nid:
-                issue["api_node_id"] = nid
-                issue["node_id"] = editable
-                # Every fully-qualified field on the same input must use the
-                # same canvas address, so companion findings can be paired.
-                field = issue.get("field")
-                if isinstance(field, str) and field.startswith(f"{nid}."):
-                    issue["field"] = f"{editable}.{field[len(nid) + 1 :]}"
-                if issue.get("code") == "coercible_type":
-                    # The actionable command must speak the canvas edit
-                    # surface and keep the entire address shell-quoted.
-                    hint = issue.get("hint")
-                    node_data = wf_data.get(nid)
-                    class_type = node_data.get("class_type") if isinstance(node_data, dict) else None
-                    field_prefix = f"{nid}.{class_type}." if isinstance(class_type, str) else ""
-                    input_name = (
-                        field[len(field_prefix) :] if isinstance(field, str) and field.startswith(field_prefix) else ""
-                    )
-                    if isinstance(hint, str) and input_name and "set-widget" in hint:
-                        old_arg = shlex.quote(f"{nid}.{input_name}")
-                        new_arg = shlex.quote(f"{editable}.{input_name}")
-                        issue["hint"] = hint.replace(f" {old_arg} --", f" {new_arg} --")
+    _apply_deployment_coverage_filter(graph, wf_data, result, dep_catalog, own_models=own_models)
+
+    # No re-keying: the id the lowering mints for a subgraph interior (`57:3`)
+    # IS the address the edit surface takes, so a validate finding can be acted
+    # on as it stands. This used to rewrite every id to a `57/3` slash address
+    # and keep the raw one in `api_node_id`, which made the same node carry two
+    # spellings and forced every consumer to know which surface wanted which.
     if link_errors or link_warnings:
         result["errors"].extend(link_errors)
         result["warnings"].extend(link_warnings)
@@ -2920,7 +3469,11 @@ def validate_api_workflow(
     # so agents can answer "will this spend credits?" without running. `wf_data`
     # is API format at this point (any UI export already converted above), which
     # is the format the detector reads. Purely informational — no exit-code gate.
-    partner_nodes = _detect_partner_nodes(wf_data, graph.object_info)
+    partner_nodes = _detect_partner_nodes(
+        wf_data,
+        graph.object_info,
+        catalog_complete=(dep_catalog is None or dep_catalog.coverage == "complete"),
+    )
 
     payload = {
         "workflow": str(wf_path),
@@ -2931,25 +3484,23 @@ def validate_api_workflow(
         "warnings": result["warnings"],
         "partner_nodes": partner_nodes,
         "spends_credits": bool(partner_nodes),
-        # Name the server (or file) the verdict was computed against, so an
-        # agent comparing `validate` with `run` can see whether they consulted
-        # the same object_info. Populated from the values resolved above, so a
-        # local run reports the concrete host/port actually queried. `host` is
-        # reported unbracketed, matching `Target.host` — brackets belong to the
-        # URL composed for display, not to the address itself.
-        "object_info_source": (
-            {"mode": "file", "path": str(input_path)}
-            if input_path is not None
-            else {"mode": mode, "host": _unbracket_host(host), "port": port}
-            if is_local_fetch
-            else {"mode": mode}
+        "object_info_source": _validate_object_info_source(
+            decision,
+            input_path=input_path,
+            is_local_fetch=is_local_fetch,
+            host=host,
+            port=port,
+            dep_catalog=dep_catalog,
         ),
     }
+    where_module.attach_deployment_target_fields(payload, decision=decision, catalog_result=dep_catalog)
     if converted_from_ui:
         # Signal that validation ran against the converted graph, not the file's
         # literal bytes, and report how many nodes the conversion produced.
         payload["converted_from_ui"] = True
         payload["converted_node_count"] = len(wf_data)
+    if library_models:
+        payload["library_models"] = library_models
 
     if renderer.is_pretty():
         # Workflow-supplied strings (node ids, messages, enum/input values echoed
@@ -2970,11 +3521,26 @@ def validate_api_workflow(
             where_oi = escape(source["path"])
         elif is_local_fetch:
             where_oi = escape(f"http://{_bracket_host(source['host'])}:{source['port']}")
+        elif decision.is_deployment:
+            where_oi = escape(
+                f"{decision.raw} (release {source.get('release_id') or 'none'}, {source.get('coverage')})"
+            )
         else:
             where_oi = escape(source["mode"])
         rprint(f"[dim]object_info from {where_oi}[/dim]")
+        for row in library_models:
+            rprint(
+                f"[dim]✓ node {escape(str(row['node_id']))}: {escape(str(row['value']))} "
+                "is in your Comfy Cloud model library[/dim]"
+            )
         if result["valid"]:
-            rprint(f"[bold green]✓[/bold green] workflow is valid ({len(wf_data)} nodes)")
+            if dep_catalog is not None and dep_catalog.coverage != "complete":
+                rprint(
+                    f"[yellow]⚠[/yellow] no preflight errors found ({len(wf_data)} nodes; "
+                    f"Release catalogue coverage is {escape(str(dep_catalog.coverage))})"
+                )
+            else:
+                rprint(f"[bold green]✓[/bold green] workflow is valid ({len(wf_data)} nodes)")
             for w in result["warnings"]:
                 rprint(f"  [yellow]⚠[/yellow] {escape(str(w.get('message', '')))}")
         else:
@@ -2985,6 +3551,8 @@ def validate_api_workflow(
                 if suggestions:
                     msg += f" (did you mean: {', '.join(str(s) for s in suggestions[:3])}?)"
                 rprint(f"  [red]•[/red] node {escape(str(e.get('node_id', '?')))}: {escape(msg)}")
+                if e.get("library"):
+                    rprint(f"    [dim]{escape(str(e['library']))}[/dim]")
             for w in result["warnings"]:
                 rprint(f"  [yellow]⚠[/yellow] {escape(str(w.get('message', '')))}")
         if partner_nodes:
@@ -2992,13 +3560,23 @@ def validate_api_workflow(
                 f"[yellow]⚠ uses partner-API (paid) nodes that spend Comfy credits: "
                 f"{', '.join(escape(n) for n in partner_nodes)}[/yellow]"
             )
-    renderer.emit(payload, command=command, ok=result["valid"], error=_invalid_workflow_error(result))
+    renderer.emit(
+        payload,
+        command=command,
+        ok=result["valid"],
+        error=_invalid_workflow_error(result, decision=decision, dep_catalog=dep_catalog),
+    )
 
     if not result["valid"]:
         raise typer.Exit(code=1)
 
 
-def _invalid_workflow_error(result: dict[str, Any]) -> dict[str, Any] | None:
+def _invalid_workflow_error(
+    result: dict[str, Any],
+    *,
+    decision: Any = None,
+    dep_catalog: Any = None,
+) -> dict[str, Any] | None:
     """The error block a failed verdict carries, or ``None`` for a valid graph.
 
     ``data`` already holds every per-node error, but a consumer branches on
@@ -3027,44 +3605,17 @@ def _invalid_workflow_error(result: dict[str, Any]) -> dict[str, Any] | None:
     summary = f"workflow has {len(errors)} validation error(s)"
     if seen_codes:
         summary += ": " + ", ".join(seen_codes[:5])
+    details = _validate_error_details(
+        {"errors": errors, "warnings": result["warnings"]},
+        decision=decision,
+        dep_catalog=dep_catalog,
+    )
     return {
         "code": "workflow_unknown_nodes",
         "message": summary,
         "hint": "\n".join(hint_parts),
-        "details": {"errors": errors, "warnings": result["warnings"]},
+        "details": details,
     }
-
-
-def _editable_node_ids(ui_workflow: dict) -> dict[str, str]:
-    """Map every API id UI→API lowering mints to the editable address of its node.
-
-    Lowering composes an interior node's id as ``<outer>:<inner>`` (nested:
-    ``<outer>:<mid>:<inner>``); the edit surface speaks ``<outer>/<inner>``. The
-    map is built from the canvas's real ids rather than by rewriting ``:`` —
-    a doc-host-inserted node's own id (``insert:<op>:root:node:13``) already
-    contains ``:`` and must come back verbatim.
-    """
-    from comfy_cli.cql.engine import _MAX_SUBGRAPH_DEPTH, _subgraph_defs_by_id
-
-    defs_by_id = _subgraph_defs_by_id(ui_workflow)
-    out: dict[str, str] = {}
-
-    def walk(nodes: list, api_prefix: str, edit_prefix: str, depth: int) -> None:
-        if depth > _MAX_SUBGRAPH_DEPTH:
-            return
-        for node in nodes:
-            if not isinstance(node, dict):
-                continue
-            nid = str(node.get("id", ""))
-            api_id = f"{api_prefix}:{nid}" if api_prefix else nid
-            edit_id = f"{edit_prefix}/{nid}" if edit_prefix else nid
-            out[api_id] = edit_id
-            sg = defs_by_id.get(str(node.get("type", "")))
-            if sg is not None:
-                walk(sg.get("nodes") or [], api_id, edit_id, depth + 1)
-
-    walk(ui_workflow.get("nodes") or [], "", "", 0)
-    return out
 
 
 @app.command(
@@ -3184,3 +3735,11 @@ app.command(
     "check",
     help="Check whether Comfy Cloud runs a workflow as it is, with model remaps, or only with a build.",
 )(_wcheck.check_cmd)
+
+# `comfy workflow models`: which of a workflow's model files the local ComfyUI lacks, and where each goes.
+from comfy_cli.command import workflow_models as _wmodels  # noqa: E402
+
+app.command(
+    "models",
+    help="List the model files a workflow needs that the local ComfyUI lacks, with each one's folder and download link.",
+)(_wmodels.models_cmd)

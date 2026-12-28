@@ -200,7 +200,7 @@ Spec form:
 ```
 
 Minted op fields: `node_id`, `removed_links` (ids of every link incident to the
-node at mint time). An interior address such as `70/22` additionally carries
+node at mint time). An interior address such as `70:22` additionally carries
 the owner-instance `path` (`["70"]`); it is refused when the definition is
 shared by multiple live instances, or when the node is the source of a
 promoted widget (its host value would shift onto the wrong input). Replay
@@ -491,11 +491,14 @@ specs in the same batch reference the minted node by alias.
   structured-edit path maintains `last_node_id` / `last_link_id` as advisory
   high-water marks but never allocates from them; legacy frontend code may still
   allocate from the marks.
-* Subgraph-scoped ids: an interior node is addressed as `57:3` (the flattened
-  form the UI→API lowering mints and `validate` / server errors print) or
-  `57/3` (the edit-path form); both resolve to the same interior target. **Ops
-  must carry fully-scoped ids** — a bare interior id is meaningless at the top
-  level and is rejected, not guessed.
+* Subgraph-scoped ids: an interior node is addressed as `57:3` — the execution
+  ID, the one identity the UI→API lowering mints, `validate` and server errors
+  print, and every edit command takes (the pre-execution-ID `57/3` spelling is
+  still accepted on input, resolving to the same interior target). **Ops must
+  carry fully-scoped ids** — a bare interior id is meaningless at the top level
+  and is rejected, not guessed. The spelling is resolved against the document,
+  never by splitting on the separator: a raw id may itself contain one, and a
+  text two nodes share is refused rather than guessed (ADR-ADDRESSING-0026).
 * The frontend stable-ID reconciliation sets bit 41 for Agent-bound frontend
   ids and clears bit 40. Clearing bit 40 is what keeps them disjoint from
   `mint_id()` ids; bit 41 is not reserved from Agent random draws.
@@ -614,8 +617,9 @@ Current contract, pinned:
 * **`set_widget`, `connect`, and `disconnect` have subgraph-scoped forms.** For
   `set_widget`, three address forms are accepted and normalize to ONE write
   target: flat promoted (`57.text`, routed through the instance's
-  `proxyWidgets`), nested interior (`57/3.steps`), and the flattened UI→API
-  alias (`57:3.cfg`). The minted op carries the **resolved** `path` (e.g.
+  `proxyWidgets`), nested interior by execution ID (`57:3.steps`), and the
+  legacy slash spelling of the same (`57/3.cfg`). The minted op carries the
+  **resolved** `path` (e.g.
   `["57", "27"]`) plus `inner_widget`, so replay needs no proxyWidgets logic,
   and the LWW target is `("widget", ("57", "27"), "text")` — a flat-form and
   a nested-form concurrent write to the same interior widget converge under
@@ -633,8 +637,9 @@ Current contract, pinned:
   links plus their endpoint references. It refuses a shared definition rather
   than deleting from every instance, and refuses a node that backs a promoted
   widget. A later interior `set_widget` on the deleted node is a no-op (delete
-  wins). `add_node` still cannot address an interior location from the CLI
-  authoring surface.
+  wins). The CLI only adds nodes at the top level. An `add_node` batch spec
+  with a `path` key fails before the batch is saved. Use the ComfyUI editor
+  to add a node inside a subgraph.
 * An interior **widget** write to a shared definition forks the definition at
   apply time (`engine._isolate_shared_subgraph`): the definition is deep-copied
   under `"sg-" + sha256(def_id + "\x00" + instance_id)[:32]` — deterministic,
@@ -1002,7 +1007,7 @@ repair** — only the written index is under the register, so two concurrent
 writes carrying different tails settle the tail by apply order (an accepted
 limitation: a truncated replica is no longer left truncated). The register is
 the ordinary `("widget", node_id, widget)` (§11.2 string identity), so the flat
-address and the interior address that backs it (`57/13.width`, which the
+address and the interior address that backs it (`57:13.width`, which the
 minting side redirects to the host — `redirected_from` records the given
 address, informational) share one register. The host-write register and an
 interior `path` register for the interior widget behind the same promotion
@@ -1915,10 +1920,41 @@ carries the string, and no op minted at this version does.
 `tests/comfy_cli/test_op_vocabulary_contract.py` pins the minted value, the
 warning, the replay and the refusals.
 
-## 28. Amendment v1.19 — 2026-11-27 (autogrow display order inside one replay session)
+## 28. Amendment v1.19 — 2026-12-16 (`add_node`: `agent_note` marks a note an agent wrote)
 
-**Renumbered from v1.18 (§27) on 2026-12-04.** Amendment v1.18 landed on
-main first and took §27. Nothing in the content changed.
+### 28.1 The field
+
+An agent that leaves notes on a canvas needs to tell its own notes from the
+ones a person wrote: it keeps its own current and leaves a person's alone. The
+node carries no record of who added it, so the `add_node` spec gains one
+optional key for the annotation types of §18:
+
+```json
+{"op": "add_node", "class_type": "MarkdownNote", "text": "what I built", "agent_note": true}
+```
+
+* `agent_note` (bool, default `false`). When `true`, the minted node stores
+  `properties.agent_note = true`. `op.node` is authoritative for replay (§8.5),
+  so the mark reaches every replica with the node; no replica needs to know the
+  key.
+* A non-bool value is `ValueError` at mint time, and so is `agent_note: true`
+  on any class outside `AUTHORABLE_VIRTUAL_NODE_TYPES`, including a non-string
+  `class_type` (batch: aborts atomically, `applied_count == 0`, §4).
+* `false` or absent mints the node exactly as §18 does, with `properties == {}`.
+* `comfy workflow notes` reports `agent_note` on every note: `true` only when
+  `properties.agent_note` is the boolean `true`.
+
+**No change to §§2-8.** No op kind was added, removed, or re-scoped;
+`FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched. The mark is a
+node property, not an op. `tests/comfy_cli/command/test_add_node_virtual_notes.py`
+pins the mark and its refusals; `tests/comfy_cli/command/test_workflow_notes.py`
+pins the report.
+
+## 29. Amendment v1.20 — 2026-11-27 (autogrow display order inside one replay session)
+
+**Renumbered from v1.18 (§27) on 2026-12-04, and from v1.19 (§28) on
+2026-12-28.** Amendments v1.18 and v1.19 landed on main first and took §27
+and §28. Nothing in the content changed.
 
 **No op kind was added, removed, or re-scoped.** `FROZEN_OPS` / `DEFERRED_OPS` /
 `BATCHABLE_OPS`, the dispatch tables and §§1-8 are untouched. This amendment
@@ -1952,6 +1988,6 @@ amendment to §2's save contract **and** matching parity work in
 narrower claim was taken deliberately (`comfy-cli#826` review, finding 2);
 persisting the map stays available and unprejudiced.
 
-**No other section changes.** §§2-8 and amendments v1.1-v1.18 are untouched
+**No other section changes.** §§2-8 and amendments v1.1-v1.19 are untouched
 except for §2's bookkeeping bullet and §3's autogrow row, both named above, and
 no existing kind is removed or re-scoped.

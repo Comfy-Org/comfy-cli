@@ -35,6 +35,7 @@ def _handle(renderer, e: Exception) -> typer.Exit:
         not_found_hint="check `comfy jobs ls --where cloud`",
         id_label="prompt_id",
         resource_id="p1",
+        is_cloud=True,
     )
 
 
@@ -267,6 +268,7 @@ def _emit_submit(body: str, status: int = 429):
         hint="check the workflow is valid",
         details={"status": status, "body": body},
         rate_limited_next_step="check `comfy jobs ls --where cloud` for this job before re-running",
+        is_cloud=True,
     )
     return renderer.calls[0]
 
@@ -338,6 +340,55 @@ def test_402_without_a_typed_body_is_still_cloud_payment_required(body: str):
     assert "HTTP 402" in call["message"]
 
 
+def test_403_free_tier_api_key_names_the_credential_not_the_workflow():
+    """Cloud refuses API-key runs on a FREE account with a typed 403 (not 402)."""
+    server_message = "API key authentication is not available for free tier accounts"
+    call = _emit_submit(f'{{"error":{{"message":"{server_message}","type":"FREE_TIER_NOT_ALLOWED"}}}}', status=403)
+
+    assert call["code"] == "cloud_api_key_not_allowed"
+    assert server_message in call["message"]
+    assert call["details"]["status"] == 403
+    assert call["details"]["reason"] == "FREE_TIER_NOT_ALLOWED"
+    hint = call["hint"]
+    assert "COMFY_CLOUD_API_KEY" in hint and "comfy cloud login" in hint
+    assert "workflow is valid" not in hint
+
+
+def test_403_free_tier_detected_from_scope_body_when_details_omit_or_cut_the_body():
+    """``run``'s poll passes the body only as ``scope_body``; its submit truncates ``details.body``."""
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    full = (
+        '{"error":{"message":"API key authentication is not available","type":"FREE_TIER_NOT_ALLOWED"}'
+        + " " * 3000
+        + "}"
+    )
+    for details in ({"status": 403}, {"status": 403, "body": full[:2000]}):
+        renderer = _FakeRenderer()
+        emit_status_error(
+            renderer,
+            status=403,
+            retry_after=None,
+            operation="poll",
+            message="Cloud server rejected the request (HTTP 403)",
+            hint="check the workflow is valid",
+            details=details,
+            scope_body=full,
+            is_cloud=True,
+        )
+        call = renderer.calls[0]
+        assert call["code"] == "cloud_api_key_not_allowed", details
+        assert call["details"]["reason"] == "FREE_TIER_NOT_ALLOWED"
+        assert "poll" in call["hint"] and "queued" not in call["hint"]
+
+
+@pytest.mark.parametrize("body", ["", '{"error":{"type":"FORBIDDEN","message":"no"}}', "not json"])
+def test_other_403_bodies_keep_the_callers_envelope(body: str):
+    call = _emit_submit(body, status=403)
+    assert call["code"] == "cloud_http_error"
+    assert call["hint"] == "check the workflow is valid"
+
+
 def test_registry_lists_cloud_payment_required():
     from comfy_cli import error_codes
 
@@ -345,6 +396,18 @@ def test_registry_lists_cloud_payment_required():
     entry = by_code["cloud_payment_required"]
     assert "429" in entry.meaning
     assert "retry" in entry.hint.lower()
+
+
+def test_free_tier_api_key_refusal_has_its_own_code_and_payment_required_keeps_its_meaning():
+    """ADR-AUTOMATION-0003: codes are never repurposed, so the 403 gets a new code."""
+    from comfy_cli import error_codes
+
+    by_code = {c.code: c for c in error_codes.REGISTRY}
+    assert "403" not in by_code["cloud_payment_required"].meaning
+    assert "nothing was queued" in by_code["cloud_payment_required"].meaning
+    entry = by_code["cloud_api_key_not_allowed"]
+    assert "FREE_TIER_NOT_ALLOWED" in entry.meaning
+    assert "comfy cloud login" in entry.hint
 
 
 # --- 403 insufficient_scope → re-login guidance ------------------------------
@@ -516,6 +579,7 @@ def test_emit_status_error_maps_insufficient_scope():
         message="Cloud server rejected the workflow (HTTP 403)",
         hint="check the workflow",
         details={"status": 403, "body": _SCOPE_BODY.decode()},
+        is_cloud=True,
     )
 
     (call,) = renderer.calls
@@ -539,6 +603,7 @@ def test_emit_status_error_poll_detects_scope_without_body_in_details():
         details={"status": 403, "prompt_id": "p1"},
         scope_body="denied",
         www_authenticate='Bearer error="insufficient_scope", scope="comfy-cloud:jobs:read"',
+        is_cloud=True,
     )
 
     (call,) = renderer.calls
@@ -622,7 +687,7 @@ def test_cloud_http_handler_maps_insufficient_scope():
     renderer = _FakeRenderer()
     e = urllib.error.HTTPError("https://x/api/x", 403, "Forbidden", _SCOPE_HEADERS, io.BytesIO(_SCOPE_BODY))
 
-    exit_exc = workflow_handler(renderer, e, operation="save")
+    exit_exc = workflow_handler(renderer, e, operation="save", is_cloud=True)
 
     assert exit_exc.exit_code == 1
     (call,) = renderer.calls
@@ -655,7 +720,7 @@ def test_cloud_http_handler_detects_scope_field_past_display_cap():
     renderer = _FakeRenderer()
     e = urllib.error.HTTPError("https://x/api/x", 403, "Forbidden", {}, io.BytesIO(_LONG_SCOPE_BODY))
 
-    workflow_handler(renderer, e, operation="save")
+    workflow_handler(renderer, e, operation="save", is_cloud=True)
 
     (call,) = renderer.calls
     assert call["details"]["required_scope"] == "comfy-cloud:agent:write"
@@ -671,3 +736,83 @@ def test_unauthorized_body_read_is_bounded_for_detection():
 
     assert len(scope_body) == _MAX_SCOPE_BODY_BYTES
     assert body == "A" * _MAX_ERROR_BODY_BYTES
+
+
+_GOOGLE_SIGN_IN_BODY = (
+    '{"error":{"type":"CLOUD_SUBSCRIPTION_REQUIRED","message":"A cloud subscription is required to queue workflows.",'
+    '"credits_locked":false,"reason":"google_sign_in_required"}}'
+)
+
+
+@pytest.mark.parametrize("status", [402, 429])
+def test_google_sign_in_required_names_the_sign_in_not_only_a_plan(status: int):
+    """Cloud refuses a free-plan run from a sign-in not recorded as Google with the plain
+    "subscription required" message; only ``error.reason`` says a Google sign-in would do."""
+    call = _emit_submit(_GOOGLE_SIGN_IN_BODY, status=status)
+
+    assert call["code"] == "cloud_payment_required"
+    assert call["details"]["reason"] == "CLOUD_SUBSCRIPTION_REQUIRED"
+    assert call["details"]["cause"] == "google_sign_in_required"
+    hint = call["hint"]
+    assert "comfy cloud login" in hint and "Google" in hint
+    assert "paid plan" in hint, "subscribing is still a way through"
+    assert "retrying will not help" in hint
+
+
+def test_google_sign_in_cause_read_from_the_whole_body_when_details_omit_it():
+    """``run``'s poll passes the body only as ``scope_body``."""
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    renderer = _FakeRenderer()
+    emit_status_error(
+        renderer,
+        status=402,
+        retry_after=None,
+        operation="poll",
+        message="Cloud server error while polling (HTTP 402): Payment Required",
+        hint=None,
+        details={"status": 402, "prompt_id": "p-1"},
+        scope_body=_GOOGLE_SIGN_IN_BODY,
+        is_cloud=True,
+    )
+    call = renderer.calls[0]
+    assert call["code"] == "cloud_payment_required"
+    assert call["details"]["cause"] == "google_sign_in_required"
+    assert "Google" in call["hint"]
+
+
+def test_subscription_required_without_a_reason_keeps_the_plan_hint():
+    body = '{"error":{"type":"CLOUD_SUBSCRIPTION_REQUIRED","message":"A cloud subscription is required to queue workflows."}}'
+    call = _emit_submit(body, status=402)
+
+    assert "cause" not in call["details"]
+    assert "Google" not in call["hint"]
+    assert "needs a plan that allows it" in call["hint"]
+
+
+def test_free_tier_api_key_hint_says_the_sign_in_must_be_google():
+    """The free allowance needs a Google sign-in, so "sign in instead of the key" alone can still be refused."""
+    call = _emit_submit(
+        '{"error":{"type":"FREE_TIER_NOT_ALLOWED","message":"API key authentication is not available for free tier accounts"}}',
+        status=403,
+    )
+    assert call["code"] == "cloud_api_key_not_allowed"
+    assert "Google" in call["hint"] and "comfy cloud login" in call["hint"]
+
+
+def test_google_sign_in_hint_names_the_env_credentials_that_outrank_a_sign_in():
+    """An env token or key is sent before a stored session, so a fresh Google sign-in alone is refused again."""
+    hint = _emit_submit(_GOOGLE_SIGN_IN_BODY, status=402)["hint"]
+    assert "COMFY_CLOUD_AUTH_TOKEN" in hint and "COMFY_CLOUD_API_KEY" in hint
+
+
+def test_deeply_nested_body_keeps_the_callers_diagnostic():
+    """The cause is read before the status branch, so a 500 with a pathologically nested body must still render."""
+    call = _emit_submit("[" * 100_000, status=500)
+    assert call["hint"] == "check the workflow is valid"
+
+
+def test_overlong_reason_is_not_emitted_as_a_cause():
+    body = '{"error":{"type":"CLOUD_SUBSCRIPTION_REQUIRED","message":"m","reason":"' + "x" * 5000 + '"}}'
+    call = _emit_submit(body, status=402)
+    assert "cause" not in call["details"]

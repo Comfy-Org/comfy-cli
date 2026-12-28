@@ -14,7 +14,7 @@ from test_deploy_run import (
     write_workflow,
 )
 
-from comfy_cli.command import deploy_run
+from comfy_cli.command import deploy_run, deploy_run_watch
 from comfy_cli.deploy_events import JobWatchResult
 
 
@@ -155,6 +155,35 @@ def test_timeout_issues_one_cancel_and_exits_nonzero(tmp_path: Path, monkeypatch
     assert result.exit_code == 1
     assert envelope_error(result)["code"] == "deploy_server_error"
     assert cancels == ["https://dep-id.run.comfy.app/api/v2/jobs/job-1/cancel"]
+
+
+def test_read_timeout_inside_the_watch_is_not_the_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Python 3.11+ a job read's TimeoutError is concurrent.futures.TimeoutError.
+
+    It used to pass for the --timeout deadline and cancel a job that was still
+    running; it is reported as the read error, with the job's locator.
+    """
+    # Given
+    workflow = write_workflow(tmp_path / "workflow.json")
+    install_run(monkeypatch, FakeControl("https://dep-id.run.comfy.app"), FakeJobClient(job()))
+
+    def read_timed_out(*_args, **_kwargs):
+        raise TimeoutError("job read timed out")
+
+    monkeypatch.setattr(deploy_run_watch, "watch_job", read_timed_out)
+    cancels: list[str] = []
+    monkeypatch.setattr(deploy_run, "request_json", lambda url, *_args, **_kwargs: cancels.append(url))
+
+    # When
+    result = invoke(workflow, "--deployment", "dep-id", "--timeout", "30")
+
+    # Then
+    assert result.exit_code == 1
+    error = envelope_error(result)
+    assert error["code"] == "deploy_server_error"
+    assert error["message"] == "job read timed out"
+    assert error["details"] == {"job_id": "job-1"}
+    assert cancels == []
 
 
 def test_canceled_authoritative_job_uses_the_distinct_error_code(

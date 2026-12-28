@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://comfy.org/schemas/assets.json",
   "title": "comfy assets push --json data payload",
-  "description": "Result of `comfy assets push`: files uploaded to the resolved target via the server's /upload/image API and recorded in .comfy/assets.lock.json. `cloud_name` is the server-returned name on the push target (kept under that key for both local and cloud).",
+  "description": "Result of `comfy assets push`: files uploaded to the resolved target via /upload/image or deployment /api/v2/assets and recorded in .comfy/assets.lock.json. `cloud_name` is the server-returned name on the push target (kept under that key for both local and cloud).",
   "type": "object",
   "required": ["pushed", "skipped", "lock", "where"],
   "additionalProperties": true,
@@ -28,6 +28,6 @@
     },
     "skipped": {"type": "integer", "description": "Files whose lock entry already matched (same sha256 and same target)."},
     "lock": {"type": "string", "description": "Absolute path of .comfy/assets.lock.json."},
-    "where": {"type": "string", "enum": ["local", "cloud"], "description": "Resolved push target."}
+    "where": {"type": "string", "pattern": "^(local|cloud|deployment:dep[-_][A-Za-z0-9_-]+)$", "description": "Resolved push target."}
   }
 }

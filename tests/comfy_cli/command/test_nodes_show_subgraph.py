@@ -24,6 +24,7 @@ from test_workflow_edit import (  # type: ignore[import-not-found]
 from typer.testing import CliRunner
 
 from comfy_cli.command import nodes as nodes_cmd
+from comfy_cli.cql.engine import Graph
 
 _SG_UUID = "84e2cf3f-de93-40ef-ab22-b9375296917b"
 
@@ -68,3 +69,44 @@ def test_plain_unknown_class_keeps_close_matches(patched_graph, capsys):
     err = env["error"]
     assert err["code"] == "node_not_found"
     assert "KSampler" in (err.get("details") or {}).get("close_matches", []), err
+
+
+def test_show_includes_catalog_input_tooltips(monkeypatch, capsys):
+    graph = Graph.from_object_info(
+        {
+            "Attention": {
+                "input": {
+                    "required": {
+                        "block_size": ["INT", {"default": 64, "tooltip": "Tokens in each attention block."}],
+                        "mode": ["STRING", {"tooltip": 123}],
+                        "enabled": ["BOOLEAN", {}],
+                        "selector": [
+                            "COMFY_DYNAMICCOMBO_V3",
+                            {
+                                "options": [
+                                    {
+                                        "key": "a",
+                                        "inputs": {"required": {"steps": ["INT", {"tooltip": "Number of steps."}]}},
+                                    },
+                                ],
+                            },
+                        ],
+                    }
+                },
+                "output": [],
+                "output_name": [],
+                "python_module": "nodes",
+            }
+        }
+    )
+    monkeypatch.setattr(nodes_cmd, "_get_graph", lambda *args, **kwargs: graph)
+
+    result = _show(capsys, "Attention")
+    assert result["ok"] is True
+    inputs = {entry["name"]: entry for entry in result["data"]["inputs"]}
+    assert inputs["block_size"]["options"]["tooltip"] == "Tokens in each attention block."
+    assert inputs["block_size"]["options"]["default"] == 64
+    assert "tooltip" not in inputs["mode"]["options"]
+    assert "tooltip" not in inputs["enabled"]["options"]
+    steps = inputs["selector"]["dynamic_options"][0]["inputs"][0]
+    assert steps["options"]["tooltip"] == "Number of steps."

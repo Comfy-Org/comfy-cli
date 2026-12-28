@@ -243,7 +243,15 @@ class WorkspaceManager:
 
         return os.path.abspath(os.path.expanduser(self.specified_workspace))
 
-    def get_workspace_path(self) -> tuple[str, WorkspaceType]:
+    def workspace_for_hint(self) -> tuple[str | None, WorkspaceType | None]:
+        """Read the current selection without caching it, printing warnings or changing config."""
+        if self._resolved is not None:
+            return self._resolved
+        if not self._flags_set:
+            return None, None
+        return self.get_workspace_path(read_only=True)
+
+    def get_workspace_path(self, *, read_only: bool = False) -> tuple[str, WorkspaceType]:
         """
         Retrieves a workspace path based on user input and defaults. This function does not validate the existence of a validate ComfyUI workspace.
         1. Specified Workspace (--workspace)
@@ -266,11 +274,12 @@ class WorkspaceManager:
             recent_workspace = self.config_manager.get(constants.CONFIG_KEY_RECENT_WORKSPACE)
             if recent_workspace:
                 return recent_workspace, WorkspaceType.RECENT
-            else:
-                print(
-                    "[bold red]warn: No recent workspace has been set.[/bold red]"
-                )  # If a path has been explicitly specified, cancel the command for safety.
-                raise typer.Exit(code=1)
+            if read_only:
+                return "", WorkspaceType.RECENT
+            print(
+                "[bold red]warn: No recent workspace has been set.[/bold red]"
+            )  # If a path has been explicitly specified, cancel the command for safety.
+            raise typer.Exit(code=1)
 
         # Check for current workspace if requested
         if self.use_here is True:
@@ -307,7 +316,7 @@ class WorkspaceManager:
             if recent_workspace:
                 if check_comfy_repo(recent_workspace)[0]:
                     return recent_workspace, WorkspaceType.RECENT
-                else:
+                elif not read_only:
                     self.config_manager.set(constants.CONFIG_KEY_RECENT_WORKSPACE, "")
                     print(
                         f"[bold red]warn: Recent workspace '{recent_workspace}' is not a valid ComfyUI path. Reset.[/bold red]"

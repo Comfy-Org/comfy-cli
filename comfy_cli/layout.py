@@ -385,7 +385,8 @@ def _clear_down(rects: list[tuple], obstacles: list[tuple]) -> float:
 
 
 def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
-    """Start beside the most recent row, or wrap under that row if it is full.
+    """Start beside the most recent row, or wrap under it, at the left edge of the
+    rows stacked above it, if the block would pass the wrap width.
 
     The caller clears collisions with nodes outside the active row. Return None
     for an empty workflow.
@@ -404,26 +405,70 @@ def free_spot(nodes: list, block_width: float) -> tuple[float, float] | None:
         box = _bbox(dicts)
         return (box[2] + COL_GAP, box[1] + TITLE_H) if box else None
 
-    lx, ly, _, lh = rects[-1]
-    # Merge horizontal runs at the anchor's height. Allow up to two column
-    # gaps between pieces so a loosely spaced row still wraps as a unit.
-    band = sorted(r for r in rects if r[1] < ly + lh and ly < r[1] + r[3])
+    anchor_x, anchor_top, _, anchor_height = rects[-1]
+    band = [r for r in rects if r[1] < anchor_top + anchor_height and anchor_top < r[1] + r[3]]
+    row = _row_span(band, anchor_x)
+    _, _, row_right, row_bottom = row
+    wrap_left = _stack_wrap_left(rects, row)
+
+    x = row_right + COL_GAP
+    if x + block_width - wrap_left <= _WRAP_W:
+        return x, anchor_top + TITLE_H
+    return wrap_left, row_bottom + ROW_GAP + TITLE_H
+
+
+def _stack_wrap_left(rects: list[tuple], anchor_row: tuple) -> float:
+    """Measure the rows directly above the anchor to find the wrap origin."""
+    probe_left, probe_top, probe_right, _ = anchor_row
+    stack_left, stack_right = probe_left, probe_right
+    slack = 2 * COL_GAP
+    # Pick the closest node above each successive row. Its occupied top and
+    # bottom move upwards at every step, so reuse the vertical band as we go.
+    # This traverses the full stack without rescanning all rectangles per row.
+    by_bottom = sorted(((r[1] + r[3], r) for r in rects), key=lambda entry: entry[0], reverse=True)
+    band: list[tuple] = []
+    band_end = 0
+    for bottom, (x, y, width, _) in by_bottom:
+        if bottom > probe_top or x >= probe_right + slack or x + width <= probe_left - slack:
+            continue
+        band = [r for r in band if r[1] < bottom]
+        while band_end < len(by_bottom) and by_bottom[band_end][0] > y:
+            _, rect = by_bottom[band_end]
+            band_end += 1
+            if rect[1] < bottom:
+                band.append(rect)
+        left, top, right, row_bottom = _row_span(band, x)
+        if probe_top - row_bottom > 2 * ROW_GAP:
+            break
+        probe_left, probe_top, probe_right = left, top, right
+        stack_left = min(stack_left, left)
+        stack_right = max(stack_right, right)
+        # An already oversized stack keeps the anchor's edge. Otherwise a
+        # distant edge in an imported graph could force even small nodes to wrap.
+        if stack_right - stack_left > _WRAP_W:
+            return anchor_row[0]
+    return stack_left
+
+
+def _row_span(band: list[tuple], anchor_x: float) -> tuple[float, float, float, float]:
+    """Bounds of the horizontal run in the occupied band containing the anchor.
+
+    Allow up to two column gaps between pieces so a loosely spaced row still reads as
+    one row; a far piece only joins when it lies left of the anchor."""
+    band = sorted(band)
     reach = 2 * COL_GAP
     row_left, row_top, width, height = band[0]
     row_right, row_bottom = row_left + width, row_top + height
     for x, y, w, h in band[1:]:
         if x > row_right + reach:
-            if x > lx:
+            if x > anchor_x:
                 break
-            row_left, row_right, row_bottom = x, x + w, y + h
+            row_left, row_top, row_right, row_bottom = x, y, x + w, y + h
         else:
             row_right = max(row_right, x + w)
+            row_top = min(row_top, y)
             row_bottom = max(row_bottom, y + h)
-
-    x = row_right + COL_GAP
-    if x + block_width - row_left <= _WRAP_W:
-        return x, ly + TITLE_H
-    return row_left, row_bottom + ROW_GAP + TITLE_H
+    return row_left, row_top, row_right, row_bottom
 
 
 def cascade_pos(workflow: dict, size: list[float]) -> list[float]:
@@ -508,13 +553,14 @@ def _grid_cols(widths: list[float], limit: float) -> int:
     return max(cols, 1)
 
 
-def _place_loose_beside_flow(adds: dict, movable: list[str], wired: set[str]) -> list[str]:
+def _place_loose_beside_flow(adds: dict, movable: list[str], wired: set[str]) -> tuple[list[str], int]:
     """Move a wired batch's unconnected nodes into columns right of its dataflow block.
 
-    Returns the nodes that don't fit there and must go in rows below the block instead."""
+    Returns the nodes that don't fit there and must go in rows below the block instead,
+    and the column count used beside it (0 when none are placed there)."""
     loose = [k for k in movable if k not in wired]
     if not loose:
-        return []
+        return [], 0
     flow_w: dict[int, float] = {}
     for k in movable:
         if k in wired:
@@ -529,10 +575,19 @@ def _place_loose_beside_flow(adds: dict, movable: list[str], wired: set[str]) ->
     # A deep flow leaves no usable grid: one column beside it would stack every loose
     # node (the #1225 drift again), and a node wider than the room overruns _WRAP_W.
     if cols < min(2, len(loose)) or widths[0] > _WRAP_W - used:
-        return loose
+        return loose, 0
     for n, k in enumerate(loose):
         adds[k]["depth"] = first + n % cols
-    return []
+    return [], cols
+
+
+def _level_rows(adds: dict, keys: list[str], cols: int, top: float) -> None:
+    """Give each row of `cols` nodes one top y, advancing by the row's tallest node."""
+    for r in range(0, len(keys), cols):
+        row = keys[r : r + cols]
+        for k in row:
+            adds[k]["pos"][1] = top
+        top += max(adds[k]["size"][1] for k in row) + ROW_GAP + TITLE_H
 
 
 def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolver=None) -> list:
@@ -555,7 +610,13 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
         if is_note:
             size = note_size(class_type)
         elif m is not None:
-            widget_names = tuple(graph.widget_order(spec["class_type"]))
+            # Plan with the widgets a FRESH node renders, the same order add_node sizes and
+            # persists from. `widget_order` gives a dynamic combo only its selector slot, but
+            # add_node materializes the default option's sub-widgets, so the planner
+            # under-measured partner nodes (Seedream, Flux 2, Claude) by 48-72px and stacked
+            # the next node into them. Test doubles may only offer `widget_order`.
+            _order = getattr(graph, "widget_order_default", None) or graph.widget_order
+            widget_names = tuple(_order(spec["class_type"]))
             # object_info already marks multiline inputs; the catalog parses it into
             # PortOptions.multiline. Match by name because widget_order is the render
             # order, which is not the order inputs are declared in.
@@ -637,6 +698,8 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
 
     movable = [k for k in order if adds[k]["pinned"] is None]
     below: list[str] = []  # loose nodes laid in rows under the dataflow block
+    beside: list[str] = []  # loose nodes laid in rows right of it
+    beside_cols = 0
 
     # A batch with no movable node wired (any connects join pinned nodes only) and
     # nothing it feeds on the canvas has no dataflow order. Stacking it in one column made the next turn anchor on the
@@ -659,7 +722,8 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
         # aligned, wrapped inside what is left of _WRAP_W. Not done when the block feeds
         # an existing node: it sits left of that node, and extra columns on its right
         # would lie across those wires.
-        below = _place_loose_beside_flow(adds, movable, wired)
+        below, beside_cols = _place_loose_beside_flow(adds, movable, wired)
+        beside = [k for k in movable if k not in wired and k not in below]
     flow = [k for k in movable if k not in below]
 
     # Column stride must follow the widest node in each depth, not a constant.
@@ -762,24 +826,18 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
 
     if below:
         top = max(adds[k]["pos"][1] + adds[k]["size"][1] for k in flow) + ROW_GAP + TITLE_H
-        cursors = [top] * below_cols
         for n, k in enumerate(below):
             c = n % below_cols
-            adds[k]["pos"] = [base_x + sum(below_w[:c]) + COL_GAP * c, cursors[c]]
-            cursors[c] += adds[k]["size"][1] + ROW_GAP + TITLE_H
+            adds[k]["pos"] = [base_x + sum(below_w[:c]) + COL_GAP * c, top]
+        _level_rows(adds, below, below_cols, top)
 
-    # An unwired grid is a set of rows, not independent columns. Stacking each column by
-    # its own heights left a short column's next node level with nothing, so the next
-    # batch anchored on a lone node mid-grid and started past the wrap width. Give every
-    # node in a grid row the row's top, and advance by that row's tallest node. A
-    # homogeneous batch lands exactly where the column cursor put it.
+    # A grid is a set of rows, not independent columns. Stacking each column by its own
+    # heights left a short column's next node level with nothing, so the next batch
+    # anchored on a lone node mid-grid and started past the wrap width.
     if grid_cols:
-        row_top = base_y
-        for r in range(0, len(movable), grid_cols):
-            row = movable[r : r + grid_cols]
-            for k in row:
-                adds[k]["pos"][1] = row_top
-            row_top += max(adds[k]["size"][1] for k in row) + ROW_GAP + TITLE_H
+        _level_rows(adds, movable, grid_cols, base_y)
+    if beside:
+        _level_rows(adds, beside, beside_cols, base_y)
 
     # --- collision resolution ---------------------------------------------------
     # Obstacles are every EXISTING node plus any new node pinned to an explicit `at`:
