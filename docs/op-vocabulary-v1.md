@@ -1957,8 +1957,10 @@ Producers send a `BOUNDING_BOX` widget value, such as ImageCropV2's
 **The rule.** On a `BOUNDING_BOX` widget, two values are rewritten at mint
 time, like the other §1.3 rewrites:
 
-* JSON text that holds an object with `x`, `y`, `width` and `height` as
-  numbers, and no non-finite number in any key, is minted as that object.
+* JSON text that holds a flat object with `x`, `y`, `width` and `height` as
+  numbers is minted as that object. No key may hold a non-finite number, an
+  object or a list, so the stored box is valid JSON and nests no deeper than an
+  op may carry (§20).
 * A list of exactly four finite numbers is minted as
   `{"x": a, "y": b, "width": c, "height": d}`, in that order, the order
   ComfyUI's `PrimitiveBoundingBox` takes them.
@@ -1981,7 +1983,10 @@ fed by a link never passes through an edit.
 
 **Replay.** `apply_op` applies the same rewrite, a promoted host write (§14.1)
 included, so an op that still carries the text or the list lands as the
-object. Replay adds no warning. An op carrying a refused value, minted by an
+object. Replay adds no warning. A promoted input is judged by its declared
+`BOUNDING_BOX` type when the catalog cannot resolve its source, so a replica
+with no catalog decides as one with it does, and the message names the input
+as the host shows it. An op carrying a refused value, minted by an
 older producer, is rejected at replay where it applied before, and the
 document is left unchanged: the node fails on that value whenever it runs.
 

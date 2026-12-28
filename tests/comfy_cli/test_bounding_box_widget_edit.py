@@ -64,6 +64,7 @@ _REFUSED = [
     pytest.param(
         '{"x": 0, "y": 0, "width": 1, "height": 1, "extra": 1e999}', id="json-text-with-a-non-finite-extra-key"
     ),
+    pytest.param('{"x": 0, "y": 0, "width": 1, "height": 1, "extra": [[1]]}', id="json-text-with-a-nested-extra-key"),
 ]
 
 
@@ -97,8 +98,8 @@ def _notes(warnings: list[dict]) -> list[dict]:
     return [w for w in warnings if w.get("code") == "normalized_value"]
 
 
-def _assert_names_widget_and_shape(message: str) -> None:
-    assert message.startswith("crop_region: ")
+def _assert_names_widget_and_shape(message: str, widget: str = "crop_region") -> None:
+    assert message.startswith(f"{widget}: ")
     assert "{x, y, width, height}" in message
 
 
@@ -190,14 +191,15 @@ def test_a_replayed_op_carrying_a_refused_value_is_rejected(graph, value):
 
 
 _SG_ID = "5d1b0c4e-0000-4000-8000-00000000c120"
+_OUTER_ID = "5d1b0c4e-0000-4000-8000-00000000c121"
 
 
-def _promoted_workflow() -> dict:
-    """Host 9 is an instance of a subgraph whose ImageCropV2 promotes ``crop_region``."""
-    definition = {
+def _crop_definition(host_name: str) -> dict:
+    """A subgraph whose ImageCropV2 ``crop_region`` is promoted as ``host_name``."""
+    return {
         "id": _SG_ID,
         "name": "Crop",
-        "inputs": [{"id": "in0", "name": "crop_region", "type": "BOUNDING_BOX", "linkIds": [100]}],
+        "inputs": [{"id": "in0", "name": host_name, "type": "BOUNDING_BOX", "linkIds": [100]}],
         "outputs": [],
         "nodes": [
             {
@@ -215,19 +217,46 @@ def _promoted_workflow() -> dict:
             {"id": 100, "origin_id": -10, "origin_slot": 0, "target_id": 1, "target_slot": 1, "type": "BOUNDING_BOX"}
         ],
     }
-    host = {
-        "id": 9,
-        "type": _SG_ID,
-        "inputs": [{"name": "crop_region", "type": "BOUNDING_BOX", "widget": {"name": "crop_region"}, "link": None}],
-        "outputs": [],
-        "widgets_values": [copy.deepcopy(_SAVED)],
-    }
+
+
+def _host(node_id: int, type_id: str, host_name: str | None) -> dict:
+    inputs = (
+        []
+        if host_name is None
+        else [{"name": host_name, "type": "BOUNDING_BOX", "widget": {"name": host_name}, "link": None}]
+    )
+    values = [] if host_name is None else [copy.deepcopy(_SAVED)]
+    return {"id": node_id, "type": type_id, "inputs": inputs, "outputs": [], "widgets_values": values}
+
+
+def _promoted_workflow(host_name: str = "crop_region") -> dict:
+    """Host 9 is an instance of a subgraph whose ImageCropV2 promotes ``crop_region``."""
     return {
         "last_node_id": 9,
         "last_link_id": 0,
-        "nodes": [host],
+        "nodes": [_host(9, _SG_ID, host_name)],
         "links": [],
-        "definitions": {"subgraphs": [definition]},
+        "definitions": {"subgraphs": [_crop_definition(host_name)]},
+        "version": 0.4,
+    }
+
+
+def _nested_workflow() -> dict:
+    """Hosts 10 and 11 share one definition, and each holds crop host 9 inside it."""
+    outer = {
+        "id": _OUTER_ID,
+        "name": "Outer",
+        "inputs": [],
+        "outputs": [],
+        "nodes": [_host(9, _SG_ID, "crop_region")],
+        "links": [],
+    }
+    return {
+        "last_node_id": 11,
+        "last_link_id": 0,
+        "nodes": [_host(10, _OUTER_ID, None), _host(11, _OUTER_ID, None)],
+        "links": [],
+        "definitions": {"subgraphs": [_crop_definition("crop_region"), outer]},
         "version": 0.4,
     }
 
@@ -236,25 +265,62 @@ def _host_value(workflow: dict):
     return workflow["nodes"][0]["widgets_values"][0]
 
 
+def _catalogs(graph: Graph) -> dict:
+    return {"full": graph, "without-the-node": Graph.from_object_info({}), "none": None}
+
+
+_REPLAY_CATALOGS = ["full", "without-the-node", "none"]
+
+
 class TestPromotedHostReplay:
     """A replayed edit to the promoted ``crop_region`` of a subgraph instance."""
 
+    @pytest.mark.parametrize("catalog", _REPLAY_CATALOGS)
     @pytest.mark.parametrize(("value", "expected"), _CONVERTED)
-    def test_a_convertible_value_writes_the_object(self, graph, value, expected):
+    def test_a_convertible_value_writes_the_object(self, graph, catalog, value, expected):
         _, op = W.set_widget(_promoted_workflow(), graph, 9, "crop_region", copy.deepcopy(expected))
         assert op.get("promoted"), op
-        replayed = W.apply_op(_promoted_workflow(), dict(op, value=value), graph)
+        replayed = W.apply_op(_promoted_workflow(), dict(op, value=value), _catalogs(graph)[catalog])
         assert _host_value(replayed) == expected
 
+    @pytest.mark.parametrize("catalog", _REPLAY_CATALOGS)
     @pytest.mark.parametrize("value", _REFUSED)
-    def test_any_other_value_is_rejected(self, graph, value):
+    def test_any_other_value_is_rejected(self, graph, catalog, value):
         _, op = W.set_widget(_promoted_workflow(), graph, 9, "crop_region", copy.deepcopy(_BOX))
         wf = _promoted_workflow()
         before = copy.deepcopy(wf)
         with pytest.raises(ValueError) as exc:
-            W.apply_op(wf, dict(op, value=value), graph)
+            W.apply_op(wf, dict(op, value=value), _catalogs(graph)[catalog])
         _assert_names_widget_and_shape(str(exc.value))
         assert wf == before
+
+    def test_a_refused_value_on_a_nested_shared_host_leaves_the_workflow_unchanged(self, graph):
+        _, op = W.set_widget(_nested_workflow(), graph, "10:9", "crop_region", copy.deepcopy(_BOX))
+        assert op.get("promoted"), op
+        wf = _nested_workflow()
+        before = copy.deepcopy(wf)
+        with pytest.raises(ValueError) as exc:
+            W.apply_op(wf, dict(op, value=7), graph)
+        _assert_names_widget_and_shape(str(exc.value))
+        assert wf == before
+
+    def test_a_renamed_host_input_is_named_in_the_note_and_the_error(self, graph):
+        _, op = W.set_widget(_promoted_workflow("frame"), graph, 9, "frame", [10, 20, 300, 400])
+        (note,) = _notes(op["warnings"])
+        assert note["field"] == "frame"
+        assert note["message"].startswith("frame is a BOUNDING_BOX widget")
+        with pytest.raises(ValueError) as exc:
+            W.apply_op(_promoted_workflow("frame"), dict(op, value=7), graph)
+        _assert_names_widget_and_shape(str(exc.value), "frame")
+
+
+def test_a_promoted_edit_is_refused_when_the_catalog_lacks_the_node(graph):
+    wf = _promoted_workflow()
+    before = copy.deepcopy(wf)
+    with pytest.raises(ValueError) as exc:
+        W.set_widget(wf, Graph.from_object_info({}), 9, "crop_region", 7)
+    _assert_names_widget_and_shape(str(exc.value))
+    assert wf == before
 
 
 def _prompt(crop_region) -> dict:

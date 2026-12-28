@@ -307,8 +307,9 @@ def _bounding_box_from(value: Any) -> dict | None:
     """The ``{x, y, width, height}`` object that JSON text of a box or a list
     of four numbers stands for, else ``None``.
 
-    Text counts only when it holds an object with all four keys as finite
-    numbers. ``None`` for any other value, an object included.
+    Text counts only when it holds a flat object with all four keys as finite
+    numbers, so the stored box nests no deeper than an op may carry. ``None``
+    for any other value, an object included.
     """
     if isinstance(value, list):
         if len(value) == len(_BOUNDING_BOX_KEYS) and all(_is_box_number(v) for v in value):
@@ -322,7 +323,9 @@ def _bounding_box_from(value: Any) -> dict | None:
         parsed = json.loads(value, parse_float=_finite_json_float, parse_constant=_refuse_json_constant)
     except (ValueError, RecursionError):
         return None
-    if isinstance(parsed, dict) and all(_is_box_number(parsed.get(k)) for k in _BOUNDING_BOX_KEYS):
+    if not isinstance(parsed, dict) or any(isinstance(v, dict | list) for v in parsed.values()):
+        return None
+    if all(_is_box_number(parsed.get(k)) for k in _BOUNDING_BOX_KEYS):
         return parsed
     return None
 
@@ -6391,6 +6394,18 @@ def promoted_source_port(sg: dict, pi: Any, defs: dict[str, dict], graph: Graph)
     return class_type, next((p for p in m.inputs if p.name == widget), None)
 
 
+def promoted_box_port(pi: Any, port: Port | None, host_name: str) -> Port | None:
+    """The BOUNDING_BOX port a promoted host write is checked against, named as
+    the host shows it, else ``None`` for any other type.
+
+    The box check needs no schema, so an input whose source the catalog cannot
+    resolve is checked by its declared type, and every replica decides alike.
+    """
+    if port is not None:
+        return replace(port, name=host_name) if port.type == "BOUNDING_BOX" else None
+    return Port(name=host_name, type="BOUNDING_BOX") if getattr(pi, "type", None) == "BOUNDING_BOX" else None
+
+
 def _resolve_proxy_value(instance: dict, subgraph: dict, input_name: str, graph: Graph):
     """Navigate proxyWidgets to find the current widget value.
 
@@ -7292,6 +7307,7 @@ def _apply_one_slot_impl(workflow: dict, addr: str, value: Any, graph: Graph) ->
         else:
             pi = _promoted.find_promoted(sg, _subgraph_defs_by_id(workflow), target.widget)
         _class, port = promoted_source_port(sg, pi, _subgraph_defs_by_id(workflow), graph)
+        port = promoted_box_port(pi, port, str(target.widget)) or port
         warnings: list[dict] = []
         if port is not None:
             value, note = port.coerce_with_note(value, addr)
