@@ -1945,3 +1945,45 @@ optional key for the annotation types of §18:
 node property, not an op. `tests/comfy_cli/command/test_add_node_virtual_notes.py`
 pins the mark and its refusals; `tests/comfy_cli/command/test_workflow_notes.py`
 pins the report.
+
+## 29. Amendment v1.20 — 2026-12-28 (a BOUNDING_BOX widget is minted as the object)
+
+Producers send a `BOUNDING_BOX` widget value, such as ImageCropV2's
+`crop_region`, as JSON text of the box or as a list `[x, y, width, height]`.
+§1.3 wrote either as sent. The node reads only an object
+(`crop_region.get("x", 0)`), so the job then failed on the server with an
+`AttributeError`.
+
+**The rule.** On a `BOUNDING_BOX` widget, two values are rewritten at mint
+time, like the other §1.3 rewrites:
+
+* JSON text that holds an object with `x`, `y`, `width` and `height` as finite
+  numbers is minted as that object.
+* A list of exactly four finite numbers is minted as
+  `{"x": a, "y": b, "width": c, "height": d}`, in that order, the order
+  ComfyUI's `PrimitiveBoundingBox` takes them.
+
+The op carries a `normalized_value` warning with the same keys as the other
+§1.3 rewrites: `code`, `field`, `message`, `from` (the value sent) and `to`
+(the object). An object is minted as given, with no warning.
+
+**Refused.** Every other value on a `BOUNDING_BOX` widget is a shape mismatch,
+at mint and at replay, with a message naming the widget and the object it
+takes, `<widget>: expected BOUNDING_BOX, an object {x, y, width, height}, got
+<type> <value>`. That covers a list of box objects, a number, a boolean, text
+that is not JSON of a box and a list that is not four numbers. Union types that
+include `BOUNDING_BOX`, such as `BOUNDING_BOX,ARRAY,STRING`, are unchanged.
+
+**Replay.** `apply_op` applies the same rewrite, so an op that still carries
+the text or the list lands as the object. An op carrying a refused value,
+minted by an older producer, is rejected at replay where it applied before:
+the node fails on that value whenever it runs.
+
+**`validate`.** A saved text or four-number box is not reported, since a node
+that never runs does not fail on it. A saved number or text that is not a box
+is now a `shape_mismatch` error.
+
+**No change to §§2-8.** No op kind was added, removed, or re-scoped;
+`FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched.
+`tests/comfy_cli/test_bounding_box_widget_edit.py` pins the minted value, the
+warning, the replay and the refusals.

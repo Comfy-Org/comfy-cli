@@ -1019,9 +1019,11 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ),
     ErrorCode(
         "normalized_value",
-        "Warning (not fatal): a set-widget value wasn't an exact COMBO option, so "
-        "the nearest matching option was used. Surfaced in the op's `warnings`.",
-        "see the warning's `from`/`to`; pass an exact option to avoid the fuzzy match",
+        "Warning (not fatal): a set-widget value was rewritten to the value it clearly means: the "
+        "nearest matching COMBO option, a digit string on an INT widget as the number, or JSON text "
+        "or four numbers on a BOUNDING_BOX widget as the {x, y, width, height} object. Surfaced in "
+        "the op's `warnings`.",
+        "see the warning's `from`/`to`; pass the exact value to avoid the rewrite",
     ),
     ErrorCode(
         "model_unavailable",

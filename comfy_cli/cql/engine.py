@@ -280,6 +280,37 @@ def _finite_int(value: Any) -> int | None:
     return int(value)
 
 
+#: The keys of ComfyUI's ``BOUNDING_BOX`` object, in the order a list of four
+#: numbers is read: the order ``PrimitiveBoundingBox`` takes them as inputs.
+_BOUNDING_BOX_KEYS = ("x", "y", "width", "height")
+
+
+def _is_box_number(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value)
+
+
+def _bounding_box_from(value: Any) -> dict | None:
+    """The ``{x, y, width, height}`` object that JSON text of a box or a list
+    of four numbers stands for, else ``None``.
+
+    Text counts only when it holds an object with all four keys as finite
+    numbers. ``None`` for any other value, an object included.
+    """
+    if isinstance(value, list):
+        if len(value) == len(_BOUNDING_BOX_KEYS) and all(_is_box_number(v) for v in value):
+            return dict(zip(_BOUNDING_BOX_KEYS, value))
+        return None
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return None
+    if isinstance(parsed, dict) and all(_is_box_number(parsed.get(k)) for k in _BOUNDING_BOX_KEYS):
+        return parsed
+    return None
+
+
 @dataclass
 class PortOptions:
     min: float | None = None
@@ -929,12 +960,18 @@ class Port:
         """``value`` as an edit should write it: an INT port given a string of
         ASCII digits (optional leading ``-``, surrounding whitespace ignored)
         gets the int, so ``"424242"`` is stored as the JSON number ``424242``.
-        Anything else comes back unchanged for :meth:`validate_shape` to judge.
+        A BOUNDING_BOX port given JSON text of a box or a list of four numbers
+        gets the object (:func:`_bounding_box_from`), since the node reads only
+        an object. Anything else comes back unchanged for :meth:`validate_shape`
+        to judge.
 
         Narrower than :meth:`server_coercion`: ``int()`` also takes ``"+5"``,
         ``"4_2"`` and non-ASCII digits, which an edit should not rewrite
         silently. Python ints are unbounded, so a seed above 2**53 stays exact.
         """
+        if self.type == "BOUNDING_BOX":
+            box = _bounding_box_from(value)
+            return value if box is None else box
         if self.type != "INT" or not isinstance(value, str):
             return value
         text = value.strip()
@@ -945,14 +982,18 @@ class Port:
 
     def coerce_with_note(self, value: Any, field: str) -> tuple[Any, dict | None]:
         """:meth:`coerce` plus the ``normalized_value`` warning that records the
-        rewrite (op-vocabulary amendment v1.18), or ``None`` when nothing changed."""
+        rewrite (op-vocabulary amendments v1.18 and v1.20), or ``None`` when nothing changed."""
         coerced = self.coerce(value)
         if coerced is value:
             return value, None
+        if self.type == "BOUNDING_BOX":
+            message = f"{field} is a BOUNDING_BOX widget; wrote {value!r} as the object {coerced!r}"
+        else:
+            message = f"{field} is an INT widget; wrote {value!r} as the number {coerced}"
         return coerced, {
             "code": "normalized_value",
             "field": field,
-            "message": f"{field} is an INT widget; wrote {value!r} as the number {coerced}",
+            "message": message,
             "from": value,
             "to": coerced,
         }
@@ -983,6 +1024,15 @@ class Port:
             # bool and container/None shapes are a true mismatch.
             if isinstance(value, bool) or not isinstance(value, str | int | float):
                 return f"{self.name}: expected COMBO (string or number), got {type(value).__name__}"
+        elif self.type == "BOUNDING_BOX":
+            # A value :meth:`coerce` converts passes, so ``validate`` refuses no
+            # saved workflow whose node never reads it; the edit paths store the
+            # object.
+            if not isinstance(value, dict) and _bounding_box_from(value) is None:
+                return (
+                    f"{self.name}: expected BOUNDING_BOX, an object {{x, y, width, height}}, "
+                    f"got {type(value).__name__} {value!r}"
+                )
         elif self.type == "BOOLEAN":
             if isinstance(value, str) and value.strip().lower() == "true":
                 # The server coerces with bool(), so the string "True" runs as
