@@ -1,0 +1,942 @@
+{
+  "_comment": "Language-neutral conformance corpus for docs/adr/ADDRESSING-0026-execution-ids-are-the-node-address.md. Each case resolves one address text against one workflow and states the segments it walks through, or that the document reads it more than one way and the operation must be refused without mutation. A consumer in any language replays these to confirm it agrees with comfy-cli instead of re-deriving the grammar. Run by tests/comfy_cli/test_execution_id_conformance.py.",
+  "version": 1,
+  "workflows": {
+    "roots": {
+      "nodes": [
+        {
+          "id": 5,
+          "type": "CLIPTextEncode",
+          "inputs": [
+            {
+              "name": "clip",
+              "type": "CLIP",
+              "link": null
+            },
+            {
+              "name": "text",
+              "type": "STRING",
+              "widget": {
+                "name": "text"
+              },
+              "link": null
+            }
+          ],
+          "outputs": [
+            {
+              "name": "CONDITIONING",
+              "type": "CONDITIONING",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            "five"
+          ]
+        },
+        {
+          "id": 70,
+          "type": "CLIPTextEncode",
+          "inputs": [
+            {
+              "name": "clip",
+              "type": "CLIP",
+              "link": null
+            },
+            {
+              "name": "text",
+              "type": "STRING",
+              "widget": {
+                "name": "text"
+              },
+              "link": null
+            }
+          ],
+          "outputs": [
+            {
+              "name": "CONDITIONING",
+              "type": "CONDITIONING",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            "seventy"
+          ]
+        }
+      ],
+      "links": []
+    },
+    "one_host": {
+      "nodes": [
+        {
+          "id": 70,
+          "type": "5a1c362b-0000-4000-8000-0000000000aa",
+          "inputs": [],
+          "outputs": []
+        },
+        {
+          "id": 9,
+          "type": "CLIPTextEncode",
+          "inputs": [
+            {
+              "name": "clip",
+              "type": "CLIP",
+              "link": null
+            },
+            {
+              "name": "text",
+              "type": "STRING",
+              "widget": {
+                "name": "text"
+              },
+              "link": null
+            }
+          ],
+          "outputs": [
+            {
+              "name": "CONDITIONING",
+              "type": "CONDITIONING",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            "root nine"
+          ]
+        }
+      ],
+      "links": [],
+      "definitions": {
+        "subgraphs": [
+          {
+            "id": "5a1c362b-0000-4000-8000-0000000000aa",
+            "name": "aa",
+            "inputs": [],
+            "outputs": [],
+            "nodes": [
+              {
+                "id": 1,
+                "type": "CLIPTextEncode",
+                "inputs": [
+                  {
+                    "name": "clip",
+                    "type": "CLIP",
+                    "link": null
+                  },
+                  {
+                    "name": "text",
+                    "type": "STRING",
+                    "widget": {
+                      "name": "text"
+                    },
+                    "link": null
+                  }
+                ],
+                "outputs": [
+                  {
+                    "name": "CONDITIONING",
+                    "type": "CONDITIONING",
+                    "links": []
+                  }
+                ],
+                "widgets_values": [
+                  "interior one"
+                ]
+              },
+              {
+                "id": 3,
+                "type": "CLIPTextEncode",
+                "inputs": [
+                  {
+                    "name": "clip",
+                    "type": "CLIP",
+                    "link": null
+                  },
+                  {
+                    "name": "text",
+                    "type": "STRING",
+                    "widget": {
+                      "name": "text"
+                    },
+                    "link": null
+                  }
+                ],
+                "outputs": [
+                  {
+                    "name": "CONDITIONING",
+                    "type": "CONDITIONING",
+                    "links": []
+                  }
+                ],
+                "widgets_values": [
+                  "interior three"
+                ]
+              }
+            ],
+            "links": []
+          }
+        ]
+      }
+    },
+    "nested_host": {
+      "nodes": [
+        {
+          "id": 70,
+          "type": "5a1c362b-0000-4000-8000-0000000000aa",
+          "inputs": [],
+          "outputs": []
+        }
+      ],
+      "links": [],
+      "definitions": {
+        "subgraphs": [
+          {
+            "id": "5a1c362b-0000-4000-8000-0000000000aa",
+            "name": "aa",
+            "inputs": [],
+            "outputs": [],
+            "nodes": [
+              {
+                "id": 3,
+                "type": "5a1c362b-0000-4000-8000-0000000000bb",
+                "inputs": [],
+                "outputs": []
+              }
+            ],
+            "links": []
+          },
+          {
+            "id": "5a1c362b-0000-4000-8000-0000000000bb",
+            "name": "bb",
+            "inputs": [],
+            "outputs": [],
+            "nodes": [
+              {
+                "id": 7,
+                "type": "CLIPTextEncode",
+                "inputs": [
+                  {
+                    "name": "clip",
+                    "type": "CLIP",
+                    "link": null
+                  },
+                  {
+                    "name": "text",
+                    "type": "STRING",
+                    "widget": {
+                      "name": "text"
+                    },
+                    "link": null
+                  }
+                ],
+                "outputs": [
+                  {
+                    "name": "CONDITIONING",
+                    "type": "CONDITIONING",
+                    "links": []
+                  }
+                ],
+                "widgets_values": [
+                  "deep seven"
+                ]
+              }
+            ],
+            "links": []
+          }
+        ]
+      }
+    },
+    "shared_definition": {
+      "nodes": [
+        {
+          "id": 70,
+          "type": "5a1c362b-0000-4000-8000-0000000000aa",
+          "inputs": [],
+          "outputs": []
+        },
+        {
+          "id": 71,
+          "type": "5a1c362b-0000-4000-8000-0000000000aa",
+          "inputs": [],
+          "outputs": []
+        }
+      ],
+      "links": [],
+      "definitions": {
+        "subgraphs": [
+          {
+            "id": "5a1c362b-0000-4000-8000-0000000000aa",
+            "name": "aa",
+            "inputs": [],
+            "outputs": [],
+            "nodes": [
+              {
+                "id": 1,
+                "type": "CLIPTextEncode",
+                "inputs": [
+                  {
+                    "name": "clip",
+                    "type": "CLIP",
+                    "link": null
+                  },
+                  {
+                    "name": "text",
+                    "type": "STRING",
+                    "widget": {
+                      "name": "text"
+                    },
+                    "link": null
+                  }
+                ],
+                "outputs": [
+                  {
+                    "name": "CONDITIONING",
+                    "type": "CONDITIONING",
+                    "links": []
+                  }
+                ],
+                "widgets_values": [
+                  "interior one"
+                ]
+              }
+            ],
+            "links": []
+          }
+        ]
+      }
+    },
+    "colon_raw_id": {
+      "nodes": [
+        {
+          "id": 70,
+          "type": "5a1c362b-0000-4000-8000-0000000000aa",
+          "inputs": [],
+          "outputs": []
+        },
+        {
+          "id": "insert:op-7:root:node:13",
+          "type": "CLIPTextEncode",
+          "inputs": [],
+          "outputs": [],
+          "widgets_values": [
+            ""
+          ]
+        }
+      ],
+      "links": [],
+      "definitions": {
+        "subgraphs": [
+          {
+            "id": "5a1c362b-0000-4000-8000-0000000000aa",
+            "name": "aa",
+            "inputs": [],
+            "outputs": [],
+            "nodes": [
+              {
+                "id": "insert:op-7:root:node:27",
+                "type": "CLIPTextEncode",
+                "inputs": [
+                  {
+                    "name": "clip",
+                    "type": "CLIP",
+                    "link": null
+                  },
+                  {
+                    "name": "text",
+                    "type": "STRING",
+                    "widget": {
+                      "name": "text"
+                    },
+                    "link": null
+                  }
+                ],
+                "outputs": [
+                  {
+                    "name": "CONDITIONING",
+                    "type": "CONDITIONING",
+                    "links": []
+                  }
+                ],
+                "widgets_values": [
+                  "raw interior"
+                ]
+              }
+            ],
+            "links": []
+          }
+        ]
+      }
+    },
+    "slash_raw_id": {
+      "nodes": [
+        {
+          "id": 70,
+          "type": "5a1c362b-0000-4000-8000-0000000000aa",
+          "inputs": [],
+          "outputs": []
+        }
+      ],
+      "links": [],
+      "definitions": {
+        "subgraphs": [
+          {
+            "id": "5a1c362b-0000-4000-8000-0000000000aa",
+            "name": "aa",
+            "inputs": [],
+            "outputs": [],
+            "nodes": [
+              {
+                "id": "insert:op-7:root/definition:%22uuid%22:node:27",
+                "type": "CLIPTextEncode",
+                "inputs": [
+                  {
+                    "name": "clip",
+                    "type": "CLIP",
+                    "link": null
+                  },
+                  {
+                    "name": "text",
+                    "type": "STRING",
+                    "widget": {
+                      "name": "text"
+                    },
+                    "link": null
+                  }
+                ],
+                "outputs": [
+                  {
+                    "name": "CONDITIONING",
+                    "type": "CONDITIONING",
+                    "links": []
+                  }
+                ],
+                "widgets_values": [
+                  "slashed interior"
+                ]
+              }
+            ],
+            "links": []
+          }
+        ]
+      }
+    },
+    "collision": {
+      "nodes": [
+        {
+          "id": 70,
+          "type": "5a1c362b-0000-4000-8000-0000000000aa",
+          "inputs": [],
+          "outputs": []
+        },
+        {
+          "id": "70:1",
+          "type": "CLIPTextEncode",
+          "inputs": [
+            {
+              "name": "clip",
+              "type": "CLIP",
+              "link": null
+            },
+            {
+              "name": "text",
+              "type": "STRING",
+              "widget": {
+                "name": "text"
+              },
+              "link": null
+            }
+          ],
+          "outputs": [
+            {
+              "name": "CONDITIONING",
+              "type": "CONDITIONING",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            "root spelling"
+          ]
+        }
+      ],
+      "links": [],
+      "definitions": {
+        "subgraphs": [
+          {
+            "id": "5a1c362b-0000-4000-8000-0000000000aa",
+            "name": "aa",
+            "inputs": [],
+            "outputs": [],
+            "nodes": [
+              {
+                "id": 1,
+                "type": "CLIPTextEncode",
+                "inputs": [
+                  {
+                    "name": "clip",
+                    "type": "CLIP",
+                    "link": null
+                  },
+                  {
+                    "name": "text",
+                    "type": "STRING",
+                    "widget": {
+                      "name": "text"
+                    },
+                    "link": null
+                  }
+                ],
+                "outputs": [
+                  {
+                    "name": "CONDITIONING",
+                    "type": "CONDITIONING",
+                    "links": []
+                  }
+                ],
+                "widgets_values": [
+                  "interior spelling"
+                ]
+              },
+              {
+                "id": 3,
+                "type": "CLIPTextEncode",
+                "inputs": [
+                  {
+                    "name": "clip",
+                    "type": "CLIP",
+                    "link": null
+                  },
+                  {
+                    "name": "text",
+                    "type": "STRING",
+                    "widget": {
+                      "name": "text"
+                    },
+                    "link": null
+                  }
+                ],
+                "outputs": [
+                  {
+                    "name": "CONDITIONING",
+                    "type": "CONDITIONING",
+                    "links": []
+                  }
+                ],
+                "widgets_values": [
+                  "sibling interior"
+                ]
+              }
+            ],
+            "links": []
+          }
+        ]
+      }
+    },
+    "nested_collision": {
+      "nodes": [
+        {
+          "id": 70,
+          "type": "5a1c362b-0000-4000-8000-0000000000aa",
+          "inputs": [],
+          "outputs": []
+        },
+        {
+          "id": "70:3:7",
+          "type": "CLIPTextEncode",
+          "inputs": [
+            {
+              "name": "clip",
+              "type": "CLIP",
+              "link": null
+            },
+            {
+              "name": "text",
+              "type": "STRING",
+              "widget": {
+                "name": "text"
+              },
+              "link": null
+            }
+          ],
+          "outputs": [
+            {
+              "name": "CONDITIONING",
+              "type": "CONDITIONING",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            "root spelling"
+          ]
+        }
+      ],
+      "links": [],
+      "definitions": {
+        "subgraphs": [
+          {
+            "id": "5a1c362b-0000-4000-8000-0000000000aa",
+            "name": "aa",
+            "inputs": [],
+            "outputs": [],
+            "nodes": [
+              {
+                "id": 3,
+                "type": "5a1c362b-0000-4000-8000-0000000000bb",
+                "inputs": [],
+                "outputs": []
+              }
+            ],
+            "links": []
+          },
+          {
+            "id": "5a1c362b-0000-4000-8000-0000000000bb",
+            "name": "bb",
+            "inputs": [],
+            "outputs": [],
+            "nodes": [
+              {
+                "id": 7,
+                "type": "CLIPTextEncode",
+                "inputs": [
+                  {
+                    "name": "clip",
+                    "type": "CLIP",
+                    "link": null
+                  },
+                  {
+                    "name": "text",
+                    "type": "STRING",
+                    "widget": {
+                      "name": "text"
+                    },
+                    "link": null
+                  }
+                ],
+                "outputs": [
+                  {
+                    "name": "CONDITIONING",
+                    "type": "CONDITIONING",
+                    "links": []
+                  }
+                ],
+                "widgets_values": [
+                  "deep spelling"
+                ]
+              }
+            ],
+            "links": []
+          }
+        ]
+      }
+    },
+    "slash_collision": {
+      "nodes": [
+        {
+          "id": 70,
+          "type": "5a1c362b-0000-4000-8000-0000000000aa",
+          "inputs": [],
+          "outputs": []
+        },
+        {
+          "id": "70/1",
+          "type": "CLIPTextEncode",
+          "inputs": [
+            {
+              "name": "clip",
+              "type": "CLIP",
+              "link": null
+            },
+            {
+              "name": "text",
+              "type": "STRING",
+              "widget": {
+                "name": "text"
+              },
+              "link": null
+            }
+          ],
+          "outputs": [
+            {
+              "name": "CONDITIONING",
+              "type": "CONDITIONING",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            "root spelling"
+          ]
+        }
+      ],
+      "links": [],
+      "definitions": {
+        "subgraphs": [
+          {
+            "id": "5a1c362b-0000-4000-8000-0000000000aa",
+            "name": "aa",
+            "inputs": [],
+            "outputs": [],
+            "nodes": [
+              {
+                "id": 1,
+                "type": "CLIPTextEncode",
+                "inputs": [
+                  {
+                    "name": "clip",
+                    "type": "CLIP",
+                    "link": null
+                  },
+                  {
+                    "name": "text",
+                    "type": "STRING",
+                    "widget": {
+                      "name": "text"
+                    },
+                    "link": null
+                  }
+                ],
+                "outputs": [
+                  {
+                    "name": "CONDITIONING",
+                    "type": "CONDITIONING",
+                    "links": []
+                  }
+                ],
+                "widgets_values": [
+                  "interior spelling"
+                ]
+              }
+            ],
+            "links": []
+          }
+        ]
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "a root id is one segment",
+      "workflow": "roots",
+      "address": "5",
+      "expect": {
+        "segments": [
+          "5"
+        ],
+        "format": "5"
+      }
+    },
+    {
+      "name": "an interior node is host then interior",
+      "workflow": "one_host",
+      "address": "70:1",
+      "expect": {
+        "segments": [
+          "70",
+          "1"
+        ],
+        "format": "70:1"
+      }
+    },
+    {
+      "name": "the legacy slash spelling resolves to the same instance",
+      "workflow": "one_host",
+      "address": "70/1",
+      "expect": {
+        "segments": [
+          "70",
+          "1"
+        ],
+        "format": "70:1"
+      }
+    },
+    {
+      "name": "a root id wins when no host reading exists",
+      "workflow": "one_host",
+      "address": "9",
+      "expect": {
+        "segments": [
+          "9"
+        ],
+        "format": "9"
+      }
+    },
+    {
+      "name": "nesting descends through each host",
+      "workflow": "nested_host",
+      "address": "70:3:7",
+      "expect": {
+        "segments": [
+          "70",
+          "3",
+          "7"
+        ],
+        "format": "70:3:7"
+      }
+    },
+    {
+      "name": "a host that is not the last segment is still a node of its own",
+      "workflow": "nested_host",
+      "address": "70:3",
+      "expect": {
+        "segments": [
+          "70",
+          "3"
+        ],
+        "format": "70:3"
+      }
+    },
+    {
+      "name": "two instances of one definition each address their own interior",
+      "workflow": "shared_definition",
+      "address": "71:1",
+      "expect": {
+        "segments": [
+          "71",
+          "1"
+        ],
+        "format": "71:1"
+      }
+    },
+    {
+      "name": "a definition uuid is not a node address",
+      "workflow": "shared_definition",
+      "address": "5a1c362b-0000-4000-8000-0000000000aa",
+      "expect": {
+        "resolves": false
+      }
+    },
+    {
+      "name": "a root raw id containing colons stays one segment",
+      "workflow": "colon_raw_id",
+      "address": "insert:op-7:root:node:13",
+      "expect": {
+        "segments": [
+          "insert:op-7:root:node:13"
+        ],
+        "format": "insert:op-7:root:node:13"
+      }
+    },
+    {
+      "name": "an interior raw id containing colons stays one segment under its host",
+      "workflow": "colon_raw_id",
+      "address": "70:insert:op-7:root:node:27",
+      "expect": {
+        "segments": [
+          "70",
+          "insert:op-7:root:node:27"
+        ],
+        "format": "70:insert:op-7:root:node:27"
+      }
+    },
+    {
+      "name": "an interior raw id containing a slash stays one segment under its host",
+      "workflow": "slash_raw_id",
+      "address": "70:insert:op-7:root/definition:%22uuid%22:node:27",
+      "expect": {
+        "segments": [
+          "70",
+          "insert:op-7:root/definition:%22uuid%22:node:27"
+        ],
+        "format": "70:insert:op-7:root/definition:%22uuid%22:node:27"
+      }
+    },
+    {
+      "name": "a missing interior does not resolve",
+      "workflow": "one_host",
+      "address": "70:404",
+      "expect": {
+        "resolves": false
+      }
+    },
+    {
+      "name": "a missing root does not resolve",
+      "workflow": "one_host",
+      "address": "404",
+      "expect": {
+        "resolves": false
+      }
+    },
+    {
+      "name": "descending into a node that is not a subgraph does not resolve",
+      "workflow": "one_host",
+      "address": "9:1",
+      "expect": {
+        "resolves": false
+      }
+    },
+    {
+      "name": "a root id colliding with an interior address is refused",
+      "workflow": "collision",
+      "address": "70:1",
+      "expect": {
+        "ambiguous": true,
+        "paths": [
+          [
+            "70",
+            "1"
+          ],
+          [
+            "70:1"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "the legacy spelling of a colon-spelled root is unambiguous",
+      "workflow": "collision",
+      "address": "70/1",
+      "expect": {
+        "segments": [
+          "70",
+          "1"
+        ],
+        "format": "70:1"
+      },
+      "round_trip": false,
+      "note": "The colon spelling of this same path IS ambiguous in this workflow, so the interior node has no safe address here at all \u2014 the document needs one of the two nodes renamed. Accepting the legacy spelling is not a way around that: it is only unambiguous because the colliding root id is spelled with a colon."
+    },
+    {
+      "name": "a root id spelled with the legacy separator collides the same way",
+      "workflow": "slash_collision",
+      "address": "70/1",
+      "expect": {
+        "ambiguous": true,
+        "paths": [
+          [
+            "70",
+            "1"
+          ],
+          [
+            "70/1"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "a nested collision is refused",
+      "workflow": "nested_collision",
+      "address": "70:3:7",
+      "expect": {
+        "ambiguous": true,
+        "paths": [
+          [
+            "70",
+            "3",
+            "7"
+          ],
+          [
+            "70:3:7"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "a sibling of the colliding spelling still resolves",
+      "workflow": "collision",
+      "address": "70:3",
+      "expect": {
+        "segments": [
+          "70",
+          "3"
+        ],
+        "format": "70:3"
+      }
+    }
+  ]
+}

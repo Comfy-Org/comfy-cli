@@ -544,3 +544,81 @@ def test_validate_host_rejects_unencodable_hostnames(host):
 @pytest.mark.parametrize("host", ["::1", "[::1]", "localhost", "127.0.0.1", "b\u00fccher.example"])
 def test_validate_host_accepts_url_parseable_hosts(host):
     assert validate_host(host) == host
+
+
+# ---------------------------------------------------------------------------
+# `comfy run` on cloud refuses local-only --host/--port
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [["--host", "127.0.0.1"], ["--port", "8188"], ["--host", "127.0.0.1", "--port", "8188"]],
+)
+def test_run_host_port_on_auto_cloud_is_rejected_before_submit(tmp_path, flags):
+    """A cloud credential plus --host/--port and no --where must not submit to cloud."""
+    from typer.testing import CliRunner
+
+    from comfy_cli import where as where_module
+    from comfy_cli.cmdline import app
+
+    with (
+        patch.object(where_module, "_has_cloud_credentials", return_value=True),
+        patch("comfy_cli.command.run.execute_cloud") as mock_cloud,
+        patch("comfy_cli.command.run.execute") as mock_local,
+    ):
+        result = CliRunner().invoke(
+            app,
+            ["--json", "run", "--workflow", _write_workflow(tmp_path), *flags],
+            env={"COMFY_WHERE": ""},
+        )
+    assert result.exit_code == 1, result.output
+    assert "host_flag_cloud" in result.output
+    assert "signed in" in result.output
+    mock_cloud.assert_not_called()
+    mock_local.assert_not_called()
+
+
+def test_run_host_with_explicit_cloud_is_rejected(tmp_path):
+    from typer.testing import CliRunner
+
+    from comfy_cli.cmdline import app
+
+    with patch("comfy_cli.command.run.execute_cloud") as mock_cloud:
+        result = CliRunner().invoke(
+            app,
+            ["--json", "run", "--workflow", _write_workflow(tmp_path), "--host", "10.0.0.5"],
+            env={"COMFY_WHERE": "cloud"},
+        )
+    assert result.exit_code == 1, result.output
+    assert "host_flag_cloud" in result.output
+    mock_cloud.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("host", "secret", "shown"),
+    [
+        ("user:s3cret@10.0.0.5", "s3cret", "***@10.0.0.5"),
+        ("user:dum'my@server", "dum'my", "***@server"),
+        ('http://us"er:p w@server:8188', "p w", "http://***@server:8188"),
+    ],
+)
+def test_run_host_flag_cloud_redacts_userinfo(tmp_path, host, secret, shown):
+    import json
+
+    from typer.testing import CliRunner
+
+    from comfy_cli.cmdline import app
+
+    with patch("comfy_cli.command.run.execute_cloud") as mock_cloud:
+        result = CliRunner().invoke(
+            app,
+            ["--json", "run", "--workflow", _write_workflow(tmp_path), "--host", host],
+            env={"COMFY_WHERE": "cloud"},
+        )
+    assert result.exit_code == 1, result.output
+    assert secret not in result.output
+    env = json.loads(result.output.strip().splitlines()[-1])
+    assert env["error"]["code"] == "host_flag_cloud"
+    assert env["error"]["details"]["host"] == shown
+    mock_cloud.assert_not_called()

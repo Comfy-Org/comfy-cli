@@ -476,8 +476,9 @@ comfy deploy status <dir>
 
 The rest are narrower:
 
-- **`show`** — the raw control-plane record, unnormalized. For debugging when
-  `status` has clearly lost something.
+- **`show`** — the raw control-plane record, unnormalized, with `name`, `build`,
+  `release`, `pendingMove` (the update it waits on, or `null`) and `target` (the
+  `--where` value) beside it. Takes `--deployment <id>` or `deployment:<id>`.
 - **`logs`** — ComfyUI's captured log snapshot with a `capturedAt`. Periodic, not
   real-time, and `capturedAt` may be null if nothing was ever captured.
 - **`events`** — the ordered status transitions with timestamps and messages.
@@ -492,7 +493,17 @@ The rest are narrower:
   `workspace`). `--all` includes soft-deleted ones, `--workspace` covers every Build (rows there
   keep only the `releaseId`), `--status` filters server-side, `--limit` defaults
   to 20 and caps at 100. Reach for `--workspace` when hunting for compute nobody
-  accounted for.
+  accounted for. Every row carries `deployment`, `target`, `release` and `build`
+  as namespaced ids, and the payload a `nextCursor` (pass back as `--cursor` with
+  the same flags) and `complete`.
+
+**Finding a deployment the user names.** `comfy --json deploy ls --build studio
+--name render` (no folder needed) returns every deployment named exactly
+`render` in every Build named exactly `studio`; `--build` also takes an id or
+`build:<id>`. Without `--build`, `--name` searches the workspace, at most 10
+pages, and `complete: false` says the search stopped early (`nextCursor` reads
+on). Several matches are all returned: ask the user to choose by name, Build and
+project, never by id, then pass the chosen row's `target` as `--where`.
 
 ## Giving compute back
 

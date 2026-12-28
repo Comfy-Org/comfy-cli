@@ -247,7 +247,7 @@ def _typed_error(details: dict) -> tuple[str | None, str | None]:
         return None, None
     try:
         err = json.loads(body).get("error")
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
         return None, None
     if not isinstance(err, dict):
         return None, None
@@ -261,22 +261,139 @@ def _typed_error(details: dict) -> tuple[str | None, str | None]:
     )
 
 
+# ``error.reason`` on a plan refusal whose free allowance needs a Google
+# sign-in. Cloud sends it with ``CLOUD_SUBSCRIPTION_REQUIRED`` and the plain
+# "a subscription is required" message, so without it the refusal reads as a
+# paywall to a free-plan user who only needs to sign in with Google.
+GOOGLE_SIGN_IN_REQUIRED = "google_sign_in_required"
+_MAX_CAUSE_LEN = 64
+
+
+def _refusal_cause(details: dict) -> str | None:
+    """``error.reason`` from a JSON error body, ``None`` when missing or malformed."""
+    body = details.get("body")
+    if not isinstance(body, str) or not body.strip():
+        return None
+    try:
+        err = json.loads(body).get("error")
+    except (ValueError, AttributeError, RecursionError):
+        # RecursionError: a deeply nested body. This runs for every status, so
+        # it must not stop the caller's own diagnostic for a 500.
+        return None
+    if not isinstance(err, dict):
+        return None
+    cause = err.get("reason")
+    # A refusal type is a short token; a longer string is not one and would
+    # otherwise reach the envelope unbounded.
+    return cause if isinstance(cause, str) and cause and len(cause) <= _MAX_CAUSE_LEN else None
+
+
 def payment_required_error(
-    operation: str, status: int, reason: str | None, server_message: str | None, details: dict
+    operation: str,
+    status: int,
+    reason: str | None,
+    server_message: str | None,
+    details: dict,
+    cause: str | None = None,
 ) -> dict:
-    """The ``cloud_payment_required`` envelope fields for a plan refusal (402, or a legacy typed 429)."""
+    """The ``cloud_payment_required`` envelope fields for a plan refusal (402, or a legacy typed 429).
+
+    ``cause`` is the body's ``error.reason``. When it is
+    :data:`GOOGLE_SIGN_IN_REQUIRED` the hint names the sign-in, because the
+    server's own message says only that a subscription is required.
+    """
     label = f"HTTP {status}, {reason}" if reason else f"HTTP {status}"
     out_details = {**details, "status": status}
     if reason:
         out_details["reason"] = reason
+    if cause:
+        out_details["cause"] = cause
+    if cause == GOOGLE_SIGN_IN_REQUIRED:
+        hint = (
+            "this is not throttling, so retrying will not help and nothing was queued: the free allowance needs "
+            "a Google sign-in, and this sign-in is not recorded as Google (an older sign-in may not be, even if it "
+            "used Google). Tell the user to run `comfy cloud login` and sign in with Google (unset "
+            "COMFY_CLOUD_AUTH_TOKEN and COMFY_CLOUD_API_KEY if set, since either outranks a sign-in), or move the "
+            "workspace to a paid plan"
+        )
+    else:
+        hint = (
+            "this is not throttling, so retrying will not help and nothing was queued: tell the user the "
+            "server's message; running this needs a plan that allows it"
+        )
     return {
         "code": "cloud_payment_required",
         "message": (
             f"Comfy Cloud refused the {operation} ({label}): {server_message or 'the account plan does not allow this'}"
         ),
+        "hint": hint,
+        "details": out_details,
+    }
+
+
+def poll_payment_required_error(
+    prompt_id: str,
+    status: int,
+    body: str | None,
+    details: dict,
+    *,
+    cloud_project: str | None = None,
+    accepted: bool = True,
+) -> dict:
+    """The envelope for a plan refusal (402) that arrives while polling an accepted job.
+
+    The submit already returned ``prompt_id``, so ``cloud_payment_required``'s
+    "nothing was queued" would be false here, and re-running would queue a
+    second job. Its own code, because ADR-AUTOMATION-0003 forbids widening a
+    registered code's meaning. Mirrors Cloud MCP, which withholds its "nothing
+    was submitted" assurance from any failure at or after dispatch and names
+    the task id instead.
+
+    ``cloud_project`` is the project the job was submitted to. Job records do
+    not keep it, so the follow-up command names it, as ``run``'s
+    ``watch_command`` does; without it the status check could ask another
+    project and report ``prompt_not_found``. A body whose ``error.reason`` is
+    :data:`GOOGLE_SIGN_IN_REQUIRED` keeps the sign-in guidance of
+    :func:`payment_required_error`.
+
+    ``accepted=False`` is a check of an id this machine did not submit (typed by
+    the user): the refusal does not prove such a job exists, so the hint names
+    the job without claiming it was submitted or forbidding a re-run.
+    """
+    import shlex
+
+    reason, server_message = _typed_error({"body": body})
+    cause = _refusal_cause({"body": body})
+    label = f"HTTP {status}, {reason}" if reason else f"HTTP {status}"
+    out_details = {**details, "status": status, "prompt_id": prompt_id}
+    if reason:
+        out_details["reason"] = reason
+    if cause:
+        out_details["cause"] = cause
+    if cloud_project:
+        out_details["cloud_project"] = cloud_project
+    status_command = f"comfy jobs status {shlex.quote(prompt_id)} --where cloud" + (
+        f" --cloud-project {shlex.quote(cloud_project)}" if cloud_project else ""
+    )
+    if cause == GOOGLE_SIGN_IN_REQUIRED:
+        unblock = (
+            "the free allowance needs a Google sign-in, and this sign-in is not recorded as Google (an older "
+            "sign-in may not be, even if it used Google). Tell the user to run `comfy cloud login` and sign in with "
+            "Google (unset COMFY_CLOUD_AUTH_TOKEN and COMFY_CLOUD_API_KEY if set, since either outranks a sign-in), "
+            "or move the workspace to a paid plan; then"
+        )
+    else:
+        unblock = "tell the user the server's message, and once the plan allows it"
+    return {
+        "code": "cloud_poll_payment_required",
+        "message": (
+            f"Comfy Cloud refused the poll for job {prompt_id} ({label}): "
+            f"{server_message or 'the account plan does not allow this'}"
+        ),
         "hint": (
-            "this is not throttling, so retrying will not help and nothing was queued: tell the user the "
-            "server's message; running this needs a plan that allows it"
+            (f"job {prompt_id} was already submitted, so do not re-run it: " if accepted else "")
+            + "this is not throttling, so retrying the "
+            f"poll will not help; {unblock} check the job with `{status_command}`"
         ),
         "details": out_details,
     }
@@ -303,8 +420,8 @@ def free_tier_api_key_error(operation: str, server_message: str | None, details:
         ),
         "hint": (
             f"Comfy Cloud refused this {operation} because free-tier accounts cannot use an API key, so retrying "
-            "will not help: sign in with `comfy cloud login` instead of the key (unset COMFY_CLOUD_API_KEY if it is "
-            "set, since it outranks a sign-in) to use the free allowance, or move the workspace to a paid plan"
+            "will not help: sign in with Google through `comfy cloud login` instead of the key (unset COMFY_CLOUD_API_KEY if it "
+            "is set, since it outranks a sign-in) to use the free allowance, or move the workspace to a paid plan"
         ),
         "details": out_details,
     }
@@ -324,10 +441,20 @@ def free_tier_refusal(operation: str, status: int, body: str | None, details: di
     return free_tier_api_key_error(operation, server_message, details)
 
 
-def project_refusal_error(status: int, body: str | None, details: dict, *, is_cloud: bool, redact=None) -> dict | None:
+def project_refusal_error(
+    status: int,
+    body: str | None,
+    details: dict,
+    *,
+    is_cloud: bool,
+    redact=None,
+    submitted_prompt_id: str | None = None,
+) -> dict | None:
     """The ``cloud_project_refused`` envelope fields when a Cloud ``body`` refuses the selected project, else None.
 
     ``redact`` scrubs the decoded server message (see :func:`comfy_cli.cloud_project.refusal`).
+    ``submitted_prompt_id`` names a job known to be accepted in that project, so the
+    advice keeps the project instead of dropping it.
     """
     from comfy_cli.cloud_project import get_project_id, refusal
 
@@ -335,7 +462,7 @@ def project_refusal_error(status: int, body: str | None, details: dict, *, is_cl
     refused = refusal(status, body, redact) if project_id else None
     if refused is None:
         return None
-    return cloud_project_refused_error(project_id, *refused, details)
+    return cloud_project_refused_error(project_id, *refused, details, submitted_prompt_id=submitted_prompt_id)
 
 
 def peek_project_refusal(
@@ -406,6 +533,9 @@ def emit_status_error(
     scope_body: str | None = None,
     www_authenticate: tuple[str, ...] | str | None = None,
     is_cloud: bool,
+    submitted_prompt_id: str | None = None,
+    cloud_project: str | None = None,
+    submission_known: bool = True,
 ) -> None:
     """Emit the envelope for a cloud HTTP status that has no caller-specific code.
 
@@ -424,9 +554,19 @@ def emit_status_error(
     job exists, so follow it rather than re-running).
     ``scope_body`` / ``www_authenticate`` let a caller whose ``details`` omit
     the body (``run``'s poll) still have a 403 ``insufficient_scope`` detected.
+    ``submitted_prompt_id`` marks a poll of an accepted job: a 402 there gets
+    ``cloud_poll_payment_required``, which names the job instead of promising
+    nothing was queued, and ``cloud_project`` (the project the job was
+    submitted to, if any) keeps its follow-up command asking that project.
+    ``submission_known=False`` says that id was typed rather than submitted
+    here, so the 402 hint does not claim the job was accepted.
     """
     project_error = project_refusal_error(
-        status, scope_body if scope_body is not None else details.get("body"), details, is_cloud=is_cloud
+        status,
+        scope_body if scope_body is not None else details.get("body"),
+        details,
+        is_cloud=is_cloud,
+        submitted_prompt_id=submitted_prompt_id if submission_known else None,
     )
     if project_error is not None:
         renderer.error(**project_error)
@@ -440,8 +580,26 @@ def emit_status_error(
     if scope_error is not None:
         renderer.error(**scope_error)
         return
+    # Read from the whole body, like the scope check: ``run``'s poll carries it
+    # only in ``scope_body`` and its submit truncates ``details.body``.
+    cause = _refusal_cause({"body": scope_body if scope_body is not None else details.get("body")})
     if status == 402:
-        renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details))
+        if submitted_prompt_id:
+            envelope = poll_payment_required_error(
+                submitted_prompt_id,
+                402,
+                scope_body if scope_body is not None else details.get("body"),
+                details,
+                cloud_project=cloud_project,
+                accepted=submission_known,
+            )
+            if not submission_known:
+                # ``cloud_poll_payment_required`` is registered as "the job was
+                # queued"; a refused read of a typed id does not establish that.
+                envelope["code"] = "cloud_http_error"
+            renderer.error(**envelope)
+            return
+        renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details, cause))
         return
     if status == 403:
         # Same body source as the scope check: ``run``'s poll puts the body only
@@ -457,7 +615,7 @@ def emit_status_error(
         return
     reason, server_message = _typed_error(details)
     if reason in _LEGACY_429_PLAN_REFUSAL_TYPES:
-        renderer.error(**payment_required_error(operation, 429, reason, server_message, details))
+        renderer.error(**payment_required_error(operation, 429, reason, server_message, details, cause))
         return
     renderer.error(**rate_limited_error(operation, retry_after, details, next_step=rate_limited_next_step))
 
@@ -501,6 +659,7 @@ def handle_cloud_http_error(
     id_label: str,
     resource_id: str | None = None,
     not_found_details: dict | None = None,
+    extra_details: dict | None = None,
     is_cloud: bool,
 ) -> typer.Exit:
     """Map a cloud HTTP/URL failure to a structured error envelope.
@@ -519,9 +678,10 @@ def handle_cloud_http_error(
         resource_id: the id being operated on, or ``None`` for id-less
             operations (e.g. ``list``).
         not_found_details: extra ``details`` keys for the 404 envelope only.
+        extra_details: extra ``details`` keys merged into every error branch.
         is_cloud: False for a local target, whose errors are never project refusals.
     """
-    id_detail = {id_label: resource_id}
+    id_detail = {**(extra_details or {}), id_label: resource_id}
     project_error = None
     if isinstance(e, urllib.error.HTTPError):
         project_error, e = peek_project_refusal(
@@ -566,5 +726,6 @@ def handle_cloud_http_error(
             code="cloud_http_error",
             message=f"{operation} failed: {e}",
             hint="check network / `comfy cloud whoami`",
+            details={"operation": operation, **id_detail} if extra_details else None,
         )
     return typer.Exit(code=1)

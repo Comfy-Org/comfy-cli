@@ -52,6 +52,7 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy build release show": "build_release_show",
     "comfy build release logs": "build_release_logs",
     "comfy build release manifest": "build_release_manifest",
+    "comfy build release catalog": "build_release_catalog",
     "comfy build release delete": "build_release_delete",
     "comfy build validate": "build_validate",
     "comfy build delete": "build_delete",
@@ -84,6 +85,15 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy storage daemon-credential issue": "storage_daemon_credential_issue",
     "comfy storage daemon-credential ls": "storage_daemon_credential_ls",
     "comfy storage daemon-credential revoke": "storage_daemon_credential_revoke",
+    "comfy storage location ls": "storage_location_ls",
+    "comfy storage location show": "storage_location_show",
+    "comfy storage location test": "storage_location_test",
+    "comfy storage location register": "storage_location_register",
+    "comfy storage location remove": "storage_location_remove",
+    "comfy storage grant offer": "storage_grant_offer",
+    "comfy storage grant accept": "storage_grant_accept",
+    "comfy storage grant show": "storage_grant_show",
+    "comfy storage grant revoke": "storage_grant_revoke",
     "comfy jobs ls": "jobs",
     "comfy jobs status": "jobs",
     "comfy jobs watch": "jobs",
@@ -183,6 +193,9 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy model download-status": "download_status",
     "comfy model download-cancel": "download_status",
     "comfy model downloads": "downloads",
+    # local model files on this machine
+    "comfy model list": "model_list",
+    "comfy model remove": "model_remove",
     # one local model file into the Comfy Cloud model library
     "comfy model upload": "model_upload",
     # partner-model discovery (`comfy generate`'s two read-only sub-actions —

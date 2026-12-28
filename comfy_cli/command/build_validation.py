@@ -23,8 +23,22 @@ MODEL_RESOLVE_BATCH_SIZE: Final = 32
 # comfy-builder's own model rules (``definition.validateModels`` and
 # ``common.ValidModelDir``), so a spec its release cut would refuse is refused here,
 # before any upload, with every problem at once. The reasons are the builder's words,
-# so what this prints reads the same as what a save or a cut would say.
+# so what this prints reads the same as what a save or a cut would say; a refused
+# filename also says what is wrong with it. Folders keep ``_SAFE_SEGMENT``; a model's
+# filename follows ``common.ValidModelFilename`` (``_filename_problem``).
 _SAFE_SEGMENT: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}")
+_MAX_MODEL_FILENAME_BYTES: Final = 255
+_FILENAME_FORBIDDEN: Final = '/\\:*?"<>|'
+# Go's ``unicode.Cf`` (Unicode 15.0, as the builder's Go ships it), pinned because
+# ``unicodedata`` follows the running Python: 3.10 has Unicode 13 and would pass
+# U+0890 and U+1343F, which the builder refuses.
+_GO_FORMAT_RANGES: Final = (
+    (0x00AD, 0x00AD), (0x0600, 0x0605), (0x061C, 0x061C), (0x06DD, 0x06DD), (0x070F, 0x070F),
+    (0x0890, 0x0891), (0x08E2, 0x08E2), (0x180E, 0x180E), (0x200B, 0x200F), (0x202A, 0x202E),
+    (0x2060, 0x2064), (0x2066, 0x206F), (0xFEFF, 0xFEFF), (0xFFF9, 0xFFFB), (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD), (0x13430, 0x1343F), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+)  # fmt: skip
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
 _MAX_MODEL_DIR: Final = 255
 _RESERVED_MODEL_ROOTS: Final = frozenset({"configs", "custom_nodes"})
@@ -280,8 +294,49 @@ def _valid_model_dir(value: str, directories: frozenset[str] | None) -> bool:
     return True
 
 
+def _filename_problem(value: str) -> str | None:
+    """``common.ValidModelFilename``: what keeps *value* from being one file name
+    under a model folder, in plain words, or None when the builder takes it. Spaces,
+    brackets, ``+``, other punctuation and non-English letters are kept, so a name
+    people already use, and the workflows that name it, need no renaming. A trailing
+    dot and a Windows device name stay accepted, as the builder keeps them."""
+    if not value:
+        return "the name is empty"
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        return "the name is not valid UTF-8"
+    if size > _MAX_MODEL_FILENAME_BYTES:
+        return f"the name is {size} bytes; the limit is {_MAX_MODEL_FILENAME_BYTES}"
+    if ".." in value:
+        return "the name has two dots in a row"
+    if forbidden := next((char for char in value if char in _FILENAME_FORBIDDEN), None):
+        return f"the name has '{forbidden}'; a filename can't use any of / \\ : * ? \" < > |"
+    if value[0] in ".- ":
+        return {".": "the name starts with a dot", "-": "the name starts with a dash"}.get(
+            value[0], "the name starts with a space"
+        )
+    if value.endswith(" "):
+        return "the name ends with a space"
+    for char in value:
+        if _go_invisible(char):
+            return f"the name has an invisible or control character (U+{ord(char):04X}); only plain spaces are kept"
+    return None
+
+
+def _go_invisible(char: str) -> bool:
+    """Go's ``unicode.IsControl``, ``unicode.Cf`` or ``unicode.IsSpace`` other than a
+    plain space, from pinned tables so every Python reads them as the builder does."""
+    point = ord(char)
+    if point < 0x20 or 0x7F <= point <= 0x9F:
+        return True
+    if char != " " and char in _GO_SPACE:
+        return True
+    return any(low <= point <= high for low, high in _GO_FORMAT_RANGES)
+
+
 def _valid_filename(value: str) -> bool:
-    return _SAFE_SEGMENT.fullmatch(value) is not None and ".." not in value
+    return _filename_problem(value) is None
 
 
 def _go_url(value: str) -> tuple[str, str, str] | None:
@@ -476,8 +531,8 @@ def model_rule_problems(
         if isinstance(model_type, str) and not _valid_model_dir(model_type, directories):
             refuse(f"{location}.type", _MODEL_DIR_REASON)
         filename = entry.get("filename")
-        if isinstance(filename, str) and _go_trim(filename) and not _valid_filename(filename):
-            refuse(f"{location}.filename", "must be a safe filename")
+        if isinstance(filename, str) and _go_trim(filename) and (problem := _filename_problem(filename)):
+            refuse(f"{location}.filename", f"must be a safe filename: {problem}")
         if local:
             continue
         if link := _link_problem(entry, wire):

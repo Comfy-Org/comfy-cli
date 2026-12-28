@@ -164,7 +164,7 @@ def ls_cmd(
     import urllib.parse
 
     renderer = get_renderer()
-    target = cloud_target_or_local_error(where, renderer)
+    target = cloud_target_or_local_error(where, renderer, command="assets library ls")
 
     # `capped_total=false` asks Comfy Cloud for the exact `total` this command
     # forwards; without it the server may answer with a capped count.
@@ -292,7 +292,7 @@ def ensure_cmd(
     import urllib.error
 
     renderer = get_renderer()
-    target = cloud_target_or_local_error(where, renderer)
+    target = cloud_target_or_local_error(where, renderer, command="assets library ensure")
 
     tag_list = [t.strip() for t in tags.split(",") if t.strip()] or ["input"]
     url = target.url("assets/from-hash")
@@ -1160,6 +1160,9 @@ def run_upload(
         return typer.Exit(code=1)
 
     renderer = get_renderer()
+    from comfy_cli import where as where_module
+
+    where_module.resolve_default_or_exit(where, command=command, supported=("cloud", "deployment"))
     refusal = _local_refusal(file)
     if refusal is not None:
         raise refuse(*refusal)
@@ -1169,7 +1172,7 @@ def run_upload(
         if m is None:
             raise refuse("bad_expected_sha256", f"--expected-sha256 {expected_sha256!r} is not a 64-hex SHA-256")
         approved = m.group(1).lower()
-    target = cloud_target_or_local_error(where, renderer)
+    target = cloud_target_or_local_error(where, renderer, command=command)
     # A stored sign-in's token can expire during the PUT, so completion and
     # polling keep it fresh, but only from the same sign-in: Comfy Cloud files the
     # staged bytes and the task under the user and workspace that started them.
@@ -1691,7 +1694,73 @@ def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, fol
     return typer.Exit(code=1)
 
 
-def run_import(url: str, folder: str, *, shown_url: str, command: str) -> None:
+class _StoppedWaiting(BaseException):
+    """SIGTERM while waiting on an import task, raised so the wait can report it."""
+
+
+def _wait_for_import(
+    renderer, target, task_id: str, sign_in, *, redact, shown_url: str, folder: str, command: str
+) -> dict:
+    """``_wait_for_task`` for an import, reporting an interrupted wait instead of exiting silently.
+
+    Ctrl-C or SIGTERM (an agent's tool timeout) stops only the wait: the import
+    goes on in Comfy Cloud. Without this the process died with nothing on
+    stdout, so a ``--json`` caller lost the task and the way back to it. Comfy
+    Cloud keys an import task on the user and the source url, so running the
+    same command again re-attaches to the running task rather than starting a
+    second download; the envelope says so.
+    """
+    import signal
+    import threading
+
+    def on_term(signum, frame):
+        raise _StoppedWaiting()
+
+    previous = signal.getsignal(signal.SIGTERM) if threading.current_thread() is threading.main_thread() else None
+    done, result = False, None
+    try:
+        try:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, on_term)
+            result = _wait_for_task(
+                renderer, target, task_id, sign_in, reporter=_ImportReporter(renderer), redact=redact
+            )
+            done = True
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
+    except (KeyboardInterrupt, _StoppedWaiting) as e:
+        # A signal can interrupt restoration itself before the old handler takes effect.
+        if previous is not None and signal.getsignal(signal.SIGTERM) is on_term:
+            signal.signal(signal.SIGTERM, previous)
+        if done:
+            # The task ended before the signal landed: report the import, not an interruption.
+            return result
+        name, exit_code = ("SIGINT", 130) if isinstance(e, KeyboardInterrupt) else ("SIGTERM", 143)
+        # Hold further signals while the one terminal envelope is written, so a second
+        # Ctrl-C cannot emit a second envelope or a `cancelled` one without the task id.
+        held = (
+            {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+            if previous is not None
+            else {}
+        )
+        try:
+            renderer.error(
+                code="model_import_interrupted",
+                message="Stopped waiting; Comfy Cloud is still importing the model.",
+                hint="run the same command again to keep waiting: it re-attaches to this import, "
+                "it does not start a second download",
+                details={"task_id": task_id, "url": shown_url, "type": folder, "signal": name},
+                command=command,
+            )
+        finally:
+            for sig, handler in held.items():
+                signal.signal(sig, handler)
+        raise typer.Exit(code=exit_code) from None
+    return result
+
+
+def run_import(url: str, folder: str, *, shown_url: str, command: str, where: str = "cloud") -> None:
     """Import the model at ``url`` into ``folder`` of the Comfy Cloud model library, server side.
 
     POST /api/assets/download answers 200 with the asset when Comfy Cloud
@@ -1727,7 +1796,11 @@ def run_import(url: str, folder: str, *, shown_url: str, command: str) -> None:
         )
 
     where_module.cloud_preflight_or_exit()
-    target = cloud_target_or_local_error("cloud", renderer)
+    target = (
+        cloud_target_or_local_error(where, renderer)
+        if where == "cloud"
+        else cloud_target_or_local_error(where, renderer, command=command)
+    )
     sign_in = (
         DataPlaneToken.for_target_token(
             target.auth_token, base_url=target.base_url, allow_clear=True, same_account=True
@@ -1776,7 +1849,9 @@ def run_import(url: str, folder: str, *, shown_url: str, command: str) -> None:
                 f"Comfy Cloud is downloading the model. Task id: {task_id}\n"
                 "Ctrl-C stops waiting; the download goes on in Comfy Cloud."
             )
-        task = _wait_for_task(renderer, target, task_id, sign_in, reporter=_ImportReporter(renderer), redact=hide)
+        task = _wait_for_import(
+            renderer, target, task_id, sign_in, redact=hide, shown_url=shown_url, folder=folder, command=command
+        )
         result = task.get("result") if isinstance(task.get("result"), dict) else {}
         if task["status"] != "completed" or result.get("success") is False:
             reason = task.get("error_message") or result.get("error") or f"the task ended {task['status']}"

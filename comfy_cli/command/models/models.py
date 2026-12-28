@@ -41,6 +41,20 @@ logger = logging.getLogger(__name__)
 
 app = typer.Typer()
 
+
+@app.callback()
+def _model_group(ctx: typer.Context) -> None:
+    """Refuse an explicit remote --where on leaves that act on this machine's models folder."""
+    from comfy_cli import where as where_module
+
+    if ctx.invoked_subcommand in where_module.MACHINE_LOCAL_MODEL_COMMANDS:
+        where_module.refuse_explicit_remote_flag(ctx, command=f"model {ctx.invoked_subcommand}")
+    elif ctx.invoked_subcommand in where_module.MACHINE_LOCAL_DOWNLOAD_RECORD_COMMANDS:
+        where_module.refuse_explicit_remote_flag(
+            ctx, command=f"model {ctx.invoked_subcommand}", hint=where_module.DOWNLOAD_RECORD_HINT
+        )
+
+
 workspace_manager = WorkspaceManager()
 config_manager = ConfigManager()
 
@@ -695,18 +709,60 @@ def request_civitai_model_api(model_id: int, version_id: int = None, headers: di
     raise ValueError(f"Version ID {version_id} not found for model ID {model_id}")
 
 
-def _download_routes_to_cloud(where: str | None) -> bool:
-    """Whether `model download --where` names cloud. Omitted means local, whatever COMFY_WHERE says."""
+def _download_cloud_target(where: str | None, *, host: str | None = None, port: int | None = None) -> str | None:
+    """Keep the local default unless an explicit cloud flag or a deployment selects the library."""
     from comfy_cli import where as where_module
 
-    if where is None:
-        return False
+    global_flag = where_module.get_global_flag()
+    if where is None and global_flag is None:
+        # Only ambient COMFY_WHERE/saved defaults stay local; `comfy --where cloud
+        # model download` names the target as explicitly as the leaf's own flag.
+        decision = where_module.ambient_deployment(
+            command="model download", supported=("local", "cloud", "deployment"), host=host, port=port
+        )
+        return decision.raw if decision else None
+
+    # resolve() reads the global flag itself when the leaf has none, so the
+    # refusal keeps naming `global_flag` as the source.
+    source = "flag" if where is not None else "global_flag"
+    raw = where if where is not None else global_flag
     try:
-        return where_module._parse(where) is where_module.WhereTarget.CLOUD
+        decision = where_module.resolve(flag=where)
+    except where_module.WhereUnsupportedError as exc:
+        raise where_module.where_error_exit(exc, command="model download", supported=("local", "cloud")) from exc
+    except where_module.WhereInvalidError as exc:
+        if "targets" in exc.details:
+            raise where_module.where_error_exit(exc, command="model download", supported=("local", "cloud")) from exc
+        raise _download_failure(
+            code="where_invalid",
+            message=str(exc),
+            hint="use --where local or --where cloud",
+            details=where_module.refusal_details(
+                command="model download",
+                target=raw.strip() or raw,
+                source=source,
+                supported=("local", "cloud"),
+                extra={"where": raw},
+            ),
+        ) from None
     except ValueError as e:
         raise _download_failure(
-            code="where_invalid", message=str(e), hint="use --where local or --where cloud", details={"where": where}
+            code="where_invalid",
+            message=str(e),
+            hint="use --where local or --where cloud",
+            details=where_module.refusal_details(
+                command="model download",
+                target=raw.strip() or raw,
+                source=source,
+                supported=("local", "cloud"),
+                extra={"where": raw},
+            ),
         ) from None
+    if decision.is_deployment:
+        where_module.refuse_host_port_for_deployment(
+            decision, host=host, port=port, command="model download", supported=("local", "cloud")
+        )
+    return None if decision.target is where_module.WhereTarget.LOCAL else decision.raw
 
 
 def _lookup_address(host: str | None, port: int | None) -> tuple[str | None, int | None]:
@@ -755,12 +811,12 @@ def _local_type_destination(kind: str, host: str | None, port: int | None) -> st
     return _default_destination(kind, "", host, port)
 
 
-def _import_to_cloud(url: str, folder: str | None, *, local_only: dict[str, Any]) -> None:
+def _import_to_cloud(url: str, folder: str | None, *, where: str, local_only: dict[str, Any]) -> None:
     """`model download --where cloud`: import ``url`` into the Comfy Cloud model library."""
     from comfy_cli.command.assets_library import run_import
 
     renderer = get_renderer()
-    renderer.where = "cloud"
+    renderer.where = "cloud" if where == "cloud" else None
     given = [name for name, value in local_only.items() if value is not None]
     if given:
         raise _download_failure(
@@ -778,7 +834,7 @@ def _import_to_cloud(url: str, folder: str | None, *, local_only: dict[str, Any]
             details={"reason": "missing_type", "url": _scrub_url(url)},
         )
     url = _huggingface_blob_to_resolve(url.strip())
-    run_import(url, folder, shown_url=_scrub_url(url), command="model download")
+    run_import(url, folder, shown_url=_scrub_url(url), command="model download", where=where)
 
 
 @app.command(
@@ -885,10 +941,12 @@ def download(
     in-flight scan, the destination claim, foreground vs `--background`) is
     keyed on the resolved destination, so it is settled first.
     """
-    if _download_routes_to_cloud(where):
+    cloud_target = _download_cloud_target(where, host=host, port=port)
+    if cloud_target:
         _import_to_cloud(
             url,
             folder,
+            where=cloud_target,
             local_only={
                 "--relative-path": relative_path,
                 "--filename": filename,
@@ -1133,6 +1191,8 @@ def download(
     # submitter and worker reads, and a SIGKILL drops it with us.
     claim = _claim_foreground(url=url, dest=local_filepath, downloader=resolved_downloader)
     claim_lock: download_state.ClaimLock | None = None
+    completed_size: int | None = None
+    record_persisted = False
     if claim is not None:
         # Withdraws our record and raises the refusal if we lost — before the
         # `try` below, so its `finally` never stamps a terminal status onto a
@@ -1165,7 +1225,12 @@ def download(
                     # change and is tracked separately; what's new here is that the
                     # failure now ends in an envelope instead of a traceback.
                     python = resolve_workspace_python(str(get_workspace()))
-                    subprocess.check_call([python, "-m", "pip", "install", "huggingface_hub"])
+                    # In --json/--ndjson mode stdout carries only the envelope, so
+                    # pip's progress output is dropped there (its errors still go
+                    # to stderr). DEVNULL, not fd 2: a detached caller may have no
+                    # stderr, and that must not fail the install.
+                    pip_stdout = None if get_renderer().is_pretty() else subprocess.DEVNULL
+                    subprocess.check_call([python, "-m", "pip", "install", "huggingface_hub"], stdout=pip_stdout)
                     import huggingface_hub
                 except Exception as e:
                     raise _download_failure(
@@ -1296,6 +1361,10 @@ def download(
             claim.error = getattr(e, "comfy_error_message", None) or str(e) or type(e).__name__
         raise
     else:
+        # Stat the final file here, while this run still holds the destination
+        # claim: after the release below, another run may write the same path.
+        with contextlib.suppress(OSError):
+            completed_size = os.stat(local_filepath).st_size
         if claim is not None:
             claim.status = "completed"
             # Best-effort, and only on the success path where the file is final:
@@ -1309,7 +1378,7 @@ def download(
         # `download_state.reconcile` already handles: a record whose pid and
         # pid_create_time no longer match a live process demotes to `failed`, so a
         # hard-killed foreground run self-clears just like a dead worker.
-        _persist_record(claim)
+        record_persisted = _persist_record(claim)
         # Released *after* the terminal status lands, never before: a competitor
         # that takes the lock the instant we drop it reads our id from the
         # payload, and a still-`downloading` record younger than the startup
@@ -1322,6 +1391,25 @@ def download(
 
     elapsed = time.monotonic() - start_time
     print(f"Done in {_format_elapsed(elapsed)}")
+    # The terminal success envelope ADR-AUTOMATION-0003 requires. Emitted only
+    # after the `finally` above has persisted the record and released the claim,
+    # so a caller that reads it can immediately start another download into the
+    # same destination. Pretty mode: a no-op (the `Done in` line is the result).
+    #
+    # `download_id` is offered only when the terminal record actually landed: a
+    # record left at `downloading` reconciles to `failed` once this process
+    # exits, so an id pointing at it would contradict the `completed` here.
+    get_renderer().emit(
+        {
+            "download_id": claim.id if claim is not None and record_persisted else None,
+            "dest": str(pathlib.Path(local_filepath).absolute()),
+            "total_bytes": completed_size,
+            "status": "completed",
+            "elapsed_seconds": round(elapsed, 3),
+        },
+        command="model download",
+        changed=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1884,8 +1972,25 @@ def _reconciled(state: download_state.DownloadState) -> tuple[download_state.Dow
     fresh = download_state.reconcile(state)
     changed = fresh.status != state.status
     if changed:
+        workspace = get_workspace()
+        # Compare on write: `state` may have been loaded before its worker wrote
+        # `completed` and exited, and reconciling that stale copy against the
+        # now-dead pid says `failed`. Writing it would erase a finished download's
+        # record. If the file moved on since we loaded it, its newer record is
+        # the one to report, and the correction is not ours to persist.
+        # A record that is gone or unreadable now is not rewritten either: that
+        # would resurrect a record something else removed.
+        try:
+            current = download_state.read(workspace, state.id)
+        except (OSError, ValueError):
+            current = None
+        if current is None:
+            return fresh, changed
+        if current.to_dict() != state.to_dict():
+            fresh = download_state.reconcile(current)
+            return fresh, fresh.status != state.status
         with contextlib.suppress(OSError, ValueError):
-            download_state.write(get_workspace(), fresh)
+            download_state.write(workspace, fresh)
     return fresh, changed
 
 
@@ -2665,8 +2770,8 @@ def _claim_foreground(url: str, dest: pathlib.Path, downloader: str) -> download
     return state
 
 
-def _persist_record(state: download_state.DownloadState | None) -> None:
-    """Write a download record to disk. Never raises.
+def _persist_record(state: download_state.DownloadState | None) -> bool:
+    """Write a download record to disk. Never raises; returns whether it landed.
 
     Kind-agnostic, and named that way because it is: the foreground path uses it
     for both the progress writes and the terminal one, and the background
@@ -2675,9 +2780,12 @@ def _persist_record(state: download_state.DownloadState | None) -> None:
     because a record could not be updated.
     """
     if state is None:
-        return
-    with contextlib.suppress(OSError, ValueError):
+        return False
+    try:
         download_state.write(get_workspace(), state)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _foreground_progress(state: download_state.DownloadState) -> Callable[[int, int | None], None]:
@@ -2732,6 +2840,7 @@ def download_status(
             message=f"No download with id {download_id!r}.",
             hint="list the known downloads with `comfy model downloads`",
             details={"id": download_id},
+            command="model download-status",
         )
         raise typer.Exit(code=1)
 
@@ -2788,6 +2897,7 @@ def download_cancel(
             message=f"No download with id {download_id!r}.",
             hint="list the known downloads with `comfy model downloads`",
             details={"id": download_id},
+            command="model download-cancel",
         )
         raise typer.Exit(code=1)
 
@@ -2975,6 +3085,9 @@ def remove(
 ):
     """Remove one or more downloaded models, either by specifying them directly or through an interactive selection."""
     model_dir = get_workspace() / relative_path
+    if get_renderer().is_json():
+        _remove_json(model_dir, model_names, confirm)
+        return
     available_models = list_models(model_dir)
 
     if not available_models:
@@ -3023,6 +3136,70 @@ def remove(
         typer.echo("Deletion canceled.")
 
 
+def _remove_json(model_dir: pathlib.Path, model_names: list[str] | None, confirm: bool) -> None:
+    """`model remove` under `--json`: exactly one envelope on stdout, never a prompt.
+
+    The pretty path prints plain text and asks questions; under `--json` stdout
+    belongs to the envelope and nothing can answer a prompt. So the selection
+    prompt and the confirmation prompt become refusals, every name is accounted
+    for in `data`, and a call that deleted nothing exits 1 instead of 0, because
+    an exit-0 call with no envelope reads as a successful delete to a caller
+    that synthesizes success from the exit code.
+    """
+    renderer = get_renderer()
+    command = "model remove"
+    if not model_names:
+        renderer.error(
+            code="model_remove_needs_names",
+            message="`model remove` needs --model-names when nothing can answer the selection prompt.",
+            hint="list the files with `comfy --json model list`, then pass --model-names <path> --confirm",
+            details={"model_dir": str(model_dir), "missing": ["--model-names"]},
+            command=command,
+        )
+        raise typer.Exit(code=1)
+
+    model_dir_resolved = model_dir.resolve()
+    to_delete: list[tuple[str, pathlib.Path]] = []
+    invalid: list[str] = []
+    not_found: list[str] = []
+    for name in model_names:
+        model_path = (model_dir / name).resolve()
+        if not model_path.is_relative_to(model_dir_resolved):
+            invalid.append(name)
+        elif model_path.is_file():
+            to_delete.append((name, model_path))
+        else:
+            not_found.append(name)
+
+    details = {"model_dir": str(model_dir), "not_found": not_found, "invalid": invalid}
+    if not to_delete:
+        renderer.error(
+            code="model_remove_not_found",
+            message="None of the named models is a file under the model directory; nothing was deleted.",
+            hint="list the files with `comfy --json model list` and pass their `path` values",
+            details=details,
+            command=command,
+        )
+        raise typer.Exit(code=1)
+
+    if not confirm:
+        renderer.error(
+            code="model_remove_needs_confirm",
+            message="`model remove` needs --confirm when nothing can answer the confirmation prompt. "
+            "Nothing was deleted.",
+            hint="ask the person to approve deleting the files named, then pass --confirm",
+            details={**details, "would_delete": [str(path) for _, path in to_delete], "missing": ["--confirm"]},
+            command=command,
+        )
+        raise typer.Exit(code=1)
+
+    deleted = []
+    for _, model_path in to_delete:
+        model_path.unlink()
+        deleted.append(str(model_path))
+    renderer.emit({**details, "deleted": deleted}, command="model remove", changed=True)
+
+
 def list_models(path: pathlib.Path) -> list[pathlib.Path]:
     """List all model files recursively in the specified directory."""
     if not path.is_dir():
@@ -3047,6 +3224,23 @@ def list_command(
     """Display a list of all models currently downloaded in a table format."""
     model_dir = get_workspace() / relative_path
     models = list_models(model_dir)
+
+    renderer = get_renderer()
+    if renderer.is_json():
+        # `ui.display_table` writes to stdout, which belongs to the envelope here.
+        rows = []
+        for model in models:
+            rel = model.relative_to(model_dir)
+            rows.append(
+                {
+                    "name": model.name,
+                    "path": rel.as_posix(),
+                    "type": rel.parent.as_posix() if len(rel.parts) > 1 else "",
+                    "size_bytes": model.stat().st_size,
+                }
+            )
+        renderer.emit({"model_dir": str(model_dir), "models": rows}, command="model list")
+        return
 
     if not models:
         typer.echo("No models found.")

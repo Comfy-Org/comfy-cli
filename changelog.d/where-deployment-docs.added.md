@@ -1,0 +1,1 @@
+- The user docs and bundled skills now describe `--where deployment:<id>` for `run`, `jobs status/wait`, `download`, `nodes` and validation, including the receipt fields, the `where: null` envelope, and the unknown-outcome rule.

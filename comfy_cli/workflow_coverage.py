@@ -537,6 +537,17 @@ _FOLDER_BY_CLASS = {
 }
 
 
+def catalog_model_folders(object_info: Mapping[str, Any]) -> dict[str, set[str]]:
+    """Model filenames exposed by loader dropdowns, grouped by ComfyUI directory."""
+    folders: dict[str, set[str]] = {}
+    for cls, info in object_info.items():
+        for widget, options in _dropdowns(info).items():
+            folder = _FOLDER_BY_INPUT.get(widget) or _FOLDER_BY_CLASS.get(cls)
+            if folder:
+                folders.setdefault(folder, set()).update(name for name in options if is_model_value(name))
+    return folders
+
+
 def _note_entries(workflow: Mapping[str, Any]) -> Iterator[tuple[str | None, dict[str, Any]]]:
     """Every download note an editor save carries, with the node it sits on (``None`` for
     the top-level ``models[]``), as the ComfyUI templates write them."""
@@ -621,13 +632,23 @@ def add_sources(
         model["local_paths"] = [path for path, _ in (index or {}).get(name, [])]
 
 
-def blocking(uses: Mapping[str, Any], object_info: Mapping[str, Any], models: list[dict[str, Any]]) -> list[dict]:
-    """What stops the workflow from running on Comfy Cloud: each missing node type, then each model."""
-    found: list[dict[str, Any]] = [
-        {"kind": "node", "class_type": class_type, "node_ids": node_ids, "reason": "not_on_cloud"}
-        for class_type, node_ids in uses["nodes"].items()
-        if class_type not in object_info
-    ]
+def blocking(
+    uses: Mapping[str, Any],
+    object_info: Mapping[str, Any],
+    models: list[dict[str, Any]],
+    *,
+    catalog_complete: bool = True,
+) -> list[dict]:
+    """What stops the workflow from running on the target: each missing node type, then each model."""
+    found: list[dict[str, Any]] = (
+        [
+            {"kind": "node", "class_type": class_type, "node_ids": node_ids, "reason": "not_on_cloud"}
+            for class_type, node_ids in uses["nodes"].items()
+            if class_type not in object_info
+        ]
+        if catalog_complete
+        else []
+    )
     for model in models:
         reason = None
         if model["status"] == "missing":

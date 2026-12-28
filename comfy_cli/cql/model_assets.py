@@ -110,7 +110,10 @@ def _effective_route(where: str | None) -> str:
     try:
         from comfy_cli import where as where_module
 
-        return where_module.resolve_default(where).target.value
+        return where_module.resolve_default(
+            where,
+            global_flag=None if where is not None else where_module._UNSET,
+        ).target.value
     except Exception:  # noqa: BLE001 — bad routing never enables a lookup
         return "local"
 
@@ -145,9 +148,16 @@ def _resolve_lookup() -> Lookup | None:
 
 def _cloud_lookup() -> Lookup | None:
     """The asset lookup for the routed target, or ``None`` off cloud."""
+    if _where == "deployment":
+        return None
     try:
+        from comfy_cli import where as where_module
         from comfy_cli.target import resolve_target
 
+        if _where is None:
+            decision = where_module.resolve_default()
+            if decision.is_deployment:
+                return None
         target = resolve_target(where=_where, allow_clear=False)
     except Exception:  # noqa: BLE001 — routing trouble means no lookup, not a crash
         return None

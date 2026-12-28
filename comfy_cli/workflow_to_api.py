@@ -116,6 +116,20 @@ def is_subgraph_uuid(node_type: Any) -> bool:
     return tuple(len(p) for p in parts) == (8, 4, 4, 4, 12)
 
 
+def is_subgraph_instance_type(node_type: Any, definitions: dict[str, dict]) -> bool:
+    """Recognize native subgraphs and the CLI's deterministic private copies.
+
+    A UUID without a definition still needs the missing-definition diagnostic.
+    The CLI's CQL engine uses sg- plus 32 lowercase hex digits for forks.
+    Only treat that form as an instance when this workflow defines it.
+    """
+    return is_subgraph_uuid(node_type) or (
+        isinstance(node_type, str)
+        and node_type in definitions
+        and re.fullmatch(r"sg-[0-9a-f]{32}", node_type) is not None
+    )
+
+
 def convert_ui_to_api(workflow: dict, object_info: dict, *, report_widget_disagreements: bool = True) -> dict:
     """Convert a UI-format workflow to API format.
 
@@ -274,7 +288,9 @@ def _overlay_promoted_host_values(api_prompt: dict, workflow: dict, subgraph_def
         visit_budget[0] -= visit_cost
         for inner in inner_nodes:
             inner_type = inner.get("type")
-            inner_def = subgraph_defs.get(str(inner_type)) if is_subgraph_uuid(inner_type) else None
+            inner_def = (
+                subgraph_defs.get(str(inner_type)) if is_subgraph_instance_type(inner_type, subgraph_defs) else None
+            )
             if inner_def is not None:
                 visit(inner, inner_def, sg, f"{prefix}:{inner.get('id')}", depth + 1)
         promoted_widgets = [pi for pi in _promoted.promoted_inputs(sg, subgraph_defs) if pi.is_widget]
@@ -323,7 +339,7 @@ def _overlay_promoted_host_values(api_prompt: dict, workflow: dict, subgraph_def
         if not isinstance(node, dict):
             continue
         node_type = node.get("type")
-        sg = subgraph_defs.get(str(node_type)) if is_subgraph_uuid(node_type) else None
+        sg = subgraph_defs.get(str(node_type)) if is_subgraph_instance_type(node_type, subgraph_defs) else None
         if sg is not None:
             visit(node, sg, workflow, str(node.get("id")), 0)
 
@@ -411,7 +427,7 @@ def _collect_subgraph_defs(workflow: dict) -> dict[str, dict]:
             continue
         sg_id = sg.get("id")
         # sg_id has to be a string both because we use it as a dict key and
-        # because is_subgraph_uuid (used to match instances) only accepts str.
+        # because instance matching only accepts str.
         if isinstance(sg_id, str) and sg_id:
             defs[sg_id] = sg
     return defs
@@ -465,7 +481,7 @@ def _expand_subgraphs(
         iteration_live_keys = _promoted._live_link_keys(iteration_scope)
         for node in nodes:
             node_type = node.get("type")
-            if is_subgraph_uuid(node_type) and node_type in subgraph_defs:
+            if is_subgraph_instance_type(node_type, subgraph_defs) and node_type in subgraph_defs:
                 # Frontend semantics (executionUtil.ts): if the subgraph
                 # instance node itself is muted (mode 2) or bypassed (mode 4),
                 # do NOT pull its inner nodes into the prompt. The instance
@@ -523,7 +539,7 @@ def _expand_subgraphs(
     if any(
         node.get("mode") not in (_MODE_MUTED, _MODE_BYPASS)
         and isinstance(node.get("type"), str)
-        and is_subgraph_uuid(node.get("type"))
+        and is_subgraph_instance_type(node.get("type"), subgraph_defs)
         and node.get("type") in subgraph_defs
         for node in nodes
     ):
@@ -1526,20 +1542,21 @@ class _Tracers:
             )
 
             # Pick the input we'll forward the output through. We mix the frontend's
-            # strict matcher (ExecutableNodeDTO._getBypassSlotIndex) with the
-            # reference converter's permissive fallback, in order of preference:
+            # strict matcher (ExecutableNodeDTO._getBypassSlotIndex), in order of
+            # preference:
             #   1. Same-slot input if its type connects to the output type
             #   2. First input whose type matches the output type exactly
             #   3. First input whose type is connection-compatible (handles ``*``
             #      and ``,``-separated alternatives via LiteGraph.isValidConnection)
-            #   4. First linked input regardless of type — preserves user intent
-            #      when types disagree, matching SethRobinson's reference. The
-            #      executor will surface a type mismatch loudly if it matters.
+            # No type-compatible input means no source: the caller drops the
+            # input, as the frontend does when ``bypassInputIndex`` returns -1.
+            # Forwarding an incompatible input instead (SethRobinson's fallback)
+            # hands e.g. a LATENT to an IMAGE consumer, which an ``*``-typed
+            # switch passes on unchecked (comfy-cli#1350).
             inputs = node.get("inputs") or []
             chosen_link: int | None = None
             exact_link: int | None = None
             compat_link: int | None = None
-            fallback_link: int | None = None
 
             same_slot_inp = (
                 inputs[slot_idx] if 0 <= slot_idx < len(inputs) and isinstance(inputs[slot_idx], dict) else None
@@ -1561,15 +1578,11 @@ class _Tracers:
                     if lid is None or lid not in self.link_map:
                         continue
                     inp_type = inp.get("type")
-                    if fallback_link is None:
-                        fallback_link = lid
                     if output_type and inp_type == output_type and exact_link is None:
                         exact_link = lid
                     if compat_link is None and _is_valid_connection(inp_type, output_type):
                         compat_link = lid
                 chosen_link = exact_link if exact_link is not None else compat_link
-                if chosen_link is None:
-                    chosen_link = fallback_link
 
             if chosen_link is None:
                 return src_id, src_slot
@@ -2142,6 +2155,8 @@ def _read_schema_widgets(
     # Only the named walk records disagreements, and only an accepted walk emits them.
     disagreements: dict[str, bool] = {}
 
+    last_walk: list[Any] = [[], False]
+
     def walk(
         strict: bool, saved_node: dict | None = node, use_named: dict[str, Any] | None = None
     ) -> tuple[list[tuple[str, Any]], bool, list[tuple[Any, ...]], list[Any] | None, bool]:
@@ -2308,6 +2323,8 @@ def _read_schema_widgets(
                     and markers <= _marker_coverage(read_names | set(linked_widgets))
                     and all(depth == 0 and name not in coverage for name, depth in missing_slots)
                 )
+        # the widgets the array ran out for, read by `_pad_trailing_optionals`
+        last_walk[:] = [missing_slots, vidx == len(widget_values)]
         return pairs, leftover == [], warnings, leftover, catalog_tail_only
 
     # Two stream shapes exist. Current frontends save a companion slot after an
@@ -2319,6 +2336,7 @@ def _read_schema_widgets(
     # take a keyword the next COMBO lists.
     chosen_strict = True
     chosen_saved_node = node
+    padded_tail = False
     pairs, exact, warnings, _leftover, catalog_tail_only = walk(strict=True)
     if not exact:
         chosen_strict = False
@@ -2342,12 +2360,32 @@ def _read_schema_widgets(
         # answered from the walk itself, so an edit and a conversion resolve a
         # partially-marked save the same way instead of disagreeing — the
         # failure this function's saved-order rule exists to prevent.
-        for catalog_strict in (True, False):
-            catalog_pairs, catalog_exact, catalog_warnings, _leftover, _ = walk(strict=catalog_strict, saved_node=None)
-            if catalog_exact:
-                pairs, exact, warnings = catalog_pairs, catalog_exact, catalog_warnings
-                chosen_strict, chosen_saved_node = catalog_strict, None
-                break
+        def catalog_retry():
+            for catalog_strict in (True, False):
+                catalog_pairs, catalog_exact, catalog_warnings, _leftover, _ = walk(
+                    strict=catalog_strict, saved_node=None
+                )
+                if catalog_exact:
+                    return catalog_pairs, catalog_exact, catalog_warnings, catalog_strict, None
+            # Issue #1152: a promoted sub-input leaves a partial saved sub-order,
+            # AND today's catalog appended a trailing optional widget (TextGenerate's
+            # `mtp`). The catalog walk then reads every saved value in order and runs
+            # short only at that new tail. Keeping the saved-order walk instead
+            # shifts every value after the dynamic combo. Accept a walk (saved order
+            # first, then catalog) when its only shortfall is depth-0 optional widgets
+            # the save does not prove absent; their defaults are filled later.
+            return _pad_trailing_optionals(walk, last_walk, node, schema, input_def, dict(ordered))
+
+        retried = catalog_retry()
+        if retried is not None:
+            pairs, exact, warnings, chosen_strict, *rest = retried
+            chosen_saved_node = rest[0] if rest else None
+            # A retried walk that is not exact came from the trailing-optional
+            # padding: it read every saved value and is short only at optional
+            # widgets, so its layout is confirmed even though the walk is not
+            # exact. Without this, a required sub-input of the selected option
+            # that the save has no slot for got no default (cursor-review, #1315).
+            padded_tail = not exact
 
     # Candidate test for ``widgets_values_named``, applied against the layout
     # this walk already chose above (purely from the positional structure,
@@ -2415,7 +2453,7 @@ def _read_schema_widgets(
                     (
                         "Node %s (%s): the saved widget markers do not fit widgets_values. "
                         "Conversion uses the catalog order, which widgets_values_named confirms.",
-                        str(node.get("id")).replace(":", "/"),
+                        str(node.get("id")),
                         node_type,
                     )
                 )
@@ -2473,7 +2511,7 @@ def _read_schema_widgets(
                         (
                             "Node %s (%s) widget %r: widgets_values_named disagrees with widgets_values. "
                             "Conversion uses the %s value. Check both entries in the saved workflow.",
-                            str(node.get("id")).replace(":", "/"),
+                            str(node.get("id")),
                             node_type,
                             name,
                             "positional" if structural else "named",
@@ -2494,7 +2532,7 @@ def _read_schema_widgets(
     # added top-level widgets after the saved ones. It still explains every saved
     # slot. The corroborated catalog walk likewise explains every widget slot,
     # leaving only control markers.
-    return pairs, exact or catalog_tail_only or bool(override_warnings), trusted_named
+    return pairs, exact or catalog_tail_only or padded_tail or bool(override_warnings), trusted_named
 
 
 def _saved_sub_order(node: dict | None, parent: str, subs: list[tuple[str, Any]]) -> list[tuple[str, Any]]:
@@ -2516,6 +2554,22 @@ def _saved_sub_order(node: dict | None, parent: str, subs: list[tuple[str, Any]]
         return subs
     try:
         saved_order = _saved_widget_order(node)
+        if (
+            saved_order is not None
+            and parent not in saved_order
+            and not any(parent.startswith(name + ".") for name in saved_order)
+            and not (isinstance(node, dict) and isinstance(node.get("widgets_values_form"), dict))
+        ):
+            # Markers that name a sub-input but not its selector are a partial
+            # list (a promoted or converted sub-input), not a saved layout: a
+            # frontend that records the layout marks every widget, the selector
+            # included (``engine.saved_widget_order`` refuses the same partial
+            # set when it has a Graph to check against). Ordering by them drops
+            # the unnamed subs' slots and shifts every later value (#1152).
+            # A NESTED selector whose ancestor is marked is the exception: the
+            # outer saved order already retains it through its descendant's
+            # marker, so that marker is its layout, not a promoted sub.
+            saved_order = None
         order = saved_sub_order(saved_order, parent, [name for name, _spec in subs])
         # An explicit order can record a selector with no children.
         if (
@@ -2996,6 +3050,43 @@ def _absorb_dict_widget_values(widget_values: list[Any], out: dict[str, Any], li
             out.setdefault("➕ Add Lora", value)
         else:
             logger.warning("Dict-absorb dropped a scalar widget value: %r", value)
+
+
+def _pad_trailing_optionals(
+    walk: Any, last_walk: list[Any], node: dict, schema: Any, input_def: dict, spec_of: dict[str, Any]
+) -> tuple[list[tuple[str, Any]], bool, list[tuple[Any, ...]], bool, dict | None] | None:
+    """A walk short only at its trailing tail, accepted as the layout (issue #1152).
+
+    ``None`` unless some walk read every saved value and every widget it ran out
+    for is a top-level, non-dynamic optional input. Marker absence does not
+    disqualify a tail widget: one the node gained after the save is always
+    missing from that save's markers, so absence only decides whether
+    ``_collect_default_inputs`` defaults it or omits it. The saved order is tried before catalog order, so a save whose
+    own order already accounts for every value keeps it. Among qualifying walks
+    of one order, the one with the shortest tail wins: it leaves the fewest saved
+    values unclaimed (a strict walk that reads a combo value as a companion would
+    otherwise overwrite it with the default). No pairs are synthesised here;
+    ``_collect_default_inputs`` supplies the tail's defaults, as it does for any
+    widget the walk did not read, and the walk's own exactness is kept, so
+    named-value selection still runs and sees only real pairs.
+    """
+    optional_section = input_def.get("optional")
+    optional_inputs = set(optional_section) if isinstance(optional_section, dict) else set()
+    for saved_node in (node, None):
+        best = None
+        for strict in (True, False):
+            pairs, exact, warnings, _leftover, _ = walk(strict=strict, saved_node=saved_node)
+            tail, read_all = last_walk
+            if not tail or not read_all:
+                continue
+            if all(
+                depth == 0 and name in optional_inputs and not _is_widget_input(spec_of[name])[1]
+                for name, depth in tail
+            ) and (best is None or len(tail) < best[0]):
+                best = (len(tail), (pairs, exact, warnings, strict, saved_node))
+        if best is not None:
+            return best[1]
+    return None
 
 
 def _saved_widget_names(

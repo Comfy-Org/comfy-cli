@@ -147,6 +147,7 @@ class TestNotes:
             "type": "MarkdownNote",
             "title": "Trigger words",
             "text": "Use **ohwx man** to fire the LoRA.",
+            "agent_note": False,
             "pos": [100, 200],
             "size": [400, 180],
             "subgraph": None,
@@ -156,6 +157,7 @@ class TestNotes:
             "type": "Note",
             "title": None,
             "text": "Set steps to 30 for the final render.",
+            "agent_note": False,
             "pos": [600, 200],
             "size": [300, 120],
             "subgraph": None,
@@ -258,7 +260,7 @@ class TestNotesTolerateMalformedPayloads:
             pytest.param({"id": 1, "type": "Note"}, id="missing-widgets_values"),
             pytest.param({"id": 1, "type": "Note", "widgets_values": []}, id="empty-widgets_values"),
             pytest.param({"id": 1, "type": "Note", "widgets_values": None}, id="null-widgets_values"),
-            pytest.param({"id": 1, "type": "Note", "widgets_values": {"0": "x"}}, id="dict-widgets_values"),
+            pytest.param({"id": 1, "type": "Note", "widgets_values": {}}, id="empty-dict-widgets_values"),
             pytest.param({"id": 1, "type": "Note", "widgets_values": [None]}, id="null-first-widget"),
             pytest.param({"id": 1, "type": "Note", "widgets_values": [123]}, id="non-string-first-widget"),
         ],
@@ -558,3 +560,38 @@ def test_pretty_omits_empty_id_and_subgraph_label(tmp_path):
     assert "None" not in result.output
     assert "body text" in result.output
     assert "inner body" in result.output
+
+
+@pytest.mark.parametrize(
+    ("widgets", "want"),
+    [
+        ({"widgets_values": ["listed"]}, "listed"),
+        ({"widgets_values": {"text": "by name"}}, "by name"),
+        ({"widgets_values": {"": "blank name"}}, "blank name"),
+        ({"widgets_values_named": {"text": "named only"}}, "named only"),
+        ({"widgets_values": {"a": "x", "b": "y"}}, ""),
+        ({"widgets_values": {"text": 3}}, ""),
+        ({"widgets_values": None}, ""),
+        ({}, ""),
+    ],
+)
+def test_note_text_is_read_from_every_saved_form(widgets, want):
+    from comfy_cli.workflow_print import _note_comment
+
+    node = {"id": 1, "type": "MarkdownNote", **widgets}
+    assert workflow_cmd._extract_notes({"nodes": [node]})[0]["text"] == want
+    assert _note_comment(node) == f'# note 1 "MarkdownNote": {want}'
+
+
+def test_notes_report_which_ones_an_agent_wrote(tmp_path, capsys):
+    wf = {
+        "nodes": [
+            {"id": 1, "type": "MarkdownNote", "properties": {"agent_note": True}, "widgets_values": ["mine"]},
+            {"id": 2, "type": "Note", "properties": {}, "widgets_values": ["theirs"]},
+            {"id": 3, "type": "Note", "properties": {"agent_note": "true"}, "widgets_values": ["not a bool"]},
+            {"id": 4, "type": "Note", "widgets_values": ["no properties"]},
+        ],
+        "links": [],
+    }
+    env = _run(["notes", str(_write_workflow(tmp_path, wf))], capsys)
+    assert [n["agent_note"] for n in env["data"]["notes"]] == [True, False, False, False]
