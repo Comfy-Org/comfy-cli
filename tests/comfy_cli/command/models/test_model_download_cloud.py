@@ -557,7 +557,33 @@ def test_a_global_where_refusal_names_the_global_flag(monkeypatch, json_renderer
     assert cloud.calls == []
 
 
-@pytest.mark.parametrize("phase", ["install", "poll", "restore"])
+class _Signals:
+    """Per-signal handler table standing in for the ``signal`` module's install/read calls."""
+
+    def __init__(self, monkeypatch, on_replace=None):
+        import signal
+
+        self.table = {signal.SIGINT: signal.default_int_handler, signal.SIGTERM: signal.SIG_DFL}
+        self.on_replace = on_replace or (lambda sig, old, new: None)
+        monkeypatch.setattr(signal, "getsignal", lambda sig: self.table[sig])
+        monkeypatch.setattr(signal, "signal", self.replace)
+
+    def replace(self, sig, handler):
+        old = self.table[sig]
+        self.table[sig] = handler
+        self.on_replace(sig, old, handler)
+        return old
+
+
+def _call_wait(renderer):
+    from comfy_cli.command import assets_library
+
+    return assets_library._wait_for_import(
+        renderer, None, _TASK, None, redact=None, shown_url=_HF_URL, folder="loras", command="model download"
+    )
+
+
+@pytest.mark.parametrize("phase", ["install", "poll"])
 def test_sigterm_survives_recovery_and_restores_handler(monkeypatch, phase):
     import signal
     from unittest.mock import Mock
@@ -566,25 +592,19 @@ def test_sigterm_survives_recovery_and_restores_handler(monkeypatch, phase):
 
     from comfy_cli.command import assets_library
 
-    previous = signal.SIG_DFL
-    current = previous
     fired = False
 
     def interrupt():
         nonlocal fired
         if not fired:
             fired = True
-            current(signal.SIGTERM, None)
+            signals.table[signal.SIGTERM](signal.SIGTERM, None)
 
-    def replace(sig, handler):
-        nonlocal current
-        old = current
-        if handler is previous and phase == "restore":
+    def on_replace(sig, old, new):
+        if phase == "install" and sig == signal.SIGTERM and new is not signal.SIG_DFL and new is not signal.SIG_IGN:
             interrupt()
-        current = handler
-        if handler is not previous and phase == "install":
-            interrupt()
-        return old
+
+    signals = _Signals(monkeypatch, on_replace)
 
     def poll(*args, **kwargs):
         if phase == "poll":
@@ -594,16 +614,68 @@ def test_sigterm_survives_recovery_and_restores_handler(monkeypatch, phase):
                 return {}  # Best-effort recovery, as in OAuth refresh.
         return {}
 
-    monkeypatch.setattr(signal, "getsignal", lambda sig: current)
-    monkeypatch.setattr(signal, "signal", replace)
     monkeypatch.setattr(assets_library, "_wait_for_task", poll)
     renderer = Mock()
     with pytest.raises(typer.Exit) as exc:
-        assets_library._wait_for_import(
-            renderer, None, _TASK, None, redact=None, shown_url=_HF_URL, folder="loras", command="model download"
-        )
+        _call_wait(renderer)
     assert exc.value.exit_code == 143
-    assert current is previous
+    assert signals.table[signal.SIGTERM] is signal.SIG_DFL
+    assert signals.table[signal.SIGINT] is signal.default_int_handler
     renderer.error.assert_called_once()
     assert renderer.error.call_args.kwargs["code"] == "model_import_interrupted"
     assert renderer.error.call_args.kwargs["details"]["task_id"] == _TASK
+
+
+def test_a_signal_during_handler_restore_keeps_the_finished_import(monkeypatch):
+    """The task ended; a SIGTERM landing while the old handler goes back must not report an interruption."""
+    import signal
+    from unittest.mock import Mock
+
+    from comfy_cli.command import assets_library
+
+    fired = False
+
+    def on_replace(sig, old, new):
+        nonlocal fired
+        if sig == signal.SIGTERM and new is signal.SIG_DFL and not fired:
+            fired = True
+            old(signal.SIGTERM, None)
+
+    signals = _Signals(monkeypatch, on_replace)
+    task = {"id": _TASK, "status": "completed", "result": {"asset_id": "a1"}}
+    monkeypatch.setattr(assets_library, "_wait_for_task", lambda *a, **k: task)
+    renderer = Mock()
+
+    assert _call_wait(renderer) is task
+    assert fired
+    renderer.error.assert_not_called()
+    assert signals.table[signal.SIGTERM] is signal.SIG_DFL
+
+
+def test_a_second_signal_cannot_interrupt_the_interruption_envelope(monkeypatch):
+    """Both signals are ignored while the envelope is written, then restored."""
+    import signal
+    from unittest.mock import Mock
+
+    import typer
+
+    from comfy_cli.command import assets_library
+
+    signals = _Signals(monkeypatch)
+    seen = {}
+
+    def error(**kwargs):
+        seen.update({sig: signals.table[sig] for sig in (signal.SIGINT, signal.SIGTERM)})
+
+    def poll(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(assets_library, "_wait_for_task", poll)
+    renderer = Mock()
+    renderer.error.side_effect = error
+    with pytest.raises(typer.Exit) as exc:
+        _call_wait(renderer)
+    assert exc.value.exit_code == 130
+    assert seen == {signal.SIGINT: signal.SIG_IGN, signal.SIGTERM: signal.SIG_IGN}
+    assert signals.table[signal.SIGINT] is signal.default_int_handler
+    assert signals.table[signal.SIGTERM] is signal.SIG_DFL

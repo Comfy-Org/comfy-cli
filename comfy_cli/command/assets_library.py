@@ -1717,11 +1717,15 @@ def _wait_for_import(
         raise _StoppedWaiting()
 
     previous = signal.getsignal(signal.SIGTERM) if threading.current_thread() is threading.main_thread() else None
+    done, result = False, None
     try:
         try:
             if previous is not None:
                 signal.signal(signal.SIGTERM, on_term)
-            return _wait_for_task(renderer, target, task_id, sign_in, reporter=_ImportReporter(renderer), redact=redact)
+            result = _wait_for_task(
+                renderer, target, task_id, sign_in, reporter=_ImportReporter(renderer), redact=redact
+            )
+            done = True
         finally:
             if previous is not None:
                 signal.signal(signal.SIGTERM, previous)
@@ -1729,16 +1733,31 @@ def _wait_for_import(
         # A signal can interrupt restoration itself before the old handler takes effect.
         if previous is not None and signal.getsignal(signal.SIGTERM) is on_term:
             signal.signal(signal.SIGTERM, previous)
+        if done:
+            # The task ended before the signal landed: report the import, not an interruption.
+            return result
         name, exit_code = ("SIGINT", 130) if isinstance(e, KeyboardInterrupt) else ("SIGTERM", 143)
-        renderer.error(
-            code="model_import_interrupted",
-            message="Stopped waiting; Comfy Cloud is still importing the model.",
-            hint="run the same command again to keep waiting: it re-attaches to this import, "
-            "it does not start a second download",
-            details={"task_id": task_id, "url": shown_url, "type": folder, "signal": name},
-            command=command,
+        # Hold further signals while the one terminal envelope is written, so a second
+        # Ctrl-C cannot emit a second envelope or a `cancelled` one without the task id.
+        held = (
+            {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+            if previous is not None
+            else {}
         )
+        try:
+            renderer.error(
+                code="model_import_interrupted",
+                message="Stopped waiting; Comfy Cloud is still importing the model.",
+                hint="run the same command again to keep waiting: it re-attaches to this import, "
+                "it does not start a second download",
+                details={"task_id": task_id, "url": shown_url, "type": folder, "signal": name},
+                command=command,
+            )
+        finally:
+            for sig, handler in held.items():
+                signal.signal(sig, handler)
         raise typer.Exit(code=exit_code) from None
+    return result
 
 
 def run_import(url: str, folder: str, *, shown_url: str, command: str, where: str = "cloud") -> None:
