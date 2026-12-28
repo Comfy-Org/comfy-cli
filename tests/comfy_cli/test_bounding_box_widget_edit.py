@@ -1,11 +1,4 @@
-"""A BOUNDING_BOX widget set to JSON text of a box or to four numbers stores the object.
-
-ImageCropV2 reads ``crop_region`` with ``crop_region.get("x", 0)``, so any value
-that is not an object fails the job with an AttributeError. Agents send the box
-as JSON text or as ``[x, y, width, height]``, and the edit paths stored either
-as sent. They now store the object with a ``normalized_value`` note, and refuse
-every other non-object with an error naming the widget and the object it takes.
-"""
+"""ImageCropV2 reads ``crop_region`` with ``dict.get``, so every edit path must store an object."""
 
 from __future__ import annotations
 
@@ -68,6 +61,9 @@ _REFUSED = [
     pytest.param("left half", id="text-that-is-not-a-box"),
     pytest.param('{"x": 10, "y": 20}', id="json-text-missing-width-and-height"),
     pytest.param("[" * 1100 + "0" + "]" * 1100, id="json-text-nested-past-the-parser-limit"),
+    pytest.param(
+        '{"x": 0, "y": 0, "width": 1, "height": 1, "extra": 1e999}', id="json-text-with-a-non-finite-extra-key"
+    ),
 ]
 
 
@@ -180,3 +176,119 @@ def test_a_replayed_op_carrying_the_text_or_list_writes_the_object(graph, value,
     _, op = W.set_widget(_workflow(), graph, 5, "crop_region", copy.deepcopy(expected))
     replayed = W.apply_op(_workflow(), dict(op, value=value), graph)
     assert _stored(replayed) == expected
+
+
+@pytest.mark.parametrize("value", _REFUSED)
+def test_a_replayed_op_carrying_a_refused_value_is_rejected(graph, value):
+    _, op = W.set_widget(_workflow(), graph, 5, "crop_region", copy.deepcopy(_BOX))
+    wf = _workflow()
+    before = copy.deepcopy(wf)
+    with pytest.raises(ValueError) as exc:
+        W.apply_op(wf, dict(op, value=value), graph)
+    _assert_names_widget_and_shape(str(exc.value))
+    assert wf == before
+
+
+_SG_ID = "5d1b0c4e-0000-4000-8000-00000000c120"
+
+
+def _promoted_workflow() -> dict:
+    """Host 9 is an instance of a subgraph whose ImageCropV2 promotes ``crop_region``."""
+    definition = {
+        "id": _SG_ID,
+        "name": "Crop",
+        "inputs": [{"id": "in0", "name": "crop_region", "type": "BOUNDING_BOX", "linkIds": [100]}],
+        "outputs": [],
+        "nodes": [
+            {
+                "id": 1,
+                "type": "ImageCropV2",
+                "inputs": [
+                    {"name": "image", "type": "IMAGE", "link": None},
+                    {"name": "crop_region", "type": "BOUNDING_BOX", "widget": {"name": "crop_region"}, "link": 100},
+                ],
+                "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": []}],
+                "widgets_values": [copy.deepcopy(_SAVED)],
+            }
+        ],
+        "links": [
+            {"id": 100, "origin_id": -10, "origin_slot": 0, "target_id": 1, "target_slot": 1, "type": "BOUNDING_BOX"}
+        ],
+    }
+    host = {
+        "id": 9,
+        "type": _SG_ID,
+        "inputs": [{"name": "crop_region", "type": "BOUNDING_BOX", "widget": {"name": "crop_region"}, "link": None}],
+        "outputs": [],
+        "widgets_values": [copy.deepcopy(_SAVED)],
+    }
+    return {
+        "last_node_id": 9,
+        "last_link_id": 0,
+        "nodes": [host],
+        "links": [],
+        "definitions": {"subgraphs": [definition]},
+        "version": 0.4,
+    }
+
+
+def _host_value(workflow: dict):
+    return workflow["nodes"][0]["widgets_values"][0]
+
+
+class TestPromotedHostReplay:
+    """A replayed edit to the promoted ``crop_region`` of a subgraph instance."""
+
+    @pytest.mark.parametrize(("value", "expected"), _CONVERTED)
+    def test_a_convertible_value_writes_the_object(self, graph, value, expected):
+        _, op = W.set_widget(_promoted_workflow(), graph, 9, "crop_region", copy.deepcopy(expected))
+        assert op.get("promoted"), op
+        replayed = W.apply_op(_promoted_workflow(), dict(op, value=value), graph)
+        assert _host_value(replayed) == expected
+
+    @pytest.mark.parametrize("value", _REFUSED)
+    def test_any_other_value_is_rejected(self, graph, value):
+        _, op = W.set_widget(_promoted_workflow(), graph, 9, "crop_region", copy.deepcopy(_BOX))
+        wf = _promoted_workflow()
+        before = copy.deepcopy(wf)
+        with pytest.raises(ValueError) as exc:
+            W.apply_op(wf, dict(op, value=value), graph)
+        _assert_names_widget_and_shape(str(exc.value))
+        assert wf == before
+
+
+def _prompt(crop_region) -> dict:
+    return {
+        "4": {"class_type": "LoadImage", "inputs": {"image": "house.png"}},
+        "5": {"class_type": "ImageCropV2", "inputs": {"image": ["4", 0], "crop_region": crop_region}},
+    }
+
+
+class TestValidateWorkflow:
+    """``validate`` on a saved prompt, which shares the shape check."""
+
+    @pytest.fixture
+    def validating_graph(self) -> Graph:
+        info = dict(_OBJECT_INFO)
+        info["LoadImage"] = {
+            "input": {"required": {"image": [["house.png"], {"image_upload": True}]}},
+            "input_order": {"required": ["image"]},
+            "output": ["IMAGE", "MASK"],
+            "output_name": ["IMAGE", "MASK"],
+        }
+        return Graph.from_object_info(info)
+
+    @staticmethod
+    def _crop_errors(graph: Graph, crop_region) -> list[dict]:
+        report = graph.validate_workflow(_prompt(crop_region))
+        return [e for e in report["errors"] if e.get("field") == "crop_region"]
+
+    @pytest.mark.parametrize("saved", [_BOX, _BOX_TEXT, {"__value__": [10, 20, 300, 400]}])
+    def test_an_object_or_a_convertible_value_passes(self, validating_graph, saved):
+        assert self._crop_errors(validating_graph, saved) == []
+
+    @pytest.mark.parametrize("saved", [7, "left half"])
+    def test_a_number_or_non_box_text_is_a_shape_mismatch(self, validating_graph, saved):
+        (error,) = self._crop_errors(validating_graph, saved)
+        assert error["code"] == "shape_mismatch"
+        _assert_names_widget_and_shape(error["message"])

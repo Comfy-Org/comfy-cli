@@ -292,6 +292,17 @@ def _is_box_number(value: Any) -> bool:
     return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
 
 
+def _finite_json_float(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite number {text}")
+    return number
+
+
+def _refuse_json_constant(name: str) -> Any:
+    raise ValueError(f"non-finite number {name}")
+
+
 def _bounding_box_from(value: Any) -> dict | None:
     """The ``{x, y, width, height}`` object that JSON text of a box or a list
     of four numbers stands for, else ``None``.
@@ -306,7 +317,9 @@ def _bounding_box_from(value: Any) -> dict | None:
     if not isinstance(value, str):
         return None
     try:
-        parsed = json.loads(value)
+        # A non-finite number in any key would be saved as a bare ``Infinity``
+        # or ``NaN``, which strict JSON readers refuse.
+        parsed = json.loads(value, parse_float=_finite_json_float, parse_constant=_refuse_json_constant)
     except (ValueError, RecursionError):
         return None
     if isinstance(parsed, dict) and all(_is_box_number(parsed.get(k)) for k in _BOUNDING_BOX_KEYS):

@@ -1957,8 +1957,8 @@ Producers send a `BOUNDING_BOX` widget value, such as ImageCropV2's
 **The rule.** On a `BOUNDING_BOX` widget, two values are rewritten at mint
 time, like the other §1.3 rewrites:
 
-* JSON text that holds an object with `x`, `y`, `width` and `height` as finite
-  numbers is minted as that object.
+* JSON text that holds an object with `x`, `y`, `width` and `height` as
+  numbers, and no non-finite number in any key, is minted as that object.
 * A list of exactly four finite numbers is minted as
   `{"x": a, "y": b, "width": c, "height": d}`, in that order, the order
   ComfyUI's `PrimitiveBoundingBox` takes them.
@@ -1972,15 +1972,25 @@ at mint and at replay, with a message naming the widget and the object it
 takes, `<widget>: expected BOUNDING_BOX, an object {x, y, width, height}, got
 <type> <value>`. That covers a list of box objects, a number, a boolean, text
 that is not JSON of a box and a list that is not four numbers. Union types that
-include `BOUNDING_BOX`, such as `BOUNDING_BOX,ARRAY,STRING`, are unchanged.
+include `BOUNDING_BOX`, such as `BOUNDING_BOX,ARRAY,STRING`, are unchanged:
+those inputs take a list or text by design.
 
-**Replay.** `apply_op` applies the same rewrite, so an op that still carries
-the text or the list lands as the object. An op carrying a refused value,
-minted by an older producer, is rejected at replay where it applied before:
-the node fails on that value whenever it runs. A promoted host write (§14.1)
-is the exception: its replay stores the op's value as minted, without the
-rewrite or the refusal, as it does for every widget type. An op minted at this
-version carries the object, so its replay stores the object.
+**Not promised.** The rule fixes the value's shape only. A fractional
+coordinate is kept, and the node's slice still fails on it. A `BOUNDING_BOX`
+fed by a link never passes through an edit.
+
+**Replay.** `apply_op` applies the same rewrite, a promoted host write (§14.1)
+included, so an op that still carries the text or the list lands as the
+object. Replay adds no warning. An op carrying a refused value, minted by an
+older producer, is rejected at replay where it applied before, and the
+document is left unchanged: the node fails on that value whenever it runs.
+
+**Mixed versions.** Every op minted at this version carries the object, which
+every receiver writes the same way. An older op that carries the text or the
+list replays as the object here and as sent on a receiver that has not adopted
+this amendment, so two such replicas disagree on that widget until its next
+write. Replicas that share one op stream move to this version together, once
+no older op is still in flight.
 
 **`validate`.** A saved text or four-number box is not reported, since a node
 that never runs does not fail on it. A saved number or text that is not a box
