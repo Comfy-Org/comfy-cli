@@ -486,8 +486,25 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "(HTTP 402, or a legacy HTTP 429 with a plan-refusal type: free generations used up, subscription "
         "required, a partner node or model that needs a paid plan). Not throttling and not a problem with "
         "the workflow; nothing was queued. `details.status` is the HTTP status, `details.reason` the "
-        "server's refusal type when it sent one, and `details.body` its message.",
-        "do not retry or edit the workflow: tell the user the server's message; running it needs a plan that allows it",
+        "server's refusal type when it sent one, and `details.body` its message. `details.cause` is the body's "
+        "`error.reason` when it sent one: `google_sign_in_required` means the free allowance needs a Google sign-in "
+        "and this sign-in is not recorded as Google, though the server's message says only that a subscription is required.",
+        "do not retry or edit the workflow: tell the user the server's message; running it needs a plan that allows it, "
+        "or, when `details.cause` is `google_sign_in_required`, `comfy cloud login` with Google "
+        "(with `COMFY_CLOUD_AUTH_TOKEN` and `COMFY_CLOUD_API_KEY` unset: either outranks a sign-in)",
+    ),
+    ErrorCode(
+        "cloud_poll_payment_required",
+        "Comfy Cloud only: the cloud refused a poll of an already-submitted job because the account's plan "
+        "does not allow it (HTTP 402). Unlike `cloud_payment_required`, the job was queued: `details.prompt_id` "
+        "names it, and this refusal does not establish its outcome. `details.status` is 402, `details.reason` "
+        "the server's refusal type and `details.cause` its `error.reason` when it sent them, and "
+        "`details.cloud_project` the project the job was submitted to when one was selected; the server's message "
+        "is in `message`.",
+        "do not re-run the workflow, which would queue a second job: tell the user the server's message (or, when "
+        "`details.cause` is `google_sign_in_required`, to run `comfy cloud login` with Google), and once the plan "
+        "allows it check the job with `comfy jobs status <prompt_id> --where cloud`, adding "
+        "`--cloud-project <details.cloud_project>` when it is set",
     ),
     ErrorCode(
         "cloud_api_key_not_allowed",
@@ -497,7 +514,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "already submitted and this refusal does not establish its outcome. `details.status` is 403, "
         "`details.reason` is `FREE_TIER_NOT_ALLOWED`; on submit `details.body` is the server's message, "
         "while polling read it from `message`.",
-        "do not retry or edit the workflow: sign in with `comfy cloud login` instead of the API key (unset "
+        "do not retry or edit the workflow: sign in with Google through `comfy cloud login` instead of the API key (unset "
         "COMFY_CLOUD_API_KEY if it is set, since it outranks a sign-in), or move the workspace to a paid plan",
     ),
     ErrorCode(
@@ -603,6 +620,26 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "`details.file`, `details.type`, `details.sha256` and `details.workspace_id` name what would be "
         "uploaded; `details.question` is the confirmation nothing could answer.",
         "ask the person to approve uploading the file named, then pass `--yes --expected-sha256 <sha256>`",
+    ),
+    ErrorCode(
+        "model_remove_needs_names",
+        "`model remove` was run under `--json` without `--model-names`, where nothing can answer its "
+        "selection prompt. Nothing was deleted. `details.model_dir` is the directory it would have listed.",
+        "list the files with `comfy --json model list`, then pass --model-names <path> --confirm",
+    ),
+    ErrorCode(
+        "model_remove_not_found",
+        "`model remove` under `--json` found none of the names in `--model-names` as a file under the model "
+        "directory, so nothing was deleted. `details.not_found` lists names that are not files there and "
+        "`details.invalid` names that resolve outside it.",
+        "list the files with `comfy --json model list` and pass their `path` values",
+    ),
+    ErrorCode(
+        "model_remove_needs_confirm",
+        "`model remove` was run under `--json` without `--confirm`, where nothing can answer its confirmation "
+        "prompt. Nothing was deleted. `details.would_delete` lists the files it would have deleted; "
+        "`details.not_found` and `details.invalid` the names it would have skipped.",
+        "ask the person to approve deleting the files named, then pass --confirm",
     ),
     ErrorCode(
         "asset_upload_refused",
@@ -1313,6 +1350,14 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "Comfy Cloud accepted the import but its download task failed or was cancelled (`details.task_id`, "
         "`details.status`); the message carries the task's error. Nothing was added to the library.",
         "check that the url points at the model file, or try another copy of the model",
+    ),
+    ErrorCode(
+        "model_import_interrupted",
+        "Ctrl-C or SIGTERM stopped `model download --where cloud` while it waited on the import task "
+        "(`details.task_id`, `details.signal`). Only the wait stopped: Comfy Cloud goes on importing. "
+        "Exits 130 (SIGINT) or 143 (SIGTERM).",
+        "run the same command again: Comfy Cloud keys the import on the source url, so it re-attaches "
+        "to the running task instead of downloading twice",
     ),
     ErrorCode(
         "download_no_outputs",

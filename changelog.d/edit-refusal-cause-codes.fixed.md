@@ -1,0 +1,1 @@
+- `comfy workflow connect`/`disconnect` refusals for a type mismatch or a missing input now name the cause in `error.details.errors[].code` (`edge_type_mismatch`, `unknown_input`); the top-level code stays `workflow_edit_invalid`.

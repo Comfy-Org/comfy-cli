@@ -1676,9 +1676,9 @@ def _snapshot(host: str, port: int, prompt_id: str, *, deadline: float | None = 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError("snapshot deadline expired")
-        # urllib applies this timeout to the connected socket too, so the
-        # capped response-body read cannot outlive the same remaining budget.
-        return _http_get_json(url, timeout=remaining)
+        # Preserve the ordinary per-request cap while ensuring the request
+        # cannot outlive the wait command's shared deadline.
+        return _http_get_json(url, timeout=min(10.0, remaining))
 
     # First: is it in the queue?
     try:
@@ -1870,8 +1870,63 @@ def _render_status_pretty(snap: dict, *, host: str, port: int) -> None:
 # ---------------------------------------------------------------------------
 
 
+_WAIT_NODE_ERROR_FIELDS = ("node_id", "node_type", "exception_type", "exception_message")
+
+
+def _wait_node_error_for_export(record: dict) -> dict:
+    """Select scalar node diagnostics and a bounded traceback from ``record``."""
+    exported = {
+        key: value
+        for key in _WAIT_NODE_ERROR_FIELDS
+        if key in record and ((value := record[key]) is None or isinstance(value, (str, int, float, bool)))
+    }
+    for key in ("traceback", "traceback_tail"):
+        value = record.get(key)
+        frames = [value] if isinstance(value, str) else value
+        if isinstance(frames, (list, tuple)):
+            exported[key] = [str(frame) for frame in frames[-2:]]
+    return exported
+
+
+def _wait_error_for_export(record: dict) -> dict:
+    """Project a structured failure to the diagnostics a wait row exports.
+
+    Live local/cloud snapshots carry the execution-error record directly.
+    State files written by older releases carry the same record under the
+    persisted envelope's ``details.error``.  State files written today also
+    keep the full failure snapshot in ``details``.  Select fields at this
+    output boundary so workflow text, inputs and arbitrary metadata stay in
+    storage and the full ``jobs status`` view, not in a wait result.
+    """
+    details = record.get("details")
+    is_envelope = any(key in record for key in ("code", "message", "hint")) or (
+        isinstance(details, dict) and isinstance(details.get("error"), dict)
+    )
+    if not is_envelope:
+        return _wait_node_error_for_export(record)
+
+    exported = {
+        key: value
+        for key in ("code", "message", "hint")
+        if key in record and ((value := record[key]) is None or isinstance(value, (str, int, float, bool)))
+    }
+    if not isinstance(details, dict):
+        return exported
+    exported_details = _wait_node_error_for_export(details)
+    if isinstance(details.get("error"), dict):
+        exported_details["error"] = _wait_node_error_for_export(details["error"])
+    exported["details"] = exported_details
+    return exported
+
+
 def _wait_fetch_snapshot(
-    prompt_id: str, *, cloud: bool, host: str | None, port: int | None, server_up: bool
+    prompt_id: str,
+    *,
+    cloud: bool,
+    host: str | None,
+    port: int | None,
+    server_up: bool,
+    deadline: float | None = None,
 ) -> dict | None:
     """Best-effort single-job status snapshot for the wait loop.
 
@@ -1881,16 +1936,17 @@ def _wait_fetch_snapshot(
     if cloud:
         return _cloud_status_snapshot(prompt_id)
     if server_up and host is not None and port is not None:
-        snap = _snapshot(host, port, prompt_id)
+        snap = (
+            _snapshot(host, port, prompt_id, deadline=deadline)
+            if deadline is not None
+            else _snapshot(host, port, prompt_id)
+        )
         if snap is not None:
             _record_terminal_snapshot(prompt_id, snap, host=host, port=port)
             return snap
-    from comfy_cli import jobs_state
-
-    try:
-        st = jobs_state.read(prompt_id)
-    except ValueError:
-        st = None
+    if host is None or port is None:
+        return None
+    st = _state_file_for_local_target(prompt_id, host=host, port=port)
     if st is None:
         return None
     err_msg = st.error.get("message") if isinstance(st.error, dict) else None
@@ -1899,6 +1955,10 @@ def _wait_fetch_snapshot(
         "status": st.status,
         "outputs": list(st.outputs or []),
         "error_message": err_msg,
+        # Match `jobs status`'s state-file fallback: this is the persisted
+        # error envelope, including its already-redacted structured cause when
+        # the watcher recorded one.
+        "error": st.error,
     }
 
 
@@ -1932,11 +1992,10 @@ def _wait_loop(prompt_ids, fetch, *, poll_interval: float, deadline: float, rend
     return snapshots, pending
 
 
-def _gather_waitable_ids(cloud: bool) -> list[str]:
-    """Every non-terminal locally-tracked prompt_id whose ``where`` matches routing."""
+def _gather_waitable_ids(cloud: bool, *, host: str | None, port: int | None) -> list[str]:
+    """Every non-terminal tracked prompt_id for the resolved wait target."""
     from comfy_cli import jobs_state
 
-    want = "cloud" if cloud else "local"
     out: list[str] = []
     try:
         paths = sorted(jobs_state.state_dir().glob("*.json"))
@@ -1944,7 +2003,17 @@ def _gather_waitable_ids(cloud: bool) -> list[str]:
         return out
     for path in paths:
         st = jobs_state.read(path.stem)
-        if st is None or st.where != want or st.is_terminal:
+        if st is None:
+            continue
+        if cloud:
+            if st.where != "cloud":
+                continue
+        elif host is None or port is None:
+            if st.where != "local":
+                continue
+        elif not _record_answers_for_local_target(st, path.stem, host=host, port=port):
+            continue
+        if st.is_terminal:
             continue
         out.append(st.prompt_id)
     return out
@@ -2005,9 +2074,14 @@ def wait_cmd(
     deployment = where_label == "deployment"
     deployment_decision = _deployment_decision(where, command="jobs wait") if deployment else None
 
+    h: str | None = None
+    p: int | None = None
     ids = list(prompt_ids or [])
     if wait_all:
-        ids.extend(_gather_waitable_ids(cloud))
+        if not cloud and not deployment:
+            with report_usage_error(renderer, command="jobs wait"):
+                h, p = _resolve_host_port(host, port)
+        ids.extend(_gather_waitable_ids(cloud, host=h, port=p))
     ids = list(dict.fromkeys(ids))  # de-dup, preserve order
     if not ids:
         renderer.error(
@@ -2017,24 +2091,31 @@ def wait_cmd(
         )
         raise typer.Exit(code=2)
 
-    h: str | None = None
-    p: int | None = None
     server_up = False
     if cloud:
         cloud_preflight_or_exit()
     elif not deployment:
-        with report_usage_error(renderer, command="jobs wait"):
-            h, p = _resolve_host_port(host, port)
+        if h is None or p is None:
+            with report_usage_error(renderer, command="jobs wait"):
+                h, p = _resolve_host_port(host, port)
         server_up = _server_or_error(h, p, raise_on_missing=False)
 
     start = time.time()
     deadline = start + timeout
+    snapshot_deadline = time.monotonic() + max(0.0, timeout)
 
     def fetch(pid: str) -> dict | None:
         if deployment:
             assert deployment_decision is not None
             return _deployment_snapshot(pid, deployment_decision)
-        return _wait_fetch_snapshot(pid, cloud=cloud, host=h, port=p, server_up=server_up)
+        return _wait_fetch_snapshot(
+            pid,
+            cloud=cloud,
+            host=h,
+            port=p,
+            server_up=server_up,
+            deadline=snapshot_deadline,
+        )
 
     if renderer.is_pretty():
         renderer.console().print(
@@ -2055,6 +2136,22 @@ def wait_cmd(
             row["outputs"] = snap["outputs"]
         if snap.get("error_message"):
             row["error_message"] = snap["error_message"]
+        if status == "error":
+            # Keep each snapshot's published structured-error key: local
+            # /history snapshots call it `error`, while cloud job details call
+            # it `execution_error`.  The row is the complete result of a wait,
+            # so dropping either one forces a second `jobs status` call to find
+            # the failed node and exception.  Redact local `current_inputs`
+            # before this machine-readable error envelope reaches logs.
+            for key in ("error", "execution_error"):
+                if isinstance(snap.get(key), dict):
+                    # ``execution_error`` is the cloud detail endpoint's flat
+                    # node record.  A scalar field named ``code`` there is
+                    # upstream diagnostic metadata, not proof that the object
+                    # is one of our persisted local envelopes.  The snapshot
+                    # key supplies the provenance that the object alone cannot.
+                    projector = _wait_node_error_for_export if key == "execution_error" else _wait_error_for_export
+                    row[key] = projector(snap[key])
         if snap.get("note"):
             # Without this the row is a bare `completed` with no `outputs`, and
             # the caller has to go and ask `jobs status` the same question it
@@ -3522,13 +3619,78 @@ def _print_snapshot_warnings(renderer, snap: dict) -> None:
             renderer.console().print(f"[yellow]⚠ {sanitize_markup(str(w['message']))}[/yellow]")
 
 
+def _emit_cloud_check_refused(prompt_id: str, e) -> None:
+    """Render a refused status check of a cloud job with the same verdicts as ``run --wait``'s poll.
+
+    A 402 gets ``cloud_poll_payment_required`` rather than "nothing was queued",
+    a 429 says to check again, and every other status keeps ``cloud_http_error``
+    with the job id. Unhandled, the ``HTTPError`` became ``internal_error`` with a
+    "report as a comfy-cli bug" hint and no reason.
+
+    ``jobs status/wait/watch`` take typed ids, so "the job was accepted, do not
+    re-run it" is said only when this machine holds the job's submit record
+    (``jobs_state``, written by ``comfy run``); a refused read of any other id
+    does not show the job exists. The follow-up command keeps ``--where cloud``
+    and the resolved project, so following it asks the same place.
+    """
+    import shlex
+
+    from comfy_cli import jobs_state
+    from comfy_cli.cloud_project import get_project_id
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    # The same id ``get_job_status`` sent: it strips surrounding whitespace, and
+    # ``jobs_state`` rejects an id it would not have written.
+    prompt_id = (prompt_id or "").strip()
+    project = get_project_id()
+    check = f"comfy jobs status {shlex.quote(prompt_id)} --where cloud" + (
+        f" --cloud-project {shlex.quote(project)}" if project else ""
+    )
+    try:
+        known = jobs_state.read(prompt_id) is not None
+    except (OSError, ValueError):
+        # An unreadable state dir (read-only config root) or an id no submit
+        # record could carry leaves the id unknown; it must not replace the
+        # server's refusal with an internal error.
+        known = False
+    if known:
+        hint = f"the job was accepted; do not re-run it. Check it again with `{check}`"
+        next_step = f"check it again with `{check}`; the job was accepted and may still be running"
+    else:
+        hint = f"the refusal does not show whether job {prompt_id} exists. Check it again with `{check}`"
+        next_step = f"check it again with `{check}`"
+    details: dict = {"status": e.status, "prompt_id": prompt_id}
+    if project:
+        details["cloud_project"] = project
+    emit_status_error(
+        get_renderer(),
+        status=e.status,
+        retry_after=e.retry_after,
+        operation="poll",
+        message=f"Cloud server refused the status check for job {prompt_id} (HTTP {e.status}): {e.message}",
+        hint=hint,
+        details=details,
+        rate_limited_next_step=next_step,
+        scope_body=e.body,
+        www_authenticate=getattr(e, "www_authenticate", None),
+        is_cloud=True,
+        submitted_prompt_id=prompt_id,
+        cloud_project=project,
+        submission_known=known,
+    )
+
+
 def _cloud_status_snapshot(prompt_id: str) -> dict | None:
     """Compose a cloud snapshot from /api/jobs/<id> + /api/history_v2/<id>."""
     from comfy_cli import jobs_state
-    from comfy_cli.comfy_client import _group_outputs, extract_text_outputs
+    from comfy_cli.comfy_client import HTTPError, _group_outputs, extract_text_outputs
 
     client = _cloud_client()
-    status = client.get_job_status(prompt_id)
+    try:
+        status = client.get_job_status(prompt_id)
+    except HTTPError as e:
+        _emit_cloud_check_refused(prompt_id, e)
+        raise typer.Exit(code=1) from e
     if status is None:
         return None
     raw = (status.get("status") or "").lower()
@@ -3557,7 +3719,11 @@ def _cloud_status_snapshot(prompt_id: str) -> dict | None:
     targeted_warnings: list[dict] | None = None
     record: Any = None
     if state == "completed":
-        record = client.get_history(prompt_id)
+        try:
+            record = client.get_history(prompt_id)
+        except HTTPError as e:
+            _emit_cloud_check_refused(prompt_id, e)
+            raise typer.Exit(code=1) from e
         if record:
             # The raw map, for `_nothing_to_show_note`'s own census — see there
             # for why WHICH note is chosen cannot be decided on the extracted

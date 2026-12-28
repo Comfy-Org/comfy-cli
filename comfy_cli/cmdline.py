@@ -1070,6 +1070,12 @@ class _RootGroup(LazyTyperGroup):
         with _usage_errors_as_envelopes(list(args)):
             return super().make_context(info_name, args, parent=parent, **kwargs)
 
+    def resolve_command(self, ctx: click.Context, args):
+        # Keep the unparsed subcommand argv: the root callback runs before any
+        # subcommand parses it, and a target refusal must still let `--help` through.
+        ctx.meta[where_module.SUBCOMMAND_ARGS_META_KEY] = list(args)
+        return super().resolve_command(ctx, args)
+
     def invoke(self, ctx: click.Context):
         # Subcommand options parse inside this call; drop any earlier invocation's
         # `--cloud-project` so a command without the option cannot inherit it.
@@ -1316,6 +1322,8 @@ def entry(
                 hint="use --where local, --where cloud, or --where deployment:<id>",
             ) from e
         where_module.set_global_flag(where)
+        if ctx.invoked_subcommand in where_module.MACHINE_LOCAL_COMMANDS:
+            where_module.refuse_explicit_remote_flag(ctx, command=ctx.invoked_subcommand)
 
     # 2. Install SIGINT → cancellation token. Idempotent; safe to call before
     #    any long-running operation in subcommands.

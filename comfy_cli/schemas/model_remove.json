@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/model_remove.json",
+  "title": "comfy model remove --json data payload",
+  "description": "What a confirmed `model remove` deleted from this machine. A call that deletes nothing exits 1 with `model_remove_not_found`, so `deleted` is never empty here. `not_found` and `invalid` are the names it skipped.",
+  "type": "object",
+  "required": ["model_dir", "deleted", "not_found", "invalid"],
+  "additionalProperties": true,
+  "properties": {
+    "model_dir": { "type": "string" },
+    "deleted": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+    "not_found": { "type": "array", "items": { "type": "string" } },
+    "invalid": { "type": "array", "items": { "type": "string" } }
+  }
+}

@@ -1,0 +1,1 @@
+- A Comfy Cloud plan refusal whose `error.reason` is `google_sign_in_required` now says so: `cloud_payment_required` carries it in `details.cause`, and the hint tells the user to run `comfy cloud login` and sign in with Google, or move to a paid plan. Before, it read as a plain subscription wall. The `cloud_api_key_not_allowed` hint now says the sign-in must be with Google.
