@@ -593,13 +593,16 @@ def _gather_jobs(host: str, port: int, *, limit: int) -> tuple[list[JobRow], lis
     """Pull running + pending + recent history; merge into a single ordered list.
 
     The two reads are independent: one that fails adds no rows, and is named in
-    the second return value (``"queue"``, ``"history"``).
+    the second return value (``"queue"``, ``"history"``). An answer that isn't a
+    queue or a history, such as the error page of a proxy, is a failed read too.
     """
     rows: list[JobRow] = []
     failed_reads: list[str] = []
     try:
         queue = _http_get_json(f"http://{host}:{port}/queue")
     except RuntimeError:
+        queue = None
+    if not _is_queue(queue):
         failed_reads.append("queue")
         queue = {"queue_running": [], "queue_pending": []}
 
@@ -631,9 +634,9 @@ def _gather_jobs(host: str, port: int, *, limit: int) -> tuple[list[JobRow], lis
     try:
         history = _http_get_json(f"http://{host}:{port}/history")
     except RuntimeError:
+        history = None
+    if not _is_history(history):
         failed_reads.append("history")
-        history = {}
-    if not isinstance(history, dict):
         history = {}
 
     history_items = list(history.items())
@@ -641,8 +644,6 @@ def _gather_jobs(host: str, port: int, *, limit: int) -> tuple[list[JobRow], lis
     # isn't documented but recent entries are typically last — pull the tail.
     history_items = history_items[-limit:]
     for prompt_id, body in reversed(history_items):
-        if not isinstance(body, dict):
-            continue
         status_obj = body.get("status") or {}
         completed = status_obj.get("completed")
         # error: status_str == "error" OR any message of type execution_error
@@ -666,6 +667,19 @@ def _gather_jobs(host: str, port: int, *, limit: int) -> tuple[list[JobRow], lis
             )
         )
     return rows, failed_reads
+
+
+def _is_queue(body: Any) -> bool:
+    """Whether *body* has the shape of ComfyUI's /queue."""
+    if not isinstance(body, dict):
+        return False
+    lists = [body[key] for key in ("queue_running", "queue_pending") if key in body]
+    return bool(lists) and all(entries is None or isinstance(entries, list) for entries in lists)
+
+
+def _is_history(body: Any) -> bool:
+    """Whether *body* has the shape of ComfyUI's /history: prompt_id -> job."""
+    return isinstance(body, dict) and all(isinstance(job, dict) for job in body.values())
 
 
 def _safe_queue_entry(entry: Any) -> tuple[str, Any]:

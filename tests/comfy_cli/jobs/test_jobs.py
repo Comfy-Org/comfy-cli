@@ -1230,7 +1230,8 @@ def test_ls_unreachable_server_is_not_an_empty_queue(capsys, monkeypatch):
     _validate_ls_payload(down)
 
     monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
-    monkeypatch.setattr(jobs_mod, "_http_get_json", lambda url, **kwargs: {})
+    idle_queue = {"queue_running": [], "queue_pending": []}
+    monkeypatch.setattr(jobs_mod, "_http_get_json", lambda url, **kwargs: idle_queue if url.endswith("/queue") else {})
     idle = _ls_payload(capsys)
     assert idle["count"] == 0
     assert idle["server"] == {"queried": True, "reachable": True, "error": None}
@@ -1260,6 +1261,30 @@ def test_ls_failed_reads_are_not_an_empty_queue(capsys, monkeypatch, probe, fail
     monkeypatch.delenv("COMFY_WHERE", raising=False)
     monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: probe)
     monkeypatch.setattr(jobs_mod, "_http_get_json", fake_get)
+
+    data = _ls_payload(capsys)
+    assert _ls_ids(data) == ids
+    assert data["server"] == {"queried": True, "reachable": reachable, "error": "server_read_failed"}
+    _validate_ls_payload(data)
+
+
+@pytest.mark.parametrize(
+    ("queue", "history", "reachable", "ids"),
+    [
+        ({"error": "upstream"}, {"error": "upstream"}, False, set()),
+        ([], {"error": "x"}, False, set()),
+        ({"queue_running": "x"}, [], False, set()),
+        (None, {"done-id": {"status": {"completed": True}}}, True, {"done-id"}),
+        ({"queue_running": [[0, "running-id", {}, {}, {}]]}, {"error": "x"}, True, {"running-id"}),
+    ],
+)
+def test_ls_answers_of_another_shape_are_failed_reads(capsys, monkeypatch, queue, history, reachable, ids):
+    """A proxy can answer HTTP 200 with a body that is not a queue."""
+    monkeypatch.delenv("COMFY_WHERE", raising=False)
+    monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: True)
+    monkeypatch.setattr(
+        jobs_mod, "_http_get_json", lambda url, timeout=10.0: queue if url.endswith("/queue") else history
+    )
 
     data = _ls_payload(capsys)
     assert _ls_ids(data) == ids
