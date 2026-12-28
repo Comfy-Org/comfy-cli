@@ -1352,6 +1352,14 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "check that the url points at the model file, or try another copy of the model",
     ),
     ErrorCode(
+        "model_import_interrupted",
+        "Ctrl-C or SIGTERM stopped `model download --where cloud` while it waited on the import task "
+        "(`details.task_id`, `details.signal`). Only the wait stopped: Comfy Cloud goes on importing. "
+        "Exits 130 (SIGINT) or 143 (SIGTERM).",
+        "run the same command again: Comfy Cloud keys the import on the source url, so it re-attaches "
+        "to the running task instead of downloading twice",
+    ),
+    ErrorCode(
         "download_no_outputs",
         "The job has no output files: still running, failed, text output only, or nothing new saved (details.job_status says which when known).",
         "running: wait for the job to complete; completed or failed: check `comfy jobs status <prompt_id>` — waiting will not help",
