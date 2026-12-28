@@ -1977,7 +1977,10 @@ include `BOUNDING_BOX`, such as `BOUNDING_BOX,ARRAY,STRING`, are unchanged.
 **Replay.** `apply_op` applies the same rewrite, so an op that still carries
 the text or the list lands as the object. An op carrying a refused value,
 minted by an older producer, is rejected at replay where it applied before:
-the node fails on that value whenever it runs.
+the node fails on that value whenever it runs. A promoted host write (§14.1)
+is the exception: its replay stores the op's value as minted, without the
+rewrite or the refusal, as it does for every widget type. An op minted at this
+version carries the object, so its replay stores the object.
 
 **`validate`.** A saved text or four-number box is not reported, since a node
 that never runs does not fail on it. A saved number or text that is not a box

@@ -56,12 +56,18 @@ _BOX_TEXT = '{"x": 10, "y": 20, "width": 300, "height": 400}'
 _CONVERTED = [
     pytest.param(_BOX_TEXT, _BOX, id="json-text-of-a-box"),
     pytest.param([10, 20, 300, 400], _BOX, id="four-numbers-as-x-y-width-height"),
+    pytest.param(
+        [10**309, 20, 300, 400],
+        {"x": 10**309, "y": 20, "width": 300, "height": 400},
+        id="four-numbers-one-past-float-range",
+    ),
 ]
 _REFUSED = [
     pytest.param([_BOX, {"x": 1, "y": 2, "width": 3, "height": 4}], id="list-of-box-objects"),
     pytest.param(7, id="number"),
     pytest.param("left half", id="text-that-is-not-a-box"),
     pytest.param('{"x": 10, "y": 20}', id="json-text-missing-width-and-height"),
+    pytest.param("[" * 1100 + "0" + "]" * 1100, id="json-text-nested-past-the-parser-limit"),
 ]
 
 

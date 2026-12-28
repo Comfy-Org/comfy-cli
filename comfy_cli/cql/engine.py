@@ -286,7 +286,10 @@ _BOUNDING_BOX_KEYS = ("x", "y", "width", "height")
 
 
 def _is_box_number(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value)
+    # ``math.isfinite`` raises OverflowError on an int past float range.
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
 
 
 def _bounding_box_from(value: Any) -> dict | None:
@@ -304,7 +307,7 @@ def _bounding_box_from(value: Any) -> dict | None:
         return None
     try:
         parsed = json.loads(value)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if isinstance(parsed, dict) and all(_is_box_number(parsed.get(k)) for k in _BOUNDING_BOX_KEYS):
         return parsed
