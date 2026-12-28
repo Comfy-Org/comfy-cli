@@ -194,6 +194,37 @@ class TestCloudDisabledNote:
         assert "cloud_note" not in env["data"]
 
 
+class TestCloudAvailabilityFilter:
+    """`--cloud-enabled` filtered nothing: it listed the nodes Comfy Cloud refuses to run too."""
+
+    @pytest.fixture
+    def graph(self, monkeypatch):
+        g = _fake_graph()
+        g.node("KSampler").cloud_disabled = True
+        monkeypatch.setattr(nodes_cmd, "_get_graph", lambda *a, **kw: g)
+        monkeypatch.setattr(nodes_cmd, "_resolved_where", lambda where: "local")
+        return g
+
+    def _names(self, env):
+        return {r["name"] for r in env["data"]["rows"]}
+
+    def test_cloud_enabled_leaves_out_disabled_nodes(self, graph, capsys):
+        env = _run(["ls", "--cloud-enabled"], capsys)
+        assert "KSampler" not in self._names(env)
+        assert "CheckpointLoaderSimple" in self._names(env)
+        assert env["data"]["filter"]["cloud_disabled"] is False
+
+    def test_cloud_disabled_lists_only_disabled_nodes(self, graph, capsys):
+        env = _run(["ls", "--cloud-disabled"], capsys)
+        assert self._names(env) == {"KSampler"}
+        assert env["data"]["filter"]["cloud_disabled"] is True
+
+    def test_no_flag_lists_both(self, graph, capsys):
+        env = _run(["ls"], capsys)
+        assert {"KSampler", "CheckpointLoaderSimple"} <= self._names(env)
+        assert env["data"]["filter"]["cloud_disabled"] is None
+
+
 # ---------------------------------------------------------------------------
 # --query flag removed
 # ---------------------------------------------------------------------------
