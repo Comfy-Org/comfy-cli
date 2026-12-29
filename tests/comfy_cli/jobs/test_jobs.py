@@ -6827,6 +6827,18 @@ def test_ls_cloud_http_error_is_classified(monkeypatch: pytest.MonkeyPatch, code
     assert env["error"]["details"]["operation"] == "list"
 
 
+def test_ls_cloud_deeply_nested_forbidden_body(monkeypatch: pytest.MonkeyPatch):
+    import io
+    import urllib.error
+
+    body = b"[" * 12000 + b"]" * 12000
+    err = urllib.error.HTTPError("https://cloud.example.com/api/jobs", 403, "Forbidden", {}, io.BytesIO(body))
+    result, env = _ls_cloud_json(monkeypatch, err)
+    assert result.exit_code == 1
+    assert env["error"]["code"] == "cloud_unauthorized"
+    assert env["error"]["details"]["status"] == 403
+
+
 def test_ls_cloud_non_json_200_is_classified(monkeypatch: pytest.MonkeyPatch):
     result, env = _ls_cloud_json(monkeypatch, b"<html>maintenance</html>")
     assert result.exit_code != 0

@@ -117,7 +117,7 @@ def _body_scope_error(body: str) -> tuple[bool, str | None]:
     candidates = [body]
     try:
         parsed = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         parsed = None
     if isinstance(parsed, dict):
         candidates = [parsed[k] for k in _BODY_SCOPE_FIELDS if isinstance(parsed.get(k), str)]
