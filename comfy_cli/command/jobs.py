@@ -2120,8 +2120,11 @@ def wait_cmd(
             # id, and `server_up` is not re-probed. An id no state file tracks
             # would sit "pending" for the whole timeout and then be reported
             # as "may still be running"; `jobs status` says this in a second.
+            # Fail fast only when NO id can be answered; in a mixed request
+            # the untracked ids settle as `not_found` rows in `fetch` below
+            # while the tracked ids are still read from their state files.
             untracked = [pid for pid in ids if _state_file_for_local_target(pid, host=h, port=p) is None]
-            if untracked:
+            if len(untracked) == len(ids):
                 renderer.error(
                     code="server_not_running",
                     message=f"ComfyUI not running on {h}:{p}",
@@ -2156,6 +2159,10 @@ def wait_cmd(
             local_absences.pop(pid, None)
             cloud_missing_since.pop(pid, None)
             return snap
+        if not cloud and not server_up and h is not None and p is not None:
+            # Server down and `_wait_fetch_snapshot` found no state file for
+            # this id: nothing can ever answer for it (see the fail-fast above).
+            return {"prompt_id": pid, "status": _WAIT_NOT_FOUND}
         if cloud:
             first_miss = cloud_missing_since.setdefault(pid, time.monotonic())
             if time.monotonic() - first_miss >= _WAIT_CLOUD_NOT_FOUND_GRACE_S:
@@ -2286,8 +2293,12 @@ def wait_cmd(
         else:
             hint = _hint_for_missing_local(
                 missing,
-                f"{h}:{p} has no record of this id in /queue or /history and no local state file tracks it — "
-                "check the prompt_id with `comfy jobs ls`",
+                (
+                    f"{h}:{p} has no record of this id in /queue or /history and no local state file tracks it — "
+                    if server_up
+                    else f"ComfyUI is not running on {h}:{p} and no local state file tracks this id — "
+                )
+                + "check the prompt_id with `comfy jobs ls`",
             )
         renderer.error(
             code="prompt_not_found", message=msg, hint=hint, details=summary, exit_code=1, command="jobs wait"

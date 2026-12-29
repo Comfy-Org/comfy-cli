@@ -4486,6 +4486,27 @@ def test_wait_cmd_local_server_down_untracked_id_fails_fast(monkeypatch, capsys)
     assert env["error"]["details"]["untracked_prompt_ids"] == ["ghost"]
 
 
+def test_wait_cmd_local_server_down_mixed_request_still_reports_tracked_ids(monkeypatch, capsys):
+    """Server down: a tracked id keeps its state-file result; only the untracked id is not_found."""
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: False)
+
+    def state_for(pid, **kw):
+        if pid == "tracked":
+            return SimpleNamespace(status="completed", outputs=["o.png"], error=None)
+        return None
+
+    monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", state_for)
+
+    code, env = _wait_json(capsys, ["tracked", "typo"], where="local", poll_interval=0.0, timeout=30.0)
+
+    assert code == 1, env
+    assert env["error"]["code"] == "prompt_not_found"
+    jobs = {r["prompt_id"]: r for r in env["error"]["details"]["jobs"]}
+    assert jobs["tracked"]["status"] == "completed" and jobs["tracked"]["ok"] is True
+    assert jobs["typo"] == {"prompt_id": "typo", "status": "unknown", "ok": False, "reason": "not_found"}
+    assert env["error"]["details"]["not_found"] == 1
+
+
 def test_wait_cmd_cloud_id_missing_past_grace_settles_not_found(monkeypatch, capsys):
     """Cloud 404s within the replication grace stay pending; past it the id is not found."""
     clock = {"t": 1000.0}
