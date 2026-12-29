@@ -386,6 +386,8 @@ def test_budget_cap_says_credits_do_not_lift_it_and_when_it_resets():
         {"resets_at": "2027-01-01T00:00:00+24:00"},
         # ``$`` alone would accept a trailing newline
         {"resets_at": "2027-01-01T00:00:00Z\n"},
+        # ``\d`` alone would accept non-ASCII decimal digits
+        {"resets_at": "2027-01-01T00:00:00.\u0661Z"},
     ],
 )
 def test_budget_cap_without_a_usable_reset_omits_the_time(budget):
@@ -916,3 +918,52 @@ def test_overlong_reason_is_not_emitted_as_a_cause():
     body = '{"error":{"type":"CLOUD_SUBSCRIPTION_REQUIRED","message":"m","reason":"' + "x" * 5000 + '"}}'
     call = _emit_submit(body, status=402)
     assert "cause" not in call["details"]
+
+
+def test_budget_cap_reset_rounds_a_fraction_up_and_accepts_lowercase():
+    assert (
+        _emit_submit(_cap_body({"resets_at": "2027-01-01T00:00:00.9Z"}), 402)["details"]["resets_at"]
+        == "2027-01-01T00:00:01Z"
+    )
+    assert (
+        _emit_submit(_cap_body({"resets_at": "2027-01-01T00:00:00.000Z"}), 402)["details"]["resets_at"]
+        == "2027-01-01T00:00:00Z"
+    )
+    assert (
+        _emit_submit(_cap_body({"resets_at": "2027-01-01t00:00:00z"}), 402)["details"]["resets_at"]
+        == "2027-01-01T00:00:00Z"
+    )
+
+
+def test_budget_cap_over_the_body_cut_keeps_the_reason_and_message():
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    full = _cap_body({"resets_at": "2027-01-01T00:00:00Z", "pad": "x" * 3000})
+    renderer = _FakeRenderer()
+    emit_status_error(
+        renderer,
+        status=402,
+        retry_after=None,
+        operation="submit",
+        message="m",
+        hint="h",
+        details={"status": 402, "body": full[:2000]},
+        rate_limited_next_step="n",
+        is_cloud=True,
+        scope_body=full,
+    )
+    call = renderer.calls[0]
+    assert _CAP in call["message"]
+    assert call["details"]["resets_at"] == "2027-01-01T00:00:00Z"
+    assert "does not allow" not in call["hint"]
+
+
+def test_budget_cap_hint_is_run_specific_only_on_submit():
+    from comfy_cli.command._cloud_errors import payment_required_error
+
+    body = _cap_body({"resets_at": "2027-01-01T00:00:00Z"})
+    other = payment_required_error("cancel", 402, "PAYMENT_REQUIRED", _CAP, {"body": body}, "budget_exceeded")
+    assert "resubmit" not in other["hint"]
+    assert "jobs already running" not in other["hint"]
+    sub = payment_required_error("submit", 402, "PAYMENT_REQUIRED", _CAP, {"body": body}, "budget_exceeded")
+    assert "Do not resubmit" in sub["hint"]

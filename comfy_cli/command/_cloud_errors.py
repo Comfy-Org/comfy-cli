@@ -300,7 +300,11 @@ BUDGET_EXCEEDED = "budget_exceeded"
 # ``fullmatch``, not ``$``: ``$`` also accepts a trailing newline. The offset is
 # range-checked here because ``fromisoformat`` normalizes ``+00:60`` instead of
 # rejecting it.
-_RFC3339_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,9})?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)")
+# ``re.ASCII``: ``\d`` would accept other Unicode digits. ``t``/``z`` may be lowercase (RFC 3339).
+_RFC3339_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2})(\.\d{1,9})?([Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+    re.ASCII,
+)
 
 
 def _budget_resets_at(details: dict) -> str | None:
@@ -320,9 +324,13 @@ def _budget_resets_at(details: dict) -> str | None:
     m = _RFC3339_RE.fullmatch(raw)
     if not m:
         return None
-    offset = "+00:00" if m.group(2) == "Z" else m.group(2)
+    offset = "+00:00" if m.group(3) in ("Z", "z") else m.group(3)
     try:
-        instant = datetime.datetime.fromisoformat(m.group(1) + offset).astimezone(datetime.timezone.utc)
+        instant = datetime.datetime.fromisoformat(m.group(1).upper() + offset).astimezone(datetime.timezone.utc)
+        # A fraction means the reset is after the whole second: round up so an
+        # agent that waits until ``resets_at`` is past the cap.
+        if m.group(2) and m.group(2).strip("0."):
+            instant += datetime.timedelta(seconds=1)
     except (ValueError, OverflowError):
         return None
     # ``isoformat`` keeps a four-digit year; ``strftime("%Y")`` drops the
@@ -362,8 +370,13 @@ def payment_required_error(
             "this is a budget set on the workspace, not the credit balance or the plan: adding credits or "
             "upgrading will not lift it, retrying will not help, and nothing was queued. "
             + (f"It resets at {resets_at}. " if resets_at else "")
-            + "Tell the user that, and that a workspace owner can raise it sooner; jobs already running will "
-            "finish. Do not resubmit this run unchanged until the budget resets or is raised"
+            + "Tell the user that, and that a workspace owner can raise it sooner"
+            + (
+                "; jobs already running will finish. Do not resubmit this run unchanged until the budget "
+                "resets or is raised"
+                if operation == "submit"
+                else ""
+            )
         )
     elif cause == GOOGLE_SIGN_IN_REQUIRED:
         hint = (
@@ -657,7 +670,14 @@ def emit_status_error(
             renderer.error(**envelope)
             return
         renderer.error(
-            **payment_required_error(operation, 402, *_typed_error(details), details, cause, full_body=scope_body)
+            **payment_required_error(
+                operation,
+                402,
+                *_typed_error({"body": scope_body} if scope_body is not None else details),
+                details,
+                cause,
+                full_body=scope_body,
+            )
         )
         return
     if status == 403:
@@ -672,7 +692,7 @@ def emit_status_error(
     if status != 429:
         renderer.error(code="cloud_http_error", message=message, hint=hint, details=details)
         return
-    reason, server_message = _typed_error(details)
+    reason, server_message = _typed_error({"body": scope_body} if scope_body is not None else details)
     if reason in _LEGACY_429_PLAN_REFUSAL_TYPES:
         renderer.error(
             **payment_required_error(operation, 429, reason, server_message, details, cause, full_body=scope_body)
