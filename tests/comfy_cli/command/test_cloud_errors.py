@@ -340,6 +340,108 @@ def test_402_without_a_typed_body_is_still_cloud_payment_required(body: str):
     assert "HTTP 402" in call["message"]
 
 
+# A hard workspace budget cap is a 402 PAYMENT_REQUIRED with error.reason
+# budget_exceeded and a top-level budget.resets_at. The plan hint ("needs a
+# plan that allows it") reads as "buy credits", which does not lift a cap.
+_CAP = "A workspace budget has been reached."
+
+
+def _cap_body(budget=None, reason="budget_exceeded") -> str:
+    import json
+
+    body = {"error": {"type": "PAYMENT_REQUIRED", "message": _CAP, "reason": reason}}
+    if budget is not None:
+        body["budget"] = budget
+    return json.dumps(body)
+
+
+def test_budget_cap_says_credits_do_not_lift_it_and_when_it_resets():
+    call = _emit_submit(
+        _cap_body({"resets_at": "2027-01-01T00:00:00.000-08:00", "set_by": "owner@example.com"}), status=402
+    )
+
+    assert call["code"] == "cloud_payment_required"
+    assert _CAP in call["message"]
+    assert call["details"]["cause"] == "budget_exceeded"
+    assert call["details"]["resets_at"] == "2027-01-01T08:00:00Z"
+    hint = call["hint"]
+    assert "not the credit balance" in hint
+    assert "It resets at 2027-01-01T08:00:00Z" in hint
+    assert "workspace owner" in hint
+    assert "needs a plan" not in hint
+    assert "owner@example.com" not in hint, "set_by names a person; the in-app refusal does not"
+
+
+@pytest.mark.parametrize(
+    "budget",
+    [
+        None,
+        {},
+        {"resets_at": "tomorrow"},
+        {"resets_at": 1798500000},
+        {"resets_at": "2027-13-45T99:00:00Z"},
+        "x",
+        # fromisoformat normalizes an out-of-range offset instead of rejecting it
+        {"resets_at": "2027-01-01T00:00:00+00:60"},
+        {"resets_at": "2027-01-01T00:00:00+24:00"},
+        # ``$`` alone would accept a trailing newline
+        {"resets_at": "2027-01-01T00:00:00Z\n"},
+        # ``\d`` alone would accept non-ASCII decimal digits
+        {"resets_at": "2027-01-01T00:00:00.\u0661Z"},
+    ],
+)
+def test_budget_cap_without_a_usable_reset_omits_the_time(budget):
+    call = _emit_submit(_cap_body(budget), status=402)
+
+    assert "resets_at" not in call["details"]
+    assert "resets at" not in call["hint"]
+    assert "not the credit balance" in call["hint"]
+
+
+def test_budget_cap_reset_keeps_a_four_digit_year():
+    call = _emit_submit(_cap_body({"resets_at": "0001-02-01T00:00:00Z"}), status=402)
+
+    assert call["details"]["resets_at"] == "0001-02-01T00:00:00Z"
+
+
+def test_budget_cap_reset_read_from_the_full_body_when_details_cut_it():
+    """``run``'s submit keeps 2000 chars in ``details.body``; ``budget`` can sit past the cut."""
+    import json
+
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    full = json.dumps(
+        {
+            "error": {"type": "PAYMENT_REQUIRED", "message": _CAP, "reason": "budget_exceeded"},
+            "pad": " " * 3000,
+            "budget": {"resets_at": "2027-01-01T00:00:00Z"},
+        }
+    )
+    renderer = _FakeRenderer()
+    emit_status_error(
+        renderer,
+        status=402,
+        retry_after=None,
+        operation="submit",
+        message="Cloud server rejected the workflow (HTTP 402)",
+        hint="check the workflow is valid",
+        details={"status": 402, "body": full[:2000]},
+        scope_body=full,
+        is_cloud=True,
+    )
+    call = renderer.calls[0]
+    assert call["details"]["resets_at"] == "2027-01-01T00:00:00Z"
+    assert "It resets at 2027-01-01T00:00:00Z" in call["hint"]
+    assert len(call["details"]["body"]) == 2000, "rendered body stays capped"
+
+
+def test_other_payment_refusals_keep_the_plan_hint():
+    call = _emit_submit(_cap_body({"resets_at": "2027-01-01T00:00:00Z"}, reason="something_else"), status=402)
+
+    assert "resets_at" not in call["details"]
+    assert "needs a plan" in call["hint"]
+
+
 def test_403_free_tier_api_key_names_the_credential_not_the_workflow():
     """Cloud refuses API-key runs on a FREE account with a typed 403 (not 402)."""
     server_message = "API key authentication is not available for free tier accounts"
@@ -816,3 +918,52 @@ def test_overlong_reason_is_not_emitted_as_a_cause():
     body = '{"error":{"type":"CLOUD_SUBSCRIPTION_REQUIRED","message":"m","reason":"' + "x" * 5000 + '"}}'
     call = _emit_submit(body, status=402)
     assert "cause" not in call["details"]
+
+
+def test_budget_cap_reset_rounds_a_fraction_up_and_accepts_lowercase():
+    assert (
+        _emit_submit(_cap_body({"resets_at": "2027-01-01T00:00:00.9Z"}), 402)["details"]["resets_at"]
+        == "2027-01-01T00:00:01Z"
+    )
+    assert (
+        _emit_submit(_cap_body({"resets_at": "2027-01-01T00:00:00.000Z"}), 402)["details"]["resets_at"]
+        == "2027-01-01T00:00:00Z"
+    )
+    assert (
+        _emit_submit(_cap_body({"resets_at": "2027-01-01t00:00:00z"}), 402)["details"]["resets_at"]
+        == "2027-01-01T00:00:00Z"
+    )
+
+
+def test_budget_cap_over_the_body_cut_keeps_the_reason_and_message():
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    full = _cap_body({"resets_at": "2027-01-01T00:00:00Z", "pad": "x" * 3000})
+    renderer = _FakeRenderer()
+    emit_status_error(
+        renderer,
+        status=402,
+        retry_after=None,
+        operation="submit",
+        message="m",
+        hint="h",
+        details={"status": 402, "body": full[:2000]},
+        rate_limited_next_step="n",
+        is_cloud=True,
+        scope_body=full,
+    )
+    call = renderer.calls[0]
+    assert _CAP in call["message"]
+    assert call["details"]["resets_at"] == "2027-01-01T00:00:00Z"
+    assert "does not allow" not in call["hint"]
+
+
+def test_budget_cap_hint_is_run_specific_only_on_submit():
+    from comfy_cli.command._cloud_errors import payment_required_error
+
+    body = _cap_body({"resets_at": "2027-01-01T00:00:00Z"})
+    other = payment_required_error("cancel", 402, "PAYMENT_REQUIRED", _CAP, {"body": body}, "budget_exceeded")
+    assert "resubmit" not in other["hint"]
+    assert "jobs already running" not in other["hint"]
+    sub = payment_required_error("submit", 402, "PAYMENT_REQUIRED", _CAP, {"body": body}, "budget_exceeded")
+    assert "Do not resubmit" in sub["hint"]

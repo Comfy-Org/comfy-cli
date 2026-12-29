@@ -20,6 +20,7 @@ with their own vocabulary.
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 import urllib.error
@@ -288,6 +289,56 @@ def _refusal_cause(details: dict) -> str | None:
     return cause if isinstance(cause, str) and cause and len(cause) <= _MAX_CAUSE_LEN else None
 
 
+# ``error.reason`` on a hard workspace budget cap (``PAYMENT_REQUIRED``). The
+# server's message says only that "a workspace budget has been reached", and a
+# plan hint ("needs a plan that allows it") reads as "buy credits or upgrade",
+# which does not lift a cap. The body's top-level ``budget.resets_at`` (sent to
+# owners and members alike) says when it lifts on its own. Wording follows the
+# in-app budget refusal: "budget", "contact a workspace owner", no name from
+# ``set_by``, and running jobs finish.
+BUDGET_EXCEEDED = "budget_exceeded"
+# ``fullmatch``, not ``$``: ``$`` also accepts a trailing newline. The offset is
+# range-checked here because ``fromisoformat`` normalizes ``+00:60`` instead of
+# rejecting it.
+# ``re.ASCII``: ``\d`` would accept other Unicode digits. ``t``/``z`` may be lowercase (RFC 3339).
+_RFC3339_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2})(\.\d{1,9})?([Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+    re.ASCII,
+)
+
+
+def _budget_resets_at(details: dict) -> str | None:
+    """``budget.resets_at`` from a JSON error body as a UTC ``...Z`` instant, ``None`` unless strict RFC 3339."""
+    body = details.get("body")
+    if not isinstance(body, str) or not body.strip():
+        return None
+    try:
+        budget = json.loads(body).get("budget")
+    except (ValueError, AttributeError, RecursionError):
+        return None
+    if not isinstance(budget, dict):
+        return None
+    raw = budget.get("resets_at")
+    if not isinstance(raw, str) or len(raw) > 40:
+        return None
+    m = _RFC3339_RE.fullmatch(raw)
+    if not m:
+        return None
+    offset = "+00:00" if m.group(3) in ("Z", "z") else m.group(3)
+    try:
+        instant = datetime.datetime.fromisoformat(m.group(1).upper() + offset).astimezone(datetime.timezone.utc)
+        # A fraction means the reset is after the whole second: round up so an
+        # agent that waits until ``resets_at`` is past the cap.
+        if m.group(2) and m.group(2).strip("0."):
+            instant += datetime.timedelta(seconds=1)
+    except (ValueError, OverflowError):
+        return None
+    # ``isoformat`` keeps a four-digit year; ``strftime("%Y")`` drops the
+    # padding on some platforms, and the published value must match the
+    # pattern above.
+    return instant.replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
+
+
 def payment_required_error(
     operation: str,
     status: int,
@@ -295,12 +346,15 @@ def payment_required_error(
     server_message: str | None,
     details: dict,
     cause: str | None = None,
+    full_body: str | None = None,
 ) -> dict:
     """The ``cloud_payment_required`` envelope fields for a plan refusal (402, or a legacy typed 429).
 
     ``cause`` is the body's ``error.reason``. When it is
     :data:`GOOGLE_SIGN_IN_REQUIRED` the hint names the sign-in, because the
     server's own message says only that a subscription is required.
+    ``full_body`` is the untruncated response body, read for
+    ``budget.resets_at`` because ``run``'s submit cuts ``details.body``.
     """
     label = f"HTTP {status}, {reason}" if reason else f"HTTP {status}"
     out_details = {**details, "status": status}
@@ -308,7 +362,23 @@ def payment_required_error(
         out_details["reason"] = reason
     if cause:
         out_details["cause"] = cause
-    if cause == GOOGLE_SIGN_IN_REQUIRED:
+    if cause == BUDGET_EXCEEDED:
+        resets_at = _budget_resets_at({"body": full_body if full_body is not None else details.get("body")})
+        if resets_at:
+            out_details["resets_at"] = resets_at
+        hint = (
+            "this is a budget set on the workspace, not the credit balance or the plan: adding credits or "
+            "upgrading will not lift it, retrying will not help, and nothing was queued. "
+            + (f"It resets at {resets_at}. " if resets_at else "")
+            + "Tell the user that, and that a workspace owner can raise it sooner"
+            + (
+                "; jobs already running will finish. Do not resubmit this run unchanged until the budget "
+                "resets or is raised"
+                if operation == "submit"
+                else ""
+            )
+        )
+    elif cause == GOOGLE_SIGN_IN_REQUIRED:
         hint = (
             "this is not throttling, so retrying will not help and nothing was queued: the free allowance needs "
             "a Google sign-in, and this sign-in is not recorded as Google (an older sign-in may not be, even if it "
@@ -599,7 +669,16 @@ def emit_status_error(
                 envelope["code"] = "cloud_http_error"
             renderer.error(**envelope)
             return
-        renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details, cause))
+        renderer.error(
+            **payment_required_error(
+                operation,
+                402,
+                *_typed_error({"body": scope_body} if scope_body is not None else details),
+                details,
+                cause,
+                full_body=scope_body,
+            )
+        )
         return
     if status == 403:
         # Same body source as the scope check: ``run``'s poll puts the body only
@@ -613,9 +692,11 @@ def emit_status_error(
     if status != 429:
         renderer.error(code="cloud_http_error", message=message, hint=hint, details=details)
         return
-    reason, server_message = _typed_error(details)
+    reason, server_message = _typed_error({"body": scope_body} if scope_body is not None else details)
     if reason in _LEGACY_429_PLAN_REFUSAL_TYPES:
-        renderer.error(**payment_required_error(operation, 429, reason, server_message, details, cause))
+        renderer.error(
+            **payment_required_error(operation, 429, reason, server_message, details, cause, full_body=scope_body)
+        )
         return
     renderer.error(**rate_limited_error(operation, retry_after, details, next_step=rate_limited_next_step))
 
