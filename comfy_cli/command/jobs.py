@@ -846,7 +846,15 @@ def _cloud_list_rows(client, limit: int) -> list[JobRow]:
             classify_auth=True,
         )
         raise typer.Exit(code=1) from e
-    except (http.client.HTTPException, OSError, ValueError, TypeError, AttributeError, OverflowError) as e:
+    except (
+        http.client.HTTPException,
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+    ) as e:
         renderer.error(
             code="cloud_http_error",
             message="Could not read the Cloud job list.",
@@ -880,21 +888,24 @@ def _watch_ls(*, host, port, limit, where, local_only, state_where=None, orphane
     # wants exactly what click already does — the usage panel on stderr, once.
     h, p = _resolve_host_port(host, port)
 
+    cloud = _is_cloud(where)
+    if cloud and not local_only:
+        cloud_preflight_or_exit()
+
     def build_table() -> Table:
         state_rows = _gather_local_state_files(limit=limit, where=state_where, orphaned_only=orphaned_only)
         server_rows: list[JobRow] = []
         if not local_only:
-            try:
-                if _is_cloud(where):
-                    client = _cloud_client()
-                    server_rows = [_cloud_job_to_row(j) for j in client.list_jobs(limit=limit)]
-                else:
+            if cloud:
+                server_rows = _cloud_list_rows(_cloud_client(), limit)
+            else:
+                try:
                     server_rows = _gather_jobs(h, p, limit=limit)
-            except (RuntimeError, Exception):  # noqa: BLE001 — best effort, keep refreshing
-                pass
+                except Exception:  # noqa: BLE001 — keep watching when the local server is offline
+                    pass
         rows = _merge_jobs(state_rows, server_rows)[:limit]
 
-        title_loc = "cloud.comfy.org" if _is_cloud(where) else f"{h}:{p}"
+        title_loc = "cloud.comfy.org" if cloud else f"{h}:{p}"
         tbl = Table(
             title=f"Jobs ({title_loc}) — refreshing every 2s · Ctrl-C to exit",
             show_header=True,

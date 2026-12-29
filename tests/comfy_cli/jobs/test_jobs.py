@@ -6856,3 +6856,36 @@ def test_ls_cloud_session_expired(monkeypatch):
     assert result.exit_code == 1
     assert env["error"]["code"] == "cloud_unauthorized"
     assert "comfy cloud login" in env["error"]["hint"]
+
+
+def test_ls_cloud_deeply_nested_response(monkeypatch):
+    result, env = _ls_cloud_json(monkeypatch, RecursionError("maximum recursion depth exceeded while decoding JSON"))
+    assert result.exit_code == 1
+    assert env["error"]["code"] == "cloud_http_error"
+
+
+@pytest.mark.parametrize("failure", ["credential", "response"])
+def test_watch_cloud_failure_exits_before_showing_cached_rows(monkeypatch, failure):
+    from types import SimpleNamespace
+
+    import typer
+
+    from comfy_cli.output.renderer import OutputMode, Renderer, set_renderer
+
+    set_renderer(Renderer(mode=OutputMode.PRETTY, command="jobs ls"))
+    monkeypatch.setattr(jobs_mod, "_gather_local_state_files", lambda **kw: [])
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+
+    def list_jobs(**kw):
+        raise OSError("unreachable")
+
+    def client():
+        if failure == "credential":
+            raise typer.Exit(code=1)
+        return SimpleNamespace(list_jobs=list_jobs)
+
+    monkeypatch.setattr(jobs_mod, "_cloud_client", client)
+    monkeypatch.setattr(jobs_mod, "_merge_jobs", lambda *args: pytest.fail("displayed cached jobs"))
+    with pytest.raises(typer.Exit) as exc:
+        jobs_mod._watch_ls(host=None, port=None, limit=10, where="cloud", local_only=False)
+    assert exc.value.exit_code == 1
