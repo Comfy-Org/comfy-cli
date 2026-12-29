@@ -488,10 +488,13 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "the workflow; nothing was queued. `details.status` is the HTTP status, `details.reason` the "
         "server's refusal type when it sent one, and `details.body` its message. `details.cause` is the body's "
         "`error.reason` when it sent one: `google_sign_in_required` means the free allowance needs a Google sign-in "
-        "and this sign-in is not recorded as Google, though the server's message says only that a subscription is required.",
+        "and this sign-in is not recorded as Google, though the server's message says only that a subscription is required. "
+        "`budget_exceeded` means a workspace budget cap, which credits and plan changes do not lift; `details.resets_at` (UTC) is when it resets, when the server sent it.",
         "do not retry or edit the workflow: tell the user the server's message; running it needs a plan that allows it, "
         "or, when `details.cause` is `google_sign_in_required`, `comfy cloud login` with Google "
-        "(with `COMFY_CLOUD_AUTH_TOKEN` and `COMFY_CLOUD_API_KEY` unset: either outranks a sign-in)",
+        "(with `COMFY_CLOUD_AUTH_TOKEN` and `COMFY_CLOUD_API_KEY` unset: either outranks a sign-in); "
+        "when it is `budget_exceeded`, adding credits will not help: wait for `details.resets_at` or ask a "
+        "workspace owner to raise the budget",
     ),
     ErrorCode(
         "cloud_poll_payment_required",

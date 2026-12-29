@@ -20,6 +20,7 @@ with their own vocabulary.
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 import urllib.error
@@ -288,6 +289,42 @@ def _refusal_cause(details: dict) -> str | None:
     return cause if isinstance(cause, str) and cause and len(cause) <= _MAX_CAUSE_LEN else None
 
 
+# ``error.reason`` on a hard workspace budget cap (``PAYMENT_REQUIRED``). The
+# server's message says only that "a workspace budget has been reached", and a
+# plan hint ("needs a plan that allows it") reads as "buy credits or upgrade",
+# which does not lift a cap. The body's top-level ``budget.resets_at`` (sent to
+# owners and members alike) says when it lifts on its own. Wording follows the
+# in-app budget refusal: "budget", "contact a workspace owner", no name from
+# ``set_by``, and running jobs finish.
+BUDGET_EXCEEDED = "budget_exceeded"
+_RFC3339_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$")
+
+
+def _budget_resets_at(details: dict) -> str | None:
+    """``budget.resets_at`` from a JSON error body as a UTC ``...Z`` instant, ``None`` unless strict RFC 3339."""
+    body = details.get("body")
+    if not isinstance(body, str) or not body.strip():
+        return None
+    try:
+        budget = json.loads(body).get("budget")
+    except (ValueError, AttributeError, RecursionError):
+        return None
+    if not isinstance(budget, dict):
+        return None
+    raw = budget.get("resets_at")
+    if not isinstance(raw, str) or len(raw) > 40:
+        return None
+    m = _RFC3339_RE.match(raw)
+    if not m:
+        return None
+    offset = "+00:00" if m.group(2) == "Z" else m.group(2)
+    try:
+        instant = datetime.datetime.fromisoformat(m.group(1) + offset)
+    except ValueError:
+        return None
+    return instant.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def payment_required_error(
     operation: str,
     status: int,
@@ -308,7 +345,18 @@ def payment_required_error(
         out_details["reason"] = reason
     if cause:
         out_details["cause"] = cause
-    if cause == GOOGLE_SIGN_IN_REQUIRED:
+    if cause == BUDGET_EXCEEDED:
+        resets_at = _budget_resets_at(details)
+        if resets_at:
+            out_details["resets_at"] = resets_at
+        hint = (
+            "this is a budget set on the workspace, not the credit balance or the plan: adding credits or "
+            "upgrading will not lift it, retrying will not help, and nothing was queued. "
+            + (f"It resets at {resets_at}. " if resets_at else "")
+            + "Tell the user that, and that a workspace owner can raise it sooner; jobs already running will "
+            "finish. Do not resubmit this run unchanged until the budget resets or is raised"
+        )
+    elif cause == GOOGLE_SIGN_IN_REQUIRED:
         hint = (
             "this is not throttling, so retrying will not help and nothing was queued: the free allowance needs "
             "a Google sign-in, and this sign-in is not recorded as Google (an older sign-in may not be, even if it "

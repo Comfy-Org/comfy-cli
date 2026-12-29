@@ -340,6 +340,57 @@ def test_402_without_a_typed_body_is_still_cloud_payment_required(body: str):
     assert "HTTP 402" in call["message"]
 
 
+# A hard workspace budget cap is a 402 PAYMENT_REQUIRED with error.reason
+# budget_exceeded and a top-level budget.resets_at. The plan hint ("needs a
+# plan that allows it") reads as "buy credits", which does not lift a cap.
+_CAP = "A workspace budget has been reached."
+
+
+def _cap_body(budget=None, reason="budget_exceeded") -> str:
+    import json
+
+    body = {"error": {"type": "PAYMENT_REQUIRED", "message": _CAP, "reason": reason}}
+    if budget is not None:
+        body["budget"] = budget
+    return json.dumps(body)
+
+
+def test_budget_cap_says_credits_do_not_lift_it_and_when_it_resets():
+    call = _emit_submit(
+        _cap_body({"resets_at": "2027-01-01T00:00:00.000-08:00", "set_by": "owner@example.com"}), status=402
+    )
+
+    assert call["code"] == "cloud_payment_required"
+    assert _CAP in call["message"]
+    assert call["details"]["cause"] == "budget_exceeded"
+    assert call["details"]["resets_at"] == "2027-01-01T08:00:00Z"
+    hint = call["hint"]
+    assert "not the credit balance" in hint
+    assert "It resets at 2027-01-01T08:00:00Z" in hint
+    assert "workspace owner" in hint
+    assert "needs a plan" not in hint
+    assert "owner@example.com" not in hint, "set_by names a person; the in-app refusal does not"
+
+
+@pytest.mark.parametrize(
+    "budget",
+    [None, {}, {"resets_at": "tomorrow"}, {"resets_at": 1798500000}, {"resets_at": "2027-13-45T99:00:00Z"}, "x"],
+)
+def test_budget_cap_without_a_usable_reset_omits_the_time(budget):
+    call = _emit_submit(_cap_body(budget), status=402)
+
+    assert "resets_at" not in call["details"]
+    assert "resets at" not in call["hint"]
+    assert "not the credit balance" in call["hint"]
+
+
+def test_other_payment_refusals_keep_the_plan_hint():
+    call = _emit_submit(_cap_body({"resets_at": "2027-01-01T00:00:00Z"}, reason="something_else"), status=402)
+
+    assert "resets_at" not in call["details"]
+    assert "needs a plan" in call["hint"]
+
+
 def test_403_free_tier_api_key_names_the_credential_not_the_workflow():
     """Cloud refuses API-key runs on a FREE account with a typed 403 (not 402)."""
     server_message = "API key authentication is not available for free tier accounts"
