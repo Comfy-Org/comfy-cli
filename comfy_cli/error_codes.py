@@ -437,7 +437,8 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ),
     ErrorCode(
         "cloud_unauthorized",
-        "Cloud rejected the bearer token (missing / expired / invalid).",
+        "Cloud rejected the bearer token or API key (missing / expired / invalid / revoked). Any cloud HTTP 401 "
+        "reaches this code, including a rejected `COMFY_CLOUD_API_KEY`.",
         "run `comfy cloud login`",
     ),
     ErrorCode(

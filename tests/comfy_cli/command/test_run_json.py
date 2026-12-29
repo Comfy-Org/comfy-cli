@@ -2817,6 +2817,24 @@ class TestCloudRateLimited:
         assert err["details"]["required_scope"] == "comfy-cloud:agent:write"
         assert len(err["details"]["body"]) == 2000
 
+    def test_submit_401_is_cloud_unauthorized_not_a_workflow_problem(self, monkeypatch, workflow_file, capsys):
+        """A rejected API key is a credential problem. It used to get the
+        workflow hint, so an agent edited a valid workflow instead of the key."""
+        from comfy_cli.comfy_client import HTTPError
+
+        exc = HTTPError(401, "Unauthorized", '{"error":"invalid api key"}')
+        _install_cloud_stubs(monkeypatch, client_cls=_fake_client(submit_exc=exc))
+        lines, exit_code = _cloud_capture(capsys, workflow_file, wait=False, timeout=5)
+
+        assert exit_code == 1
+        err = _envelope(lines)["error"]
+        assert err["code"] == "cloud_unauthorized"
+        assert "workflow is valid" not in err["hint"]
+        assert "COMFY_CLOUD_API_KEY" in err["hint"]
+        assert "comfy cloud login" in err["hint"]
+        assert err["details"]["status"] == 401
+        assert "invalid api key" in err["details"]["body"]
+
     @pytest.mark.parametrize("status", [400, 500, 503])
     def test_submit_other_statuses_keep_cloud_http_error(self, monkeypatch, workflow_file, capsys, status):
         from comfy_cli.comfy_client import HTTPError

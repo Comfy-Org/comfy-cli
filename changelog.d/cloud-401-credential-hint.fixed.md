@@ -1,0 +1,1 @@
+- A Comfy Cloud 401 (for example a wrong or revoked API key) now reports `cloud_unauthorized` with a credential hint on `comfy run`, `jobs status`/`wait`/`watch` and the other commands sharing the cloud status-error path. It reported `cloud_http_error` with the request hint, which for `comfy run` was "check the workflow is valid and the cloud server has the required nodes".

@@ -590,6 +590,12 @@ def cloud_project_refused_error(
     )
 
 
+_CLOUD_401_HINT = (
+    "Comfy Cloud rejected the credential: if COMFY_CLOUD_API_KEY or a stored API key is in use, check it "
+    "is current (replace a stored one with `comfy cloud set-key`); otherwise run `comfy cloud login`"
+)
+
+
 def emit_status_error(
     renderer,
     *,
@@ -600,6 +606,7 @@ def emit_status_error(
     hint: str | None,
     details: dict,
     rate_limited_next_step: str = _DEFAULT_RATE_LIMITED_NEXT_STEP,
+    unauthorized_next_step: str | None = None,
     scope_body: str | None = None,
     www_authenticate: tuple[str, ...] | str | None = None,
     is_cloud: bool,
@@ -622,6 +629,9 @@ def emit_status_error(
     ``rate_limited_next_step`` finishes the 429 hint for a caller that knows
     more (``run``'s submit: check the job list before re-running; its poll: the
     job exists, so follow it rather than re-running).
+    A cloud 401 is a rejected credential whatever the request: it gets
+    ``cloud_unauthorized`` with a credential hint, finished by
+    ``unauthorized_next_step`` when the caller has a follow-up worth keeping.
     ``scope_body`` / ``www_authenticate`` let a caller whose ``details`` omit
     the body (``run``'s poll) still have a 403 ``insufficient_scope`` detected.
     ``submitted_prompt_id`` marks a poll of an accepted job: a 402 there gets
@@ -649,6 +659,20 @@ def emit_status_error(
     )
     if scope_error is not None:
         renderer.error(**scope_error)
+        return
+    if status == 401 and is_cloud:
+        # A 401 says nothing about the request, only the credential. Routed to
+        # the generic envelope it carried the caller's request hint ("check the
+        # workflow is valid and the cloud server has the required nodes"), so a
+        # wrong or revoked API key sent an agent off to edit a valid workflow.
+        # ``Unauthenticated`` only covers a missing credential or a dead OAuth
+        # refresh; a rejected API key arrives here.
+        renderer.error(
+            code="cloud_unauthorized",
+            message=message,
+            hint=_CLOUD_401_HINT + (f"; then {unauthorized_next_step}" if unauthorized_next_step else ""),
+            details=details,
+        )
         return
     # Read from the whole body, like the scope check: ``run``'s poll carries it
     # only in ``scope_body`` and its submit truncates ``details.body``.
