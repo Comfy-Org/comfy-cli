@@ -258,6 +258,16 @@ def test_validation_error_carries_search_command(fetched, capsys):
         ("x/clipart-lora", ["clipart.safetensors"], "clipart.safetensors"),
         ("x/t5-style", ["t5style.safetensors", "clip_l.safetensors", "t5xxl_fp16.safetensors"], "t5style.safetensors"),
         ("x/enc", ["clip.safetensors", "clip_g.safetensors", "t5.safetensors", "t5-base.safetensors"], None),
+        # Prefixed encoders are companions too, whatever the repo name says.
+        ("x/sd3", ["sd3_clip_l.safetensors", "transformer/a.safetensors"], None),
+        ("org/Foo", ["model.safetensors", "foo_clip_l.safetensors"], "model.safetensors"),
+        (
+            "org/foo",
+            ["foo_t5xxl_fp16.safetensors", "foo.text_encoder.safetensors", "foo.safetensors"],
+            "foo.safetensors",
+        ),
+        # ...but a prefixed name that only starts like an encoder is a model.
+        ("x/pixel-clipart", ["pixel_clipart.safetensors", "my-t5style.safetensors"], "pixel_clipart.safetensors"),
     ],
 )
 def test_hf_pick_skips_companions_and_shards(repo, names, want):

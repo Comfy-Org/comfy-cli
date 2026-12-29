@@ -134,11 +134,13 @@ def _as_int(x: Any) -> int | None:
 
 _SHARD = re.compile(r"-\d{5}-of-\d{5}\.safetensors$")
 # Root-level companion files that sit beside a repo's main weights (FLUX.1-dev
-# ships ``ae.safetensors``, a VAE, next to ``flux1-dev.safetensors``). ``clip``
-# and ``t5`` must stand alone or be followed by a separator (``clip_l``,
-# ``t5xxl_fp16``), so ``clipart.safetensors`` is still a model.
+# ships ``ae.safetensors``, a VAE, next to ``flux1-dev.safetensors``). ``vae``,
+# ``text_encoder``, ``clip`` and ``t5`` may carry a separator-delimited prefix
+# (``sdxl_vae``, ``sd3_clip_l``). ``clip`` and ``t5`` must stand alone or be
+# followed by a separator (``clip_l``, ``t5xxl_fp16``), so ``clipart`` and
+# ``t5style`` are still models.
 _COMPANION = re.compile(
-    r"^(ae|vae|.*[_.-]vae|text[_-]?encoder.*|clip([_.-].*)?|t5(xxl)?([_.-].*)?|diffusion_pytorch_model)\.safetensors$",
+    r"^(ae|diffusion_pytorch_model|(.*[_.-])?(vae|text[_-]?encoder.*|clip([_.-].*)?|t5(xxl)?([_.-].*)?))\.safetensors$",
     re.I,
 )
 
