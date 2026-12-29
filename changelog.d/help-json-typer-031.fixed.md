@@ -1,0 +1,1 @@
+- Prepare `comfy --help-json` for Typer 0.31 by preserving element types for repeatable options. Supported Typer versions are unaffected.
