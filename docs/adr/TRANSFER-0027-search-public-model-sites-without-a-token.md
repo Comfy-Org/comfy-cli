@@ -1,4 +1,4 @@
-# ADR-MODEL-SEARCH-0027: Search Public Model Sites Without a Token
+# ADR-TRANSFER-0027: Search Public Model Sites Without a Token
 
 Date: 2026-12-29
 

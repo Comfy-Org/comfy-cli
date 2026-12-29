@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from typer.testing import CliRunner
@@ -185,7 +186,7 @@ def test_external_source_ignores_forwarded_host_and_port(fetched, capsys):
     urls, _ = fetched
     _, env = _run(["--source", "civitai", "--text", "x", "--host", "10.0.0.2", "--port", "8190"], capsys)
     assert env["data"]["mode"] == "external"
-    assert urls and all("civitai.com" in u for u in urls)
+    assert urls and all(urlsplit(u).hostname == "civitai.com" for u in urls)
 
 
 def test_check_access_marks_gated_rows(fetched, monkeypatch, capsys):
