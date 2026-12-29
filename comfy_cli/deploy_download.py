@@ -337,6 +337,20 @@ def validate_output_url(url: str, endpoint_origin: str, storage_origins: frozens
     return origin
 
 
+def urls_need_credential(urls: list[str], endpoint_origin: str) -> bool:
+    """True when any output URL is on the deployment endpoint, which answers
+    only to the caller's bearer token. Storage-origin links open without it.
+    A URL whose origin cannot be read counts as needing it: the safe answer
+    for a tool deciding whether it can open the link."""
+    for url in urls:
+        try:
+            if _canonical_origin(url, allow_port=True) == endpoint_origin:
+                return True
+        except DeployEndpointUnknownError:
+            return True
+    return False
+
+
 def resolve_endpoint_link(endpoint_origin: str, reference: str) -> str:
     resolved = urllib.parse.urljoin(f"{endpoint_origin}/", reference)
     if _canonical_origin(resolved, allow_port=False) != endpoint_origin:

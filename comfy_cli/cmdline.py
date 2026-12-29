@@ -2558,7 +2558,7 @@ def download(
         typer.Option(
             "--url-only",
             show_default=False,
-            help="Emit output URLs without downloading files. Useful for agents that pass URLs to other tools.",
+            help="Emit output URLs without downloading files. Local URLs open as-is; Cloud URLs need your API key or sign-in to fetch, so a tool without it gets 401.",
         ),
     ] = False,
     cloud_project: CloudProjectOption = None,
@@ -2599,8 +2599,12 @@ def download(
         status, _raw = deployment_target.gateway_status(job)
         outputs = job.get("outputs") if isinstance(job.get("outputs"), list) else []
         if url_only:
+            from comfy_cli.deploy_download import urls_need_credential
+
+            urls = [o.get("url") for o in outputs if isinstance(o, dict)]
+            needs = urls_need_credential([u for u in urls if isinstance(u, str)], context.endpoint_origin)
             renderer.emit(
-                {"prompt_id": prompt_id, "urls": [o.get("url") for o in outputs if isinstance(o, dict)], **receipt},
+                {"prompt_id": prompt_id, "urls": urls, "urls_need_credential": needs, **receipt},
                 command="download",
                 where=None,
             )
