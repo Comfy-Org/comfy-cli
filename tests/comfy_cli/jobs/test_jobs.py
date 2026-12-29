@@ -1165,12 +1165,14 @@ def test_ls_where_cloud_scopes_state_rows_to_cloud(capsys, monkeypatch):
     _seed_three_targets()
     monkeypatch.setattr(jobs_mod, "_is_cloud", lambda w: True)
 
-    def _preflight_fails():
-        raise typer.Exit(code=1)
+    class _EmptyCloud:
+        def list_jobs(self, limit=None):
+            return []
 
-    # Cloud unreachable/unauthed: the command falls through to the state-file
-    # view, which must still be cloud-scoped.
-    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", _preflight_fails)
+    # Cloud reachable with nothing listed: the state-file view must still be
+    # cloud-scoped.
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _EmptyCloud())
 
     data = _ls_payload(capsys, limit=100, where="cloud")
     assert data["where"] == "cloud"
@@ -6722,3 +6724,180 @@ def test_refused_check_looks_up_the_id_the_server_was_sent(monkeypatch, capsys):
     )
     assert odd["code"] == "cloud_http_error"
     assert "accepted" not in odd["hint"]
+
+
+# ---------------------------------------------------------------------------
+# `jobs ls --where cloud` — a missing or rejected credential fails cleanly
+# ---------------------------------------------------------------------------
+
+
+def _ls_cloud_json(monkeypatch: pytest.MonkeyPatch, route):
+    """Run ``comfy --json jobs ls --where cloud`` against a stubbed Cloud.
+
+    ``route`` is a body (bytes, 200) or an Exception raised by the opener.
+    Returns (result, envelope).
+    """
+    from typer.testing import CliRunner
+
+    from comfy_cli import comfy_client
+    from comfy_cli.cmdline import app
+    from comfy_cli.target import Target
+
+    target = Target(
+        kind="cloud",
+        base_url="https://cloud.example.com",
+        path_prefix="/api",
+        history_path="history_v2",
+        jobs_path="jobs",
+        api_key="test-key",
+    )
+    monkeypatch.setattr("comfy_cli.target.resolve_target", lambda **kw: target)
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n=None):
+            return route if n is None else route[:n]
+
+    def _open(req, timeout=None):
+        if isinstance(route, Exception):
+            raise route
+        return _Resp()
+
+    monkeypatch.setattr(comfy_client._OPENER, "open", _open)
+    result = CliRunner().invoke(app, ["--json", "jobs", "ls", "--where", "cloud"])
+    lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
+    assert lines, f"no stdout envelope: {result.output!r}"
+    return result, json.loads(lines[-1])
+
+
+def test_ls_cloud_not_signed_in_exits_nonzero(monkeypatch: pytest.MonkeyPatch):
+    """The `cloud_not_configured` envelope must not be followed by exit 0."""
+    from typer.testing import CliRunner
+
+    from comfy_cli import credentials
+    from comfy_cli.cmdline import app
+
+    monkeypatch.setattr(credentials, "cloud_bearer_env_token", lambda: None)
+    monkeypatch.setattr(credentials, "find_api_key", lambda **kw: None)
+    monkeypatch.setattr(credentials, "get_session", lambda **kw: None)
+    result = CliRunner().invoke(app, ["--json", "jobs", "ls", "--where", "cloud"])
+    env = json.loads([ln for ln in result.stdout.splitlines() if ln.strip()][-1])
+    assert env["ok"] is False
+    assert env["error"]["code"] == "cloud_not_configured"
+    assert result.exit_code != 0
+
+
+def test_ls_cloud_preflight_exit_is_not_swallowed(monkeypatch: pytest.MonkeyPatch):
+    """Whatever envelope preflight emitted, `jobs ls --where cloud` exits non-zero."""
+    from typer.testing import CliRunner
+
+    from comfy_cli.cmdline import app
+
+    def _preflight_fails():
+        from comfy_cli.output.renderer import get_renderer
+
+        get_renderer().error(code="cloud_not_configured", message="Not signed in to Comfy Cloud.")
+        raise typer.Exit(code=1)
+
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", _preflight_fails)
+    result = CliRunner().invoke(app, ["--json", "jobs", "ls", "--where", "cloud"])
+    assert result.exit_code == 1
+    env = json.loads([ln for ln in result.stdout.splitlines() if ln.strip()][-1])
+    assert env["error"]["code"] == "cloud_not_configured"
+
+
+@pytest.mark.parametrize("code", [401, 403, 500])
+def test_ls_cloud_http_error_is_classified(monkeypatch: pytest.MonkeyPatch, code: int):
+    import io
+    import urllib.error
+
+    err = urllib.error.HTTPError("https://cloud.example.com/api/jobs", code, "nope", {}, io.BytesIO(b"{}"))
+    result, env = _ls_cloud_json(monkeypatch, err)
+    assert result.exit_code != 0
+    assert env["ok"] is False
+    assert env["error"]["code"] != "internal_error"
+    assert env["error"]["code"] == ("cloud_unauthorized" if code in (401, 403) else "cloud_http_error")
+    assert env["error"]["details"]["status"] == code
+    assert env["error"]["details"]["operation"] == "list"
+
+
+def test_ls_cloud_deeply_nested_forbidden_body(monkeypatch: pytest.MonkeyPatch):
+    import io
+    import urllib.error
+
+    body = b"[" * 12000 + b"]" * 12000
+    err = urllib.error.HTTPError("https://cloud.example.com/api/jobs", 403, "Forbidden", {}, io.BytesIO(body))
+    result, env = _ls_cloud_json(monkeypatch, err)
+    assert result.exit_code == 1
+    assert env["error"]["code"] == "cloud_unauthorized"
+    assert env["error"]["details"]["status"] == 403
+
+
+def test_ls_cloud_non_json_200_is_classified(monkeypatch: pytest.MonkeyPatch):
+    result, env = _ls_cloud_json(monkeypatch, b"<html>maintenance</html>")
+    assert result.exit_code != 0
+    assert env["ok"] is False
+    assert env["error"]["code"] == "cloud_http_error"
+
+
+@pytest.mark.parametrize("reply", [b'{"jobs":5}', b'{"jobs":[{"status":3}]}', b'{"jobs":[{"outputs_count":"many"}]}'])
+def test_ls_cloud_invalid_job_data(monkeypatch, reply):
+    result, env = _ls_cloud_json(monkeypatch, reply)
+    assert result.exit_code == 1
+    assert env["error"]["code"] == "cloud_http_error"
+
+
+def test_ls_cloud_truncated_read(monkeypatch):
+    from http.client import IncompleteRead
+
+    result, env = _ls_cloud_json(monkeypatch, IncompleteRead(b"partial"))
+    assert result.exit_code == 1
+    assert env["error"]["code"] == "cloud_http_error"
+
+
+def test_ls_cloud_session_expired(monkeypatch):
+    from comfy_cli.comfy_client import Unauthenticated
+
+    result, env = _ls_cloud_json(monkeypatch, Unauthenticated("session expired"))
+    assert result.exit_code == 1
+    assert env["error"]["code"] == "cloud_unauthorized"
+    assert "comfy cloud login" in env["error"]["hint"]
+
+
+def test_ls_cloud_deeply_nested_response(monkeypatch):
+    result, env = _ls_cloud_json(monkeypatch, RecursionError("maximum recursion depth exceeded while decoding JSON"))
+    assert result.exit_code == 1
+    assert env["error"]["code"] == "cloud_http_error"
+
+
+@pytest.mark.parametrize("failure", ["credential", "response"])
+def test_watch_cloud_failure_exits_before_showing_cached_rows(monkeypatch, failure):
+    from types import SimpleNamespace
+
+    import typer
+
+    from comfy_cli.output.renderer import OutputMode, Renderer, set_renderer
+
+    set_renderer(Renderer(mode=OutputMode.PRETTY, command="jobs ls"))
+    monkeypatch.setattr(jobs_mod, "_gather_local_state_files", lambda **kw: [])
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+
+    def list_jobs(**kw):
+        raise OSError("unreachable")
+
+    def client():
+        if failure == "credential":
+            raise typer.Exit(code=1)
+        return SimpleNamespace(list_jobs=list_jobs)
+
+    monkeypatch.setattr(jobs_mod, "_cloud_client", client)
+    monkeypatch.setattr(jobs_mod, "_merge_jobs", lambda *args: pytest.fail("displayed cached jobs"))
+    with pytest.raises(typer.Exit) as exc:
+        jobs_mod._watch_ls(host=None, port=None, limit=10, where="cloud", local_only=False)
+    assert exc.value.exit_code == 1

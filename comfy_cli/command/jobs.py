@@ -783,14 +783,13 @@ def ls_cmd(
         h, p = _resolve_host_port(host, port)
     if not local_only:
         if target_where == "cloud":
-            try:
-                cloud_preflight_or_exit()
-                client = _cloud_client()
-                server_rows = [_cloud_job_to_row(j) for j in client.list_jobs(limit=limit)]
-            except typer.Exit:
-                # Preflight surfaced an error envelope already. Fall through
-                # to state-only view; the local files are still useful.
-                pass
+            # A missing or rejected credential already emitted an error envelope
+            # (preflight, `_cloud_client`, or `_cloud_list_rows`); exit non-zero
+            # like `jobs status --where cloud` instead of falling through to a
+            # state-only view that would exit 0 after an `ok: false` envelope.
+            cloud_preflight_or_exit()
+            client = _cloud_client()
+            server_rows = _cloud_list_rows(client, limit)
         else:
             try:
                 _server_or_error(h, p, raise_on_missing=False)
@@ -818,6 +817,53 @@ def ls_cmd(
     )
 
 
+def _cloud_list_rows(client, limit: int) -> list[JobRow]:
+    """``client.list_jobs`` with a refused or unreadable response as a classified envelope."""
+    from comfy_cli.comfy_client import CloudProjectRefused, HTTPError, Unauthenticated
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    renderer = get_renderer()
+    try:
+        return [_cloud_job_to_row(job) for job in client.list_jobs(limit=limit)]
+    except CloudProjectRefused:
+        # Preserve the project-specific envelope handled by the root command.
+        raise
+    except Unauthenticated as e:
+        renderer.error(code="cloud_unauthorized", message=str(e), hint="run: comfy cloud login")
+        raise typer.Exit(code=1) from e
+    except HTTPError as e:
+        emit_status_error(
+            renderer,
+            status=e.status,
+            retry_after=e.retry_after,
+            operation="list",
+            message=f"Cloud server refused the job listing (HTTP {e.status}): {e.message}",
+            hint="check `details.body` for the server's message",
+            details={"status": e.status, "body": (e.body or "")[:1000], "operation": "list"},
+            scope_body=e.body,
+            www_authenticate=getattr(e, "www_authenticate", None),
+            is_cloud=True,
+            classify_auth=True,
+        )
+        raise typer.Exit(code=1) from e
+    except (
+        http.client.HTTPException,
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+    ) as e:
+        renderer.error(
+            code="cloud_http_error",
+            message="Could not read the Cloud job list.",
+            hint="check network / `comfy cloud whoami`",
+            details={"operation": "list"},
+        )
+        raise typer.Exit(code=1) from e
+
+
 def _watch_ls(*, host, port, limit, where, local_only, state_where=None, orphaned_only=False):
     """Rich Live refresh of the jobs table every 2s until Ctrl-C.
 
@@ -842,21 +888,24 @@ def _watch_ls(*, host, port, limit, where, local_only, state_where=None, orphane
     # wants exactly what click already does — the usage panel on stderr, once.
     h, p = _resolve_host_port(host, port)
 
+    cloud = _is_cloud(where)
+    if cloud and not local_only:
+        cloud_preflight_or_exit()
+
     def build_table() -> Table:
         state_rows = _gather_local_state_files(limit=limit, where=state_where, orphaned_only=orphaned_only)
         server_rows: list[JobRow] = []
         if not local_only:
-            try:
-                if _is_cloud(where):
-                    client = _cloud_client()
-                    server_rows = [_cloud_job_to_row(j) for j in client.list_jobs(limit=limit)]
-                else:
+            if cloud:
+                server_rows = _cloud_list_rows(_cloud_client(), limit)
+            else:
+                try:
                     server_rows = _gather_jobs(h, p, limit=limit)
-            except (RuntimeError, Exception):  # noqa: BLE001 — best effort, keep refreshing
-                pass
+                except Exception:  # noqa: BLE001 — keep watching when the local server is offline
+                    pass
         rows = _merge_jobs(state_rows, server_rows)[:limit]
 
-        title_loc = "cloud.comfy.org" if _is_cloud(where) else f"{h}:{p}"
+        title_loc = "cloud.comfy.org" if cloud else f"{h}:{p}"
         tbl = Table(
             title=f"Jobs ({title_loc}) — refreshing every 2s · Ctrl-C to exit",
             show_header=True,
