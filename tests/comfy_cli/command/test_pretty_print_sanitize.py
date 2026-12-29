@@ -858,7 +858,7 @@ def test_cloud_status_and_watch_print_the_targets_warning(pretty):
     with (
         patch.object(jobs, "cloud_preflight_or_exit"),
         patch.object(jobs, "_cloud_client", return_value=client),
-        patch.object(jobs, "_cloud_status_snapshot", side_effect=lambda _pid: dict(snap)),
+        patch.object(jobs, "_cloud_status_snapshot", side_effect=lambda _pid, **_kw: dict(snap)),
     ):
         jobs._cloud_status("p" * 12)
         assert "node(s) 12 ran [/] too" in assert_inert(pretty)

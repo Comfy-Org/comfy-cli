@@ -4061,7 +4061,7 @@ def test_wait_cmd_cloud_mixed_summary_projects_flat_code_as_node_diagnostics(mon
     }
 
     class _MixedCloudClient(_CompletedCloudClient):
-        def get_job_status(self, prompt_id):
+        def get_job_status(self, prompt_id, **kw):
             if prompt_id == "failed-prompt":
                 return {"status": "failed", "execution_error": failure}
             assert prompt_id == "completed-prompt"
@@ -4511,7 +4511,7 @@ def test_wait_cmd_cloud_id_missing_past_grace_settles_not_found(monkeypatch, cap
     """Cloud 404s within the replication grace stay pending; past it the id is not found."""
     clock = {"t": 1000.0}
     monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
-    monkeypatch.setattr(jobs_mod, "_cloud_status_snapshot", lambda pid: None)
+    monkeypatch.setattr(jobs_mod, "_cloud_status_snapshot", lambda pid, **kw: kw["missing"])
     monkeypatch.setattr(jobs_mod.time, "monotonic", lambda: clock["t"])
 
     def sleep(_s):
@@ -4529,11 +4529,45 @@ def test_wait_cmd_cloud_id_missing_past_grace_settles_not_found(monkeypatch, cap
     assert clock["t"] - 1000.0 >= jobs_mod._WAIT_CLOUD_NOT_FOUND_GRACE_S
 
 
+def test_wait_cmd_cloud_empty_200_body_is_not_a_404(monkeypatch, capsys):
+    """An empty/null 200 body (snapshot None) never starts the absence timer: wait_timeout, not not_found."""
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+    monkeypatch.setattr(jobs_mod, "_cloud_status_snapshot", lambda pid, **kw: None)
+    monkeypatch.setattr(jobs_mod.time, "monotonic", lambda: clock["t"])
+    real_time = jobs_mod.time.time
+    t0 = real_time()
+    monkeypatch.setattr(jobs_mod.time, "time", lambda: t0 + (clock["t"] - 1000.0))
+    monkeypatch.setattr(jobs_mod.time, "sleep", lambda _s: clock.__setitem__("t", clock["t"] + 10.0))
+
+    code, env = _wait_json(capsys, ["odd"], where="cloud", poll_interval=1.0, timeout=200.0)
+
+    assert code == 1, env
+    assert env["error"]["code"] == "wait_timeout"
+    assert env["error"]["details"]["jobs"][0]["status"] == "timed_out"
+
+
+def test_cloud_status_snapshot_distinguishes_404_from_null_body(monkeypatch):
+    class _Client:
+        def __init__(self, result):
+            self.result = result
+
+        def get_job_status(self, pid, *, timeout=None, missing=None):
+            return missing if self.result == "404" else None
+
+    sentinel = object()
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _Client("404"))
+    assert jobs_mod._cloud_status_snapshot("x", missing=sentinel) is sentinel
+    assert jobs_mod._cloud_status_snapshot("x") is None
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _Client("null"))
+    assert jobs_mod._cloud_status_snapshot("x", missing=sentinel) is None
+
+
 def test_wait_cmd_cloud_id_missing_briefly_then_completes(monkeypatch, capsys):
     calls = {"n": 0}
     clock = {"t": 0.0}
 
-    def snap(pid):
+    def snap(pid, **kw):
         calls["n"] += 1
         return None if calls["n"] < 3 else {"prompt_id": pid, "status": "completed", "outputs": []}
 

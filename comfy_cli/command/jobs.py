@@ -1934,7 +1934,7 @@ def _wait_fetch_snapshot(
     else fall back to the on-disk state file the async watcher maintains.
     """
     if cloud:
-        return _cloud_status_snapshot(prompt_id)
+        return _cloud_status_snapshot(prompt_id, missing=_WAIT_CLOUD_404)
     if server_up and host is not None and port is not None:
         snap = (
             _snapshot(host, port, prompt_id, deadline=deadline)
@@ -1976,6 +1976,9 @@ _WAIT_LOCAL_NOT_FOUND_CONFIRMATIONS = 2
 # Comfy Cloud can 404 a just-submitted job while it replicates, so a cloud id
 # settles as not found only after it has been missing this long.
 _WAIT_CLOUD_NOT_FOUND_GRACE_S = 60.0
+# Returned by `_wait_fetch_snapshot` for an explicit cloud 404, as opposed to
+# None (an empty or `null` 200 body, which says nothing about absence).
+_WAIT_CLOUD_404: Any = object()
 
 
 def _wait_loop(prompt_ids, fetch, *, poll_interval: float, deadline: float, renderer):
@@ -2155,6 +2158,11 @@ def wait_cmd(
             server_up=server_up,
             deadline=snapshot_deadline,
         )
+        if snap is _WAIT_CLOUD_404:
+            first_miss = cloud_missing_since.setdefault(pid, time.monotonic())
+            if time.monotonic() - first_miss >= _WAIT_CLOUD_NOT_FOUND_GRACE_S:
+                return {"prompt_id": pid, "status": _WAIT_NOT_FOUND}
+            return None
         if snap is not None:
             local_absences.pop(pid, None)
             cloud_missing_since.pop(pid, None)
@@ -2164,9 +2172,9 @@ def wait_cmd(
             # this id: nothing can ever answer for it (see the fail-fast above).
             return {"prompt_id": pid, "status": _WAIT_NOT_FOUND}
         if cloud:
-            first_miss = cloud_missing_since.setdefault(pid, time.monotonic())
-            if time.monotonic() - first_miss >= _WAIT_CLOUD_NOT_FOUND_GRACE_S:
-                return {"prompt_id": pid, "status": _WAIT_NOT_FOUND}
+            # An empty or `null` 200 body is not a 404: no verdict, and it
+            # breaks any run of 404s.
+            cloud_missing_since.pop(pid, None)
             return None
         # A failed fetch is not an absence: only a server that answered both
         # /queue and /history without this id, for an id no state file tracks,
@@ -3776,19 +3784,26 @@ def _emit_cloud_check_refused(prompt_id: str, e) -> None:
     )
 
 
-def _cloud_status_snapshot(prompt_id: str) -> dict | None:
-    """Compose a cloud snapshot from /api/jobs/<id> + /api/history_v2/<id>."""
+def _cloud_status_snapshot(prompt_id: str, *, missing: Any = None) -> dict | None:
+    """Compose a cloud snapshot from /api/jobs/<id> + /api/history_v2/<id>.
+
+    Returns None when there is nothing usable. ``missing`` is returned instead
+    for an explicit HTTP 404 only, so a caller can tell an absent job from an
+    empty or `null` 200 body (both of which stay None).
+    """
     from comfy_cli import jobs_state
     from comfy_cli.comfy_client import HTTPError, _group_outputs, extract_text_outputs
 
     client = _cloud_client()
     try:
-        status = client.get_job_status(prompt_id)
+        status = (
+            client.get_job_status(prompt_id) if missing is None else client.get_job_status(prompt_id, missing=missing)
+        )
     except HTTPError as e:
         _emit_cloud_check_refused(prompt_id, e)
         raise typer.Exit(code=1) from e
-    if status is None:
-        return None
+    if status is None or status is missing:
+        return status
     raw = (status.get("status") or "").lower()
     # The shared alias map: /api/jobs serves ingest's filter enum, whose
     # `in_progress` is not in the published `status` enum and whose `cancelled`
