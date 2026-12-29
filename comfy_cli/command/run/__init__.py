@@ -1784,6 +1784,11 @@ def execute_cloud(
                         if e.status == 402
                         else None
                     )
+                    or (
+                        {"code": "cloud_unauthorized", "message": str(e)}
+                        if e.status == 401 and target.is_cloud
+                        else None
+                    )
                     or {"code": "cloud_http_error", "message": str(e)}
                 )
             jobs_state.write(state)

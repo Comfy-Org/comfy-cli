@@ -3003,6 +3003,29 @@ class TestPollRateLimitedIsNotTerminal:
         assert status == "error"
         assert error["code"] == "cloud_http_error"
 
+    def test_poll_401_records_cloud_unauthorized(self, monkeypatch, workflow_file, capsys):
+        """The saved error matches the emitted one, so `jobs ls --local-only` shows it."""
+        from comfy_cli import jobs_state as jobs_state_mod
+        from comfy_cli.comfy_client import HTTPError
+
+        base = _fake_client()
+
+        class Rejected(base):
+            def wait_for_completion(self, prompt_id, **k):
+                raise HTTPError(401, "Unauthorized", '{"error":"invalid api key"}')
+
+        _install_cloud_stubs(monkeypatch, client_cls=Rejected)
+        writes: list[tuple] = []
+        monkeypatch.setattr(
+            jobs_state_mod, "write", lambda state: writes.append((state.status, state.error)) or "/tmp/state.json"
+        )
+        lines, _ = _cloud_capture(capsys, workflow_file, wait=True, timeout=5)
+
+        assert _envelope(lines)["error"]["code"] == "cloud_unauthorized"
+        status, error = writes[-1]
+        assert status == "error"
+        assert error["code"] == "cloud_unauthorized"
+
     def test_poll_403_insufficient_scope_records_the_relogin_reason(self, monkeypatch, workflow_file, capsys):
         """The job record keeps the same re-login verdict the envelope renders."""
         from comfy_cli import jobs_state as jobs_state_mod
