@@ -1088,6 +1088,8 @@ def search_cmd(
 ):
     renderer = get_renderer()
     if source != "installed":
+        # External search routes nowhere, so stamp the command without resolving a target.
+        renderer.command = "models search"
         _external_search(
             renderer,
             source=source,

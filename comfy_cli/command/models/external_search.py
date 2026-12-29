@@ -20,15 +20,19 @@ NSFW results are dropped unless ``--allow-nsfw`` is passed.
 
 from __future__ import annotations
 
-import concurrent.futures
 import http.client
 import json
+import queue
 import re
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from typing import Any, Protocol
+
+from comfy_cli.http import no_redirect_urlopen, plain_urlopen
 
 SOURCES = ("civitai", "hf")
 TYPES = ("lora", "checkpoint")
@@ -104,7 +108,8 @@ class ExternalSearchProvider(Protocol):
 def _fetch_json(url: str, timeout: float = 30.0) -> Any:
     """GET a public JSON endpoint, no credentials, body capped at ``_MAX_BYTES``."""
     req = urllib.request.Request(url, headers={**_UA, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https hosts
+    # The shared opener loads the CLI trust store and speaks http(s) only.
+    with plain_urlopen(req, timeout=timeout) as resp:
         body = resp.read(_MAX_BYTES + 1)
     if len(body) > _MAX_BYTES:
         raise ValueError(f"response from {urllib.parse.urlsplit(url).netloc} exceeded {_MAX_BYTES} bytes")
@@ -128,16 +133,30 @@ def _as_int(x: Any) -> int | None:
 
 
 _SHARD = re.compile(r"-\d{5}-of-\d{5}\.safetensors$")
+# Root-level companion files that sit beside a repo's main weights (FLUX.1-dev
+# ships ``ae.safetensors``, a VAE, next to ``flux1-dev.safetensors``).
+_COMPANION = re.compile(
+    r"^(ae|vae|.*[_.-]vae|text[_-]?encoder.*|clip.*|t5.*|diffusion_pytorch_model)\.safetensors$", re.I
+)
 
 
-def _pick_hf_file(names: list[str]) -> str | None:
-    """One root-level, unsharded ``.safetensors`` weight, or None.
+def _pick_hf_file(names: list[str], repo: str = "") -> str | None:
+    """One root-level, unsharded, non-companion ``.safetensors`` weight, or None.
 
-    Nested files are diffusers components or training epochs, and a shard is not
-    a usable single-file download, so neither is offered as the install link.
+    Nested files are diffusers components or training epochs, a shard is not a
+    usable single-file download, and a companion (VAE, text encoder) is not the
+    model, so none of them is offered as the install link. With several
+    candidates, the one whose name shares most with the repo name wins.
     """
-    root = [n for n in names if n.endswith(".safetensors") and "/" not in n and not _SHARD.search(n)]
-    return root[0] if len(root) == 1 else (min(root, key=len) if root else None)
+    root = [
+        n
+        for n in names
+        if n.endswith(".safetensors") and "/" not in n and not _SHARD.search(n) and not _COMPANION.match(n)
+    ]
+    if len(root) <= 1:
+        return root[0] if root else None
+    words = set(re.split(r"[^a-z0-9]+", repo.rsplit("/", 1)[-1].lower())) - {""}
+    return max(root, key=lambda n: (len(words & set(re.split(r"[^a-z0-9]+", n[:-12].lower()))), -len(n)))
 
 
 _CIVITAI_TYPES = {"lora": "LORA", "checkpoint": "Checkpoint"}
@@ -154,7 +173,10 @@ class CivitaiProvider:
         data = _fetch_json("https://civitai.com/api/v1/models?" + urllib.parse.urlencode(params))
         hits: list[ExternalModelHit] = []
         items = data.get("items") if isinstance(data, dict) else None
-        for m in items if isinstance(items, list) else []:
+        if not isinstance(items, list):
+            # A wrong-shaped page is a provider failure, not an empty result.
+            raise ValueError("civitai response has no items list")
+        for m in items:
             if not isinstance(m, dict) or (m.get("nsfw") and not allow_nsfw):
                 continue
             try:
@@ -204,7 +226,9 @@ class HuggingFaceProvider:
             params.append(("filter", "lora"))
         data = _fetch_json("https://huggingface.co/api/models?" + urllib.parse.urlencode(params))
         hits: list[ExternalModelHit] = []
-        for m in data if isinstance(data, list) else []:
+        if not isinstance(data, list):
+            raise ValueError("huggingface response is not a list")
+        for m in data:
             if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m.get("id"):
                 continue
             try:
@@ -225,7 +249,7 @@ class HuggingFaceProvider:
     def _map(self, m: dict) -> ExternalModelHit | None:
         tags = [str(t) for t in _as_list(m.get("tags"))]
         names = [str(s.get("rfilename")) for s in _as_list(m.get("siblings")) if isinstance(s, dict)]
-        fn = _pick_hf_file(names)
+        fn = _pick_hf_file(names, str(m["id"]))
         if fn is None:
             return None  # no single-file weight `comfy model download --url` could take
         base_model = next((t.split(":", 1)[1] for t in tags if t.startswith("base_model:") and t.count(":") == 1), None)
@@ -251,11 +275,6 @@ class HuggingFaceProvider:
 PROVIDERS: dict[str, ExternalSearchProvider] = {"civitai": CivitaiProvider(), "hf": HuggingFaceProvider()}
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 def _probe_allowed(url: str) -> bool:
     """Only https URLs on a provider's own hosts are probed (no loopback, file: or metadata IPs)."""
     try:
@@ -267,13 +286,10 @@ def _probe_allowed(url: str) -> bool:
 
 
 def _head_status(url: str, timeout: float = 10.0) -> int:
-    # Only HTTPS plus error processing: no file, ftp or data handlers.
-    opener = urllib.request.OpenerDirector()
-    for handler in (urllib.request.HTTPSHandler(), urllib.request.HTTPErrorProcessor(), _NoRedirect()):
-        opener.add_handler(handler)
-    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    # The shared no-redirect opener: http(s) only, CLI trust store, and a
+    # redirect comes back as its own 3xx status instead of being followed.
     try:
-        with opener.open(urllib.request.Request(url, method="HEAD", headers=_UA), timeout=timeout) as resp:
+        with no_redirect_urlopen(urllib.request.Request(url, method="HEAD", headers=_UA), timeout=timeout) as resp:
             return resp.status
     except urllib.error.HTTPError as e:
         code = e.code
@@ -303,18 +319,39 @@ def check_access(hits: list[ExternalModelHit], *, deadline_s: float = _PROBE_DEA
     Civitai answers 401 for creator-gated files that look identical in search, so
     this probe is the only signal. A failed, refused, unclear or late probe leaves
     the field ``None``. Probes run concurrently under one overall deadline.
+
+    Workers are daemon threads, not an executor: interpreter shutdown joins
+    executor threads, so a hung probe would hold the process past the deadline
+    after the result was already printed.
     """
     todo = [h for h in hits if h.download_url and _probe_allowed(h.download_url)]
     if not todo:
         return
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=_PROBE_WORKERS)
-    try:
-        futs = {pool.submit(_probe, h.download_url): h for h in todo}
-        done, _ = concurrent.futures.wait(futs, timeout=deadline_s)
-        for fut in done:
-            futs[fut].needs_token = fut.result()
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    work: queue.SimpleQueue[ExternalModelHit] = queue.SimpleQueue()
+    for h in todo:
+        work.put(h)
+    results: queue.SimpleQueue[tuple[ExternalModelHit, bool | None]] = queue.SimpleQueue()
+
+    def worker() -> None:
+        while True:
+            try:
+                h = work.get_nowait()
+            except queue.Empty:
+                return
+            results.put((h, _probe(h.download_url)))
+
+    for _ in range(min(_PROBE_WORKERS, len(todo))):
+        threading.Thread(target=worker, daemon=True).start()
+    end = time.monotonic() + deadline_s
+    for _ in todo:
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            h, value = results.get(timeout=left)
+        except queue.Empty:
+            break
+        h.needs_token = value
 
 
 def _interleave(groups: list[list[ExternalModelHit]], limit: int) -> list[ExternalModelHit]:

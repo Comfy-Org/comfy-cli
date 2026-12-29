@@ -66,7 +66,11 @@ _HF = [
         "tags": ["lora", "base_model:stabilityai/stable-diffusion-xl-base-1.0", "base_model:adapter:x/y"],
         "siblings": [{"rfilename": "README.md"}, {"rfilename": "pixel art xl.safetensors"}],
     },
-    {"id": "someone/nsfw-lora", "tags": ["lora", "not-for-all-audiences"], "siblings": []},
+    {
+        "id": "someone/nsfw-lora",
+        "tags": ["lora", "not-for-all-audiences"],
+        "siblings": [{"rfilename": "nsfw.safetensors"}],
+    },
 ]
 
 
@@ -216,11 +220,59 @@ def test_non_network_provider_error_becomes_source_error(fetched, capsys):
     assert "civitai" in data["source_errors"] and [r["source"] for r in data["rows"]] == ["hf"]
 
 
-def test_top_level_list_from_civitai_does_not_crash(fetched, capsys):
+def test_wrong_shaped_civitai_page_is_a_provider_failure(fetched, capsys):
     _, routes = fetched
     routes["civitai.com"] = [1, 2]
     _, env = _run(["--source", "civitai", "--text", "pixel"], capsys)
-    assert _rows(env) == []
+    assert env["error"]["code"] == "external_search_failed"
+    assert env["command"] == "models search"  # stamped although no target resolves
+
+
+def test_wrong_shaped_hf_page_becomes_source_error(fetched, capsys):
+    _, routes = fetched
+    routes["huggingface.co"] = {"error": "x"}
+    _, env = _run(["--source", "external", "--text", "pixel"], capsys)
+    data = env.get("data", env)
+    assert "hf" in data["source_errors"] and {r["source"] for r in data["rows"]} == {"civitai"}
+
+
+def test_validation_error_carries_search_command(fetched, capsys):
+    _, env = _run(["--source", "external"], capsys)
+    assert env["command"] == "models search"
+
+
+@pytest.mark.parametrize(
+    "repo,names,want",
+    [
+        # FLUX.1-dev lists its VAE first.
+        (
+            "black-forest-labs/FLUX.1-dev",
+            ["ae.safetensors", "flux1-dev.safetensors", "vae/x.safetensors"],
+            "flux1-dev.safetensors",
+        ),
+        # Qwen-Image is diffusers-only: every weight is nested or sharded.
+        ("Qwen/Qwen-Image", ["text_encoder/model-00001-of-00004.safetensors", "transformer/a.safetensors"], None),
+        ("x/ckpt", ["README.md", "model-00001-of-00002.safetensors", "my-ckpt.safetensors"], "my-ckpt.safetensors"),
+        ("x/only-vae", ["vae.safetensors", "sdxl_vae.safetensors"], None),
+    ],
+)
+def test_hf_pick_skips_companions_and_shards(repo, names, want):
+    assert external_search._pick_hf_file(names, repo) == want
+
+
+def test_check_access_deadline_does_not_wait_for_a_hung_probe(monkeypatch):
+    import threading
+    import time
+
+    release = threading.Event()
+    monkeypatch.setattr(external_search, "_head_status", lambda url, timeout=10.0: release.wait(5) and 200)
+    hits = [external_search.ExternalModelHit("civitai", "1", "a", "lora", None, None, "https://civitai.com/x", "p")]
+    t0 = time.monotonic()
+    external_search.check_access(hits, deadline_s=0.05)
+    assert time.monotonic() - t0 < 1 and hits[0].needs_token is None
+    workers = [t for t in threading.enumerate() if t is not threading.current_thread() and t.is_alive()]
+    assert all(t.daemon for t in workers if t.name.startswith("Thread-"))  # cannot hold interpreter exit
+    release.set()
 
 
 @pytest.mark.parametrize("given", ["loras", "LoRA"])
