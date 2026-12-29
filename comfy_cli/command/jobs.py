@@ -783,14 +783,13 @@ def ls_cmd(
         h, p = _resolve_host_port(host, port)
     if not local_only:
         if target_where == "cloud":
-            try:
-                cloud_preflight_or_exit()
-                client = _cloud_client()
-                server_rows = [_cloud_job_to_row(j) for j in client.list_jobs(limit=limit)]
-            except typer.Exit:
-                # Preflight surfaced an error envelope already. Fall through
-                # to state-only view; the local files are still useful.
-                pass
+            # A missing or rejected credential already emitted an error envelope
+            # (preflight, `_cloud_client`, or `_cloud_list_failed`); exit non-zero
+            # like `jobs status --where cloud` instead of falling through to a
+            # state-only view that would exit 0 after an `ok: false` envelope.
+            cloud_preflight_or_exit()
+            client = _cloud_client()
+            server_rows = [_cloud_job_to_row(j) for j in _cloud_list_jobs(client, limit)]
         else:
             try:
                 _server_or_error(h, p, raise_on_missing=False)
@@ -816,6 +815,40 @@ def ls_cmd(
         },
         command="jobs ls",
     )
+
+
+def _cloud_list_jobs(client, limit: int) -> list[dict]:
+    """``client.list_jobs`` with a refused or unreadable response as a classified envelope."""
+    import json as _json
+
+    from comfy_cli.comfy_client import HTTPError
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    renderer = get_renderer()
+    try:
+        return client.list_jobs(limit=limit)
+    except HTTPError as e:
+        emit_status_error(
+            renderer,
+            status=e.status,
+            retry_after=e.retry_after,
+            operation="list",
+            message=f"Cloud server refused the job listing (HTTP {e.status}): {e.message}",
+            hint="check `details.body` for the server's message",
+            details={"status": e.status, "body": (e.body or "")[:1000], "operation": "list"},
+            scope_body=e.body,
+            www_authenticate=getattr(e, "www_authenticate", None),
+            is_cloud=True,
+        )
+        raise typer.Exit(code=1) from e
+    except (_json.JSONDecodeError, urllib.error.URLError, OSError) as e:
+        renderer.error(
+            code="cloud_http_error",
+            message=f"list failed: {e}",
+            hint="check network / `comfy cloud whoami`",
+            details={"operation": "list"},
+        )
+        raise typer.Exit(code=1) from e
 
 
 def _watch_ls(*, host, port, limit, where, local_only, state_where=None, orphaned_only=False):
