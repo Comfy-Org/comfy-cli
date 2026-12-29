@@ -48,10 +48,13 @@ predicts which; the two sites spell base models differently (`SDXL 1.0` vs
   a site's response is left `null` rather than probed.
 - One site failing returns the other's rows with `source_errors`; all requested
   sites failing is `external_search_failed`.
-- External search has no target. `--where`, `--host` or `--port` named on this
-  command with an external `--source` is refused as `invalid_argument` before
-  any request. A target inherited from `comfy --where`, `COMFY_WHERE` or config
-  is a default, not a request, and is ignored.
+- External search has no target. `--where` named on this command with an
+  external `--source` is refused as `invalid_argument` before any request. A
+  target inherited from `comfy --where`, `COMFY_WHERE` or config is a default,
+  not a request, and is ignored. `--host` / `--port` only address a local
+  ComfyUI and are ignored: comfy-mcp appends them to every target-aware
+  subcommand when a remote ComfyUI is configured, so refusing them would break
+  external search for those users.
 - Typed search text is not sent to telemetry: `text` is in the tracking
   redaction list, so `command_*` events carry `<redacted>`.
 
@@ -70,6 +73,8 @@ predicts which; the two sites spell base models differently (`SDXL 1.0` vs
   opt-in.
 - **Ignore `--where` silently.** Rejected: an agent that passed `--where cloud`
   would read local-machine-to-internet results as a cloud answer.
+- **Refuse `--host` / `--port` too.** Rejected: they name a local address, not
+  a target choice, and comfy-mcp forwards them on every target-aware call.
 
 ## What we reject
 
@@ -105,8 +110,8 @@ predicts which; the two sites spell base models differently (`SDXL 1.0` vs
 `tests/comfy_cli/command/models/test_external_search.py` covers: both providers
 merge and drop NSFW; one provider down keeps the other; `--base` filters on the
 normalized family; probes go only to allowed HTTPS hosts and stop at a
-deadline; `needs_token` is set only on a clear status; a named `--where`,
-`--host` or `--port` is refused with no request made; `external_search_failed`
+deadline; `needs_token` is set only on a clear status; a named `--where` is
+refused with no request made, while forwarded `--host` / `--port` still search; `external_search_failed`
 is registered. `tests/comfy_cli/test_tracking.py` covers `text` redaction.
 
 ## Revisit triggers

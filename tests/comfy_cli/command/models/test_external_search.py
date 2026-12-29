@@ -169,18 +169,23 @@ def test_unknown_source_and_base_rejected(fetched, capsys, args, msg):
     assert urls == []
 
 
-@pytest.mark.parametrize(
-    ("extra", "flag"),
-    [(["--where", "cloud"], "--where"), (["--host", "10.0.0.2"], "--host"), (["--port", "8190"], "--port")],
-)
-def test_external_source_refuses_a_named_target(fetched, capsys, extra, flag):
+def test_external_source_refuses_a_named_where(fetched, capsys):
     urls, _ = fetched
-    result, env = _run(["--source", "external", "--text", "x", *extra], capsys)
+    result, env = _run(["--source", "external", "--text", "x", "--where", "cloud"], capsys)
     # standalone_mode=False hands typer.Exit back as the return value.
     assert result.return_value == 2
     assert env["error"]["code"] == "invalid_argument"
-    assert f"drop {flag}" in json.dumps(env)
+    assert "drop --where" in json.dumps(env)
     assert urls == []
+
+
+def test_external_source_ignores_forwarded_host_and_port(fetched, capsys):
+    # comfy-mcp appends --host/--port to every target-aware subcommand when a
+    # remote ComfyUI is configured; external search must still run.
+    urls, _ = fetched
+    _, env = _run(["--source", "civitai", "--text", "x", "--host", "10.0.0.2", "--port", "8190"], capsys)
+    assert env["data"]["mode"] == "external"
+    assert urls and all("civitai.com" in u for u in urls)
 
 
 def test_check_access_marks_gated_rows(fetched, monkeypatch, capsys):

@@ -1092,12 +1092,13 @@ def search_cmd(
         renderer.command = "models search"
         # A target named on this command would be silently ignored, so refuse it. A
         # target inherited from `comfy --where`, COMFY_WHERE or config is a default,
-        # not a request, and does not block external search.
-        named = [flag for flag, value in (("--where", where), ("--host", host), ("--port", port)) if value is not None]
-        if named:
+        # not a request, and does not block external search. --host / --port only
+        # address a local ComfyUI and comfy-mcp forwards them on every target-aware
+        # call, so they are ignored here rather than refused.
+        if where is not None:
             renderer.error(
                 code="invalid_argument",
-                message=f"--source {source} searches public sites, not a target; drop {', '.join(named)}",
+                message=f"--source {source} searches public sites, not a target; drop --where",
                 hint="external search contacts civitai.com / huggingface.co only; use --source installed to search a target",
             )
             raise typer.Exit(code=2)
