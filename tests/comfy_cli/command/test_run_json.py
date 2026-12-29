@@ -2831,6 +2831,9 @@ class TestCloudRateLimited:
         assert err["code"] == "cloud_unauthorized"
         assert "workflow is valid" not in err["hint"]
         assert "COMFY_CLOUD_API_KEY" in err["hint"]
+        # An env credential outranks a stored sign-in, so login alone cannot fix it.
+        assert "COMFY_CLOUD_AUTH_TOKEN" in err["hint"]
+        assert "replace or unset" in err["hint"]
         assert "comfy cloud login" in err["hint"]
         assert err["details"]["status"] == 401
         assert "invalid api key" in err["details"]["body"]
