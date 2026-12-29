@@ -606,6 +606,7 @@ def emit_status_error(
     submitted_prompt_id: str | None = None,
     cloud_project: str | None = None,
     submission_known: bool = True,
+    classify_auth: bool = False,
 ) -> None:
     """Emit the envelope for a cloud HTTP status that has no caller-specific code.
 
@@ -618,7 +619,8 @@ def emit_status_error(
     rewrite a request that may be fine. It gets ``cloud_rate_limited`` and a
     wait-then-next-step hint instead, with the server's ``Retry-After`` in
     ``details.retry_after`` when it sent one. Every other status keeps the
-    caller's ``cloud_http_error`` envelope exactly as given.
+    caller's ``cloud_http_error`` envelope unless ``classify_auth`` opts into
+    sign-in guidance for otherwise unclassified 401 and 403 responses.
     ``rate_limited_next_step`` finishes the 429 hint for a caller that knows
     more (``run``'s submit: check the job list before re-running; its poll: the
     job exists, so follow it rather than re-running).
@@ -689,6 +691,9 @@ def emit_status_error(
         if free_tier is not None:
             renderer.error(**free_tier)
             return
+    if classify_auth and status in _UNAUTHORIZED_HINTS:
+        renderer.error(code="cloud_unauthorized", message=message, hint=_UNAUTHORIZED_HINTS[status], details=details)
+        return
     if status != 429:
         renderer.error(code="cloud_http_error", message=message, hint=hint, details=details)
         return

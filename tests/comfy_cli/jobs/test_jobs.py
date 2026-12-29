@@ -6822,7 +6822,7 @@ def test_ls_cloud_http_error_is_classified(monkeypatch: pytest.MonkeyPatch, code
     assert result.exit_code != 0
     assert env["ok"] is False
     assert env["error"]["code"] != "internal_error"
-    assert env["error"]["code"].startswith("cloud_")
+    assert env["error"]["code"] == ("cloud_unauthorized" if code in (401, 403) else "cloud_http_error")
     assert env["error"]["details"]["status"] == code
     assert env["error"]["details"]["operation"] == "list"
 
@@ -6832,3 +6832,27 @@ def test_ls_cloud_non_json_200_is_classified(monkeypatch: pytest.MonkeyPatch):
     assert result.exit_code != 0
     assert env["ok"] is False
     assert env["error"]["code"] == "cloud_http_error"
+
+
+@pytest.mark.parametrize("reply", [b'{"jobs":5}', b'{"jobs":[{"status":3}]}', b'{"jobs":[{"outputs_count":"many"}]}'])
+def test_ls_cloud_invalid_job_data(monkeypatch, reply):
+    result, env = _ls_cloud_json(monkeypatch, reply)
+    assert result.exit_code == 1
+    assert env["error"]["code"] == "cloud_http_error"
+
+
+def test_ls_cloud_truncated_read(monkeypatch):
+    from http.client import IncompleteRead
+
+    result, env = _ls_cloud_json(monkeypatch, IncompleteRead(b"partial"))
+    assert result.exit_code == 1
+    assert env["error"]["code"] == "cloud_http_error"
+
+
+def test_ls_cloud_session_expired(monkeypatch):
+    from comfy_cli.comfy_client import Unauthenticated
+
+    result, env = _ls_cloud_json(monkeypatch, Unauthenticated("session expired"))
+    assert result.exit_code == 1
+    assert env["error"]["code"] == "cloud_unauthorized"
+    assert "comfy cloud login" in env["error"]["hint"]
