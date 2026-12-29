@@ -169,6 +169,20 @@ def test_unknown_source_and_base_rejected(fetched, capsys, args, msg):
     assert urls == []
 
 
+@pytest.mark.parametrize(
+    ("extra", "flag"),
+    [(["--where", "cloud"], "--where"), (["--host", "10.0.0.2"], "--host"), (["--port", "8190"], "--port")],
+)
+def test_external_source_refuses_a_named_target(fetched, capsys, extra, flag):
+    urls, _ = fetched
+    result, env = _run(["--source", "external", "--text", "x", *extra], capsys)
+    # standalone_mode=False hands typer.Exit back as the return value.
+    assert result.return_value == 2
+    assert env["error"]["code"] == "invalid_argument"
+    assert f"drop {flag}" in json.dumps(env)
+    assert urls == []
+
+
 def test_check_access_marks_gated_rows(fetched, monkeypatch, capsys):
     monkeypatch.setattr(external_search, "_head_status", lambda url, timeout=10.0: 401 if "9001" in url else 302)
     _, env = _run(["--source", "civitai", "--text", "pixel", "--check-access"], capsys)
