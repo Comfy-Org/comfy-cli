@@ -1973,7 +1973,11 @@ def _set_widget_impl(
                     "ids": _promoted.plan_repair_ids(list(target.segments), plan),
                 }
         inner_type, port = _engine.promoted_source_port(sg, pi, defs, graph)
-        value, norm_note = _normalize_combo(graph, inner_type, port.name if port else widget, value)
+        box_port = _engine.promoted_box_port(pi, widget)
+        if box_port is None:
+            value, norm_note = _normalize_combo(graph, inner_type, port.name if port else widget, value)
+        else:
+            port, norm_note = box_port, None
         warnings: list[dict] = []
         if port is not None:
             # A no-op when _normalize_combo already resolved this port.
@@ -4514,6 +4518,10 @@ def _apply_set_widget(workflow: dict, op: dict, graph) -> bool | None:
                     return  # interior host concurrently deleted => no-op (delete wins)
                 raise
         defs_by_id = _engine._subgraph_defs_by_id(workflow)
+        # Checked on the read-only instance: resolving the writable one forks a
+        # shared definition, which a refused value must not leave behind.
+        readable = _navigate_subgraph_path(workflow, instance_path)
+        value = _promoted_bounding_box_value(workflow, readable, op["widget"], op["value"], graph, defs_by_id)
         instance = _engine._resolve_node_path(workflow, instance_path, defs_by_id)
         # Legacy ``proxyWidgets`` promotion: repair the instance's definition
         # (the frontend's forward migration) before the host write, the same
@@ -4579,7 +4587,7 @@ def _apply_set_widget(workflow: dict, op: dict, graph) -> bool | None:
         if not _lww_gate(workflow, op):
             return
         if _engine._subgraph_defs_by_id(workflow).get(str(instance.get("type", ""))) is not None:
-            _promoted.set_host_value(workflow, instance, op["widget"], op["value"], graph)
+            _promoted.set_host_value(workflow, instance, op["widget"], value, graph)
         else:
             # Not a subgraph instance (a frontend-only PrimitiveNode): a plain
             # positional write, aligned from the op's materialized array.
@@ -4644,6 +4652,37 @@ def _apply_set_widget(workflow: dict, op: dict, graph) -> bool | None:
     if refusal is not None:
         return False
     _lww_commit(workflow, op)
+
+
+def _promoted_bounding_box_value(
+    workflow: dict, instance: dict, widget: str, value: Any, graph, defs_by_id: dict
+) -> Any:
+    """The value a promoted host replay writes when the input is a
+    BOUNDING_BOX: converted, or refused with ``ValueError`` before the replay
+    changes anything (op-vocabulary amendment v1.20). Any other value comes
+    back unchanged, since a promoted host replay applies no other type's check.
+    """
+    from comfy_cli.cql import engine as _engine
+    from comfy_cli.cql import promoted as _promoted
+
+    sg = defs_by_id.get(str(instance.get("type", "")))
+    if sg is None:
+        return value
+    pi = _promoted.find_promoted(sg, defs_by_id, widget)
+    if pi is None and graph is not None:
+        plan = _promoted.plan_proxy_migration(workflow, instance, graph, defs_by_id)
+        legacy = next((e for e in plan if e.name == widget), None)
+        pi = legacy.as_promoted_input(sg) if legacy is not None else None
+    if pi is None:
+        return value
+    box = _engine.promoted_box_port(pi, widget)
+    if box is None:
+        return value
+    value = box.coerce(value)
+    err = box.validate_shape(value)
+    if err:
+        raise ValueError(err)
+    return value
 
 
 def _apply_set_node_field(workflow: dict, op: dict) -> None:

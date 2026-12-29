@@ -633,6 +633,7 @@ comfy --json nodes ls --api-only                 # only partner-API nodes
 comfy --json nodes ls --output-only              # terminal output nodes (SaveImage, etc.)
 comfy --json nodes ls --include-deprecated       # deprecated nodes are hidden by default
 comfy --json nodes ls --cloud-disabled           # what cloud refuses to run
+comfy --json nodes ls --cloud-enabled            # only what cloud runs
 comfy --json nodes upstream KSampler             # what feeds in
 comfy --json nodes downstream CheckpointLoaderSimple  # what follows
 comfy --json nodes path MODEL IMAGE              # routed paths between types

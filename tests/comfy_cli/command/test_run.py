@@ -3072,6 +3072,80 @@ class TestExecuteCloudWait:
         url_v = "https://cloud.example.com/api/view?filename=v.mp4&subfolder=&type=output"
         assert env["data"]["outputs_by_item"] == {"s1": [url_a], "s2": [url_v]}
 
+    @pytest.mark.parametrize(
+        ("exc", "may_have_queued", "hint_part"),
+        [
+            (urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")), False, "nothing was sent"),
+            (
+                urllib.error.URLError(__import__("socket").gaierror(-2, "Name or service not known")),
+                False,
+                "nothing was sent",
+            ),
+            (TimeoutError("timed out"), True, "comfy jobs ls --where cloud"),
+            (urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer")), True, "queued twice"),
+            (__import__("http.client").client.IncompleteRead(b"{"), True, "queued twice"),
+        ],
+    )
+    def test_submit_network_failure_is_connection_error_not_crash(
+        self, api_workflow_file, fake_target, capsys, exc, may_have_queued, hint_part
+    ):
+        """Cloud unreachable at submit used to escape as `internal_error` with a
+        traceback and "report as a comfy-cli bug". It is a network state: one
+        envelope, and a hint that says whether re-running could queue a second
+        paid job."""
+        from comfy_cli import comfy_client
+        from comfy_cli.command.run import execute_cloud
+        from comfy_cli.output import Renderer, set_renderer
+        from comfy_cli.output.renderer import OutputMode
+
+        client = comfy_client.Client(fake_target)
+        client.submit_prompt = MagicMock(side_effect=exc)
+
+        set_renderer(Renderer(mode=OutputMode.NDJSON, command="run"))
+        with (
+            patch("comfy_cli.target.resolve_target", return_value=fake_target),
+            patch("comfy_cli.cql.engine._load_from_target", return_value={}),
+            patch("comfy_cli.comfy_client.Client", return_value=client),
+        ):
+            with pytest.raises(typer.Exit) as excinfo:
+                execute_cloud(api_workflow_file, wait=False)
+
+        assert excinfo.value.exit_code == 1
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+        envelope = json.loads(lines[-1])
+        assert envelope["ok"] is False
+        assert envelope["error"]["code"] == "connection_error"
+        assert envelope["error"]["details"]["may_have_queued"] is may_have_queued
+        assert envelope["error"]["details"]["operation"] == "submit"
+        assert hint_part in envelope["error"]["hint"]
+
+    def test_submit_maybe_queued_hint_names_the_selected_project(self, api_workflow_file, fake_target, capsys):
+        """A maybe-queued hint must look in the project the submit went to, or an
+        accepted job in a non-default project is missed and queued again."""
+        import dataclasses
+
+        from comfy_cli import comfy_client
+        from comfy_cli.command.run import execute_cloud
+        from comfy_cli.output import Renderer, set_renderer
+        from comfy_cli.output.renderer import OutputMode
+
+        target = dataclasses.replace(fake_target, project_id="p-selected")
+        client = comfy_client.Client(target)
+        client.submit_prompt = MagicMock(side_effect=TimeoutError("timed out"))
+
+        set_renderer(Renderer(mode=OutputMode.NDJSON, command="run"))
+        with (
+            patch("comfy_cli.target.resolve_target", return_value=target),
+            patch("comfy_cli.cql.engine._load_from_target", return_value={}),
+            patch("comfy_cli.comfy_client.Client", return_value=client),
+        ):
+            with pytest.raises(typer.Exit):
+                execute_cloud(api_workflow_file, wait=False)
+
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+        hint = json.loads(lines[-1])["error"]["hint"]
+        assert "comfy jobs ls --where cloud --cloud-project p-selected" in hint
+
     def test_wait_permanent_500_fails_with_cloud_http_error_after_budget(self, api_workflow_file, fake_target, capsys):
         """Transient 429/5xx mid-poll back off and retry (fennec friction #2);
         a PERMANENT 500 exhausts the poll budget and lands on the existing

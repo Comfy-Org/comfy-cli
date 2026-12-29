@@ -488,10 +488,13 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "the workflow; nothing was queued. `details.status` is the HTTP status, `details.reason` the "
         "server's refusal type when it sent one, and `details.body` its message. `details.cause` is the body's "
         "`error.reason` when it sent one: `google_sign_in_required` means the free allowance needs a Google sign-in "
-        "and this sign-in is not recorded as Google, though the server's message says only that a subscription is required.",
+        "and this sign-in is not recorded as Google, though the server's message says only that a subscription is required. "
+        "`budget_exceeded` means a workspace budget cap, which credits and plan changes do not lift; `details.resets_at` (UTC) is when it resets, when the server sent it.",
         "do not retry or edit the workflow: tell the user the server's message; running it needs a plan that allows it, "
         "or, when `details.cause` is `google_sign_in_required`, `comfy cloud login` with Google "
-        "(with `COMFY_CLOUD_AUTH_TOKEN` and `COMFY_CLOUD_API_KEY` unset: either outranks a sign-in)",
+        "(with `COMFY_CLOUD_AUTH_TOKEN` and `COMFY_CLOUD_API_KEY` unset: either outranks a sign-in); "
+        "when it is `budget_exceeded`, adding credits will not help: wait for `details.resets_at` or ask a "
+        "workspace owner to raise the budget",
     ),
     ErrorCode(
         "cloud_poll_payment_required",
@@ -1019,9 +1022,11 @@ REGISTRY: tuple[ErrorCode, ...] = (
     ),
     ErrorCode(
         "normalized_value",
-        "Warning (not fatal): a set-widget value wasn't an exact COMBO option, so "
-        "the nearest matching option was used. Surfaced in the op's `warnings`.",
-        "see the warning's `from`/`to`; pass an exact option to avoid the fuzzy match",
+        "Warning (not fatal): a set-widget value was rewritten to the value it clearly means: the "
+        "nearest matching COMBO option, a digit string on an INT widget as the number, or JSON text "
+        "or four numbers on a BOUNDING_BOX widget as the {x, y, width, height} object. Surfaced in "
+        "the op's `warnings`.",
+        "see the warning's `from`/`to`; pass the exact value to avoid the rewrite",
     ),
     ErrorCode(
         "model_unavailable",
@@ -1350,6 +1355,14 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "Comfy Cloud accepted the import but its download task failed or was cancelled (`details.task_id`, "
         "`details.status`); the message carries the task's error. Nothing was added to the library.",
         "check that the url points at the model file, or try another copy of the model",
+    ),
+    ErrorCode(
+        "model_import_interrupted",
+        "Ctrl-C or SIGTERM stopped `model download --where cloud` while it waited on the import task "
+        "(`details.task_id`, `details.signal`). Only the wait stopped: Comfy Cloud goes on importing. "
+        "Exits 130 (SIGINT) or 143 (SIGTERM).",
+        "run the same command again: Comfy Cloud keys the import on the source url, so it re-attaches "
+        "to the running task instead of downloading twice",
     ),
     ErrorCode(
         "download_no_outputs",

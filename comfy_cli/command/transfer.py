@@ -1028,6 +1028,9 @@ def execute_download(
             {
                 "prompt_id": prompt_id,
                 "urls": output_urls,
+                # Cloud /api/view answers 401 without the caller's credential,
+                # so a downstream tool handed these URLs cannot open them.
+                "urls_need_credential": bool(target.is_cloud),
             },
             command="download",
         )

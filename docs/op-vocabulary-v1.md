@@ -1950,11 +1950,72 @@ node property, not an op. `tests/comfy_cli/command/test_add_node_virtual_notes.p
 pins the mark and its refusals; `tests/comfy_cli/command/test_workflow_notes.py`
 pins the report.
 
-## 29. Amendment v1.20 — 2026-11-27 (autogrow display order inside one replay session)
+## 29. Amendment v1.20 — 2026-12-28 (a BOUNDING_BOX widget is minted as the object)
 
-**Renumbered from v1.18 (§27) on 2026-12-04, and from v1.19 (§28) on
-2026-12-28.** Amendments v1.18 and v1.19 landed on main first and took §27
-and §28. Nothing in the content changed.
+Producers send a `BOUNDING_BOX` widget value, such as ImageCropV2's
+`crop_region`, as JSON text of the box or as a list `[x, y, width, height]`.
+§1.3 wrote either as sent. The node reads only an object
+(`crop_region.get("x", 0)`), so the job then failed on the server with an
+`AttributeError`.
+
+**The rule.** On a `BOUNDING_BOX` widget, two values are rewritten at mint
+time, like the other §1.3 rewrites:
+
+* JSON text that holds a flat object with `x`, `y`, `width` and `height` as
+  numbers is minted as that object. No key may hold a non-finite number, an
+  object or a list, so the stored box is valid JSON and nests no deeper than an
+  op may carry (§20).
+* A list of exactly four finite numbers is minted as
+  `{"x": a, "y": b, "width": c, "height": d}`, in that order, the order
+  ComfyUI's `PrimitiveBoundingBox` takes them.
+
+The op carries a `normalized_value` warning with the same keys as the other
+§1.3 rewrites: `code`, `field`, `message`, `from` (the value sent) and `to`
+(the object). An object is minted as given, with no warning.
+
+**Refused.** Every other value on a `BOUNDING_BOX` widget is a shape mismatch,
+at mint and at replay, with a message naming the widget and the object it
+takes, `<widget>: expected BOUNDING_BOX, an object {x, y, width, height}, got
+<type> <value>`. That covers a list of box objects, a number, a boolean, text
+that is not JSON of a box and a list that is not four numbers. Union types that
+include `BOUNDING_BOX`, such as `BOUNDING_BOX,ARRAY,STRING`, are unchanged:
+those inputs take a list or text by design.
+
+**Not promised.** The rule fixes the value's shape only. A fractional
+coordinate is kept, and the node's slice still fails on it. A `BOUNDING_BOX`
+fed by a link never passes through an edit.
+
+**Replay.** `apply_op` applies the same rewrite, a promoted host write (§14.1)
+included, so an op that still carries the text or the list lands as the
+object. Replay adds no warning. A promoted input, at mint and at replay, is judged by
+the subgraph input's declared type alone, never the source's schema, so a
+replica with no catalog decides as one with it does. The note and the message
+name the input as the host shows it. An op carrying a refused value, minted by an
+older producer, is rejected at replay where it applied before, and the
+document is left unchanged: the node fails on that value whenever it runs.
+
+**Mixed versions.** Every op minted at this version carries the object, which
+every receiver writes the same way. An older op that carries the text or the
+list replays as the object here and as sent on a receiver that has not adopted
+this amendment, so two such replicas disagree on that widget until its next
+write. Replicas that share one op stream move to this version together, once
+no older op is still in flight.
+
+**`validate`.** A saved text or four-number box is not reported, since a node
+that never runs does not fail on it. A saved number or text that is not a box
+is now a `shape_mismatch` error.
+
+**No change to §§2-8.** No op kind was added, removed, or re-scoped;
+`FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched.
+`tests/comfy_cli/test_bounding_box_widget_edit.py` pins the minted value, the
+warning, the replay and the refusals.
+
+## 30. Amendment v1.21 — 2026-11-27 (autogrow display order inside one replay session)
+
+**Renumbered from v1.18 (§27) on 2026-12-04, from v1.19 (§28) on
+2026-12-28, and from v1.20 (§29) on 2026-12-29.** Amendments v1.18, v1.19
+and v1.20 landed on main first and took §27, §28 and §29. Nothing in the
+content changed.
 
 **No op kind was added, removed, or re-scoped.** `FROZEN_OPS` / `DEFERRED_OPS` /
 `BATCHABLE_OPS`, the dispatch tables and §§1-8 are untouched. This amendment
@@ -1988,6 +2049,6 @@ amendment to §2's save contract **and** matching parity work in
 narrower claim was taken deliberately (`comfy-cli#826` review, finding 2);
 persisting the map stays available and unprejudiced.
 
-**No other section changes.** §§2-8 and amendments v1.1-v1.19 are untouched
+**No other section changes.** §§2-8 and amendments v1.1-v1.20 are untouched
 except for §2's bookkeeping bullet and §3's autogrow row, both named above, and
 no existing kind is removed or re-scoped.
