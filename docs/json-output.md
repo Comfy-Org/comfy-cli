@@ -355,6 +355,15 @@ envelope discriminator. Both row forms omit `current_inputs`, saved workflow
 text and inputs, and arbitrary nested metadata. Building the row does not
 mutate the status snapshot it received.
 
+`comfy jobs wait` does not wait out `--timeout` on an id nothing will ever
+answer for. A local id that ComfyUI leaves off both `/queue` and `/history`
+on two polls in a row, with no state file tracking it, settles as a
+`not_found` row; so does a cloud id Comfy Cloud has returned 404 for over 60
+seconds (the grace covers replication right after submit). The summary counts
+them in `not_found` and the command fails with `prompt_not_found`. With local
+ComfyUI down, an id no state file tracks fails at once with
+`server_not_running` and `details.untracked_prompt_ids`, as `jobs status` does.
+
 `jobs status` is the broader place to inspect backend diagnostics, not a
 lossless archive of the upstream error record. Cloud status removes
 `current_inputs` before publication, and local state-file errors remove it

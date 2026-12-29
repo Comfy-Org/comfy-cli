@@ -1962,6 +1962,20 @@ def _wait_fetch_snapshot(
     }
 
 
+# `jobs wait` row status for an id the target has positively disowned. Not a
+# job status (no job exists), so it is not in `jobs_state.TERMINAL_STATUSES`;
+# the wait loop settles on it so a mistyped or foreign id answers in seconds
+# instead of blocking for the whole `--timeout` and then saying "may still be
+# running".
+_WAIT_NOT_FOUND = "not_found"
+# Local ComfyUI enqueues synchronously, so an id it disowns twice in a row (on
+# both /queue and /history, with no state file tracking it) was never there.
+_WAIT_LOCAL_NOT_FOUND_CONFIRMATIONS = 2
+# Comfy Cloud can 404 a just-submitted job while it replicates, so a cloud id
+# settles as not found only after it has been missing this long.
+_WAIT_CLOUD_NOT_FOUND_GRACE_S = 60.0
+
+
 def _wait_loop(prompt_ids, fetch, *, poll_interval: float, deadline: float, renderer):
     """Poll ``fetch(pid)`` for each id until all are terminal or the deadline
     passes. Emits a ``settled`` NDJSON event as each job finishes. Returns
@@ -1978,7 +1992,7 @@ def _wait_loop(prompt_ids, fetch, *, poll_interval: float, deadline: float, rend
         for pid in pending:
             snap = fetch(pid)
             status = (snap or {}).get("status")
-            if status in jobs_state.TERMINAL_STATUSES:
+            if status in jobs_state.TERMINAL_STATUSES or status == _WAIT_NOT_FOUND:
                 snapshots[pid] = snap if isinstance(snap, dict) else {"prompt_id": pid, "status": status}
                 renderer.event("settled", prompt_id=pid, status=status, settled=len(snapshots), total=total)
             else:
@@ -2099,16 +2113,36 @@ def wait_cmd(
             with report_usage_error(renderer, command="jobs wait"):
                 h, p = _resolve_host_port(host, port)
         server_up = _server_or_error(h, p, raise_on_missing=False)
+        if not server_up:
+            # With the server down, only a state file can ever answer for an
+            # id, and `server_up` is not re-probed. An id no state file tracks
+            # would sit "pending" for the whole timeout and then be reported
+            # as "may still be running"; `jobs status` says this in a second.
+            untracked = [pid for pid in ids if _state_file_for_local_target(pid, host=h, port=p) is None]
+            if untracked:
+                renderer.error(
+                    code="server_not_running",
+                    message=f"ComfyUI not running on {h}:{p}",
+                    hint=_hint_for_missing_local(
+                        untracked[0], local_not_running_hint(f"{h}:{p}", launch="run: comfy launch")
+                    ),
+                    details={"host": h, "port": p, "untracked_prompt_ids": untracked},
+                    command="jobs wait",
+                )
+                raise typer.Exit(code=1)
 
     start = time.time()
     deadline = start + timeout
     snapshot_deadline = time.monotonic() + max(0.0, timeout)
 
+    local_absences: dict[str, int] = {}
+    cloud_missing_since: dict[str, float] = {}
+
     def fetch(pid: str) -> dict | None:
         if deployment:
             assert deployment_decision is not None
             return _deployment_snapshot(pid, deployment_decision)
-        return _wait_fetch_snapshot(
+        snap = _wait_fetch_snapshot(
             pid,
             cloud=cloud,
             host=h,
@@ -2116,6 +2150,31 @@ def wait_cmd(
             server_up=server_up,
             deadline=snapshot_deadline,
         )
+        if snap is not None:
+            local_absences.pop(pid, None)
+            cloud_missing_since.pop(pid, None)
+            return snap
+        if cloud:
+            first_miss = cloud_missing_since.setdefault(pid, time.monotonic())
+            if time.monotonic() - first_miss >= _WAIT_CLOUD_NOT_FOUND_GRACE_S:
+                return {"prompt_id": pid, "status": _WAIT_NOT_FOUND}
+            return None
+        # A failed fetch is not an absence: only a server that answered both
+        # /queue and /history without this id, for an id no state file tracks,
+        # counts (the same bar `jobs status` sets before saying not found).
+        if (
+            server_up
+            and h is not None
+            and p is not None
+            and _state_file_for_local_target(pid, host=h, port=p) is None
+            and _server_confirms_no_record(h, p, pid)
+        ):
+            local_absences[pid] = local_absences.get(pid, 0) + 1
+            if local_absences[pid] >= _WAIT_LOCAL_NOT_FOUND_CONFIRMATIONS:
+                return {"prompt_id": pid, "status": _WAIT_NOT_FOUND}
+        else:
+            local_absences.pop(pid, None)
+        return None
 
     if renderer.is_pretty():
         renderer.console().print(
@@ -2131,6 +2190,9 @@ def wait_cmd(
             continue
         snap = snapshots.get(pid) or {"prompt_id": pid, "status": "unknown"}
         status = str(snap.get("status") or "unknown")
+        if status == _WAIT_NOT_FOUND:
+            jobs_list.append({"prompt_id": pid, "status": _WAIT_NOT_FOUND, "ok": False})
+            continue
         row: dict = {"prompt_id": pid, "status": status, "ok": status == "completed"}
         if snap.get("outputs"):
             row["outputs"] = snap["outputs"]
@@ -2172,12 +2234,14 @@ def wait_cmd(
     failed = sum(1 for r in jobs_list if r["status"] == "error")
     cancelled = sum(1 for r in jobs_list if r["status"] == "cancelled")
     timed_out = sum(1 for r in jobs_list if r["status"] == "timed_out")
+    not_found = sum(1 for r in jobs_list if r["status"] == _WAIT_NOT_FOUND)
     summary = {
         "total": len(ids),
         "completed": completed,
         "failed": failed,
         "cancelled": cancelled,
         "timed_out": timed_out,
+        "not_found": not_found,
         "elapsed_seconds": round(time.time() - start, 2),
         "jobs": jobs_list,
     }
@@ -2194,7 +2258,7 @@ def wait_cmd(
                 if jobs_list and k in jobs_list[0]
             },
         }
-    if failed == 0 and cancelled == 0 and timed_out == 0:
+    if failed == 0 and cancelled == 0 and timed_out == 0 and not_found == 0:
         renderer.emit(summary, command="jobs wait", where=None if deployment else where_label)
         return
 
@@ -2202,12 +2266,31 @@ def wait_cmd(
     # AST-scan them. execution_error/cancelled are already registered; wait_timeout
     # is registered alongside no_prompt_ids in comfy_cli/error_codes.py.
     msg = f"{completed}/{len(ids)} completed — {failed} failed, {cancelled} cancelled, {timed_out} timed out"
+    if not_found:
+        msg += f", {not_found} not found"
     if failed:
         renderer.error(code="execution_error", message=msg, details=summary, exit_code=1, command="jobs wait")
         raise typer.Exit(code=1)
     if cancelled:
         renderer.error(code="cancelled", message=msg, details=summary, exit_code=130, command="jobs wait")
         raise typer.Exit(code=130)
+    if not_found:
+        missing = next(r["prompt_id"] for r in jobs_list if r["status"] == _WAIT_NOT_FOUND)
+        if cloud:
+            hint = (
+                f"Comfy Cloud did not know this id for {_WAIT_CLOUD_NOT_FOUND_GRACE_S:.0f}s — check the "
+                "prompt_id and that it was submitted from this account; `comfy jobs ls --where cloud` lists them"
+            )
+        else:
+            hint = _hint_for_missing_local(
+                missing,
+                f"{h}:{p} has no record of this id in /queue or /history and no local state file tracks it — "
+                "check the prompt_id with `comfy jobs ls`",
+            )
+        renderer.error(
+            code="prompt_not_found", message=msg, hint=hint, details=summary, exit_code=1, command="jobs wait"
+        )
+        raise typer.Exit(code=1)
     renderer.error(
         code="wait_timeout",
         message=msg,
