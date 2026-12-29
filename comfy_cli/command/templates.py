@@ -10,13 +10,22 @@ Mirrors the shape of ``comfy nodes`` but queries the curated
     comfy templates refresh                            # re-fetch index.json
 
 The gallery file ``templates/index.json`` is cached under
-``~/.cache/comfy-cli/gallery/index.json``. The CLI side here parses the
+``~/.cache/comfy-cli/gallery/index.json``.
+
+**Source.** With an explicit target (``comfy --where cloud|local`` or
+``COMFY_WHERE``) the gallery and the per-template workflow JSONs come from that
+ComfyUI's own ``/templates/`` route, so a template is never newer than the
+server that will run it (a template on ``workflow_templates`` main can need a
+node or widget the target's ComfyUI does not ship yet). ``COMFY_TEMPLATES_BASE_URL``
+overrides the source outright. Without either, the source is ``workflow_templates``
+main on GitHub, as before. Each source has its own cache. The CLI side here parses the
 index in Python (no WASM needed); for the full CQL grammar over templates
 use the flag-based filters for browsing.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -44,6 +53,12 @@ from comfy_cli.output import get_renderer, rprint
 app = typer.Typer(no_args_is_help=True, help="Browse the Comfy workflow-template gallery.")
 
 GALLERY_URL = "https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/index.json"
+
+# Overrides where the gallery and the per-template workflows are read from: a
+# base URL whose ``index.json`` and ``<name>.json`` children are the gallery
+# (e.g. ``https://cloud.comfy.org/templates``). Also how the detached background
+# refresh inherits the foreground's resolved source (it never sees ``--where``).
+ENV_TEMPLATES_BASE_URL = "COMFY_TEMPLATES_BASE_URL"
 
 # How long a cached gallery index stays fresh before ``_load_gallery`` transparently
 # re-fetches it. 24h (not the spec's 7 days): the gallery updates weekly-ish and the
@@ -85,15 +100,63 @@ _REFRESH_DEBOUNCE_SECONDS = 60.0
 # ---------------------------------------------------------------------------
 
 
+def _templates_base() -> str | None:
+    """The target-served templates base URL, or ``None`` for GitHub main.
+
+    Precedence: ``COMFY_TEMPLATES_BASE_URL`` > an explicit routing target (the
+    global ``--where`` flag, then ``COMFY_WHERE``) of ``cloud`` or ``local`` >
+    ``None``. Only an *explicit* target counts: a persisted ``where_default`` or
+    credential auto-detection does not move a plain ``comfy templates ls`` off
+    the public gallery. A deployment target, an unparseable value or any
+    resolution error also means ``None``; this never fails a command.
+    """
+    override = (os.environ.get(ENV_TEMPLATES_BASE_URL) or "").strip().rstrip("/")
+    if override:
+        return override
+    try:
+        from comfy_cli import where as where_module
+
+        raw = where_module.get_global_flag() or (os.environ.get(where_module.ENV_DEFAULT) or "").strip()
+        if not raw:
+            return None
+        target, _dep, _raw = where_module.parse_target(raw)
+        if target is where_module.WhereTarget.CLOUD:
+            from comfy_cli.cloud import get_base_url
+
+            return get_base_url().rstrip("/") + "/templates"
+        if target is where_module.WhereTarget.LOCAL:
+            from comfy_cli.target import local_target
+
+            return local_target().base_url + "/templates"
+    except Exception:  # noqa: BLE001 — a routing quirk must not break template browsing
+        return None
+    return None
+
+
+def _source_cache_dir() -> Path:
+    """The cache dir for the active source: ``gallery/`` for GitHub main (the
+    pre-existing location), ``gallery/sources/<hash>/`` for a target-served
+    source, so an index from one ComfyUI is never served for another."""
+    base = _templates_base()
+    root = cache_dir() / "gallery"
+    if base is None:
+        return root
+    return root / "sources" / hashlib.sha256(base.encode()).hexdigest()[:16]
+
+
 def _cache_path() -> Path:
     """Where the gallery index lives on disk."""
-    return cache_dir() / "gallery" / "index.json"
+    return _source_cache_dir() / "index.json"
 
 
-def _fetch_gallery(url: str = GALLERY_URL, timeout: float = 15.0) -> bytes:
-    """Pull the gallery index from GitHub raw. Bounded read — this is a body
-    from a host we don't control, so it goes through the shared cap rather than
-    letting the remote decide how much memory we buffer."""
+def _fetch_gallery(url: str | None = None, timeout: float = 15.0) -> bytes:
+    """Pull the gallery index from the active source (see ``_templates_base``).
+    Bounded read — this is a body from a host we don't control, so it goes
+    through the shared cap rather than letting the remote decide how much memory
+    we buffer."""
+    if url is None:
+        base = _templates_base()
+        url = f"{base}/index.json" if base else GALLERY_URL
     req = urllib.request.Request(url, headers={"User-Agent": "comfy-cli"})
     with plain_urlopen(req, timeout=timeout) as resp:
         if resp.status != 200:
@@ -374,6 +437,11 @@ def _spawn_background_refresh() -> bool:
         "COMFY_NO_TELEMETRY": "1",
         "DO_NOT_TRACK": "1",
     }
+    # The child never sees this process's `--where`, so pin the source it must
+    # refresh; otherwise it would refresh (and write) the GitHub-main cache.
+    base = _templates_base()
+    if base is not None:
+        child_env[ENV_TEMPLATES_BASE_URL] = base
 
     kwargs: dict[str, Any] = dict(
         stdout=subprocess.DEVNULL,
@@ -1044,8 +1112,11 @@ def _resolve_template_models(wf: Any, input_path: str | None) -> dict[str, Any]:
 
 
 def _fetch_template_workflow(name: str, *, timeout: float = 15.0) -> bytes:
-    """Pull a single template's workflow JSON from the canonical GitHub raw URL."""
-    url = _TEMPLATE_WORKFLOW_URL.format(name=urllib.parse.quote(name, safe=""))
+    """Pull a single template's workflow JSON from the active source (the target
+    ComfyUI's ``/templates/`` when one is explicit, else GitHub main)."""
+    base = _templates_base()
+    quoted = urllib.parse.quote(name, safe="")
+    url = f"{base}/{quoted}.json" if base else _TEMPLATE_WORKFLOW_URL.format(name=quoted)
     req = urllib.request.Request(url, headers={"User-Agent": "comfy-cli"})
     with plain_urlopen(req, timeout=timeout) as resp:
         if resp.status != 200:
@@ -1476,7 +1547,7 @@ def _template_workflow_cache_path(name: str) -> Path:
     with no path separators, keeping the file strictly inside ``gallery/templates``.
     """
     safe_name = urllib.parse.quote(name, safe="")
-    return cache_dir() / "gallery" / "templates" / f"{safe_name}.json"
+    return _source_cache_dir() / "templates" / f"{safe_name}.json"
 
 
 def _iter_workflow_nodes(wf: dict[str, Any]):
