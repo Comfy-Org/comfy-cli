@@ -1910,8 +1910,11 @@ def _set_widget_impl(
                     "ids": _promoted.plan_repair_ids(list(target.segments), plan),
                 }
         inner_type, port = _engine.promoted_source_port(sg, pi, defs, graph)
-        port = _engine.promoted_box_port(pi, port, widget) or port
-        value, norm_note = _normalize_combo(graph, inner_type, port.name if port else widget, value)
+        box_port = _engine.promoted_box_port(pi, widget)
+        if box_port is None:
+            value, norm_note = _normalize_combo(graph, inner_type, port.name if port else widget, value)
+        else:
+            port, norm_note = box_port, None
         warnings: list[dict] = []
         if port is not None:
             # A no-op when _normalize_combo already resolved this port.
@@ -4606,8 +4609,7 @@ def _promoted_bounding_box_value(
         pi = legacy.as_promoted_input(sg) if legacy is not None else None
     if pi is None:
         return value
-    port = _engine.promoted_source_port(sg, pi, defs_by_id, graph)[1] if graph is not None else None
-    box = _engine.promoted_box_port(pi, port, widget)
+    box = _engine.promoted_box_port(pi, widget)
     if box is None:
         return value
     value = box.coerce(value)

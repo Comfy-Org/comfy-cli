@@ -1983,10 +1983,10 @@ fed by a link never passes through an edit.
 
 **Replay.** `apply_op` applies the same rewrite, a promoted host write (§14.1)
 included, so an op that still carries the text or the list lands as the
-object. Replay adds no warning. A promoted input is judged by its declared
-`BOUNDING_BOX` type when the catalog cannot resolve its source, so a replica
-with no catalog decides as one with it does, and the message names the input
-as the host shows it. An op carrying a refused value, minted by an
+object. Replay adds no warning. A promoted input, at mint and at replay, is judged by
+the subgraph input's declared type alone, never the source's schema, so a
+replica with no catalog decides as one with it does. The note and the message
+name the input as the host shows it. An op carrying a refused value, minted by an
 older producer, is rejected at replay where it applied before, and the
 document is left unchanged: the node fails on that value whenever it runs.
 

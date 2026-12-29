@@ -6394,15 +6394,13 @@ def promoted_source_port(sg: dict, pi: Any, defs: dict[str, dict], graph: Graph)
     return class_type, next((p for p in m.inputs if p.name == widget), None)
 
 
-def promoted_box_port(pi: Any, port: Port | None, host_name: str) -> Port | None:
+def promoted_box_port(pi: Any, host_name: str) -> Port | None:
     """The BOUNDING_BOX port a promoted host write is checked against, named as
-    the host shows it, else ``None`` for any other type.
+    the host shows it, or ``None`` when the input declares another type.
 
-    The box check needs no schema, so an input whose source the catalog cannot
-    resolve is checked by its declared type, and every replica decides alike.
+    Decided by the subgraph input's declared type alone, never the catalog, so
+    a replica with or without the source's schema stores the same value.
     """
-    if port is not None:
-        return replace(port, name=host_name) if port.type == "BOUNDING_BOX" else None
     return Port(name=host_name, type="BOUNDING_BOX") if getattr(pi, "type", None) == "BOUNDING_BOX" else None
 
 
@@ -7307,7 +7305,7 @@ def _apply_one_slot_impl(workflow: dict, addr: str, value: Any, graph: Graph) ->
         else:
             pi = _promoted.find_promoted(sg, _subgraph_defs_by_id(workflow), target.widget)
         _class, port = promoted_source_port(sg, pi, _subgraph_defs_by_id(workflow), graph)
-        port = promoted_box_port(pi, port, str(target.widget)) or port
+        port = promoted_box_port(pi, str(target.widget)) or port
         warnings: list[dict] = []
         if port is not None:
             value, note = port.coerce_with_note(value, addr)

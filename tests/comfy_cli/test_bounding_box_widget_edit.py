@@ -358,3 +358,28 @@ class TestValidateWorkflow:
         (error,) = self._crop_errors(validating_graph, saved)
         assert error["code"] == "shape_mismatch"
         _assert_names_widget_and_shape(error["message"])
+
+
+def _crop_graph(**required: list) -> Graph:
+    """ImageCropV2 with ``crop_region`` and any extra inputs redeclared."""
+    info = copy.deepcopy(_OBJECT_INFO)
+    info["ImageCropV2"]["input"]["required"].update(required)
+    info["ImageCropV2"]["input_order"]["required"] = list(info["ImageCropV2"]["input"]["required"])
+    return Graph.from_object_info(info)
+
+
+def test_a_box_input_over_a_union_source_stores_one_value_on_every_replica():
+    union = _crop_graph(crop_region=["BOUNDING_BOX,ARRAY,STRING", {"socketless": True}])
+    _, op = W.set_widget(_promoted_workflow(), union, 9, "crop_region", [10, 20, 300, 400])
+    assert op["value"] == _BOX
+    for catalog in (union, Graph.from_object_info({}), None):
+        replayed = W.apply_op(_promoted_workflow(), dict(op, value=[10, 20, 300, 400]), catalog)
+        assert _host_value(replayed) == _BOX
+
+
+def test_a_renamed_host_input_is_not_read_as_a_same_named_source_widget():
+    sibling = _crop_graph(frame=["STRING", {"default": ""}])
+    _, op = W.set_widget(_promoted_workflow("frame"), sibling, 9, "frame", [10, 20, 300, 400])
+    assert op["value"] == _BOX
+    (note,) = _notes(op["warnings"])
+    assert note["message"].startswith("frame is a BOUNDING_BOX widget")
