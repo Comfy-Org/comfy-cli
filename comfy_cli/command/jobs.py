@@ -1962,11 +1962,13 @@ def _wait_fetch_snapshot(
     }
 
 
-# `jobs wait` row status for an id the target has positively disowned. Not a
-# job status (no job exists), so it is not in `jobs_state.TERMINAL_STATUSES`;
-# the wait loop settles on it so a mistyped or foreign id answers in seconds
-# instead of blocking for the whole `--timeout` and then saying "may still be
-# running".
+# Internal snapshot marker (never published as a row status) for an id the
+# target has positively disowned. Not a job status (no job exists), so it is
+# not in `jobs_state.TERMINAL_STATUSES`; the wait loop settles on it so a
+# mistyped or foreign id answers in seconds instead of blocking for the whole
+# `--timeout` and then saying "may still be running". The row publishes it as
+# the existing `unknown` status plus the additive `reason: "not_found"`, so the
+# closed `status` vocabulary of envelope/1 does not change.
 _WAIT_NOT_FOUND = "not_found"
 # Local ComfyUI enqueues synchronously, so an id it disowns twice in a row (on
 # both /queue and /history, with no state file tracking it) was never there.
@@ -2191,7 +2193,7 @@ def wait_cmd(
         snap = snapshots.get(pid) or {"prompt_id": pid, "status": "unknown"}
         status = str(snap.get("status") or "unknown")
         if status == _WAIT_NOT_FOUND:
-            jobs_list.append({"prompt_id": pid, "status": _WAIT_NOT_FOUND, "ok": False})
+            jobs_list.append({"prompt_id": pid, "status": "unknown", "ok": False, "reason": _WAIT_NOT_FOUND})
             continue
         row: dict = {"prompt_id": pid, "status": status, "ok": status == "completed"}
         if snap.get("outputs"):
@@ -2234,7 +2236,7 @@ def wait_cmd(
     failed = sum(1 for r in jobs_list if r["status"] == "error")
     cancelled = sum(1 for r in jobs_list if r["status"] == "cancelled")
     timed_out = sum(1 for r in jobs_list if r["status"] == "timed_out")
-    not_found = sum(1 for r in jobs_list if r["status"] == _WAIT_NOT_FOUND)
+    not_found = sum(1 for r in jobs_list if r.get("reason") == _WAIT_NOT_FOUND)
     summary = {
         "total": len(ids),
         "completed": completed,
@@ -2275,7 +2277,7 @@ def wait_cmd(
         renderer.error(code="cancelled", message=msg, details=summary, exit_code=130, command="jobs wait")
         raise typer.Exit(code=130)
     if not_found:
-        missing = next(r["prompt_id"] for r in jobs_list if r["status"] == _WAIT_NOT_FOUND)
+        missing = next(r["prompt_id"] for r in jobs_list if r.get("reason") == _WAIT_NOT_FOUND)
         if cloud:
             hint = (
                 f"Comfy Cloud did not know this id for {_WAIT_CLOUD_NOT_FOUND_GRACE_S:.0f}s — check the "

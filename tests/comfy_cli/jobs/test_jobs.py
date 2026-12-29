@@ -4400,7 +4400,7 @@ def test_wait_cmd_local_id_the_server_disowns_settles_not_found(monkeypatch, cap
     monkeypatch.setattr(jobs_mod, "_snapshot", lambda *a, **kw: None)
     monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", lambda *a, **kw: None)
     confirms = []
-    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda h, p, pid: confirms.append(pid) or True)
+    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda h, p, pid, **kw: confirms.append(pid) or True)
 
     code, env = _wait_json(capsys, ["nope"], where="local", poll_interval=0.0, timeout=30.0)
 
@@ -4408,7 +4408,7 @@ def test_wait_cmd_local_id_the_server_disowns_settles_not_found(monkeypatch, cap
     assert env["error"]["code"] == "prompt_not_found"
     details = env["error"]["details"]
     assert details["not_found"] == 1 and details["timed_out"] == 0
-    assert details["jobs"] == [{"prompt_id": "nope", "status": "not_found", "ok": False}]
+    assert details["jobs"] == [{"prompt_id": "nope", "status": "unknown", "ok": False, "reason": "not_found"}]
     assert details["elapsed_seconds"] < 5
     assert confirms == ["nope", "nope"]
 
@@ -4502,7 +4502,9 @@ def test_wait_cmd_cloud_id_missing_past_grace_settles_not_found(monkeypatch, cap
 
     assert code == 1, env
     assert env["error"]["code"] == "prompt_not_found"
-    assert env["error"]["details"]["jobs"] == [{"prompt_id": "typo", "status": "not_found", "ok": False}]
+    assert env["error"]["details"]["jobs"] == [
+        {"prompt_id": "typo", "status": "unknown", "ok": False, "reason": "not_found"}
+    ]
     assert clock["t"] - 1000.0 >= jobs_mod._WAIT_CLOUD_NOT_FOUND_GRACE_S
 
 
@@ -4560,6 +4562,29 @@ def test_wait_summary_validates_against_jobs_wait_schema():
         ],
     }
     jsonschema.Draft202012Validator(schema).validate(summary)
+
+
+def test_wait_not_found_row_keeps_the_closed_status_vocabulary(monkeypatch, capsys):
+    """A disowned id is `unknown` + additive `reason`; `not_found` is never a row status (envelope/1 stays closed)."""
+    import json as _json
+    from pathlib import Path
+
+    import jsonschema
+
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", lambda *a, **kw: None)
+    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda *a, **kw: True)
+
+    _code, env = _wait_json(capsys, ["nope"], where="local", poll_interval=0.0, timeout=30.0)
+
+    schema = _json.loads((Path(jobs_mod.__file__).resolve().parents[1] / "schemas" / "jobs_wait.json").read_text())
+    validator = jsonschema.Draft202012Validator(schema)
+    validator.validate(env["error"]["details"])
+    assert "not_found" not in schema["properties"]["jobs"]["items"]["properties"]["status"]["enum"]
+    bad = _json.loads(_json.dumps(env["error"]["details"]))
+    bad["jobs"][0]["status"] = "not_found"
+    assert list(validator.iter_errors(bad))
 
 
 # ---------------------------------------------------------------------------

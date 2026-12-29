@@ -64,9 +64,14 @@
           "prompt_id": {"type": "string"},
           "status": {
             "type": "string",
-            "enum": ["completed", "error", "cancelled", "timed_out", "not_found", "unknown"]
+            "enum": ["completed", "error", "cancelled", "timed_out", "unknown"]
           },
           "ok": {"type": "boolean"},
+          "reason": {
+            "type": "string",
+            "enum": ["not_found"],
+            "description": "Optional, additive. `not_found` marks a row (status `unknown`) for an id the target positively disowned: local ComfyUI answered /queue and /history without it twice and no state file tracks it, or Comfy Cloud 404'd it for 60s. Absent on every other row."
+          },
           "outputs": {"type": "array", "items": {"type": "string"}},
           "error_message": {"type": "string"},
           "error": {
