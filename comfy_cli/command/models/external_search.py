@@ -1,4 +1,4 @@
-"""Find models the user does not have yet, on Civitai or Hugging Face.
+"""Search public models on Civitai or Hugging Face.
 
 ``comfy models search --source civitai|hf|external`` reads public search APIs with no
 token. Each provider maps its own response into one row shape, so a caller that
@@ -20,6 +20,8 @@ NSFW results are dropped unless ``--allow-nsfw`` is passed.
 
 from __future__ import annotations
 
+import concurrent.futures
+import http.client
 import json
 import re
 import urllib.error
@@ -29,6 +31,13 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Protocol
 
 SOURCES = ("civitai", "hf")
+TYPES = ("lora", "checkpoint")
+_TYPE_ALIASES = {"lora": "lora", "loras": "lora", "checkpoint": "checkpoint", "checkpoints": "checkpoint"}
+# Hosts a ``--check-access`` probe may contact. Anything else in a provider's
+# response is left unchecked rather than probed.
+_PROBE_HOSTS = ("civitai.com", "huggingface.co")
+_PROBE_WORKERS = 8
+_PROBE_DEADLINE_S = 30.0
 _MAX_BYTES = 8 * 1024 * 1024
 _UA = {"User-Agent": "comfy-cli (models search)"}
 
@@ -46,9 +55,14 @@ _BASE_FAMILIES: tuple[tuple[str, re.Pattern[str]], ...] = (
 BASE_FAMILIES = tuple(name for name, _ in _BASE_FAMILIES)
 
 
+def normalize_type(type_: str | None) -> str | None:
+    """``loras`` -> ``lora``; None for a type no provider can filter on."""
+    return _TYPE_ALIASES.get((type_ or "").strip().lower())
+
+
 def base_family(base_model: str | None) -> str | None:
     """Map a provider's base-model string to one normalized family, or None."""
-    if not base_model:
+    if not isinstance(base_model, str) or not base_model:
         return None
     for name, pat in _BASE_FAMILIES:
         if pat.search(base_model):
@@ -97,6 +111,35 @@ def _fetch_json(url: str, timeout: float = 30.0) -> Any:
     return json.loads(body)
 
 
+def _as_list(x: Any) -> list:
+    return x if isinstance(x, list) else []
+
+
+def _as_dict(x: Any) -> dict:
+    return x if isinstance(x, dict) else {}
+
+
+def _as_str(x: Any) -> str | None:
+    return x if isinstance(x, str) else None
+
+
+def _as_int(x: Any) -> int | None:
+    return x if isinstance(x, int) and not isinstance(x, bool) else None
+
+
+_SHARD = re.compile(r"-\d{5}-of-\d{5}\.safetensors$")
+
+
+def _pick_hf_file(names: list[str]) -> str | None:
+    """One root-level, unsharded ``.safetensors`` weight, or None.
+
+    Nested files are diffusers components or training epochs, and a shard is not
+    a usable single-file download, so neither is offered as the install link.
+    """
+    root = [n for n in names if n.endswith(".safetensors") and "/" not in n and not _SHARD.search(n)]
+    return root[0] if len(root) == 1 else (min(root, key=len) if root else None)
+
+
 _CIVITAI_TYPES = {"lora": "LORA", "checkpoint": "Checkpoint"}
 _CIVITAI_TYPES_BACK = {"LORA": "lora", "Checkpoint": "checkpoint"}
 
@@ -110,34 +153,45 @@ class CivitaiProvider:
             params["types"] = _CIVITAI_TYPES[type_]
         data = _fetch_json("https://civitai.com/api/v1/models?" + urllib.parse.urlencode(params))
         hits: list[ExternalModelHit] = []
-        for m in (data or {}).get("items") or []:
+        items = data.get("items") if isinstance(data, dict) else None
+        for m in items if isinstance(items, list) else []:
             if not isinstance(m, dict) or (m.get("nsfw") and not allow_nsfw):
                 continue
-            versions = m.get("modelVersions") or [{}]
-            v = versions[0] if isinstance(versions[0], dict) else {}
-            files = [f for f in v.get("files") or [] if isinstance(f, dict)]
-            f = next((x for x in files if x.get("primary")), files[0] if files else {})
-            hit = ExternalModelHit(
-                source=self.name,
-                id=str(m.get("id", "")),
-                name=str(m.get("name", "")),
-                type=_CIVITAI_TYPES_BACK.get(m.get("type"), "other"),
-                base_model=v.get("baseModel"),
-                base_family=base_family(v.get("baseModel")),
-                download_url=v.get("downloadUrl"),
-                page_url=f"https://civitai.com/models/{m.get('id')}",
-                filename=f.get("name"),
-                size_kb=f.get("sizeKB"),
-                sha256=(f.get("hashes") or {}).get("SHA256"),
-                trained_words=[str(w) for w in v.get("trainedWords") or []],
-                nsfw=bool(m.get("nsfw")),
-                downloads=(m.get("stats") or {}).get("downloadCount"),
-                commercial_use=m.get("allowCommercialUse"),
-            )
+            try:
+                hit = self._map(m)
+            except (TypeError, ValueError, AttributeError, KeyError, IndexError):
+                continue  # one malformed item does not sink the page
+            if type_ and hit.type != type_:
+                continue
             if base and hit.base_family != base:
                 continue
             hits.append(hit)
         return hits[:limit]
+
+    def _map(self, m: dict) -> ExternalModelHit:
+        versions = m.get("modelVersions")
+        v = versions[0] if isinstance(versions, list) and versions and isinstance(versions[0], dict) else {}
+        files = [f for f in _as_list(v.get("files")) if isinstance(f, dict)]
+        f = next((x for x in files if x.get("primary")), files[0] if files else {})
+        mtype = m.get("type")
+        url = v.get("downloadUrl")
+        return ExternalModelHit(
+            source=self.name,
+            id=str(m.get("id", "")),
+            name=str(m.get("name", "")),
+            type=_CIVITAI_TYPES_BACK.get(mtype, "other") if isinstance(mtype, str) else "other",
+            base_model=_as_str(v.get("baseModel")),
+            base_family=base_family(_as_str(v.get("baseModel"))),
+            download_url=url if isinstance(url, str) else None,
+            page_url=f"https://civitai.com/models/{m.get('id')}",
+            filename=_as_str(f.get("name")),
+            size_kb=f.get("sizeKB") if isinstance(f.get("sizeKB"), (int, float)) else None,
+            sha256=_as_str(_as_dict(f.get("hashes")).get("SHA256")),
+            trained_words=[str(w) for w in _as_list(v.get("trainedWords"))],
+            nsfw=bool(m.get("nsfw")),
+            downloads=_as_int(_as_dict(m.get("stats")).get("downloadCount")),
+            commercial_use=[str(x) for x in _as_list(m.get("allowCommercialUse"))] or None,
+        )
 
 
 class HuggingFaceProvider:
@@ -151,39 +205,47 @@ class HuggingFaceProvider:
         data = _fetch_json("https://huggingface.co/api/models?" + urllib.parse.urlencode(params))
         hits: list[ExternalModelHit] = []
         for m in data if isinstance(data, list) else []:
-            if not isinstance(m, dict) or not m.get("id"):
+            if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m.get("id"):
                 continue
-            tags = [str(t) for t in m.get("tags") or []]
-            nsfw = "not-for-all-audiences" in tags
-            if nsfw and not allow_nsfw:
+            try:
+                hit = self._map(m)
+            except (TypeError, ValueError, AttributeError, KeyError, IndexError):
                 continue
-            files = [
-                s.get("rfilename")
-                for s in m.get("siblings") or []
-                if isinstance(s, dict) and str(s.get("rfilename", "")).endswith(".safetensors")
-            ]
-            base_model = next(
-                (t.split(":", 1)[1] for t in tags if t.startswith("base_model:") and t.count(":") == 1), None
-            )
-            fn = files[0] if files else None
-            repo = m["id"]
-            hit = ExternalModelHit(
-                source=self.name,
-                id=repo,
-                name=repo,
-                type="lora" if "lora" in tags else "other",
-                base_model=base_model,
-                base_family=base_family(base_model),
-                download_url=f"https://huggingface.co/{repo}/resolve/main/{urllib.parse.quote(fn)}" if fn else None,
-                page_url=f"https://huggingface.co/{repo}",
-                filename=fn,
-                nsfw=nsfw,
-                downloads=m.get("downloads"),
-            )
+            if hit is None or (hit.nsfw and not allow_nsfw):
+                continue
+            # HF has no checkpoint filter; a repo not tagged lora is "other" and
+            # so never matches --type checkpoint rather than matching silently.
+            if type_ and hit.type != type_:
+                continue
             if base and hit.base_family != base:
                 continue
             hits.append(hit)
         return hits[:limit]
+
+    def _map(self, m: dict) -> ExternalModelHit | None:
+        tags = [str(t) for t in _as_list(m.get("tags"))]
+        names = [str(s.get("rfilename")) for s in _as_list(m.get("siblings")) if isinstance(s, dict)]
+        fn = _pick_hf_file(names)
+        if fn is None:
+            return None  # no single-file weight `comfy model download --url` could take
+        base_model = next((t.split(":", 1)[1] for t in tags if t.startswith("base_model:") and t.count(":") == 1), None)
+        repo = m["id"]
+        # Pin to the listed commit when the API gives one: `resolve/main` 404s on
+        # repos whose default branch is not main.
+        rev = m.get("sha") if isinstance(m.get("sha"), str) and m.get("sha") else "main"
+        return ExternalModelHit(
+            source=self.name,
+            id=repo,
+            name=repo,
+            type="lora" if "lora" in tags else "other",
+            base_model=base_model,
+            base_family=base_family(base_model),
+            download_url=f"https://huggingface.co/{repo}/resolve/{rev}/{urllib.parse.quote(fn)}",
+            page_url=f"https://huggingface.co/{repo}",
+            filename=fn,
+            nsfw="not-for-all-audiences" in tags,
+            downloads=_as_int(m.get("downloads")),
+        )
 
 
 PROVIDERS: dict[str, ExternalSearchProvider] = {"civitai": CivitaiProvider(), "hf": HuggingFaceProvider()}
@@ -194,27 +256,72 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _head_status(url: str, timeout: float = 10.0) -> int:
-    opener = urllib.request.build_opener(_NoRedirect)
+def _probe_allowed(url: str) -> bool:
+    """Only https URLs on a provider's own hosts are probed (no loopback, file: or metadata IPs)."""
     try:
-        return opener.open(urllib.request.Request(url, method="HEAD", headers=_UA), timeout=timeout).status
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    return parts.scheme == "https" and any(host == h or host.endswith("." + h) for h in _PROBE_HOSTS)
+
+
+def _head_status(url: str, timeout: float = 10.0) -> int:
+    # Only HTTPS plus error processing: no file, ftp or data handlers.
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.HTTPSHandler(), urllib.request.HTTPErrorProcessor(), _NoRedirect()):
+        opener.add_handler(handler)
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    try:
+        with opener.open(urllib.request.Request(url, method="HEAD", headers=_UA), timeout=timeout) as resp:
+            return resp.status
     except urllib.error.HTTPError as e:
-        return e.code
+        code = e.code
+        e.close()
+        return code
 
 
-def check_access(hits: list[ExternalModelHit]) -> None:
+def _needs_token(status: int) -> bool | None:
+    """401/403 -> True; 2xx/3xx -> False; anything else (404, 405, 429, 5xx) is unknown."""
+    if status in (401, 403):
+        return True
+    if 200 <= status < 400:
+        return False
+    return None
+
+
+def _probe(url: str) -> bool | None:
+    try:
+        return _needs_token(_head_status(url))
+    except (urllib.error.URLError, OSError, ValueError, TypeError, http.client.HTTPException):
+        return None
+
+
+def check_access(hits: list[ExternalModelHit], *, deadline_s: float = _PROBE_DEADLINE_S) -> None:
     """Set ``needs_token`` from an unauthenticated HEAD on each download URL.
 
     Civitai answers 401 for creator-gated files that look identical in search, so
-    this probe is the only signal. A failed probe leaves the field ``None``.
+    this probe is the only signal. A failed, refused, unclear or late probe leaves
+    the field ``None``. Probes run concurrently under one overall deadline.
     """
-    for h in hits:
-        if not h.download_url:
-            continue
-        try:
-            h.needs_token = _head_status(h.download_url) in (401, 403)
-        except (urllib.error.URLError, OSError):
-            h.needs_token = None
+    todo = [h for h in hits if h.download_url and _probe_allowed(h.download_url)]
+    if not todo:
+        return
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=_PROBE_WORKERS)
+    try:
+        futs = {pool.submit(_probe, h.download_url): h for h in todo}
+        done, _ = concurrent.futures.wait(futs, timeout=deadline_s)
+        for fut in done:
+            futs[fut].needs_token = fut.result()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _interleave(groups: list[list[ExternalModelHit]], limit: int) -> list[ExternalModelHit]:
+    out: list[ExternalModelHit] = []
+    for i in range(max((len(g) for g in groups), default=0)):
+        out += [g[i] for g in groups if i < len(g)]
+    return out[:limit]
 
 
 def search(
@@ -226,12 +333,17 @@ def search(
     limit: int = 20,
     allow_nsfw: bool = False,
 ) -> tuple[list[ExternalModelHit], dict[str, str]]:
-    """Fan out to each source. Returns ``(hits, errors)``: one source down does not hide the others."""
-    hits: list[ExternalModelHit] = []
+    """Fan out to each source. Returns ``(hits, errors)``: one source down does not hide the others.
+
+    Results are interleaved across sources and capped at ``limit`` in total.
+    """
+    if limit < 1:
+        raise ValueError("limit must be >= 1")
+    groups: list[list[ExternalModelHit]] = []
     errors: dict[str, str] = {}
     for name in sources:
         try:
-            hits += PROVIDERS[name].search(query, type_=type_, base=base, limit=limit, allow_nsfw=allow_nsfw)
-        except (urllib.error.URLError, OSError, ValueError, json.JSONDecodeError) as e:
+            groups.append(PROVIDERS[name].search(query, type_=type_, base=base, limit=limit, allow_nsfw=allow_nsfw))
+        except Exception as e:  # noqa: BLE001 - any provider failure becomes a source_errors entry
             errors[name] = f"{type(e).__name__}: {e}"
-    return hits, errors
+    return _interleave(groups, limit), errors

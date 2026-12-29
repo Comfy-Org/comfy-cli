@@ -914,7 +914,7 @@ _EXTERNAL_SOURCES = {"civitai": ["civitai"], "hf": ["hf"], "external": list(exte
 
 
 def _external_search(renderer, *, source, text, type_, base, limit, allow_nsfw, check_access) -> None:
-    """``--source civitai|hf|external``: public models the user does not have yet."""
+    """``--source civitai|hf|external``: public models on Civitai or Hugging Face."""
     sources = _EXTERNAL_SOURCES.get(source)
     if sources is None:
         renderer.error(
@@ -937,6 +937,20 @@ def _external_search(renderer, *, source, text, type_, base, limit, allow_nsfw, 
             hint="use one of " + ", ".join(external_search.BASE_FAMILIES),
         )
         raise typer.Exit(code=2)
+    if type_ is not None:
+        norm = external_search.normalize_type(type_)
+        if norm is None:
+            renderer.error(
+                code="invalid_argument",
+                message=f"--source {source} cannot filter on --type {type_!r}",
+                hint="use --type " + " or ".join(external_search.TYPES) + ", or drop --type",
+            )
+            raise typer.Exit(code=2)
+        type_ = norm
+    if limit < 1:
+        renderer.error(code="invalid_argument", message=f"--limit must be >= 1, got {limit}", hint="--limit 20")
+        raise typer.Exit(code=2)
+    limit = min(limit, 100)
     hits, errors = external_search.search(
         text.strip(), sources=sources, type_=type_, base=base, limit=limit, allow_nsfw=allow_nsfw
     )
@@ -967,15 +981,16 @@ def _external_search(renderer, *, source, text, type_, base, limit, allow_nsfw, 
         "source_errors": errors,
         "next_step": (
             "install with `comfy model download --url <download_url>`; a row with needs_token true "
-            "(or null, unchecked) may need a Civitai token"
+            "(or null, unchecked) may need a token: a Civitai API token for civitai rows, a Hugging "
+            "Face token with the repo's access granted for hf rows"
         ),
     }
     if renderer.is_pretty():
         from rich.table import Table
 
         tbl = Table(show_header=True, header_style="bold")
-        for col in ("source", "name", "type", "base", "needs token"):
-            tbl.add_column(col)
+        for col in ("source", "name", "type", "base", "needs token", "download url"):
+            tbl.add_column(col, overflow="fold" if col == "download url" else "ellipsis")
         for r in rows:
             tbl.add_row(
                 r["source"],
@@ -983,6 +998,7 @@ def _external_search(renderer, *, source, text, type_, base, limit, allow_nsfw, 
                 r["type"],
                 sanitize_markup(r["base_family"] or r["base_model"] or ""),
                 {True: "yes", False: "no", None: "?"}[r["needs_token"]],
+                sanitize_markup(r["download_url"] or r["page_url"]),
             )
         renderer.console().print(tbl)
         for k, v in errors.items():

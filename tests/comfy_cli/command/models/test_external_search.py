@@ -112,15 +112,15 @@ def test_external_returns_both_providers_and_drops_nsfw(fetched, capsys):
     rows = env["data"]["rows"] if "data" in env else env["rows"]
     assert [(r["source"], r["name"]) for r in rows] == [
         ("civitai", "Pixel Art XL"),
+        ("hf", "nerijs/pixel-art-xl"),  # interleaved across sources
         ("civitai", "Flux pixel"),
-        ("hf", "nerijs/pixel-art-xl"),
     ]
     civ = rows[0]
     assert civ["filename"] == "pixel-art-xl.safetensors"  # primary file, not the first
     assert civ["download_url"] == "https://civitai.com/api/download/models/9001"
     assert civ["base_family"] == "sdxl" and civ["needs_token"] is None
     assert (
-        rows[2]["download_url"]
+        rows[1]["download_url"]
         == "https://huggingface.co/nerijs/pixel-art-xl/resolve/main/pixel%20art%20xl.safetensors"
     )
     assert any("types=LORA" in u and "nsfw=false" in u for u in urls)
@@ -189,3 +189,127 @@ def test_check_access_marks_gated_rows(fetched, monkeypatch, capsys):
 )
 def test_base_family(raw, family):
     assert external_search.base_family(raw) == family
+
+
+def _rows(env):
+    return env["data"]["rows"] if "data" in env else env["rows"]
+
+
+def test_malformed_items_are_skipped_not_fatal(fetched, capsys):
+    _, routes = fetched
+    routes["civitai.com"] = {
+        "items": [
+            {"id": 1, "name": "bad", "type": ["LORA"], "modelVersions": {"x": 1}, "stats": [1], "baseModel": 3},
+            {"id": 2, "name": "worse", "modelVersions": [{"baseModel": 7, "files": {"a": 1}}], "stats": "x"},
+            *_CIVITAI["items"][:1],
+        ]
+    }
+    _, env = _run(["--source", "civitai", "--text", "pixel"], capsys)
+    assert [r["id"] for r in _rows(env)] == ["1", "2", "101"]
+
+
+def test_non_network_provider_error_becomes_source_error(fetched, capsys):
+    _, routes = fetched
+    routes["civitai.com"] = RuntimeError("boom")
+    _, env = _run(["--source", "external", "--text", "pixel"], capsys)
+    data = env.get("data", env)
+    assert "civitai" in data["source_errors"] and [r["source"] for r in data["rows"]] == ["hf"]
+
+
+def test_top_level_list_from_civitai_does_not_crash(fetched, capsys):
+    _, routes = fetched
+    routes["civitai.com"] = [1, 2]
+    _, env = _run(["--source", "civitai", "--text", "pixel"], capsys)
+    assert _rows(env) == []
+
+
+@pytest.mark.parametrize("given", ["loras", "LoRA"])
+def test_type_aliases_normalize(fetched, capsys, given):
+    urls, _ = fetched
+    _run(["--source", "civitai", "--text", "pixel", "--type", given], capsys)
+    assert "types=LORA" in urls[0]
+
+
+def test_type_without_provider_filter_is_rejected(fetched, capsys):
+    urls, _ = fetched
+    _, env = _run(["--source", "external", "--text", "pixel", "--type", "vae"], capsys)
+    assert "cannot filter on --type" in json.dumps(env) and urls == []
+
+
+def test_checkpoint_type_filters_rows_after_fetch(fetched, capsys):
+    _, env = _run(["--source", "external", "--text", "pixel", "--type", "checkpoint"], capsys)
+    assert _rows(env) == []
+
+
+def test_limit_caps_merged_list_and_interleaves(fetched, capsys):
+    _, env = _run(["--source", "external", "--text", "pixel", "--limit", "2"], capsys)
+    assert [r["source"] for r in _rows(env)] == ["civitai", "hf"]
+
+
+def test_negative_limit_rejected(fetched, capsys):
+    urls, _ = fetched
+    _, env = _run(["--source", "external", "--text", "pixel", "--limit", "-1"], capsys)
+    assert "--limit must be >= 1" in json.dumps(env) and urls == []
+
+
+def test_hf_picks_root_unsharded_file_and_pins_revision(fetched, capsys):
+    _, routes = fetched
+    routes["huggingface.co"] = [
+        {
+            "id": "a/diffusers",
+            "sha": "abc123",
+            "tags": ["lora"],
+            "siblings": [{"rfilename": "text_encoder/model.safetensors"}, {"rfilename": "lora.safetensors"}],
+        },
+        {"id": "b/sharded", "tags": [], "siblings": [{"rfilename": "model-00001-of-00002.safetensors"}]},
+        {"id": "c/nofile", "tags": ["lora"], "siblings": [{"rfilename": "README.md"}]},
+    ]
+    _, env = _run(["--source", "hf", "--text", "x"], capsys)
+    rows = _rows(env)
+    assert [r["id"] for r in rows] == ["a/diffusers"]
+    assert rows[0]["download_url"] == "https://huggingface.co/a/diffusers/resolve/abc123/lora.safetensors"
+
+
+@pytest.mark.parametrize(
+    ("status", "want"), [(401, True), (403, True), (200, False), (302, False), (404, None), (429, None), (503, None)]
+)
+def test_needs_token_only_on_clear_status(status, want):
+    assert external_search._needs_token(status) is want
+
+
+@pytest.mark.parametrize(
+    ("url", "ok"),
+    [
+        ("https://civitai.com/api/download/models/1", True),
+        ("https://cdn.huggingface.co/x", True),
+        ("http://civitai.com/x", False),
+        ("https://127.0.0.1/x", False),
+        ("https://169.254.169.254/latest", False),
+        ("file:///etc/passwd", False),
+        ("https://evilcivitai.com/x", False),
+    ],
+)
+def test_probe_only_provider_https_hosts(url, ok):
+    assert external_search._probe_allowed(url) is ok
+
+
+def test_check_access_skips_disallowed_and_survives_bad_probe(monkeypatch):
+    seen = []
+
+    def _status(url, timeout=10.0):
+        seen.append(url)
+        raise ValueError("bad url")
+
+    monkeypatch.setattr(external_search, "_head_status", _status)
+    hits = [
+        external_search.ExternalModelHit("civitai", "1", "a", "lora", None, None, "http://127.0.0.1/x", "p"),
+        external_search.ExternalModelHit("civitai", "2", "b", "lora", None, None, "https://civitai.com/x", "p"),
+    ]
+    external_search.check_access(hits)
+    assert seen == ["https://civitai.com/x"] and [h.needs_token for h in hits] == [None, None]
+
+
+def test_external_search_failed_is_registered():
+    from comfy_cli import error_codes
+
+    assert "external_search_failed" in {c.code for c in error_codes.REGISTRY}

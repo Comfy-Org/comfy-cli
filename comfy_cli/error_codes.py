@@ -572,6 +572,12 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "list available folders via `comfy models list-folders`",
     ),
     ErrorCode(
+        "external_search_failed",
+        "`comfy models search --source civitai|hf|external` reached none of the requested public sources; "
+        "`message` names each source's error.",
+        "check network access to civitai.com / huggingface.co, or retry with one --source",
+    ),
+    ErrorCode(
         "model_not_found",
         "No asset matched the requested model name exactly. `details.close_matches` lists substring hits.",
         "use `comfy models search --text <substring>` to find candidates",
