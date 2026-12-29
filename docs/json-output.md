@@ -363,7 +363,9 @@ does a cloud id Comfy Cloud has returned 404 for over 60 seconds (the grace
 covers replication right after submit). The row `status` vocabulary is
 unchanged (envelope/1 stays closed); consumers that ignore `reason` read these
 rows as `unknown`. The summary counts them in `not_found` and the command fails
-with `prompt_not_found`. With local
+with `prompt_not_found`, but only when no row failed or was cancelled: a failed
+row makes the envelope `execution_error`, else a cancelled row makes it
+`cancelled`, else `prompt_not_found`, else `wait_timeout`. With local
 ComfyUI down, an id no state file tracks fails at once with
 `server_not_running` and `details.untracked_prompt_ids`, as `jobs status` does.
 
