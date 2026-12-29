@@ -38,6 +38,7 @@ from typing import Annotated, Any, NoReturn
 import typer
 
 from comfy_cli import knowledge, tracking
+from comfy_cli.command.models import external_search
 from comfy_cli.deprecation import add_deprecated_alias
 from comfy_cli.http import ResponseTooLarge
 from comfy_cli.local_hints import LAUNCH_HINT, local_http_error_hint, local_unreachable_hint
@@ -909,6 +910,87 @@ def _local_search_failure_hint(e: BaseException, target, *, mcp_caller: bool) ->
     return local_unreachable_hint(e, target.base_url, launch=launch)
 
 
+_EXTERNAL_SOURCES = {"civitai": ["civitai"], "hf": ["hf"], "external": list(external_search.SOURCES)}
+
+
+def _external_search(renderer, *, source, text, type_, base, limit, allow_nsfw, check_access) -> None:
+    """``--source civitai|hf|external``: public models the user does not have yet."""
+    sources = _EXTERNAL_SOURCES.get(source)
+    if sources is None:
+        renderer.error(
+            code="invalid_argument",
+            message=f"unknown --source {source!r}",
+            hint="use installed, civitai, hf or external",
+        )
+        raise typer.Exit(code=2)
+    if not text or not text.strip():
+        renderer.error(
+            code="invalid_argument",
+            message=f"--source {source} needs --text",
+            hint='name a style or subject, e.g. --text "pixel art" --type lora',
+        )
+        raise typer.Exit(code=2)
+    if base is not None and base not in external_search.BASE_FAMILIES:
+        renderer.error(
+            code="invalid_argument",
+            message=f"unknown --base {base!r}",
+            hint="use one of " + ", ".join(external_search.BASE_FAMILIES),
+        )
+        raise typer.Exit(code=2)
+    hits, errors = external_search.search(
+        text.strip(), sources=sources, type_=type_, base=base, limit=limit, allow_nsfw=allow_nsfw
+    )
+    if errors and not hits and len(errors) == len(sources):
+        renderer.error(
+            code="external_search_failed",
+            message="models search failed: " + "; ".join(f"{k}: {v}" for k, v in errors.items()),
+            hint="check network access to civitai.com / huggingface.co",
+        )
+        raise typer.Exit(code=1)
+    if check_access:
+        external_search.check_access(hits)
+    rows = [h.as_row() for h in hits]
+    payload = {
+        "mode": "external",
+        "filters": {
+            "text": text,
+            "type": type_,
+            "source": source,
+            "base": base,
+            "allow_nsfw": allow_nsfw,
+            "check_access": check_access,
+        },
+        "total": len(rows),
+        "total_is_lower_bound": True,
+        "shown": len(rows),
+        "rows": rows,
+        "source_errors": errors,
+        "next_step": (
+            "install with `comfy model download --url <download_url>`; a row with needs_token true "
+            "(or null, unchecked) may need a Civitai token"
+        ),
+    }
+    if renderer.is_pretty():
+        from rich.table import Table
+
+        tbl = Table(show_header=True, header_style="bold")
+        for col in ("source", "name", "type", "base", "needs token"):
+            tbl.add_column(col)
+        for r in rows:
+            tbl.add_row(
+                r["source"],
+                sanitize_markup(r["name"][:60]),
+                r["type"],
+                sanitize_markup(r["base_family"] or r["base_model"] or ""),
+                {True: "yes", False: "no", None: "?"}[r["needs_token"]],
+            )
+        renderer.console().print(tbl)
+        for k, v in errors.items():
+            rprint(f"[yellow]{k} unavailable: {sanitize_markup(v)}[/yellow]")
+        rprint(f"[dim]{len(rows)} model(s) (external)[/dim]")
+    renderer.emit(payload, command="models search")
+
+
 @app.command(
     "search",
     help=(
@@ -957,9 +1039,50 @@ def search_cmd(
         int | None,
         typer.Option(help="Server port (defaults to COMFY_LOCAL_URL or 8188). Local targets only."),
     ] = None,
+    source: Annotated[
+        str,
+        typer.Option(
+            "--source",
+            help=(
+                "installed (default): models the target already has. "
+                "civitai, hf or external (both): public models to download, via `comfy model download --url`."
+            ),
+        ),
+    ] = "installed",
+    base: Annotated[
+        str | None,
+        typer.Option(
+            "--base",
+            show_default=False,
+            help="External sources only: base family, one of " + ", ".join(external_search.BASE_FAMILIES) + ".",
+        ),
+    ] = None,
+    allow_nsfw: Annotated[
+        bool,
+        typer.Option("--allow-nsfw", help="External sources only: keep results the provider marks NSFW."),
+    ] = False,
+    check_access: Annotated[
+        bool,
+        typer.Option(
+            "--check-access",
+            help="External sources only: probe each download URL and set needs_token (one HEAD request per row).",
+        ),
+    ] = False,
     ctx: typer.Context = None,
 ):
     renderer = get_renderer()
+    if source != "installed":
+        _external_search(
+            renderer,
+            source=source,
+            text=text,
+            type_=type_,
+            base=base,
+            limit=limit,
+            allow_nsfw=allow_nsfw,
+            check_access=check_access,
+        )
+        return
     if type_ is not None:
         _reject_unsafe_path_segment(type_, kind="type", renderer=renderer)
     target = _resolve_and_stamp(renderer, where, command="models search", host=host, port=port)

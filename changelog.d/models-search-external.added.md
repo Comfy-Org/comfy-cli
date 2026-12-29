@@ -1,0 +1,1 @@
+- `comfy models search --source civitai|hf|external --text "<style>"` finds public models you do not have yet, each with a `download_url` for `comfy model download --url`; `--base` filters on one base family across providers and `--check-access` marks downloads that need a Civitai token.
