@@ -7,7 +7,8 @@ on:
       - "comfy_cli/**"
       - "tests/e2e/**"
       - "tests/comfy_cli/command/test_jobs_pid_alive.py"
-      - "!.github/**"
+      - "tests/comfy_cli/jobs/test_jobs.py"
+      - ".github/workflows/build-and-test.yml"
       - "!.coveragerc"
       - "!.gitignore"
   pull_request:
@@ -17,7 +18,8 @@ on:
       - "comfy_cli/**"
       - "tests/e2e/**"
       - "tests/comfy_cli/command/test_jobs_pid_alive.py"
-      - "!.github/**"
+      - "tests/comfy_cli/jobs/test_jobs.py"
+      - ".github/workflows/build-and-test.yml"
       - "!.coveragerc"
       - "!.gitignore"
 
@@ -61,6 +63,13 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}
         run: |
           uv run --locked --extra dev pytest tests/comfy_cli/command/test_jobs_pid_alive.py -v
+
+      - name: Test Cloud job listing and watch errors
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: >-
+          uv run --locked --extra dev pytest tests/comfy_cli/jobs/test_jobs.py
+          -k "ls_cloud or watch_cloud_failure" -v
 
       - name: Test model upload and resume
         env:
