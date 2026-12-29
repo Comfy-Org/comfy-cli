@@ -7,6 +7,7 @@ sibling submodules; nothing else should import from those directly so the
 patch surface stays stable.
 """
 
+import http.client
 import json
 import logging
 import shlex
@@ -2251,14 +2252,15 @@ def _submit_cloud_prompt(
             ),
         )
         raise typer.Exit(code=1) from e
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
         # `Client._request` converts only HTTP errors, so a refused connection,
         # a DNS failure or a timeout used to escape as `internal_error` ("report
         # this as a comfy-cli bug"). It is a network state, not a bug. Whether
         # the submit could have reached Cloud decides the next step: a refused
         # connection or an unresolvable host sent nothing, so re-running is
-        # safe; a timeout or a reset may have queued a paid job.
-        _emit_cloud_submit_unreachable(renderer, e, base_url=target.base_url)
+        # safe; a timeout, a reset or a truncated response (`IncompleteRead`,
+        # an `HTTPException`, not an `OSError`) may have queued a paid job.
+        _emit_cloud_submit_unreachable(renderer, e, base_url=target.base_url, project_id=target.project_id)
         raise typer.Exit(code=1) from e
     return submit
 
@@ -2274,14 +2276,21 @@ def _cloud_submit_never_sent(exc: BaseException) -> bool:
     return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
 
 
-def _emit_cloud_submit_unreachable(renderer, exc: BaseException, *, base_url: str) -> None:
+def _emit_cloud_submit_unreachable(
+    renderer, exc: BaseException, *, base_url: str, project_id: str | None = None
+) -> None:
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     never_sent = _cloud_submit_never_sent(exc)
     if never_sent:
         hint = "nothing was sent; check your network and `comfy cloud status`, then re-run"
     else:
+        # Ask the project the submit went to, not the default one, or an
+        # accepted job is missed and queued again.
+        ls_command = "comfy jobs ls --where cloud" + (
+            f" --cloud-project {shlex.quote(project_id)}" if project_id else ""
+        )
         hint = (
-            "the submit may have reached Comfy Cloud; check `comfy jobs ls --where cloud` "
+            f"the submit may have reached Comfy Cloud; check `{ls_command}` "
             "for this job before re-running, so it is not queued twice"
         )
     renderer.error(
