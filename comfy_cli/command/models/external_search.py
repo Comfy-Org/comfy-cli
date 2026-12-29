@@ -134,9 +134,12 @@ def _as_int(x: Any) -> int | None:
 
 _SHARD = re.compile(r"-\d{5}-of-\d{5}\.safetensors$")
 # Root-level companion files that sit beside a repo's main weights (FLUX.1-dev
-# ships ``ae.safetensors``, a VAE, next to ``flux1-dev.safetensors``).
+# ships ``ae.safetensors``, a VAE, next to ``flux1-dev.safetensors``). ``clip``
+# and ``t5`` must stand alone or be followed by a separator (``clip_l``,
+# ``t5xxl_fp16``), so ``clipart.safetensors`` is still a model.
 _COMPANION = re.compile(
-    r"^(ae|vae|.*[_.-]vae|text[_-]?encoder.*|clip.*|t5.*|diffusion_pytorch_model)\.safetensors$", re.I
+    r"^(ae|vae|.*[_.-]vae|text[_-]?encoder.*|clip([_.-].*)?|t5(xxl)?([_.-].*)?|diffusion_pytorch_model)\.safetensors$",
+    re.I,
 )
 
 
@@ -331,9 +334,13 @@ def check_access(hits: list[ExternalModelHit], *, deadline_s: float = _PROBE_DEA
     for h in todo:
         work.put(h)
     results: queue.SimpleQueue[tuple[ExternalModelHit, bool | None]] = queue.SimpleQueue()
+    end = time.monotonic() + deadline_s
+    stop = threading.Event()
 
     def worker() -> None:
-        while True:
+        # Check the shared deadline before each new probe, so queued probes are
+        # not sent after the caller has stopped reading results.
+        while not stop.is_set() and time.monotonic() < end:
             try:
                 h = work.get_nowait()
             except queue.Empty:
@@ -342,16 +349,18 @@ def check_access(hits: list[ExternalModelHit], *, deadline_s: float = _PROBE_DEA
 
     for _ in range(min(_PROBE_WORKERS, len(todo))):
         threading.Thread(target=worker, daemon=True).start()
-    end = time.monotonic() + deadline_s
-    for _ in todo:
-        left = end - time.monotonic()
-        if left <= 0:
-            break
-        try:
-            h, value = results.get(timeout=left)
-        except queue.Empty:
-            break
-        h.needs_token = value
+    try:
+        for _ in todo:
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                h, value = results.get(timeout=left)
+            except queue.Empty:
+                break
+            h.needs_token = value
+    finally:
+        stop.set()
 
 
 def _interleave(groups: list[list[ExternalModelHit]], limit: int) -> list[ExternalModelHit]:

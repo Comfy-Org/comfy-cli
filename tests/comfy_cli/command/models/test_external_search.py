@@ -254,6 +254,10 @@ def test_validation_error_carries_search_command(fetched, capsys):
         ("Qwen/Qwen-Image", ["text_encoder/model-00001-of-00004.safetensors", "transformer/a.safetensors"], None),
         ("x/ckpt", ["README.md", "model-00001-of-00002.safetensors", "my-ckpt.safetensors"], "my-ckpt.safetensors"),
         ("x/only-vae", ["vae.safetensors", "sdxl_vae.safetensors"], None),
+        # ``clip``/``t5`` companions need a separator; ``clipart`` is a model.
+        ("x/clipart-lora", ["clipart.safetensors"], "clipart.safetensors"),
+        ("x/t5-style", ["t5style.safetensors", "clip_l.safetensors", "t5xxl_fp16.safetensors"], "t5style.safetensors"),
+        ("x/enc", ["clip.safetensors", "clip_g.safetensors", "t5.safetensors", "t5-base.safetensors"], None),
     ],
 )
 def test_hf_pick_skips_companions_and_shards(repo, names, want):
@@ -273,6 +277,30 @@ def test_check_access_deadline_does_not_wait_for_a_hung_probe(monkeypatch):
     workers = [t for t in threading.enumerate() if t is not threading.current_thread() and t.is_alive()]
     assert all(t.daemon for t in workers if t.name.startswith("Thread-"))  # cannot hold interpreter exit
     release.set()
+
+
+def test_check_access_stops_queued_probes_after_deadline(monkeypatch):
+    import threading
+    import time
+
+    release = threading.Event()
+    calls: list[str] = []
+
+    def head(url, timeout=10.0):
+        calls.append(url)
+        release.wait(5)
+        return 200
+
+    monkeypatch.setattr(external_search, "_head_status", head)
+    hits = [
+        external_search.ExternalModelHit("civitai", str(i), "a", "lora", None, None, f"https://civitai.com/{i}", "p")
+        for i in range(external_search._PROBE_WORKERS * 3)
+    ]
+    external_search.check_access(hits, deadline_s=0.05)
+    release.set()
+    time.sleep(0.2)
+    # Only the probes already in flight at the deadline ran; the queue was not drained.
+    assert len(calls) <= external_search._PROBE_WORKERS
 
 
 @pytest.mark.parametrize("given", ["loras", "LoRA"])
