@@ -374,7 +374,19 @@ def test_budget_cap_says_credits_do_not_lift_it_and_when_it_resets():
 
 @pytest.mark.parametrize(
     "budget",
-    [None, {}, {"resets_at": "tomorrow"}, {"resets_at": 1798500000}, {"resets_at": "2027-13-45T99:00:00Z"}, "x"],
+    [
+        None,
+        {},
+        {"resets_at": "tomorrow"},
+        {"resets_at": 1798500000},
+        {"resets_at": "2027-13-45T99:00:00Z"},
+        "x",
+        # fromisoformat normalizes an out-of-range offset instead of rejecting it
+        {"resets_at": "2027-01-01T00:00:00+00:60"},
+        {"resets_at": "2027-01-01T00:00:00+24:00"},
+        # ``$`` alone would accept a trailing newline
+        {"resets_at": "2027-01-01T00:00:00Z\n"},
+    ],
 )
 def test_budget_cap_without_a_usable_reset_omits_the_time(budget):
     call = _emit_submit(_cap_body(budget), status=402)
@@ -382,6 +394,43 @@ def test_budget_cap_without_a_usable_reset_omits_the_time(budget):
     assert "resets_at" not in call["details"]
     assert "resets at" not in call["hint"]
     assert "not the credit balance" in call["hint"]
+
+
+def test_budget_cap_reset_keeps_a_four_digit_year():
+    call = _emit_submit(_cap_body({"resets_at": "0001-02-01T00:00:00Z"}), status=402)
+
+    assert call["details"]["resets_at"] == "0001-02-01T00:00:00Z"
+
+
+def test_budget_cap_reset_read_from_the_full_body_when_details_cut_it():
+    """``run``'s submit keeps 2000 chars in ``details.body``; ``budget`` can sit past the cut."""
+    import json
+
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    full = json.dumps(
+        {
+            "error": {"type": "PAYMENT_REQUIRED", "message": _CAP, "reason": "budget_exceeded"},
+            "pad": " " * 3000,
+            "budget": {"resets_at": "2027-01-01T00:00:00Z"},
+        }
+    )
+    renderer = _FakeRenderer()
+    emit_status_error(
+        renderer,
+        status=402,
+        retry_after=None,
+        operation="submit",
+        message="Cloud server rejected the workflow (HTTP 402)",
+        hint="check the workflow is valid",
+        details={"status": 402, "body": full[:2000]},
+        scope_body=full,
+        is_cloud=True,
+    )
+    call = renderer.calls[0]
+    assert call["details"]["resets_at"] == "2027-01-01T00:00:00Z"
+    assert "It resets at 2027-01-01T00:00:00Z" in call["hint"]
+    assert len(call["details"]["body"]) == 2000, "rendered body stays capped"
 
 
 def test_other_payment_refusals_keep_the_plan_hint():

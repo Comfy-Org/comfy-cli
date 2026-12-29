@@ -297,7 +297,10 @@ def _refusal_cause(details: dict) -> str | None:
 # in-app budget refusal: "budget", "contact a workspace owner", no name from
 # ``set_by``, and running jobs finish.
 BUDGET_EXCEEDED = "budget_exceeded"
-_RFC3339_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$")
+# ``fullmatch``, not ``$``: ``$`` also accepts a trailing newline. The offset is
+# range-checked here because ``fromisoformat`` normalizes ``+00:60`` instead of
+# rejecting it.
+_RFC3339_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,9})?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)")
 
 
 def _budget_resets_at(details: dict) -> str | None:
@@ -314,15 +317,18 @@ def _budget_resets_at(details: dict) -> str | None:
     raw = budget.get("resets_at")
     if not isinstance(raw, str) or len(raw) > 40:
         return None
-    m = _RFC3339_RE.match(raw)
+    m = _RFC3339_RE.fullmatch(raw)
     if not m:
         return None
     offset = "+00:00" if m.group(2) == "Z" else m.group(2)
     try:
-        instant = datetime.datetime.fromisoformat(m.group(1) + offset)
-    except ValueError:
+        instant = datetime.datetime.fromisoformat(m.group(1) + offset).astimezone(datetime.timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    return instant.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # ``isoformat`` keeps a four-digit year; ``strftime("%Y")`` drops the
+    # padding on some platforms, and the published value must match the
+    # pattern above.
+    return instant.replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
 
 
 def payment_required_error(
@@ -332,12 +338,15 @@ def payment_required_error(
     server_message: str | None,
     details: dict,
     cause: str | None = None,
+    full_body: str | None = None,
 ) -> dict:
     """The ``cloud_payment_required`` envelope fields for a plan refusal (402, or a legacy typed 429).
 
     ``cause`` is the body's ``error.reason``. When it is
     :data:`GOOGLE_SIGN_IN_REQUIRED` the hint names the sign-in, because the
     server's own message says only that a subscription is required.
+    ``full_body`` is the untruncated response body, read for
+    ``budget.resets_at`` because ``run``'s submit cuts ``details.body``.
     """
     label = f"HTTP {status}, {reason}" if reason else f"HTTP {status}"
     out_details = {**details, "status": status}
@@ -346,7 +355,7 @@ def payment_required_error(
     if cause:
         out_details["cause"] = cause
     if cause == BUDGET_EXCEEDED:
-        resets_at = _budget_resets_at(details)
+        resets_at = _budget_resets_at({"body": full_body if full_body is not None else details.get("body")})
         if resets_at:
             out_details["resets_at"] = resets_at
         hint = (
@@ -647,7 +656,9 @@ def emit_status_error(
                 envelope["code"] = "cloud_http_error"
             renderer.error(**envelope)
             return
-        renderer.error(**payment_required_error(operation, 402, *_typed_error(details), details, cause))
+        renderer.error(
+            **payment_required_error(operation, 402, *_typed_error(details), details, cause, full_body=scope_body)
+        )
         return
     if status == 403:
         # Same body source as the scope check: ``run``'s poll puts the body only
@@ -663,7 +674,9 @@ def emit_status_error(
         return
     reason, server_message = _typed_error(details)
     if reason in _LEGACY_429_PLAN_REFUSAL_TYPES:
-        renderer.error(**payment_required_error(operation, 429, reason, server_message, details, cause))
+        renderer.error(
+            **payment_required_error(operation, 429, reason, server_message, details, cause, full_body=scope_body)
+        )
         return
     renderer.error(**rate_limited_error(operation, retry_after, details, next_step=rate_limited_next_step))
 
