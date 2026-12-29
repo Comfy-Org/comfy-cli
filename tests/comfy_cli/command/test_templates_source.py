@@ -112,3 +112,49 @@ def test_background_refresh_child_inherits_the_source(monkeypatch):
     where_module.set_global_flag("cloud")
     assert templates_cmd._spawn_background_refresh() is True
     assert seen["COMFY_TEMPLATES_BASE_URL"] == "https://cloud.comfy.org/templates"
+
+
+def test_where_local_honors_the_saved_background_server(opened, monkeypatch):
+    import comfy_cli.host_port as host_port
+
+    monkeypatch.setattr(host_port, "resolve_host_port", lambda h, p: ("127.0.0.1", 8190))
+    where_module.set_global_flag("local")
+    templates_cmd._fetch_gallery()
+    assert opened == ["http://127.0.0.1:8190/templates/index.json"]
+
+
+def test_background_refresh_child_keeps_github_main(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(templates_cmd, "popen_detached", lambda argv, **kw: seen.update(kw["env"]))
+    monkeypatch.setenv("COMFY_WHERE", "cloud")
+    where_module.set_global_flag("deployment:dep-abc")
+    assert templates_cmd._spawn_background_refresh() is True
+    assert "COMFY_WHERE" not in seen and "COMFY_TEMPLATES_BASE_URL" not in seen
+
+
+def test_workflow_cached_before_an_index_refresh_is_refetched(monkeypatch):
+    """Rollback: the target served a newer graph, then rolled back. Once the index
+    is refreshed, `check`/`ls --runnable` must evaluate what the target serves now."""
+    import os
+    import time
+
+    monkeypatch.setenv("COMFY_CLOUD_BASE_URL", "https://cloud.comfy.org")
+    where_module.set_global_flag("cloud")
+    index = templates_cmd._cache_path()
+    wf = templates_cmd._template_workflow_cache_path("kandinsky")
+    wf.parent.mkdir(parents=True, exist_ok=True)
+    wf.write_bytes(b'{"nodes": [{"widgets_values": ["hann"]}]}')
+    old = time.time() - 3600
+    os.utime(wf, (old, old))
+    index.write_bytes(b"[]")  # index refreshed after the workflow was cached
+    fetched = []
+    monkeypatch.setattr(
+        templates_cmd,
+        "_fetch_template_workflow",
+        lambda name, **kw: fetched.append(name) or b'{"nodes": []}',
+    )
+    rows = [{"name": "kandinsky"}]
+    _row, workflow = templates_cmd._template_workflow("kandinsky", rows, refresh=False)
+    assert fetched == ["kandinsky"] and workflow == {"nodes": []}
+    batch = templates_cmd._batch_load_workflows(["kandinsky"], refresh=False)
+    assert batch["kandinsky"][0] == {"nodes": []}

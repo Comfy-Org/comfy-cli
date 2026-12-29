@@ -125,9 +125,12 @@ def _templates_base() -> str | None:
 
             return get_base_url().rstrip("/") + "/templates"
         if target is where_module.WhereTarget.LOCAL:
-            from comfy_cli.target import local_target
+            from comfy_cli.host_port import resolve_host_port
 
-            return local_target().base_url + "/templates"
+            # Same precedence as `run`/`templates run`: COMFY_LOCAL_URL >
+            # config.background > 127.0.0.1:8188 (host comes back bracketed).
+            host, port = resolve_host_port(None, None)
+            return f"http://{host}:{port}/templates"
     except Exception:  # noqa: BLE001 — a routing quirk must not break template browsing
         return None
     return None
@@ -442,6 +445,11 @@ def _spawn_background_refresh() -> bool:
     base = _templates_base()
     if base is not None:
         child_env[ENV_TEMPLATES_BASE_URL] = base
+    else:
+        # GitHub main was chosen (e.g. a global `--where deployment:<id>` over an
+        # inherited `COMFY_WHERE=cloud`); the child must not re-resolve to a target.
+        child_env.pop(ENV_TEMPLATES_BASE_URL, None)
+        child_env.pop("COMFY_WHERE", None)
 
     kwargs: dict[str, Any] = dict(
         stdout=subprocess.DEVNULL,
@@ -1550,6 +1558,22 @@ def _template_workflow_cache_path(name: str) -> Path:
     return _source_cache_dir() / "templates" / f"{safe_name}.json"
 
 
+def _cached_workflow_usable(cache_path: Path) -> bool:
+    """A cached per-template workflow is reused only while it is at least as new
+    as its source's gallery index. A refreshed index (every TTL, or after the
+    target ComfyUI rolled its template package back or forward) makes every older
+    workflow copy a miss, so ``check``/``ls --runnable`` never judge a graph the
+    target no longer serves."""
+    try:
+        wf_mtime = cache_path.stat().st_mtime
+    except OSError:
+        return False
+    try:
+        return wf_mtime >= _cache_path().stat().st_mtime
+    except OSError:
+        return True  # no index cached (e.g. --gallery <path>): keep the old behavior
+
+
 def _iter_workflow_nodes(wf: dict[str, Any]):
     """Yield every node dict in a UI-format workflow: top-level ``nodes`` first,
     then the nodes inside each subgraph *definition*.
@@ -1725,7 +1749,7 @@ def _template_workflow(
 
     cache_path = _template_workflow_cache_path(name)
     body: bytes | None = None
-    if not refresh and cache_path.exists():
+    if not refresh and _cached_workflow_usable(cache_path):
         try:
             body = cache_path.read_bytes()
         except OSError:
@@ -1919,7 +1943,7 @@ def _batch_load_workflows(names: list[str], *, refresh: bool) -> dict[str, tuple
     for name in names:
         cache_path = _template_workflow_cache_path(name)
         body: bytes | None = None
-        if not refresh and cache_path.exists():
+        if not refresh and _cached_workflow_usable(cache_path):
             try:
                 body = cache_path.read_bytes()
             except OSError:
