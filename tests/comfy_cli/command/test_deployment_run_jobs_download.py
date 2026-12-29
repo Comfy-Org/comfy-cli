@@ -418,6 +418,7 @@ class TestDeploymentJobsAndDownload:
         assert rc == 0, env
         assert env["where"] is None
         _assert_receipt(env["data"])
+        assert env["data"]["urls_need_credential"] is True
         out = tmp_path / "out"
         rc, env = _invoke(["--json", "download", "job-1", "--where", "deployment:dep-demo-001", "--out-dir", str(out)])
         assert rc == 0, env
@@ -698,3 +699,13 @@ def test_deployment_ls_reports_job_release_not_current_release(monkeypatch, rele
     rc, env = _invoke(["jobs", "ls", "--where", "deployment:dep-demo-001"])
     assert rc == 0
     assert env["data"]["jobs"][0]["release_id"] == (release or "unattested")
+
+
+def test_urls_need_credential_is_per_origin():
+    from comfy_cli.deploy_download import urls_need_credential
+
+    endpoint = "https://dep-demo-001.run.comfy.app"
+    assert urls_need_credential([f"{endpoint}/api/v2/outputs/out-1"], endpoint) is True
+    assert urls_need_credential(["https://storage.googleapis.com/b/o.png?sig=x"], endpoint) is False
+    assert urls_need_credential([], endpoint) is False
+    assert urls_need_credential(["http://insecure.example/o.png"], endpoint) is True

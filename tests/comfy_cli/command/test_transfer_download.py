@@ -1538,3 +1538,31 @@ class TestSignInTokenPerOutput:
 
         assert sent == ["test-api-key"] * 4
         assert stored.refreshing_reads == []
+
+
+class TestUrlOnly:
+    """`--url-only` says whether its links need the caller's credential."""
+
+    def _run_url_only(self, target, capsys) -> dict:
+        set_renderer(Renderer(mode=OutputMode.NDJSON, command="download"))
+        with patch("comfy_cli.command.transfer.resolve_target", return_value=target):
+            transfer.execute_download(PROMPT_ID, url_only=True)
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+        return json.loads(lines[-1])["data"]
+
+    def test_cloud_urls_need_credential_and_match_schema(self, fake_target, capsys):
+        import jsonschema
+
+        _write_state(fake_target, record=RECORD)
+        data = self._run_url_only(fake_target, capsys)
+        assert data["urls_need_credential"] is True
+        assert all("/api/view?" in u for u in data["urls"])
+        schema_path = Path(__file__).parents[3] / "comfy_cli" / "schemas" / "transfer.json"
+        jsonschema.Draft202012Validator(json.loads(schema_path.read_text())).validate(data)
+
+    def test_local_urls_do_not_need_credential(self, capsys):
+        local = Target(kind="local", base_url="http://127.0.0.1:8188", path_prefix="")
+        _write_state(local, record=RECORD)
+        data = self._run_url_only(local, capsys)
+        assert data["urls_need_credential"] is False
+        assert all(u.startswith("http://127.0.0.1:8188/view?") for u in data["urls"])
