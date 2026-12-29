@@ -1483,7 +1483,7 @@ def _hint_for_missing_local(prompt_id: str, default: str) -> str:
     return f"this prompt_id is tracked as a cloud job — try: comfy jobs status {prompt_id} --where cloud"
 
 
-def _server_confirms_no_record(host: str, port: int, prompt_id: str) -> bool:
+def _server_confirms_no_record(host: str, port: int, prompt_id: str, *, deadline: float | None = None) -> bool:
     """True only if both `/queue` and `/history` answered and neither knows `prompt_id`.
 
     `_snapshot` returns None for two very different things: the server has no
@@ -1495,10 +1495,24 @@ def _server_confirms_no_record(host: str, port: int, prompt_id: str) -> bool:
     equally careful here (it keeps a grace window before drawing the same
     conclusion), so this demands a positive confirmation rather than trusting
     an absence of evidence.
+
+    ``deadline`` (a ``time.monotonic()`` instant) bounds both requests: none is
+    started once it has passed, and each is capped to the time left, so the
+    check cannot outlive a caller's overall timeout. Out of time is "not
+    confirmed".
     """
+
+    def get_json(url: str) -> Any:
+        if deadline is None:
+            return _http_get_json(url)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("confirmation deadline expired")
+        return _http_get_json(url, timeout=min(10.0, remaining))
+
     try:
-        q = _http_get_json(f"http://{host}:{port}/queue")
-        hist = _http_get_json(f"http://{host}:{port}/history/{urllib.parse.quote(prompt_id, safe='')}")
+        q = get_json(f"http://{host}:{port}/queue")
+        hist = get_json(f"http://{host}:{port}/history/{urllib.parse.quote(prompt_id, safe='')}")
     except RuntimeError:
         return False
     if not isinstance(q, dict) or not isinstance(hist, dict):
@@ -2184,7 +2198,7 @@ def wait_cmd(
             and h is not None
             and p is not None
             and _state_file_for_local_target(pid, host=h, port=p) is None
-            and _server_confirms_no_record(h, p, pid)
+            and _server_confirms_no_record(h, p, pid, deadline=snapshot_deadline)
         ):
             local_absences[pid] = local_absences.get(pid, 0) + 1
             if local_absences[pid] >= _WAIT_LOCAL_NOT_FOUND_CONFIRMATIONS:

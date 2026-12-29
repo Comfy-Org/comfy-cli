@@ -4418,7 +4418,7 @@ def test_wait_cmd_local_unconfirmed_absence_keeps_waiting(monkeypatch, capsys):
     monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: True)
     monkeypatch.setattr(jobs_mod, "_snapshot", lambda *a, **kw: None)
     monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", lambda *a, **kw: None)
-    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda *a: False)
+    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda *a, **kw: False)
 
     code, env = _wait_json(capsys, ["flaky"], where="local", poll_interval=0.0, timeout=0.2)
 
@@ -4443,7 +4443,7 @@ def test_wait_cmd_local_single_absence_then_queued_is_not_not_found(monkeypatch,
     monkeypatch.setattr(jobs_mod, "_snapshot", snapshot)
     monkeypatch.setattr(jobs_mod, "_record_terminal_snapshot", lambda *a, **kw: None)
     monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", lambda *a, **kw: None)
-    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda *a: True)
+    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda *a, **kw: True)
 
     code, env = _wait_json(capsys, ["late"], where="local", poll_interval=0.0, timeout=30.0)
 
@@ -4461,12 +4461,31 @@ def test_wait_cmd_local_tracked_id_is_never_not_found(monkeypatch, capsys):
         "_state_file_for_local_target",
         lambda *a, **kw: SimpleNamespace(status="running", outputs=[], error=None),
     )
-    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda *a: True)
+    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda *a, **kw: True)
 
     code, env = _wait_json(capsys, ["tracked"], where="local", poll_interval=0.0, timeout=0.2)
 
     assert code == 1, env
     assert env["error"]["code"] == "wait_timeout"
+
+
+def test_server_confirms_no_record_honours_the_deadline(monkeypatch):
+    """No request starts once the deadline has passed; each is capped to the time left."""
+    timeouts = []
+
+    def get(url, *, timeout=10.0):
+        timeouts.append(timeout)
+        return {"queue_running": [], "queue_pending": []} if url.endswith("/queue") else {}
+
+    monkeypatch.setattr(jobs_mod, "_http_get_json", get)
+    now = jobs_mod.time.monotonic()
+    assert jobs_mod._server_confirms_no_record("h", 1, "p", deadline=now - 1) is False
+    assert timeouts == []
+    assert jobs_mod._server_confirms_no_record("h", 1, "p", deadline=now + 3) is True
+    assert len(timeouts) == 2 and all(0 < t <= 3 for t in timeouts)
+    timeouts.clear()
+    assert jobs_mod._server_confirms_no_record("h", 1, "p") is True
+    assert timeouts == [10.0, 10.0]
 
 
 def test_wait_cmd_local_server_down_untracked_id_fails_fast(monkeypatch, capsys):
