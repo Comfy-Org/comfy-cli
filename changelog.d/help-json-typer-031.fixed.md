@@ -1,1 +1,1 @@
-- `comfy --help --json` reports the element type of a repeatable option (e.g. `int`, `path`) again on typer 0.31, which renamed the flag it was read from.
+- Prepare `comfy --help-json` for Typer 0.31 by preserving element types for repeatable options. Supported Typer versions are unaffected.
