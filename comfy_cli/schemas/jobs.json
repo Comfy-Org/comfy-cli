@@ -63,6 +63,17 @@
       "pattern": "^(local|cloud|all|deployment:dep[-_][A-Za-z0-9_-]+)$",
       "description": "`jobs ls`: which state-file rows the listing includes — only those matching the resolved --where target, or \"all\" targets when `--all` (or `--orphaned`) was passed."
     },
+    "server": {
+      "type": "object",
+      "description": "`jobs ls`, local and cloud: whether the listing includes what the server knows. The rows from the state files are listed either way, so an unreachable server leaves the envelope `ok: true`, and a `count` of 0 means that nothing is queued only when `reachable` is true and `error` is null.",
+      "required": ["queried", "reachable", "error"],
+      "additionalProperties": true,
+      "properties": {
+        "queried": {"type": "boolean", "description": "False with `--local-only` and `--orphaned`, which skip the server."},
+        "reachable": {"type": ["boolean", "null"], "description": "Whether anything could be read from the server. Null when it was not queried."},
+        "error": {"type": ["string", "null"], "description": "Why not everything could be read from a local server: `server_not_running`, or `server_read_failed` for one that is running (with `reachable: true` when only the queue or only the history could be read)."}
+      }
+    },
     "elapsed_seconds": {"type": ["number", "null"]},
     "completed_nodes": {"type": "array", "items": {"type": "string"}},
     "client_id": {
