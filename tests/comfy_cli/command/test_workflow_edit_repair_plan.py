@@ -181,4 +181,65 @@ def test_two_creates_sharing_a_repair_key_send_no_plan():
 
     entries = [create(["52", "seed"]), create(["52", "seed", "other"])]
     ids = {"52.seed": {"input": "i", "links": [1]}}
-    assert promoted.plan_repair_payload({"nodes": []}, entries, ids) is None
+    assert promoted.plan_repair_payload({"nodes": []}, {}, entries, ids) is None
+
+
+def test_a_plan_whose_host_values_exceed_the_bounds_after_the_write_falls_back_to_ids(graph):
+    """``host_widgets_values`` is added after the local apply. If the plan
+    then pushes the finished op past the bounds, the op drops the plan so it
+    still replays here and on redelivery."""
+    pre = _load(FLUX)
+    big = "y" * 100_000
+    pre_inst = _node(pre, 56)
+    pre_inst["properties"]["proxyWidgets"].append(["missing", "prompt"])
+    pre_inst["widgets_values"] = [None] * 9 + [big]
+    post, op = workflow_ops.set_widget(copy.deepcopy(pre), graph, 56, "text", big)
+    assert "plan" not in op["promoted"]["repair"]
+    replayed = workflow_ops.apply_op(copy.deepcopy(pre), op, graph)
+    assert _node(replayed, 56)["widgets_values"] == _node(post, 56)["widgets_values"]
+    workflow_ops.apply_op(replayed, op, graph)
+
+
+def test_an_existing_backing_slot_fed_by_an_interior_link_sends_no_plan(graph):
+    """The local flush drops the incumbent interior link before it wires the
+    boundary link. The plan has no way to say that, so it is not sent."""
+    pre = _load(FLUX)
+    sg = _def_of(pre, _node(pre, 56))
+    seed = _inner(sg, 52)
+    seed.setdefault("inputs", []).append({"name": "seed", "type": "INT", "widget": {"name": "seed"}, "link": 999})
+    sg["links"].append({"id": 999, "origin_id": 51, "origin_slot": 0, "target_id": 52, "target_slot": 0, "type": "INT"})
+    _, op = workflow_ops.set_widget(copy.deepcopy(pre), graph, 56, "seed", 5)
+    assert "plan" not in op["promoted"]["repair"]
+
+
+def test_a_catalog_gap_entry_with_a_host_value_sends_no_plan(graph):
+    """The local flush stashes a still-pending entry's legacy value; the plan's
+    ``remaining`` carries bare tuples, so a host following it would lose it."""
+    pre = _load(FLUX)
+    inst = _node(pre, 56)
+    sg = _def_of(pre, inst)
+    sg["nodes"].append({"id": 77, "type": "NotInstalledNode", "inputs": [], "outputs": [], "widgets_values": ["v"]})
+    inst["properties"]["proxyWidgets"].append(["77", "mystery"])
+    inst["widgets_values"] = [None] * 9 + ["legacy"]
+    _, op = workflow_ops.set_widget(copy.deepcopy(pre), graph, 56, "seed", 5)
+    assert "plan" not in op["promoted"]["repair"]
+
+
+def test_a_skip_reports_the_quarantine_record_the_flush_keeps(graph):
+    """An entry already quarantined keeps its stored record in the local flush,
+    so the plan reports that record, not a freshly computed one."""
+    pre = _load(FLUX)
+    inst = _node(pre, 56)
+    inst["properties"]["proxyWidgetErrorQuarantine"] = [
+        {
+            "originalEntry": ["52", "control_after_generate"],
+            "reason": "older",
+            "attemptedAtVersion": 1,
+            "hostValue": "fixed",
+        }
+    ]
+    post, op = workflow_ops.set_widget(copy.deepcopy(pre), graph, 56, "seed", 5)
+    assert op["promoted"]["repair"]["plan"]["skipped"] == [
+        {"entry": ["52", "control_after_generate"], "reason": "older", "host_value": "fixed"}
+    ]
+    _matches_local_flush(post, op)
