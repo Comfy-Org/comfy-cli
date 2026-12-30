@@ -2026,9 +2026,11 @@ from `object_info`. So every `set_widget` that attaches `promoted.repair`
   host held one.
 * `remaining[]`: preview exposures and catalog-gap entries left pending.
 
-**No plan.** A plan holding a `primitiveBypass` entry (several boundary
-links), a nested-instance source, or an entry whose resolved node or widget
-differs from its tuple keeps the ids-only payload. The host refuses that op
+**No plan.** These cases keep the ids-only payload: a plan holding a
+`primitiveBypass` entry (several boundary links), a nested-instance source,
+an entry whose resolved node or widget differs from its tuple, two create
+entries that share a `<node>.<widget>` key (and so one id pair), or a plan that
+would push the op past the payload bounds (§20). The host refuses that op
 whole. It never stores a repair that differs from the one this applier writes.
 
 **Replay.** `apply_op` here still runs the flush from the live document and

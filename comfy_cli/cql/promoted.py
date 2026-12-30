@@ -2021,7 +2021,7 @@ def plan_repair_payload(sg: dict, plan: list, ids: dict[str, dict]) -> dict | No
     with the reason) or ``remaining`` (left pending).
 
     ``None`` when the plan holds a repair the host's plan shape does not
-    describe, so the op keeps the ids-only payload and the host refuses it
+    describe (or two create entries share a repair key), so the op keeps the ids-only payload and the host refuses it
     whole (``promoted_repair_unresolved``) instead of storing a different
     repair than :func:`flush_proxy_migration` writes here: a primitive
     bypass (several boundary links), a nested instance source (the slot is
@@ -2033,6 +2033,7 @@ def plan_repair_payload(sg: dict, plan: list, ids: dict[str, dict]) -> dict | No
     skipped: list[dict] = []
     remaining: list[list] = []
     appended: dict[str, int] = {}
+    created_keys: set[str] = set()
     for e in plan:
         original = [str(x) for x in e.original]
         if e.plan == PLAN_PRIMITIVE:
@@ -2049,6 +2050,12 @@ def plan_repair_payload(sg: dict, plan: list, ids: dict[str, dict]) -> dict | No
         else:  # createSubgraphInput
             if e.source_input is not None or original[:2] != [str(e.source_node), str(e.widget)]:
                 return None
+            if e.key in created_keys:
+                # ``plan_repair_ids`` mints one id pair per key, so two tuples
+                # that differ only in the disambiguator would share an input
+                # id and a link: no plan describes that flush.
+                return None
+            created_keys.add(e.key)
             minted = ids[e.key]
             if e.slot_index is None:
                 source = _inner_node(sg, e.source_node)

@@ -1828,6 +1828,20 @@ def _bool_combo_option(port, value: Any) -> str | None:
     return next(o for o in opts if o.lower() == want)
 
 
+def _drop_unbounded_repair_plan(op: dict) -> None:
+    """Keep the ids-only repair when ``promoted.repair.plan`` would push the op
+    past the payload bounds. A skipped entry's host value rides in the plan, and
+    a value that big would refuse the whole write here. The doc host refuses an
+    ids-only repair whole, which is no worse than before the plan existed."""
+    repair = (op.get("promoted") or {}).get("repair")
+    if not isinstance(repair, dict) or "plan" not in repair:
+        return
+    try:
+        _canonical_op(op)
+    except ValueError:
+        del repair["plan"]
+
+
 def _set_widget_impl(
     workflow: dict,
     graph,
@@ -1949,6 +1963,7 @@ def _set_widget_impl(
         )
         if warnings:
             op["warnings"] = warnings
+        _drop_unbounded_repair_plan(op)
         workflow = apply_op(workflow, op, graph)
         # Captured before the enrichment below mutates ``op``: it is how
         # ``_rebind_op_digest`` recognizes the ledger entry as this call's own.
