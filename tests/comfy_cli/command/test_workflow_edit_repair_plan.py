@@ -1,13 +1,12 @@
 """``promoted.repair.plan``: the resolved migration a legacy ``proxyWidgets``
 repair carries, so a doc host can apply the declaration and the value together.
 
-comfy-multi-player's applier (ADR-OPS-WIDGET-0041, FRONT-5168) refuses a
+comfy-multi-player's applier (its promoted-repair contract) refuses a
 promoted write whose ``repair`` holds only ``ids``
 (``promoted_repair_unresolved``): it cannot know the socket type or which
 legacy entries have a backing slot. comfy-cli resolves both in
 ``plan_proxy_migration``, so it sends that plan. ``_host_accepts`` below
 restates the host's checks so a drift between the two shows up here.
-https://github.com/Comfy-Org/comfy-multi-player/pull/315
 """
 
 from __future__ import annotations
@@ -55,7 +54,7 @@ def _key(entry: list) -> str:
 
 
 def _host_accepts(pre: dict, op: dict) -> None:
-    """The checks comfy-multi-player 315 runs before it writes a repair, on
+    """The checks comfy-multi-player's applier runs before it writes a repair, on
     the document as the host holds it BEFORE the op (no local flush)."""
     repair = op["promoted"]["repair"]
     plan = repair["plan"]

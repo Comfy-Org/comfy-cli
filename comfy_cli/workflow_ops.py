@@ -1870,7 +1870,7 @@ def _set_widget_impl(
             ids = _promoted.plan_repair_ids(list(target.segments), plan)
             promoted_meta["repair"] = {"entry": list(entry.original), "ids": ids}
             # The resolved plan, so a doc host applies the declaration with
-            # the value (comfy-multi-player ADR-OPS-WIDGET-0041); it refuses
+            # the value (comfy-multi-player's promoted-repair contract); it refuses
             # an ids-only repair as promoted_repair_unresolved.
             resolved = _promoted.plan_repair_payload(sg, plan, ids)
             if resolved is not None:

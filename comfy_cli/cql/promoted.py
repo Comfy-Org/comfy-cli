@@ -2010,7 +2010,8 @@ def plan_repair_ids(instance_path: list, plan: list) -> dict[str, dict]:
 
 def plan_repair_payload(sg: dict, plan: list, ids: dict[str, dict]) -> dict | None:
     """``promoted.repair.plan``: the resolved migration a doc host applies
-    together with the value (comfy-multi-player ADR-OPS-WIDGET-0041).
+    together with the value (comfy-multi-player's promoted-repair
+    contract).
 
     ``sg`` is the definition BEFORE the flush; ``plan`` is
     :func:`plan_proxy_migration` over it and ``ids`` is

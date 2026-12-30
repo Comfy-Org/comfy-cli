@@ -2008,8 +2008,7 @@ warning, the replay and the refusals.
 
 ## 30. Amendment v1.21 — 2026-12-30 (`promoted.repair` carries the resolved plan)
 
-A doc host on comfy-multi-player's ADR-OPS-WIDGET-0041
-(https://github.com/Comfy-Org/comfy-multi-player/pull/315) applies a legacy
+A doc host on comfy-multi-player's promoted-repair contract applies a legacy
 `proxyWidgets` repair together with the host value, and refuses a repair that
 carries only `ids` (`promoted_repair_unresolved`). It cannot rebuild the
 migration itself: the socket type and which entries have a backing slot come
@@ -2034,7 +2033,7 @@ whole. It never stores a repair that differs from the one this applier writes.
 
 **Replay.** `apply_op` here still runs the flush from the live document and
 ignores `plan`, so an op with or without it replays the same. A doc host on a
-pin before ADR-OPS-WIDGET-0041 ignores `repair`, so sending `plan` is
+pin before that contract ignores `repair`, so sending `plan` is
 harmless there.
 
 **No change to §§2-8.** No op kind was added, removed, or re-scoped;
