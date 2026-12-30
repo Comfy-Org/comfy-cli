@@ -592,6 +592,16 @@ def cloud_project_refused_error(
     )
 
 
+def cloud_unauthorized_error(details: dict, *, next_step: str | None = None) -> dict:
+    """A rejected credential does not establish whether an accepted job failed."""
+    return {
+        "code": "cloud_unauthorized",
+        "message": "Comfy Cloud rejected the credential (HTTP 401)",
+        "hint": CLOUD_401_HINT + (f"; then {next_step}" if next_step else ""),
+        "details": details,
+    }
+
+
 def emit_status_error(
     renderer,
     *,
@@ -665,12 +675,7 @@ def emit_status_error(
         # wrong or revoked API key sent an agent off to edit a valid workflow.
         # ``Unauthenticated`` only covers a missing credential or a dead OAuth
         # refresh; a rejected API key arrives here.
-        renderer.error(
-            code="cloud_unauthorized",
-            message=message,
-            hint=CLOUD_401_HINT + (f"; then {unauthorized_next_step}" if unauthorized_next_step else ""),
-            details=details,
-        )
+        renderer.error(**cloud_unauthorized_error(details, next_step=unauthorized_next_step))
         return
     # Read from the whole body, like the scope check: ``run``'s poll carries it
     # only in ``scope_body`` and its submit truncates ``details.body``.
