@@ -3022,12 +3022,18 @@ class TestPollRateLimitedIsNotTerminal:
         monkeypatch.setattr(
             jobs_state_mod, "write", lambda state: writes.append((state.status, state.error)) or "/tmp/state.json"
         )
-        lines, _ = _cloud_capture(capsys, workflow_file, wait=True, timeout=5)
+        lines, exit_code = _cloud_capture(capsys, workflow_file, wait=True, timeout=5)
 
-        assert _envelope(lines)["error"]["code"] == "cloud_unauthorized"
+        assert exit_code == 1
+        rendered = _envelope(lines)["error"]
         status, error = writes[-1]
-        assert status == "error"
-        assert error["code"] == "cloud_unauthorized"
+        assert status not in jobs_state_mod.TERMINAL_STATUSES
+        assert error["code"] == rendered["code"] == "cloud_unauthorized"
+        assert error["details"] == rendered["details"] == {"status": 401, "prompt_id": "cloud-pid"}
+        assert error["hint"] == rendered["hint"]
+        assert "COMFY_CLOUD_API_KEY" in error["hint"]
+        assert "comfy jobs watch cloud-pid --where cloud" in error["hint"]
+        assert "do not re-run" in error["hint"]
 
     def test_poll_403_insufficient_scope_records_the_relogin_reason(self, monkeypatch, workflow_file, capsys):
         """The job record keeps the same re-login verdict the envelope renders."""

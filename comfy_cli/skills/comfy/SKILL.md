@@ -185,7 +185,7 @@ The most common error codes and what to do:
 |---|---|
 | `server_not_running` | `comfy launch` to start the local server, or switch to `--where cloud` |
 | `cloud_not_configured` | Ask the user to run `comfy cloud login` (opens browser, OAuth + PKCE) |
-| `cloud_unauthorized` | Your CLI session expired or token rejected *before submission*. Run `comfy cloud login` again. |
+| `cloud_unauthorized` | Replace or unset a rejected `COMFY_CLOUD_AUTH_TOKEN` or `COMFY_CLOUD_API_KEY` before signing in again. If polling failed after submission, use `comfy jobs watch <prompt_id> --where cloud` on the accepted job. Do not resubmit it. |
 | `transient_auth` | A cloud job died mid-run with "Unauthorized: Please login first to use this node" — server-side token expiry, NOT your login. Resubmit the same workflow; do NOT re-login. |
 | `node_not_found` | Read `details.close_matches` — pick the closest match and re-run |
 
