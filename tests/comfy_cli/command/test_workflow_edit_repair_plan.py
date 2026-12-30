@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from comfy_cli import workflow_ops
+from comfy_cli.cql import promoted
 from comfy_cli.cql.engine import Graph
 
 _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
@@ -153,3 +154,31 @@ def test_primitive_bypass_sends_no_plan(graph):
     _, op = workflow_ops.set_widget(_load(RECOMPOSER), graph, 143, "resolution", "1K")
     assert "plan" not in op["promoted"]["repair"]
     assert op["promoted"]["repair"]["ids"]
+
+
+def test_a_plan_too_large_for_the_op_bounds_falls_back_to_ids(graph):
+    """A skipped entry's host value rides in the plan. When that would push the
+    op past the payload bounds, the write keeps the ids-only repair instead of
+    failing locally. The host refuses that op whole, as before this plan."""
+    pre = _load(FLUX)
+    inst = _node(pre, 56)
+    inst["properties"]["proxyWidgets"].append(["missing", "prompt"])
+    inst["widgets_values"] = [None] * 9 + ["x" * 270_000]
+    _, op = workflow_ops.set_widget(copy.deepcopy(pre), graph, 56, "seed", 5)
+    assert "plan" not in op["promoted"]["repair"]
+    assert op["promoted"]["repair"]["ids"]
+
+
+def test_two_creates_sharing_a_repair_key_send_no_plan():
+    """``plan_repair_ids`` mints one id pair per ``<node>.<widget>``, so two
+    tuples that differ only in the disambiguator would share an input id and
+    a link: no plan can describe the flush that follows."""
+
+    def create(original):
+        return promoted.LegacyEntry(
+            original, 0, "52", "seed", None, promoted.PLAN_CREATE, name="seed", type="INT", slot_index=0
+        )
+
+    entries = [create(["52", "seed"]), create(["52", "seed", "other"])]
+    ids = {"52.seed": {"input": "i", "links": [1]}}
+    assert promoted.plan_repair_payload({"nodes": []}, entries, ids) is None
