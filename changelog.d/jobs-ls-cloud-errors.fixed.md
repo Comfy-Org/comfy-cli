@@ -1,0 +1,1 @@
+- `comfy jobs ls --where cloud` now exits non-zero when you are not signed in (it printed the `cloud_not_configured` error and exited 0), and reports a rejected credential (401/403), a server error or a non-JSON reply as a classified error instead of an `internal_error` crash with a traceback.

@@ -161,8 +161,9 @@ def _type_from_descriptor(td: Any) -> dict[str, Any]:
     if _descriptor_flag(td, "is_tuple") and args:
         return {"type": "<" + " ".join(_element_type_name(td, a) for a in args) + ">"}
     # ``multiple`` options carry a ``list[...]`` annotation; the click path
-    # reported the element type, so unwrap to it.
-    if _descriptor_flag(td, "is_list") and args:
+    # reported the element type, so unwrap to it. typer 0.31 renamed the flag
+    # ``is_list`` -> ``is_variadic``; read either.
+    if (_descriptor_flag(td, "is_list") or _descriptor_flag(td, "is_variadic")) and args:
         return {"type": _element_type_name(td, args[0])}
     return {"type": _element_type_name(td, td.annotation)}
 
