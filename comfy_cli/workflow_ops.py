@@ -1828,6 +1828,20 @@ def _bool_combo_option(port, value: Any) -> str | None:
     return next(o for o in opts if o.lower() == want)
 
 
+def _drop_unbounded_repair_plan(op: dict) -> None:
+    """Keep the ids-only repair when ``promoted.repair.plan`` would push the op
+    past the payload bounds. A skipped entry's host value rides in the plan, and
+    a value that big would refuse the whole write here. The doc host refuses an
+    ids-only repair whole, which is no worse than before the plan existed."""
+    repair = (op.get("promoted") or {}).get("repair")
+    if not isinstance(repair, dict) or "plan" not in repair:
+        return
+    try:
+        _canonical_op(op)
+    except ValueError:
+        del repair["plan"]
+
+
 def _set_widget_impl(
     workflow: dict,
     graph,
@@ -1867,10 +1881,14 @@ def _set_widget_impl(
             # from the interior widget the repair will link.
             entry = target.repair
             plan = _promoted.plan_proxy_migration(workflow, instance, graph, defs)
-            promoted_meta["repair"] = {
-                "entry": list(entry.original),
-                "ids": _promoted.plan_repair_ids(list(target.segments), plan),
-            }
+            ids = _promoted.plan_repair_ids(list(target.segments), plan)
+            promoted_meta["repair"] = {"entry": list(entry.original), "ids": ids}
+            # The resolved plan, so a doc host applies the declaration with
+            # the value (comfy-multi-player's promoted-repair contract); it refuses
+            # an ids-only repair as promoted_repair_unresolved.
+            resolved = _promoted.plan_repair_payload(sg, instance, plan, ids)
+            if resolved is not None:
+                promoted_meta["repair"]["plan"] = resolved
             pi = entry.as_promoted_input(sg)
             old = _promoted.entry_effective_value(workflow, sg, entry, graph, defs)
         else:
@@ -1906,9 +1924,11 @@ def _set_widget_impl(
             # over an op that would not have written anything structural.
             # https://github.com/Comfy-Org/comfy-cli/pull/1168#discussion_r4623941911
             if any(e.repairable for e in plan):
-                promoted_meta["repair"] = {
-                    "ids": _promoted.plan_repair_ids(list(target.segments), plan),
-                }
+                ids = _promoted.plan_repair_ids(list(target.segments), plan)
+                promoted_meta["repair"] = {"ids": ids}
+                resolved = _promoted.plan_repair_payload(sg, instance, plan, ids)
+                if resolved is not None:
+                    promoted_meta["repair"]["plan"] = resolved
         inner_type, port = _engine.promoted_source_port(sg, pi, defs, graph)
         box_port = _engine.promoted_box_port(pi, widget)
         if box_port is None:
@@ -1943,6 +1963,7 @@ def _set_widget_impl(
         )
         if warnings:
             op["warnings"] = warnings
+        _drop_unbounded_repair_plan(op)
         workflow = apply_op(workflow, op, graph)
         # Captured before the enrichment below mutates ``op``: it is how
         # ``_rebind_op_digest`` recognizes the ledger entry as this call's own.
@@ -1961,6 +1982,8 @@ def _set_widget_impl(
         # resolution is the pre-fork sibling, not the written one.
         written = _engine._resolve_node_path(workflow, list(target.segments), _engine._subgraph_defs_by_id(workflow))
         op["promoted"]["host_widgets_values"] = _promoted.host_widgets_values(written)
+        # Again with the host array in: the finished op must still replay.
+        _drop_unbounded_repair_plan(op)
         _rebind_op_digest(workflow, op, applied_digest)
         return workflow, op
     if target.kind == "legacy_primitive":
