@@ -1867,10 +1867,14 @@ def _set_widget_impl(
             # from the interior widget the repair will link.
             entry = target.repair
             plan = _promoted.plan_proxy_migration(workflow, instance, graph, defs)
-            promoted_meta["repair"] = {
-                "entry": list(entry.original),
-                "ids": _promoted.plan_repair_ids(list(target.segments), plan),
-            }
+            ids = _promoted.plan_repair_ids(list(target.segments), plan)
+            promoted_meta["repair"] = {"entry": list(entry.original), "ids": ids}
+            # The resolved plan, so a doc host applies the declaration with
+            # the value (comfy-multi-player ADR-OPS-WIDGET-0041); it refuses
+            # an ids-only repair as promoted_repair_unresolved.
+            resolved = _promoted.plan_repair_payload(sg, plan, ids)
+            if resolved is not None:
+                promoted_meta["repair"]["plan"] = resolved
             pi = entry.as_promoted_input(sg)
             old = _promoted.entry_effective_value(workflow, sg, entry, graph, defs)
         else:
@@ -1906,9 +1910,11 @@ def _set_widget_impl(
             # over an op that would not have written anything structural.
             # https://github.com/Comfy-Org/comfy-cli/pull/1168#discussion_r4623941911
             if any(e.repairable for e in plan):
-                promoted_meta["repair"] = {
-                    "ids": _promoted.plan_repair_ids(list(target.segments), plan),
-                }
+                ids = _promoted.plan_repair_ids(list(target.segments), plan)
+                promoted_meta["repair"] = {"ids": ids}
+                resolved = _promoted.plan_repair_payload(sg, plan, ids)
+                if resolved is not None:
+                    promoted_meta["repair"]["plan"] = resolved
         inner_type, port = _engine.promoted_source_port(sg, pi, defs, graph)
         box_port = _engine.promoted_box_port(pi, widget)
         if box_port is None:

@@ -2008,6 +2008,73 @@ def plan_repair_ids(instance_path: list, plan: list) -> dict[str, dict]:
     return out
 
 
+def plan_repair_payload(sg: dict, plan: list, ids: dict[str, dict]) -> dict | None:
+    """``promoted.repair.plan``: the resolved migration a doc host applies
+    together with the value (comfy-multi-player ADR-OPS-WIDGET-0041).
+
+    ``sg`` is the definition BEFORE the flush; ``plan`` is
+    :func:`plan_proxy_migration` over it and ``ids`` is
+    :func:`plan_repair_ids`. Every ``proxyWidgets`` entry lands in exactly
+    one of ``declarations`` (a new input, its one boundary link and its
+    backing slot), ``consumed`` (already linked), ``skipped`` (quarantined,
+    with the reason) or ``remaining`` (left pending).
+
+    ``None`` when the plan holds a repair the host's plan shape does not
+    describe, so the op keeps the ids-only payload and the host refuses it
+    whole (``promoted_repair_unresolved``) instead of storing a different
+    repair than :func:`flush_proxy_migration` writes here: a primitive
+    bypass (several boundary links), a nested instance source (the slot is
+    named for the projecting input), or an entry whose resolved widget or
+    node differs from the tuple.
+    """
+    declarations: list[dict] = []
+    consumed: list[list] = []
+    skipped: list[dict] = []
+    remaining: list[list] = []
+    appended: dict[str, int] = {}
+    for e in plan:
+        original = [str(x) for x in e.original]
+        if e.plan == PLAN_PRIMITIVE:
+            return None
+        if e.plan == PLAN_PREVIEW or (e.plan == PLAN_QUARANTINE and e.catalog_unresolvable):
+            remaining.append(original)
+        elif e.plan == PLAN_QUARANTINE:
+            skip: dict = {"entry": original, "reason": str(e.reason)}
+            if e.host_value is not UNSET:
+                skip["host_value"] = e.host_value
+            skipped.append(skip)
+        elif e.plan == PLAN_ALREADY_LINKED:
+            consumed.append(original)
+        else:  # createSubgraphInput
+            if e.source_input is not None or original[:2] != [str(e.source_node), str(e.widget)]:
+                return None
+            minted = ids[e.key]
+            if e.slot_index is None:
+                source = _inner_node(sg, e.source_node)
+                count = len((source or {}).get("inputs") or [])
+                slot = count + appended.get(e.source_node, 0)
+                appended[e.source_node] = appended.get(e.source_node, 0) + 1
+            else:
+                slot = e.slot_index
+            new_input: dict = {"id": minted["input"], "name": str(e.name), "type": str(e.type)}
+            if e.label is not None:
+                new_input["label"] = e.label
+            declarations.append(
+                {
+                    "entry": original,
+                    "input": new_input,
+                    "links": [minted["links"][0]],
+                    "backing": {
+                        "node": str(e.source_node),
+                        "slot": slot,
+                        "widget": str(e.widget),
+                        "create": e.slot_index is None,
+                    },
+                }
+            )
+    return {"declarations": declarations, "consumed": consumed, "skipped": skipped, "remaining": remaining}
+
+
 def _remove_link(sg: dict, link_id: Any) -> None:
     link = next((x for x in sg.get("links") or [] if isinstance(x, dict) and x.get("id") == link_id), None)
     if link is None:

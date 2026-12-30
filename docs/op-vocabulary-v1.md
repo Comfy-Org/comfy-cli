@@ -2005,3 +2005,39 @@ is now a `shape_mismatch` error.
 `FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched.
 `tests/comfy_cli/test_bounding_box_widget_edit.py` pins the minted value, the
 warning, the replay and the refusals.
+
+## 30. Amendment v1.21 — 2026-12-30 (`promoted.repair` carries the resolved plan)
+
+A doc host on comfy-multi-player's ADR-OPS-WIDGET-0041
+(https://github.com/Comfy-Org/comfy-multi-player/pull/315) applies a legacy
+`proxyWidgets` repair together with the host value, and refuses a repair that
+carries only `ids` (`promoted_repair_unresolved`). It cannot rebuild the
+migration itself: the socket type and which entries have a backing slot come
+from `object_info`. So every `set_widget` that attaches `promoted.repair`
+(§14.4 and §25) now also attaches `promoted.repair.plan`, the outcome of
+`plan_proxy_migration` for that instance, read before the flush:
+
+* `declarations[]`: each `createSubgraphInput` entry, with `entry` (the
+  `proxyWidgets` tuple), `input {id, name, type, label?}`, `links` (its one
+  boundary link) and `backing {node, slot, widget, create}`. `input.id` and the
+  link equal `ids[<node>.<widget>]`. `create` is true when the flush appends the
+  slot, at the node's input count plus earlier appends to that node.
+* `consumed[]`: `alreadyLinked` entries.
+* `skipped[]`: quarantined entries, with `reason` and `host_value` when the
+  host held one.
+* `remaining[]`: preview exposures and catalog-gap entries left pending.
+
+**No plan.** A plan holding a `primitiveBypass` entry (several boundary
+links), a nested-instance source, or an entry whose resolved node or widget
+differs from its tuple keeps the ids-only payload. The host refuses that op
+whole. It never stores a repair that differs from the one this applier writes.
+
+**Replay.** `apply_op` here still runs the flush from the live document and
+ignores `plan`, so an op with or without it replays the same. A doc host on a
+pin before ADR-OPS-WIDGET-0041 ignores `repair`, so sending `plan` is
+harmless there.
+
+**No change to §§2-8.** No op kind was added, removed, or re-scoped;
+`FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched.
+`tests/comfy_cli/command/test_workflow_edit_repair_plan.py` pins the plan
+against the host's checks and against the local flush.

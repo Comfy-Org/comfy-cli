@@ -144,9 +144,7 @@ def test_plan_replays_to_the_same_document(graph):
     applied, op = workflow_ops.set_widget(copy.deepcopy(pre), graph, 56, "seed", 5)
     replayed = workflow_ops.apply_op(copy.deepcopy(pre), op, graph)
     strip = ("_applied_ops", "_applied_op_digests", "_widget_stamps")
-    assert {k: v for k, v in replayed.items() if k not in strip} == {
-        k: v for k, v in applied.items() if k not in strip
-    }
+    assert {k: v for k, v in replayed.items() if k not in strip} == {k: v for k, v in applied.items() if k not in strip}
 
 
 def test_primitive_bypass_sends_no_plan(graph):
