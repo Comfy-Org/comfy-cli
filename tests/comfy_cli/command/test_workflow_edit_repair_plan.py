@@ -243,3 +243,17 @@ def test_a_skip_reports_the_quarantine_record_the_flush_keeps(graph):
         {"entry": ["52", "control_after_generate"], "reason": "older", "host_value": "fixed"}
     ]
     _matches_local_flush(post, op)
+
+
+def test_a_quarantine_record_with_a_non_string_tuple_is_not_the_kept_record(graph):
+    """The flush matches records by exact tuple, so ``[52, ...]`` is not the
+    record for ``["52", ...]`` and the plan reports the fresh one."""
+    pre = _load(FLUX)
+    inst = _node(pre, 56)
+    inst["properties"]["proxyWidgetErrorQuarantine"] = [
+        {"originalEntry": [52, "control_after_generate"], "reason": "older", "attemptedAtVersion": 1}
+    ]
+    post, op = workflow_ops.set_widget(copy.deepcopy(pre), graph, 56, "seed", 5)
+    assert op["promoted"]["repair"]["plan"]["skipped"] == [
+        {"entry": ["52", "control_after_generate"], "reason": "missingSubgraphInput"}
+    ]
