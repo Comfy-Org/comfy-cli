@@ -1341,6 +1341,7 @@ class TestUploadOutlastsTheToken:
         )
 
         assert rc == 1 and env["error"]["code"] == "cloud_unauthorized"
+        assert "COMFY_CLOUD_API_KEY" in env["error"]["hint"]
         assert signed_in.forced == 0
         assert len(storage.puts) == 1 and cloud.paths().count(_COMPLETE_1) == 1
 

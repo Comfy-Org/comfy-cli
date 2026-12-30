@@ -43,7 +43,7 @@ _MAX_SCOPE_BODY_BYTES = 64 * 1024
 # job, so pointing the user straight at re-login would be a misleading
 # remediation. Send them to the server's own explanation instead.
 _UNAUTHORIZED_HINTS = {
-    401: "re-run `comfy cloud login`",
+    401: CLOUD_401_HINT,
     403: "re-run `comfy cloud login` if your session expired; otherwise check `details.body` — the server may be denying access to this resource",
 }
 
