@@ -2829,6 +2829,7 @@ class TestCloudRateLimited:
         assert exit_code == 1
         err = _envelope(lines)["error"]
         assert err["code"] == "cloud_unauthorized"
+        assert "comfy cloud set-key --key <KEY>" in err["hint"]
         assert "workflow is valid" not in err["hint"]
         assert "COMFY_CLOUD_API_KEY" in err["hint"]
         # An env credential outranks a stored sign-in, so login alone cannot fix it.

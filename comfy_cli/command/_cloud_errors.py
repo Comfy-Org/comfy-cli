@@ -593,7 +593,7 @@ def cloud_project_refused_error(
 _CLOUD_401_HINT = (
     "Comfy Cloud rejected the credential: if COMFY_CLOUD_AUTH_TOKEN or COMFY_CLOUD_API_KEY is set, replace or "
     "unset it (either outranks a stored sign-in, so `comfy cloud login` cannot fix it); otherwise replace a "
-    "stored API key with `comfy cloud set-key` or run `comfy cloud login`"
+    "stored API key with `comfy cloud set-key --key <KEY>` or run `comfy cloud login`"
 )
 
 
