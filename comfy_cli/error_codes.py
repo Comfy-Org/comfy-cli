@@ -25,6 +25,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+CLOUD_401_HINT = (
+    "Comfy Cloud rejected the credential: if COMFY_CLOUD_AUTH_TOKEN or COMFY_CLOUD_API_KEY is set, replace or "
+    "unset it (either outranks a stored sign-in, so `comfy cloud login` cannot fix it); otherwise replace a "
+    "stored API key with `comfy cloud set-key --key <KEY>` or run `comfy cloud login`"
+)
+
+
 CODE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
@@ -439,7 +446,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "cloud_unauthorized",
         "Cloud rejected the bearer token or API key (missing / expired / invalid / revoked). A rejected "
         "`COMFY_CLOUD_API_KEY` or stored key gets it too, not `cloud_http_error`.",
-        "run `comfy cloud login`",
+        CLOUD_401_HINT,
     ),
     ErrorCode(
         "cloud_http_error",

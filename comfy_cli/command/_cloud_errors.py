@@ -27,6 +27,8 @@ import urllib.error
 
 import typer
 
+from comfy_cli.error_codes import CLOUD_401_HINT
+
 # Cap on the server error body we surface in ``details.body``. ``base_url`` is
 # env-configurable, so a hostile or misbehaving endpoint must not be able to
 # OOM the CLI with an unbounded error response.
@@ -590,13 +592,6 @@ def cloud_project_refused_error(
     )
 
 
-_CLOUD_401_HINT = (
-    "Comfy Cloud rejected the credential: if COMFY_CLOUD_AUTH_TOKEN or COMFY_CLOUD_API_KEY is set, replace or "
-    "unset it (either outranks a stored sign-in, so `comfy cloud login` cannot fix it); otherwise replace a "
-    "stored API key with `comfy cloud set-key --key <KEY>` or run `comfy cloud login`"
-)
-
-
 def emit_status_error(
     renderer,
     *,
@@ -673,7 +668,7 @@ def emit_status_error(
         renderer.error(
             code="cloud_unauthorized",
             message=message,
-            hint=_CLOUD_401_HINT + (f"; then {unauthorized_next_step}" if unauthorized_next_step else ""),
+            hint=CLOUD_401_HINT + (f"; then {unauthorized_next_step}" if unauthorized_next_step else ""),
             details=details,
         )
         return
