@@ -2029,8 +2029,12 @@ from `object_info`. So every `set_widget` that attaches `promoted.repair`
 **No plan.** These cases keep the ids-only payload: a plan holding a
 `primitiveBypass` entry (several boundary links), a nested-instance source,
 an entry whose resolved node or widget differs from its tuple, two create
-entries that share a `<node>.<widget>` key (and so one id pair), or a plan that
-would push the op past the payload bounds (§20). The host refuses that op
+entries that share a `<node>.<widget>` key (and so one id pair), an existing
+backing slot fed by an interior link (the flush drops it), a catalog-gap entry
+holding a value (the flush stashes it), or a plan that would push the op past
+the payload bounds (§20), checked before the local apply and again once
+`host_widgets_values` is in. A skipped entry that is already quarantined reports
+the record the flush keeps. The host refuses that op
 whole. It never stores a repair that differs from the one this applier writes.
 
 **Replay.** `apply_op` here still runs the flush from the live document and

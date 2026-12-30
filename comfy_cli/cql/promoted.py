@@ -2008,12 +2008,12 @@ def plan_repair_ids(instance_path: list, plan: list) -> dict[str, dict]:
     return out
 
 
-def plan_repair_payload(sg: dict, plan: list, ids: dict[str, dict]) -> dict | None:
+def plan_repair_payload(sg: dict, instance: dict, plan: list, ids: dict[str, dict]) -> dict | None:
     """``promoted.repair.plan``: the resolved migration a doc host applies
     together with the value (comfy-multi-player's promoted-repair
     contract).
 
-    ``sg`` is the definition BEFORE the flush; ``plan`` is
+    ``sg`` and ``instance`` are the definition and host BEFORE the flush; ``plan`` is
     :func:`plan_proxy_migration` over it and ``ids`` is
     :func:`plan_repair_ids`. Every ``proxyWidgets`` entry lands in exactly
     one of ``declarations`` (a new input, its one boundary link and its
@@ -2021,7 +2021,9 @@ def plan_repair_payload(sg: dict, plan: list, ids: dict[str, dict]) -> dict | No
     with the reason) or ``remaining`` (left pending).
 
     ``None`` when the plan holds a repair the host's plan shape does not
-    describe (or two create entries share a repair key), so the op keeps the ids-only payload and the host refuses it
+    describe (or two create entries share a repair key, an existing backing
+    slot is fed by an interior link the flush drops, or a catalog-gap entry
+    holds a value the flush stashes), so the op keeps the ids-only payload and the host refuses it
     whole (``promoted_repair_unresolved``) instead of storing a different
     repair than :func:`flush_proxy_migration` writes here: a primitive
     bypass (several boundary links), a nested instance source (the slot is
@@ -2034,16 +2036,31 @@ def plan_repair_payload(sg: dict, plan: list, ids: dict[str, dict]) -> dict | No
     remaining: list[list] = []
     appended: dict[str, int] = {}
     created_keys: set[str] = set()
+    # The flush keeps an existing record for an already-quarantined tuple, so
+    # the plan reports that record (``appendQuarantine`` dedupes by tuple).
+    kept = {
+        tuple(str(x) for x in q["originalEntry"]): q
+        for q in (instance.get("properties") or {}).get(QUARANTINE_PROPERTY) or []
+        if isinstance(q, dict) and isinstance(q.get("originalEntry"), list)
+    }
     for e in plan:
         original = [str(x) for x in e.original]
         if e.plan == PLAN_PRIMITIVE:
             return None
+        if e.plan == PLAN_QUARANTINE and e.catalog_unresolvable and e.host_value is not UNSET:
+            return None  # the flush stashes this value; ``remaining`` has no place for it
         if e.plan == PLAN_PREVIEW or (e.plan == PLAN_QUARANTINE and e.catalog_unresolvable):
             remaining.append(original)
         elif e.plan == PLAN_QUARANTINE:
-            skip: dict = {"entry": original, "reason": str(e.reason)}
-            if e.host_value is not UNSET:
-                skip["host_value"] = e.host_value
+            record = kept.get(tuple(original))
+            if record is not None:
+                skip = {"entry": original, "reason": str(record.get("reason"))}
+                if "hostValue" in record:
+                    skip["host_value"] = record["hostValue"]
+            else:
+                skip = {"entry": original, "reason": str(e.reason)}
+                if e.host_value is not UNSET:
+                    skip["host_value"] = e.host_value
             skipped.append(skip)
         elif e.plan == PLAN_ALREADY_LINKED:
             consumed.append(original)
@@ -2063,6 +2080,11 @@ def plan_repair_payload(sg: dict, plan: list, ids: dict[str, dict]) -> dict | No
                 slot = count + appended.get(e.source_node, 0)
                 appended[e.source_node] = appended.get(e.source_node, 0) + 1
             else:
+                source = _inner_node(sg, e.source_node)
+                slots = (source or {}).get("inputs") or []
+                existing = slots[e.slot_index] if 0 <= e.slot_index < len(slots) else None
+                if isinstance(existing, dict) and existing.get("link") is not None:
+                    return None  # the flush drops the incumbent interior link; the plan cannot say so
                 slot = e.slot_index
             new_input: dict = {"id": minted["input"], "name": str(e.name), "type": str(e.type)}
             if e.label is not None:

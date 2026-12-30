@@ -1886,7 +1886,7 @@ def _set_widget_impl(
             # The resolved plan, so a doc host applies the declaration with
             # the value (comfy-multi-player's promoted-repair contract); it refuses
             # an ids-only repair as promoted_repair_unresolved.
-            resolved = _promoted.plan_repair_payload(sg, plan, ids)
+            resolved = _promoted.plan_repair_payload(sg, instance, plan, ids)
             if resolved is not None:
                 promoted_meta["repair"]["plan"] = resolved
             pi = entry.as_promoted_input(sg)
@@ -1926,7 +1926,7 @@ def _set_widget_impl(
             if any(e.repairable for e in plan):
                 ids = _promoted.plan_repair_ids(list(target.segments), plan)
                 promoted_meta["repair"] = {"ids": ids}
-                resolved = _promoted.plan_repair_payload(sg, plan, ids)
+                resolved = _promoted.plan_repair_payload(sg, instance, plan, ids)
                 if resolved is not None:
                     promoted_meta["repair"]["plan"] = resolved
         inner_type, port = _engine.promoted_source_port(sg, pi, defs, graph)
@@ -1982,6 +1982,8 @@ def _set_widget_impl(
         # resolution is the pre-fork sibling, not the written one.
         written = _engine._resolve_node_path(workflow, list(target.segments), _engine._subgraph_defs_by_id(workflow))
         op["promoted"]["host_widgets_values"] = _promoted.host_widgets_values(written)
+        # Again with the host array in: the finished op must still replay.
+        _drop_unbounded_repair_plan(op)
         _rebind_op_digest(workflow, op, applied_digest)
         return workflow, op
     if target.kind == "legacy_primitive":
