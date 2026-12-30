@@ -2038,10 +2038,13 @@ def plan_repair_payload(sg: dict, instance: dict, plan: list, ids: dict[str, dic
     created_keys: set[str] = set()
     # The flush keeps an existing record for an already-quarantined tuple, so
     # the plan reports that record (``appendQuarantine`` dedupes by tuple).
+    # Exact tuples only, as the flush compares them.
     kept = {
-        tuple(str(x) for x in q["originalEntry"]): q
+        tuple(q["originalEntry"]): q
         for q in (instance.get("properties") or {}).get(QUARANTINE_PROPERTY) or []
-        if isinstance(q, dict) and isinstance(q.get("originalEntry"), list)
+        if isinstance(q, dict)
+        and isinstance(q.get("originalEntry"), list)
+        and all(isinstance(x, str) for x in q["originalEntry"])
     }
     for e in plan:
         original = [str(x) for x in e.original]
@@ -2052,7 +2055,7 @@ def plan_repair_payload(sg: dict, instance: dict, plan: list, ids: dict[str, dic
         if e.plan == PLAN_PREVIEW or (e.plan == PLAN_QUARANTINE and e.catalog_unresolvable):
             remaining.append(original)
         elif e.plan == PLAN_QUARANTINE:
-            record = kept.get(tuple(original))
+            record = kept.get(tuple(e.original)) if all(isinstance(x, str) for x in e.original) else None
             if record is not None:
                 skip = {"entry": original, "reason": str(record.get("reason"))}
                 if "hostValue" in record:
