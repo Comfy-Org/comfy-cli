@@ -4592,7 +4592,7 @@ def test_wait_cmd_cloud_id_missing_briefly_then_completes(monkeypatch, capsys):
 
     def snap(pid, **kw):
         calls["n"] += 1
-        return None if calls["n"] < 3 else {"prompt_id": pid, "status": "completed", "outputs": []}
+        return kw["missing"] if calls["n"] < 3 else {"prompt_id": pid, "status": "completed", "outputs": []}
 
     monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
     monkeypatch.setattr(jobs_mod, "_cloud_status_snapshot", snap)
@@ -4602,6 +4602,7 @@ def test_wait_cmd_cloud_id_missing_briefly_then_completes(monkeypatch, capsys):
     code, env = _wait_json(capsys, ["fresh"], where="cloud", poll_interval=1.0, timeout=100000.0)
 
     assert code == 0, env
+    assert 0 < clock["t"] < jobs_mod._WAIT_CLOUD_NOT_FOUND_GRACE_S
     assert env["data"]["jobs"][0]["status"] == "completed"
 
 
@@ -7207,4 +7208,14 @@ def test_wait_retries_transient_state_read_with_server_down(monkeypatch, capsys)
     reads = iter([state, None, state])
     monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", lambda *a, **kw: next(reads))
     code, env = _wait_json(capsys, ["tracked"], where="local", poll_interval=0, timeout=2)
+    assert code == 0, env
+
+
+def test_wait_cloud_tracked_job_survives_404_grace(monkeypatch, capsys):
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+    monkeypatch.setattr(jobs_mod, "_WAIT_CLOUD_NOT_FOUND_GRACE_S", 0)
+    monkeypatch.setattr(jobs_mod.jobs_state, "read", lambda pid: SimpleNamespace(prompt_id=pid, where="cloud"))
+    replies = iter([jobs_mod._WAIT_CLOUD_404, {"status": "completed"}])
+    monkeypatch.setattr(jobs_mod, "_cloud_status_snapshot", lambda *a, **kw: next(replies))
+    code, env = _wait_json(capsys, ["paid"], where="cloud", poll_interval=0, timeout=2)
     assert code == 0, env

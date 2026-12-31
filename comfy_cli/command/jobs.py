@@ -2259,6 +2259,18 @@ def wait_cmd(
         if snap is _WAIT_CLOUD_404:
             first_miss = cloud_missing_since.setdefault(pid, time.monotonic())
             if time.monotonic() - first_miss >= _WAIT_CLOUD_NOT_FOUND_GRACE_S:
+                # A receipt is evidence of submission even during a long
+                # replication delay. Do not invite a duplicate paid run.
+                try:
+                    record = jobs_state.read(pid)
+                    if record is None and jobs_state.state_path(pid).exists():
+                        return None  # unreadable receipt
+                except OSError:
+                    return None
+                except ValueError:
+                    record = None  # not a valid state file name
+                if record is not None and record.prompt_id == pid and record.where == "cloud":
+                    return None
                 return {"prompt_id": pid, "status": _WAIT_NOT_FOUND}
             return None
         if snap is not None:
