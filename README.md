@@ -208,8 +208,10 @@ Comfy provides commands that allow you to easily run the installed ComfyUI.
   `export COMFY_LOCAL_URL=http://127.0.0.1:8189`
 
   - Accepts `http://host:port`, `host:port`, or `http://host` (the port
-    defaults to `8188`; the scheme is optional and, if present, must be
-    `http`). IPv6 literals are bracketed: `COMFY_LOCAL_URL=http://[::1]:8189`.
+    defaults to `8188`; the scheme is optional and may be `http` or `https`).
+    A path prefix is kept for a ComfyUI behind a reverse proxy, as in
+    `https://proxy:8443/comfyui`. IPv6 literals are bracketed:
+    `COMFY_LOCAL_URL=http://[::1]:8189`.
   - Honored by `comfy env`, `comfy run`, `comfy jobs`, `comfy upload`/`download`,
     `comfy nodes`, and every other local-targeting command, so `comfy env`'s
     "Comfy Server Running" line now probes and reports the resolved address.
@@ -217,6 +219,13 @@ Comfy provides commands that allow you to easily run the installed ComfyUI.
     `COMFY_LOCAL_URL`, then a comfy-cli-launched background server, then the
     `127.0.0.1:8188` default. A malformed value is ignored with a one-line
     stderr warning rather than breaking the command.
+  - A proxy that needs a header to pass requests through can be given one with
+    `COMFY_LOCAL_HEADERS`, a JSON object of header names to string values:
+    `export COMFY_LOCAL_HEADERS='{"X-Api-Key": "<key>"}'`. The headers go on
+    local HTTP requests and websocket handshakes. A header comfy-cli sets
+    itself (such as `Content-Type` or `Comfy-Usage-Source`) keeps comfy-cli's
+    value. A value that is not a JSON object of strings is ignored with a
+    one-line warning that never prints the values.
 
 - to run ComfyUI with a specific pull request:
 

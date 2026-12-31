@@ -1,0 +1,139 @@
+"""Tests for ``COMFY_LOCAL_HEADERS``: extra headers on local ComfyUI requests (#1412)."""
+
+from __future__ import annotations
+
+import json
+import urllib.request
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+import comfy_cli.local_address as la
+from comfy_cli.local_address import (
+    ENV_LOCAL_HEADERS,
+    add_local_headers,
+    local_headers,
+    local_ws_headers,
+    merge_local_headers,
+)
+
+
+@pytest.fixture(autouse=True)
+def _clear_warned():
+    la._warned.clear()
+    yield
+    la._warned.clear()
+
+
+def _env(value):
+    return {ENV_LOCAL_HEADERS: value}
+
+
+def test_unset_and_blank_give_no_headers():
+    assert local_headers({}) == {}
+    assert local_headers(_env("  ")) == {}
+
+
+def test_object_of_strings_is_used():
+    v = json.dumps({"X-Api-Key": "s3cret", "User-Agent": "my-agent/1.0"})
+    assert local_headers(_env(v)) == {"X-Api-Key": "s3cret", "User-Agent": "my-agent/1.0"}
+
+
+@pytest.mark.parametrize(
+    "value,problem",
+    [
+        ("{not json", "not valid JSON"),
+        ('["X-Api-Key"]', "not a JSON object"),
+        ('{"X-Api-Key": 5}', "is not a string"),
+        ('{"Bad Name": "v"}', "invalid header name"),
+        ('{"X-Api-Key": "a\\r\\nX-Evil: 1"}', "line break"),
+    ],
+)
+def test_invalid_value_warns_once_and_is_ignored_without_echoing_values(value, problem, capsys):
+    assert local_headers(_env(value)) == {}
+    assert local_headers(_env(value)) == {}
+    err = capsys.readouterr().err
+    assert err.count("warning: ignoring COMFY_LOCAL_HEADERS") == 1
+    assert problem in err
+    assert "X-Evil" not in err
+
+
+def test_cli_header_wins_case_insensitively():
+    env = _env(json.dumps({"content-type": "text/plain", "X-Api-Key": "k"}))
+    merged = merge_local_headers({"Content-Type": "application/json"}, env=env)
+    assert merged == {"Content-Type": "application/json", "X-Api-Key": "k"}
+
+
+def test_add_local_headers_keeps_request_own_headers():
+    env = _env(json.dumps({"comfy-usage-source": "spoof", "X-Api-Key": "k"}))
+    req = urllib.request.Request("http://127.0.0.1:8188/prompt")
+    req.add_header("Comfy-Usage-Source", "comfy-cli")
+    add_local_headers(req, env=env)
+    assert req.get_header("Comfy-usage-source") == "comfy-cli"
+    assert req.get_header("X-api-key") == "k"
+
+
+def test_ws_headers_format():
+    assert local_ws_headers(_env(json.dumps({"X-Api-Key": "k"}))) == ["X-Api-Key: k"]
+    assert local_ws_headers({}) == []
+
+
+def test_jobs_http_get_json_sends_the_headers(monkeypatch):
+    from comfy_cli.command import jobs
+
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, json.dumps({"X-Api-Key": "k"}))
+    seen = {}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout):
+        seen["key"] = req.get_header("X-api-key")
+        return _Resp()
+
+    with (
+        patch.object(jobs, "plain_urlopen", side_effect=fake_urlopen),
+        patch.object(jobs, "read_capped", return_value=b"{}"),
+    ):
+        assert jobs._http_get_json("http://127.0.0.1:8188/queue") == {}
+    assert seen["key"] == "k"
+
+
+def test_server_probe_sends_the_headers(monkeypatch):
+    from comfy_cli import env_checker
+
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, json.dumps({"X-Api-Key": "k"}))
+    resp = MagicMock(status_code=200)
+    with patch("requests.get", return_value=resp) as get:
+        assert env_checker.check_comfy_server_running(8188, "127.0.0.1")
+    assert get.call_args.kwargs["headers"] == {"X-Api-Key": "k"}
+
+
+def test_run_websocket_sends_the_headers(monkeypatch):
+    from comfy_cli.command.run.execution import WorkflowExecution
+
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, json.dumps({"X-Api-Key": "k"}))
+    ex = WorkflowExecution.__new__(WorkflowExecution)
+    ex.borrowed_client_id = False
+    ex.host, ex.port, ex.client_id, ex.timeout = "127.0.0.1", 8188, "cid", 5
+    ws = MagicMock()
+    with patch("comfy_cli.command.run.WebSocket", return_value=ws):
+        ex.connect()
+    assert ws.connect.call_args.kwargs["header"] == ["X-Api-Key: k"]
+
+
+def test_preflight_object_info_sends_the_headers(monkeypatch):
+    from comfy_cli.command.run import preflight
+
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, json.dumps({"X-Api-Key": "k"}))
+    resp = MagicMock()
+    resp.__enter__.return_value.read.return_value = b"{}"
+    with patch.object(preflight, "plain_urlopen", return_value=resp) as op:
+        preflight.fetch_object_info("127.0.0.1", 8188, 5)
+    req = op.call_args[0][0]
+    assert req.full_url == "http://127.0.0.1:8188/object_info"
+    assert req.get_header("X-api-key") == "k"

@@ -27,6 +27,7 @@ rather than raised, so a typo in the env var can't hard-break every command.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -260,6 +261,79 @@ def local_ws_url(host: str, port: int, path: str, *, env: Mapping[str, str] | No
     if base.startswith("https://"):
         return "wss://" + base[len("https://") :] + path
     return "ws://" + base[len("http://") :] + path
+
+
+ENV_LOCAL_HEADERS = "COMFY_LOCAL_HEADERS"
+
+# RFC 9110 field-name token characters.
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def local_headers(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Extra headers for local ComfyUI requests, from ``COMFY_LOCAL_HEADERS``.
+
+    The value is a JSON object of header name to string value, for a reverse
+    proxy that needs e.g. an API key to pass a request through. Unset or blank
+    gives ``{}``. A value that is not a JSON object of strings, or that holds an
+    invalid header name or a CR/LF in a value, is ignored whole with one stderr
+    warning, like a malformed ``COMFY_LOCAL_URL``. The warning names the
+    problem, never the header values: they are usually credentials.
+    """
+    e = env if env is not None else os.environ
+    raw = e.get(ENV_LOCAL_HEADERS)
+    if not raw or not raw.strip():
+        return {}
+    problem = None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed, problem = None, "not valid JSON"
+    if problem is None and not isinstance(parsed, dict):
+        problem = "not a JSON object"
+    if problem is None:
+        for name, value in parsed.items():
+            if not _HEADER_NAME_RE.match(name):
+                problem = f"invalid header name {name!r}"
+            elif not isinstance(value, str):
+                problem = f"value for {name!r} is not a string"
+            elif "\r" in value or "\n" in value or "\0" in value:
+                problem = f"value for {name!r} contains a line break"
+            if problem:
+                break
+    if problem is not None:
+        key = ENV_LOCAL_HEADERS + "\0" + raw
+        if key not in _warned:
+            _warned.add(key)
+            print(f"warning: ignoring {ENV_LOCAL_HEADERS}: {problem}", file=sys.stderr)
+        return {}
+    return dict(parsed)
+
+
+def merge_local_headers(
+    headers: Mapping[str, str] | None = None, *, env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """``COMFY_LOCAL_HEADERS`` merged under ``headers``: a name the CLI sets wins, case-insensitively."""
+    own = dict(headers or {})
+    taken = {k.lower() for k in own}
+    merged = {k: v for k, v in local_headers(env).items() if k.lower() not in taken}
+    merged.update(own)
+    return merged
+
+
+def add_local_headers(req, *, env: Mapping[str, str] | None = None):
+    """Attach ``COMFY_LOCAL_HEADERS`` to a ``urllib.request.Request`` without overriding its own headers.
+
+    Call it after the CLI has set its headers. Returns ``req`` for chaining.
+    """
+    for name, value in local_headers(env).items():
+        if not req.has_header(name.capitalize()):
+            req.add_header(name, value)
+    return req
+
+
+def local_ws_headers(env: Mapping[str, str] | None = None) -> list[str]:
+    """``COMFY_LOCAL_HEADERS`` as the ``["Name: value", ...]`` list ``websocket-client`` takes as ``header=``."""
+    return [f"{name}: {value}" for name, value in local_headers(env).items()]
 
 
 # ``[scheme://]userinfo@`` — the userinfo (with an optional ``:password``) is

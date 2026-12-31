@@ -335,9 +335,11 @@ def _probe_local_server(host: str, port: int) -> str:
 
     try:
         # ``host`` arrives already bracketed from _resolve_watch_target.
-        from comfy_cli.local_address import local_base_url
+        from comfy_cli.local_address import local_base_url, local_headers
 
-        resp = requests.get(f"{local_base_url(host, port)}/history?max_items=1", timeout=_PROBE_TIMEOUT_S)
+        resp = requests.get(
+            f"{local_base_url(host, port)}/history?max_items=1", headers=local_headers(), timeout=_PROBE_TIMEOUT_S
+        )
     except requests.exceptions.Timeout:
         # Listed before ConnectionError: ConnectTimeout subclasses both, and a
         # timeout is never evidence that nothing is listening.
