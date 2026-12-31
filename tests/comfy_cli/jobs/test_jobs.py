@@ -4413,6 +4413,7 @@ def test_wait_cmd_local_id_the_server_disowns_settles_not_found(monkeypatch, cap
     assert details["not_found"] == 1 and details["timed_out"] == 0
     assert details["jobs"] == [{"prompt_id": "nope", "status": "unknown", "ok": False, "reason": "not_found"}]
     assert details["elapsed_seconds"] < 5
+    assert details["elapsed_seconds"] >= 1
     assert confirms == ["nope", "nope"]
 
 

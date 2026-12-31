@@ -2074,9 +2074,8 @@ def _wait_fetch_snapshot(
 # the existing `unknown` status plus the additive `reason: "not_found"`, so the
 # closed `status` vocabulary of envelope/1 does not change.
 _WAIT_NOT_FOUND = "not_found"
-# Local ComfyUI enqueues synchronously, so an id it disowns twice in a row (on
-# both /queue and /history, with no state file tracking it) was never there.
-_WAIT_LOCAL_NOT_FOUND_CONFIRMATIONS = 2
+# Even a zero poll interval must leave time for a concurrent submit to enqueue.
+_WAIT_LOCAL_CONFIRM_DELAY_S = 1.0
 # Comfy Cloud can 404 a just-submitted job while it replicates, so a cloud id
 # settles as not found only after it has been missing this long.
 _WAIT_CLOUD_NOT_FOUND_GRACE_S = 60.0
@@ -2247,7 +2246,7 @@ def wait_cmd(
     deadline = start + timeout
     snapshot_deadline = time.monotonic() + max(0.0, timeout)
 
-    local_absences: dict[str, int] = {}
+    local_absences: dict[str, float] = {}
     cloud_missing_since: dict[str, float] = {}
 
     def fetch(pid: str) -> dict | None:
@@ -2283,18 +2282,16 @@ def wait_cmd(
         # A failed fetch is not an absence: only a server that answered both
         # /queue and /history without this id, for an id no state file tracks,
         # counts (the same bar `jobs status` sets before saying not found).
-        if (
-            server_up
-            and h is not None
-            and p is not None
-            and _state_file_for_local_target(pid, host=h, port=p) is None
-            and _server_confirms_no_record(h, p, pid, deadline=snapshot_deadline)
-        ):
-            local_absences[pid] = local_absences.get(pid, 0) + 1
-            if local_absences[pid] >= _WAIT_LOCAL_NOT_FOUND_CONFIRMATIONS:
-                return {"prompt_id": pid, "status": _WAIT_NOT_FOUND}
-        else:
-            local_absences.pop(pid, None)
+        if server_up and h is not None and p is not None and _state_file_for_local_target(pid, host=h, port=p) is None:
+            first = local_absences.get(pid)
+            if first is not None and time.monotonic() - first < _WAIT_LOCAL_CONFIRM_DELAY_S:
+                return None
+            if _server_confirms_no_record(h, p, pid, deadline=snapshot_deadline):
+                if first is not None:
+                    return {"prompt_id": pid, "status": _WAIT_NOT_FOUND}
+                local_absences[pid] = time.monotonic()
+                return None
+        local_absences.pop(pid, None)
         return None
 
     if renderer.is_pretty():
