@@ -200,7 +200,7 @@ Spec form:
 ```
 
 Minted op fields: `node_id`, `removed_links` (ids of every link incident to the
-node at mint time). An interior address such as `70/22` additionally carries
+node at mint time). An interior address such as `70:22` additionally carries
 the owner-instance `path` (`["70"]`); it is refused when the definition is
 shared by multiple live instances, or when the node is the source of a
 promoted widget (its host value would shift onto the wrong input). Replay
@@ -487,11 +487,14 @@ specs in the same batch reference the minted node by alias.
   structured-edit path maintains `last_node_id` / `last_link_id` as advisory
   high-water marks but never allocates from them; legacy frontend code may still
   allocate from the marks.
-* Subgraph-scoped ids: an interior node is addressed as `57:3` (the flattened
-  form the UI→API lowering mints and `validate` / server errors print) or
-  `57/3` (the edit-path form); both resolve to the same interior target. **Ops
-  must carry fully-scoped ids** — a bare interior id is meaningless at the top
-  level and is rejected, not guessed.
+* Subgraph-scoped ids: an interior node is addressed as `57:3` — the execution
+  ID, the one identity the UI→API lowering mints, `validate` and server errors
+  print, and every edit command takes (the pre-execution-ID `57/3` spelling is
+  still accepted on input, resolving to the same interior target). **Ops must
+  carry fully-scoped ids** — a bare interior id is meaningless at the top level
+  and is rejected, not guessed. The spelling is resolved against the document,
+  never by splitting on the separator: a raw id may itself contain one, and a
+  text two nodes share is refused rather than guessed (ADR-ADDRESSING-0026).
 * The frontend stable-ID reconciliation sets bit 41 for Agent-bound frontend
   ids and clears bit 40. Clearing bit 40 is what keeps them disjoint from
   `mint_id()` ids; bit 41 is not reserved from Agent random draws.
@@ -610,8 +613,9 @@ Current contract, pinned:
 * **`set_widget`, `connect`, and `disconnect` have subgraph-scoped forms.** For
   `set_widget`, three address forms are accepted and normalize to ONE write
   target: flat promoted (`57.text`, routed through the instance's
-  `proxyWidgets`), nested interior (`57/3.steps`), and the flattened UI→API
-  alias (`57:3.cfg`). The minted op carries the **resolved** `path` (e.g.
+  `proxyWidgets`), nested interior by execution ID (`57:3.steps`), and the
+  legacy slash spelling of the same (`57/3.cfg`). The minted op carries the
+  **resolved** `path` (e.g.
   `["57", "27"]`) plus `inner_widget`, so replay needs no proxyWidgets logic,
   and the LWW target is `("widget", ("57", "27"), "text")` — a flat-form and
   a nested-form concurrent write to the same interior widget converge under
@@ -629,8 +633,9 @@ Current contract, pinned:
   links plus their endpoint references. It refuses a shared definition rather
   than deleting from every instance, and refuses a node that backs a promoted
   widget. A later interior `set_widget` on the deleted node is a no-op (delete
-  wins). `add_node` still cannot address an interior location from the CLI
-  authoring surface.
+  wins). The CLI only adds nodes at the top level. An `add_node` batch spec
+  with a `path` key fails before the batch is saved. Use the ComfyUI editor
+  to add a node inside a subgraph.
 * An interior **widget** write to a shared definition forks the definition at
   apply time (`engine._isolate_shared_subgraph`): the definition is deep-copied
   under `"sg-" + sha256(def_id + "\x00" + instance_id)[:32]` — deterministic,
@@ -998,7 +1003,7 @@ repair** — only the written index is under the register, so two concurrent
 writes carrying different tails settle the tail by apply order (an accepted
 limitation: a truncated replica is no longer left truncated). The register is
 the ordinary `("widget", node_id, widget)` (§11.2 string identity), so the flat
-address and the interior address that backs it (`57/13.width`, which the
+address and the interior address that backs it (`57:13.width`, which the
 minting side redirects to the host — `redirected_from` records the given
 address, informational) share one register. The host-write register and an
 interior `path` register for the interior widget behind the same promotion
@@ -1910,3 +1915,134 @@ carries the string, and no op minted at this version does.
 `FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched.
 `tests/comfy_cli/test_op_vocabulary_contract.py` pins the minted value, the
 warning, the replay and the refusals.
+
+## 28. Amendment v1.19 — 2026-12-16 (`add_node`: `agent_note` marks a note an agent wrote)
+
+### 28.1 The field
+
+An agent that leaves notes on a canvas needs to tell its own notes from the
+ones a person wrote: it keeps its own current and leaves a person's alone. The
+node carries no record of who added it, so the `add_node` spec gains one
+optional key for the annotation types of §18:
+
+```json
+{"op": "add_node", "class_type": "MarkdownNote", "text": "what I built", "agent_note": true}
+```
+
+* `agent_note` (bool, default `false`). When `true`, the minted node stores
+  `properties.agent_note = true`. `op.node` is authoritative for replay (§8.5),
+  so the mark reaches every replica with the node; no replica needs to know the
+  key.
+* A non-bool value is `ValueError` at mint time, and so is `agent_note: true`
+  on any class outside `AUTHORABLE_VIRTUAL_NODE_TYPES`, including a non-string
+  `class_type` (batch: aborts atomically, `applied_count == 0`, §4).
+* `false` or absent mints the node exactly as §18 does, with `properties == {}`.
+* `comfy workflow notes` reports `agent_note` on every note: `true` only when
+  `properties.agent_note` is the boolean `true`.
+
+**No change to §§2-8.** No op kind was added, removed, or re-scoped;
+`FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched. The mark is a
+node property, not an op. `tests/comfy_cli/command/test_add_node_virtual_notes.py`
+pins the mark and its refusals; `tests/comfy_cli/command/test_workflow_notes.py`
+pins the report.
+
+## 29. Amendment v1.20 — 2026-12-28 (a BOUNDING_BOX widget is minted as the object)
+
+Producers send a `BOUNDING_BOX` widget value, such as ImageCropV2's
+`crop_region`, as JSON text of the box or as a list `[x, y, width, height]`.
+§1.3 wrote either as sent. The node reads only an object
+(`crop_region.get("x", 0)`), so the job then failed on the server with an
+`AttributeError`.
+
+**The rule.** On a `BOUNDING_BOX` widget, two values are rewritten at mint
+time, like the other §1.3 rewrites:
+
+* JSON text that holds a flat object with `x`, `y`, `width` and `height` as
+  numbers is minted as that object. No key may hold a non-finite number, an
+  object or a list, so the stored box is valid JSON and nests no deeper than an
+  op may carry (§20).
+* A list of exactly four finite numbers is minted as
+  `{"x": a, "y": b, "width": c, "height": d}`, in that order, the order
+  ComfyUI's `PrimitiveBoundingBox` takes them.
+
+The op carries a `normalized_value` warning with the same keys as the other
+§1.3 rewrites: `code`, `field`, `message`, `from` (the value sent) and `to`
+(the object). An object is minted as given, with no warning.
+
+**Refused.** Every other value on a `BOUNDING_BOX` widget is a shape mismatch,
+at mint and at replay, with a message naming the widget and the object it
+takes, `<widget>: expected BOUNDING_BOX, an object {x, y, width, height}, got
+<type> <value>`. That covers a list of box objects, a number, a boolean, text
+that is not JSON of a box and a list that is not four numbers. Union types that
+include `BOUNDING_BOX`, such as `BOUNDING_BOX,ARRAY,STRING`, are unchanged:
+those inputs take a list or text by design.
+
+**Not promised.** The rule fixes the value's shape only. A fractional
+coordinate is kept, and the node's slice still fails on it. A `BOUNDING_BOX`
+fed by a link never passes through an edit.
+
+**Replay.** `apply_op` applies the same rewrite, a promoted host write (§14.1)
+included, so an op that still carries the text or the list lands as the
+object. Replay adds no warning. A promoted input, at mint and at replay, is judged by
+the subgraph input's declared type alone, never the source's schema, so a
+replica with no catalog decides as one with it does. The note and the message
+name the input as the host shows it. An op carrying a refused value, minted by an
+older producer, is rejected at replay where it applied before, and the
+document is left unchanged: the node fails on that value whenever it runs.
+
+**Mixed versions.** Every op minted at this version carries the object, which
+every receiver writes the same way. An older op that carries the text or the
+list replays as the object here and as sent on a receiver that has not adopted
+this amendment, so two such replicas disagree on that widget until its next
+write. Replicas that share one op stream move to this version together, once
+no older op is still in flight.
+
+**`validate`.** A saved text or four-number box is not reported, since a node
+that never runs does not fail on it. A saved number or text that is not a box
+is now a `shape_mismatch` error.
+
+**No change to §§2-8.** No op kind was added, removed, or re-scoped;
+`FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched.
+`tests/comfy_cli/test_bounding_box_widget_edit.py` pins the minted value, the
+warning, the replay and the refusals.
+
+## 30. Amendment v1.21 — 2026-12-30 (`promoted.repair` carries the resolved plan)
+
+A doc host on comfy-multi-player's promoted-repair contract applies a legacy
+`proxyWidgets` repair together with the host value, and refuses a repair that
+carries only `ids` (`promoted_repair_unresolved`). It cannot rebuild the
+migration itself: the socket type and which entries have a backing slot come
+from `object_info`. So every `set_widget` that attaches `promoted.repair`
+(§14.4 and §25) now also attaches `promoted.repair.plan`, the outcome of
+`plan_proxy_migration` for that instance, read before the flush:
+
+* `declarations[]`: each `createSubgraphInput` entry, with `entry` (the
+  `proxyWidgets` tuple), `input {id, name, type, label?}`, `links` (its one
+  boundary link) and `backing {node, slot, widget, create}`. `input.id` and the
+  link equal `ids[<node>.<widget>]`. `create` is true when the flush appends the
+  slot, at the node's input count plus earlier appends to that node.
+* `consumed[]`: `alreadyLinked` entries.
+* `skipped[]`: quarantined entries, with `reason` and `host_value` when the
+  host held one.
+* `remaining[]`: preview exposures and catalog-gap entries left pending.
+
+**No plan.** These cases keep the ids-only payload: a plan holding a
+`primitiveBypass` entry (several boundary links), a nested-instance source,
+an entry whose resolved node or widget differs from its tuple, two create
+entries that share a `<node>.<widget>` key (and so one id pair), an existing
+backing slot fed by an interior link (the flush drops it), a catalog-gap entry
+holding a value (the flush stashes it), or a plan that would push the op past
+the payload bounds (§20), checked before the local apply and again once
+`host_widgets_values` is in. A skipped entry that is already quarantined reports
+the record the flush keeps. The host refuses that op
+whole. It never stores a repair that differs from the one this applier writes.
+
+**Replay.** `apply_op` here still runs the flush from the live document and
+ignores `plan`, so an op with or without it replays the same. A doc host on a
+pin before that contract ignores `repair`, so sending `plan` is
+harmless there.
+
+**No change to §§2-8.** No op kind was added, removed, or re-scoped;
+`FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched.
+`tests/comfy_cli/command/test_workflow_edit_repair_plan.py` pins the plan
+against the host's checks and against the local flush.

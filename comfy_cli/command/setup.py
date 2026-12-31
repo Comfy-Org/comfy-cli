@@ -46,29 +46,43 @@ def execute(
     renderer = get_renderer()
     console = renderer.console()
 
-    # api_key implies cloud
-    if api_key and not where:
+    from comfy_cli import where as where_module
+
+    global_flag = where_module.get_global_flag()
+    if api_key and not where and not global_flag:
         where = "cloud"
 
-    # Non-interactive requires --where
-    if non_interactive and not where:
+    # Validate explicit --where / global --where early (ignoring ambient COMFY_WHERE / saved config)
+    if where is not None or global_flag is not None:
+        try:
+            decision = where_module.resolve(
+                flag=where,
+                global_flag=global_flag,
+                env={},
+                project_value=None,
+            )
+        except where_module.WhereUnsupportedError as e:
+            raise where_module.where_error_exit(e, command="setup", supported=("local", "cloud")) from e
+        except ValueError as e:
+            hint = (
+                None
+                if isinstance(e, where_module.WhereError) and "targets" in e.details
+                else "use --where local, --where cloud, or --where deployment:<id>"
+            )
+            raise where_module.where_error_exit(
+                e,
+                command="setup",
+                supported=("local", "cloud"),
+                hint=hint,
+            ) from e
+        where = decision.raw
+    elif non_interactive:
         renderer.error(
             code="setup_missing_where",
-            message="--non-interactive requires --where (local or cloud)",
+            message="--non-interactive requires --where (local, cloud or deployment:<id>)",
             hint="comfy setup --non-interactive --where cloud --api-key sk-...",
         )
         raise typer.Exit(code=1)
-
-    # Validate --where value early
-    if where:
-        from comfy_cli import where as where_module
-
-        try:
-            where_module._parse(where)
-        except ValueError as e:
-            renderer.error(code="where_invalid", message=str(e), hint="use --where local or --where cloud")
-            raise typer.Exit(code=1) from e
-        where = where.strip().lower()
 
     # ------------------------------------------------------------------
     # 1. Welcome
@@ -87,9 +101,9 @@ def execute(
         pprint(f"\n  [dim]Routing:[/dim] [bold cyan]{where}[/bold cyan]")
 
     # ------------------------------------------------------------------
-    # 3. Authenticate (cloud only)
+    # 3. Authenticate for Cloud and deployments
     # ------------------------------------------------------------------
-    if where == "cloud":
+    if where == "cloud" or where.startswith("deployment:"):
         console.print()
         if api_key:
             ok = _auth_api_key_direct(api_key)
@@ -603,7 +617,17 @@ def _do_verify(console, where: str) -> None:
     pprint(f"  [bold {BRAND_ACCENT}]⑥ Verify connection[/bold {BRAND_ACCENT}]")
     pprint()
 
-    if where == "cloud":
+    if where.startswith("deployment:"):
+        from comfy_cli.cql.loader import load_deployment_catalog
+        from comfy_cli.deploy_api_errors import DeployAPIError
+
+        try:
+            catalog = load_deployment_catalog(where.partition(":")[2])
+        except DeployAPIError as exc:
+            pprint(f"  [bold red]✗[/bold red] Deployment verification failed ({exc.code})")
+            return
+        pprint(f"  [bold green]✓[/bold green] Deployment reachable, Release catalogue {catalog.coverage}")
+    elif where == "cloud":
         _verify_cloud(console)
     else:
         _verify_local(console)
@@ -679,10 +703,10 @@ def _print_done(console, where: str) -> None:
 
     header = gradient_text("You're all set!", bold=True)
 
-    if where == "cloud":
+    if where == "cloud" or where.startswith("deployment:"):
         next_steps = Text.assemble(
             ("  comfy run --workflow my.json", "bold white"),
-            ("     submit to cloud\n", "dim"),
+            (f"     submit to {where}\n", "dim"),
             ("  comfy nodes show KSampler", "bold white"),
             ("      inspect any node\n", "dim"),
             ("  comfy jobs ls", "bold white"),

@@ -38,12 +38,12 @@ def promoted_graph() -> Graph:
 def test_set_widget_accepts_a_print_binding_as_the_node(promoted_graph):
     wf = _load("gallery/image_z_image_turbo.json")
     bindings = render_py(wf, promoted_graph).bindings
-    assert bindings["57/clip_text_encode"] == "57/27"
+    assert bindings["57:clip_text_encode"] == "57:27"
 
     via_binding, _ = workflow_ops.set_widget(
-        copy.deepcopy(wf), promoted_graph, "57/clip_text_encode", "text", "a white wolf"
+        copy.deepcopy(wf), promoted_graph, "57:clip_text_encode", "text", "a white wolf"
     )
-    via_address, _ = workflow_ops.set_widget(copy.deepcopy(wf), promoted_graph, "57/27", "text", "a white wolf")
+    via_address, _ = workflow_ops.set_widget(copy.deepcopy(wf), promoted_graph, "57:27", "text", "a white wolf")
     # Op ids are minted per call, so compare the graph, not its op bookkeeping.
     assert _graph_only(via_binding) == _graph_only(via_address)
 

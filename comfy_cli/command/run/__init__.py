@@ -7,11 +7,14 @@ sibling submodules; nothing else should import from those directly so the
 patch surface stays stable.
 """
 
+import http.client
 import json
 import logging
 import shlex
+import socket
 import sys
 import time
+import urllib.error
 import uuid
 from datetime import timedelta
 from urllib import request  # noqa: F401 — patch target for tests (run.request.urlopen)
@@ -1337,9 +1340,11 @@ def execute_cloud(
     from comfy_cli.comfy_client import Client, CloudProjectRefused, HTTPError, Unauthenticated, _group_outputs
     from comfy_cli.command._cloud_errors import (
         cloud_project_refused_error,
+        cloud_unauthorized_error,
         emit_status_error,
         free_tier_refusal,
         insufficient_scope_error,
+        poll_payment_required_error,
     )
     from comfy_cli.target import resolve_target
 
@@ -1521,49 +1526,17 @@ def execute_cloud(
     # event. The contractual `queued` is emitted after submit *and* after the
     # job state file is written, below.
 
-    try:
-        if not wait and renderer.is_pretty():
-            with renderer.console().status("[cyan]Submitting to Comfy Cloud…", spinner="dots"):
-                submit = client.submit_prompt(
-                    parsed_workflow,
-                    client_id,
-                    workflow_id=workflow_id,
-                    output_node_ids=output_node_ids,
-                    extra_data=submit_extra_data,
-                )
-        else:
-            submit = client.submit_prompt(
-                parsed_workflow,
-                client_id,
-                workflow_id=workflow_id,
-                output_node_ids=output_node_ids,
-                extra_data=submit_extra_data,
-            )
-    except Unauthenticated as e:
-        renderer.error(code="cloud_unauthorized", message=str(e), hint="run: comfy cloud login")
-        raise typer.Exit(code=1) from e
-    except HTTPError as e:
-        emit_status_error(
-            renderer,
-            status=e.status,
-            retry_after=e.retry_after,
-            operation="submit",
-            message=f"Cloud server rejected the workflow (HTTP {e.status}): {e.message}",
-            hint="check the workflow is valid and the cloud server has the required nodes",
-            details={"status": e.status, "body": e.body[:2000]},
-            # Detection reads the whole body; only the rendered detail is capped.
-            scope_body=e.body,
-            www_authenticate=getattr(e, "www_authenticate", None),
-            is_cloud=target.is_cloud,
-            # A 429 alone does not prove the submit had no effect, and the
-            # client never repeats a submit on its own. Look for the job before
-            # re-running so one that did get through is not queued twice.
-            rate_limited_next_step=(
-                "check `comfy jobs ls --where cloud` for this job before re-running, "
-                "so a submit that did go through is not queued twice"
-            ),
-        )
-        raise typer.Exit(code=1) from e
+    submit = _submit_cloud_prompt(
+        renderer,
+        client,
+        target,
+        parsed_workflow,
+        client_id,
+        wait=wait,
+        workflow_id=workflow_id,
+        output_node_ids=output_node_ids,
+        submit_extra_data=submit_extra_data,
+    )
 
     if submit.node_errors:
         # Parse per-node errors into readable hint lines. Every field here is
@@ -1776,6 +1749,11 @@ def execute_cloud(
                     {"status": e.status, "prompt_id": submit.prompt_id},
                     submitted_prompt_id=submit.prompt_id,
                 )
+            elif e.status == 401 and target.is_cloud:
+                # The server accepted the job. Keep it pollable after the user fixes the credential.
+                state.error = cloud_unauthorized_error(
+                    {"status": 401, "prompt_id": submit.prompt_id}, next_step=follow_up
+                )
             elif e.status == 429:
                 # Throttled polling says nothing about the job, which was
                 # accepted and may still be running. Leave the record
@@ -1801,6 +1779,17 @@ def execute_cloud(
                         details={"status": e.status, "prompt_id": submit.prompt_id},
                     )
                     or free_tier_refusal("poll", e.status, e.body, {"status": e.status, "prompt_id": submit.prompt_id})
+                    or (
+                        poll_payment_required_error(
+                            submit.prompt_id,
+                            e.status,
+                            e.body,
+                            {"status": e.status},
+                            cloud_project=target.project_id,
+                        )
+                        if e.status == 402
+                        else None
+                    )
                     or {"code": "cloud_http_error", "message": str(e)}
                 )
             jobs_state.write(state)
@@ -1816,9 +1805,12 @@ def execute_cloud(
                 hint=None,
                 details={"status": e.status, "prompt_id": submit.prompt_id},
                 rate_limited_next_step=follow_up,
+                unauthorized_next_step=follow_up,
                 scope_body=e.body,
                 www_authenticate=getattr(e, "www_authenticate", None),
                 is_cloud=target.is_cloud,
+                submitted_prompt_id=submit.prompt_id,
+                cloud_project=target.project_id,
             )
             raise typer.Exit(code=1) from e
         except KeyboardInterrupt:
@@ -1941,3 +1933,423 @@ def execute_cloud(
     except BaseException:
         jobs_state.clear_watcher_identity(state)
         raise
+
+
+def execute_deployment(
+    workflow: str | None,
+    *,
+    decision,
+    context=None,
+    output_dir: str = "outputs",
+    wait: bool = False,
+    verbose: bool = False,
+    timeout: int = 120,
+    notify: bool = False,
+    print_prompt: bool = False,
+    preloaded: tuple[dict, str, bool, bool] | None = None,
+    allow_spend: bool = False,
+    output_node_ids: list[str] | None = None,
+    allow_upload: list[str] | None = None,
+    api_key: str | None = None,
+) -> None:
+    """``comfy run --where deployment:<id>``: preflight against the Release
+    catalogue, resolve input files through the deployment's asset probe, and
+    submit to the deployment's ``endpointUrl``.
+
+    Without ``--wait`` the gateway job ID is returned at once. With
+    ``--wait`` the deployment host is watched through ``deploy run``'s watch
+    (``deploy_events.watch_job``). A submit whose response is lost is reported
+    as an unknown outcome and is never resubmitted.
+    """
+    import urllib.error
+    import uuid
+    from pathlib import Path
+
+    from comfy_cli import deployment_target
+    from comfy_cli.credentials import keyed_partner_credential, resolve_partner_credential
+    from comfy_cli.deploy_api_errors import DeployAPIError
+    from comfy_cli.deploy_assets import DeployAssetClient
+    from comfy_cli.deploy_jobs import DeployJobClient, JobSubmitRequest
+
+    renderer = get_renderer()
+    renderer.where = None
+    context = context or deployment_target.load_context(decision, renderer=renderer, command="run")
+    catalog = context.catalog
+    object_info: dict = catalog.object_info or {}
+
+    raw_workflow, workflow_name, is_ui, _checkpoint_user_set = _load_workflow_or_exit(renderer, workflow, preloaded)
+
+    if is_ui:
+        try:
+            parsed_workflow = convert_ui_to_api(raw_workflow, object_info)
+        except WorkflowConversionError as e:
+            renderer.error(
+                code="conversion_error",
+                message=f"Workflow conversion failed: {e}",
+                hint="use ComfyUI's 'File > Export (API)' to save as API format",
+            )
+            raise typer.Exit(code=1) from e
+        if not parsed_workflow:
+            renderer.error(code="workflow_empty", message="Workflow conversion produced no executable nodes")
+            raise typer.Exit(code=1)
+        renderer.event("converted", node_count=len(parsed_workflow))
+    else:
+        kind, validated = _classify_api_workflow(raw_workflow)
+        if kind == "empty":
+            renderer.error(code="workflow_empty", message="API workflow contains no nodes")
+            raise typer.Exit(code=1)
+        if kind != "ok":
+            renderer.error(
+                code="workflow_not_api_format",
+                message="Specified workflow does not appear to be an API workflow json file",
+                hint="use 'File > Export (API)' in the ComfyUI frontend",
+            )
+            raise typer.Exit(code=1)
+        parsed_workflow = validated
+        pop_compose_meta(parsed_workflow)
+
+    renderer.event("prompt_preview", prompt=parsed_workflow, **_targets_field(output_node_ids))
+    if output_node_ids:
+        _validate_output_node_ids_or_exit(renderer, parsed_workflow, object_info, output_node_ids)
+    if print_prompt:
+        _print_preview(renderer, parsed_workflow, workflow_name, output_node_ids, where="local")
+        return
+
+    run_graph = target_subgraph(parsed_workflow, output_node_ids) if output_node_ids else parsed_workflow
+    catalog_complete = catalog.coverage == "complete"
+
+    # Preflight against the deployment's own catalogue. Only complete
+    # evidence can prove a node missing; partial/unavailable evidence lets
+    # admission and runtime validation decide (catalogue-evidence rules).
+    if catalog_complete:
+        _preflight_validate(
+            renderer,
+            run_graph,
+            object_info,
+            target_label="deployment",
+            where=None,
+            submitted_workflow=parsed_workflow,
+        )
+    elif object_info:
+        from comfy_cli.cql.engine import Graph
+
+        validation = Graph.from_object_info(object_info).validate_workflow(run_graph)
+        errors = [
+            e for e in validation.get("errors", []) if e.get("code") not in ("unknown_class_type", "missing_class_type")
+        ]
+        if errors:
+            renderer.error(
+                code="workflow_unknown_nodes",
+                message=f"Workflow has {len(errors)} validation error(s) against deployment",
+                hint="\n".join(f"node {e.get('node_id') or '?'}: {e.get('message', '')}" for e in errors[:5]),
+                details={"errors": errors, "warnings": validation.get("warnings", [])},
+            )
+            raise typer.Exit(code=1)
+
+    partner_nodes = _detect_partner_nodes(run_graph, object_info, catalog_complete=catalog_complete)
+    # Consent covers the whole submitted graph (a targeted gateway run has no
+    # partial-execution guarantee), with the same coverage-aware detection:
+    # a partner node missing from a partial catalogue still counts via the
+    # bundled list, so spend is never consented blind.
+    consent_nodes = (
+        _detect_partner_nodes(parsed_workflow, object_info, catalog_complete=catalog_complete)
+        if output_node_ids
+        else partner_nodes
+    )
+    _spend_gate(renderer, consent_nodes, allow_spend, details={"partner_nodes": consent_nodes, "where": None})
+
+    # Input files go through deploy run's asset resolution: a probe by
+    # content hash, and an upload only for hashes named by --allow-upload.
+    submit_workflow = parsed_workflow
+    if workflow is not None or preloaded is not None:
+        from comfy_cli.command.deploy_run_assets import AssetResolveContext, resolve_assets
+        from comfy_cli.command.deploy_workflow import resolve_asset_roots, scan_workflow_inputs
+
+        try:
+            plan = scan_workflow_inputs(parsed_workflow, asset_roots=resolve_asset_roots(None))
+            assets = resolve_assets(
+                plan,
+                AssetResolveContext(
+                    DeployAssetClient(context.endpoint_origin, context.token),
+                    renderer,
+                    True,
+                    frozenset(allow_upload or ()),
+                ),
+            )
+            submit_workflow = assets.workflow
+        except DeployAPIError as e:
+            _emit_deployment_error(renderer, e, decision=decision, catalog=catalog)
+            raise typer.Exit(code=1) from e
+
+    # The submitted graph is the one preflight validated: strip the compose
+    # provenance block the gateway would reject, and narrow to the targets'
+    # subgraph when --output-node-ids selected outputs (the gateway has no
+    # partial-execution field, so an unselected branch must never be sent).
+    pop_compose_meta(submit_workflow)
+    if output_node_ids:
+        submit_workflow = target_subgraph(submit_workflow, output_node_ids)
+
+    control_api_key = context.deploy_client.target.api_key
+    if api_key:
+        partner_credential = ("api_key_comfy_org", api_key)
+    elif control_api_key:
+        partner_credential = keyed_partner_credential(control_api_key)
+    else:
+        partner_credential = resolve_partner_credential()
+    try:
+        submitted = DeployJobClient(context.endpoint_origin, context.token.current()).submit_job(
+            JobSubmitRequest(submit_workflow, str(uuid.uuid4()), context.deployment_id, partner_credential),
+            context.deploy_client,
+        )
+    except DeployAPIError as e:
+        if e.code == "deploy_job_submit_unknown":
+            details = {
+                **deployment_target.receipt_fields(decision, catalog, None),
+                "job_created": "unknown",
+                "deployment_id": context.deployment_id,
+            }
+            renderer.error(
+                code=e.code,
+                message=(f"{e} Check the deployment's job list before submitting again; this run was not resubmitted."),
+                details=details,
+            )
+            raise typer.Exit(code=1) from e
+        _emit_deployment_error(renderer, e, decision=decision, catalog=catalog)
+        raise typer.Exit(code=1) from e
+
+    receipt = deployment_target.receipt_fields(decision, catalog, submitted)
+    prompt_id = receipt["prompt_id"]
+
+    if not wait:
+        if renderer.is_pretty():
+            pprint(f"[bold green]Submitted to deployment {context.deployment_id}[/bold green] job {prompt_id}")
+        renderer.emit(
+            {"workflow": workflow_name, "status": submitted.get("status"), "prompt_id": prompt_id, **receipt},
+            command="run",
+            where=None,
+        )
+        return
+
+    # --wait: watch on the deployment host, reusing deploy run's watch.
+    from comfy_cli.deploy_download import OutputDownloadRequest, download_job_outputs
+    from comfy_cli.deploy_events import JobEventCallbacks, JobWatchRequest, watch_job
+
+    urls = submitted.get("urls") if isinstance(submitted.get("urls"), dict) else {}
+    self_link = urls.get("self") or f"/api/v2/jobs/{prompt_id}"
+    events_link = urls.get("events") or f"/api/v2/jobs/{prompt_id}/events"
+    from comfy_cli.deploy_download import resolve_endpoint_link
+
+    watch_request = JobWatchRequest(
+        deployment_target.data_target(context),
+        resolve_endpoint_link(context.endpoint_origin, str(self_link)),
+        resolve_endpoint_link(context.endpoint_origin, str(events_link)),
+        context.token,
+    )
+    from comfy_cli.command.deploy_run_watch import DeployRunTimeoutError, watch_with_timeout
+
+    try:
+        watched = (
+            watch_with_timeout(watch_request, float(timeout), time.sleep)
+            if timeout
+            else watch_job(watch_request, JobEventCallbacks(), time.sleep)
+        )
+    except DeployRunTimeoutError as e:
+        renderer.error(
+            code="deploy_server_error",
+            message=str(e),
+            details={**receipt, "timeout": e.seconds, "prompt_id": prompt_id},
+        )
+        raise typer.Exit(code=1) from e
+    except DeployAPIError as e:
+        _emit_deployment_error(renderer, e, decision=decision, catalog=catalog)
+        raise typer.Exit(code=1) from e
+    except urllib.error.HTTPError as e:
+        # The watch re-raises a refused job read (a 401 it could not refresh
+        # past, a 404) as the raw HTTPError: map it as `jobs wait` maps it.
+        mapped = deployment_target.job_http_error(context, str(prompt_id), e)
+        _emit_watch_lost(renderer, mapped, decision=decision, catalog=catalog, receipt=receipt)
+        raise typer.Exit(code=1) from e
+    except (TimeoutError, urllib.error.URLError) as e:
+        mapped = deployment_target.job_transport_error(context, str(prompt_id), e)
+        _emit_watch_lost(renderer, mapped, decision=decision, catalog=catalog, receipt=receipt)
+        raise typer.Exit(code=1) from e
+    final_receipt = deployment_target.receipt_fields(decision, catalog, watched.job)
+    status, _raw = deployment_target.gateway_status(watched.job)
+    if status != "completed":
+        renderer.error(
+            code="execution_error" if status == "error" else "cancelled",
+            message=f"Deployment job {prompt_id} ended as {watched.job.get('status')}",
+            details={**final_receipt, "status": status},
+            exit_code=130 if status == "cancelled" else 1,
+        )
+        raise typer.Exit(code=130 if status == "cancelled" else 1)
+    outputs = download_job_outputs(
+        OutputDownloadRequest(tuple(watched.outputs), context.endpoint_origin, context.token, Path(output_dir)),
+        renderer,
+    )
+    renderer.emit(
+        {
+            "workflow": workflow_name,
+            "status": "completed",
+            "prompt_id": prompt_id,
+            "outputs": outputs,
+            **final_receipt,
+        },
+        command="run",
+        where=None,
+    )
+
+
+def _submit_cloud_prompt(
+    renderer,
+    client,
+    target,
+    parsed_workflow,
+    client_id,
+    *,
+    wait,
+    workflow_id,
+    output_node_ids,
+    submit_extra_data,
+):
+    """POST the prompt to Cloud, or emit the one terminal envelope and exit."""
+    from comfy_cli.comfy_client import HTTPError, Unauthenticated
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    try:
+        if not wait and renderer.is_pretty():
+            with renderer.console().status("[cyan]Submitting to Comfy Cloud…", spinner="dots"):
+                submit = client.submit_prompt(
+                    parsed_workflow,
+                    client_id,
+                    workflow_id=workflow_id,
+                    output_node_ids=output_node_ids,
+                    extra_data=submit_extra_data,
+                )
+        else:
+            submit = client.submit_prompt(
+                parsed_workflow,
+                client_id,
+                workflow_id=workflow_id,
+                output_node_ids=output_node_ids,
+                extra_data=submit_extra_data,
+            )
+    except Unauthenticated as e:
+        renderer.error(code="cloud_unauthorized", message=str(e), hint="run: comfy cloud login")
+        raise typer.Exit(code=1) from e
+    except HTTPError as e:
+        emit_status_error(
+            renderer,
+            status=e.status,
+            retry_after=e.retry_after,
+            operation="submit",
+            message=f"Cloud server rejected the workflow (HTTP {e.status}): {e.message}",
+            hint="check the workflow is valid and the cloud server has the required nodes",
+            details={"status": e.status, "body": e.body[:2000]},
+            # Detection reads the whole body; only the rendered detail is capped.
+            scope_body=e.body,
+            www_authenticate=getattr(e, "www_authenticate", None),
+            is_cloud=target.is_cloud,
+            # A 429 alone does not prove the submit had no effect, and the
+            # client never repeats a submit on its own. Look for the job before
+            # re-running so one that did get through is not queued twice.
+            rate_limited_next_step=(
+                "check `comfy jobs ls --where cloud` for this job before re-running, "
+                "so a submit that did go through is not queued twice"
+            ),
+        )
+        raise typer.Exit(code=1) from e
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+        # `Client._request` converts only HTTP errors, so a refused connection,
+        # a DNS failure or a timeout used to escape as `internal_error` ("report
+        # this as a comfy-cli bug"). It is a network state, not a bug. Whether
+        # the submit could have reached Cloud decides the next step: a refused
+        # connection or an unresolvable host sent nothing, so re-running is
+        # safe; a timeout, a reset or a truncated response (`IncompleteRead`,
+        # an `HTTPException`, not an `OSError`) may have queued a paid job.
+        _emit_cloud_submit_unreachable(renderer, e, base_url=target.base_url, project_id=target.project_id)
+        raise typer.Exit(code=1) from e
+    return submit
+
+
+def _cloud_submit_never_sent(exc: BaseException) -> bool:
+    """True when the submit failed before any byte of the request left.
+
+    Only a refused connection and a host that does not resolve prove that.
+    Anything else (a timeout, a reset, a TLS error mid-stream) may have
+    happened after Cloud read the request.
+    """
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+
+
+def _emit_cloud_submit_unreachable(
+    renderer, exc: BaseException, *, base_url: str, project_id: str | None = None
+) -> None:
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    never_sent = _cloud_submit_never_sent(exc)
+    if never_sent:
+        hint = "nothing was sent; check your network and `comfy cloud status`, then re-run"
+    else:
+        # Ask the project the submit went to, not the default one, or an
+        # accepted job is missed and queued again.
+        ls_command = "comfy jobs ls --where cloud" + (
+            f" --cloud-project {shlex.quote(project_id)}" if project_id else ""
+        )
+        hint = (
+            f"the submit may have reached Comfy Cloud; check `{ls_command}` "
+            "for this job before re-running, so it is not queued twice"
+        )
+    renderer.error(
+        code="connection_error",
+        message=f"Could not reach Comfy Cloud to submit the workflow: {reason}",
+        hint=hint,
+        details={"operation": "submit", "base_url": base_url, "may_have_queued": not never_sent},
+    )
+
+
+def _emit_watch_lost(renderer, error, *, decision, catalog, receipt) -> None:
+    """Report a job read lost after the deployment accepted the job.
+
+    The job exists and may still run (and be charged), so the error carries its
+    locator and points to the same job, never to a sign-in and resubmit.
+    """
+    from comfy_cli import where as where_module
+
+    renderer.where = None
+    details = where_module.deployment_preflight_details(
+        decision,
+        catalog_result=catalog,
+        phase="runtime",
+        extra={**(getattr(error, "details", None) or {}), **receipt, "job_created": True},
+    )
+    renderer.error(
+        code=error.code,
+        message=f"{error}. The deployment accepted job {receipt['prompt_id']}; it may still be running.",
+        hint=(
+            f"check the job with `comfy jobs wait {receipt['prompt_id']} --where {decision.raw}` "
+            "before submitting again"
+        ),
+        details=details,
+        command="run",
+    )
+
+
+def _emit_deployment_error(renderer, error, *, decision, catalog) -> None:
+    """Emit a DeployAPIError for a deployment run with receipt-phase details."""
+    from comfy_cli import where as where_module
+
+    renderer.where = None
+    details = where_module.deployment_preflight_details(
+        decision,
+        catalog_result=catalog,
+        phase="preflight",
+        extra=getattr(error, "details", None),
+    )
+    renderer.error(
+        code=error.code,
+        message=str(error),
+        hint=getattr(error, "hint", None),
+        details=details,
+        command="run",
+    )

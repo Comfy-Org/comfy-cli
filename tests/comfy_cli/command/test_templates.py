@@ -1364,7 +1364,8 @@ def test_spawn_background_refresh_is_fully_detached(monkeypatch, isolated_cache)
     if sys.platform == "win32":
         flags = kwargs["creationflags"]
         assert flags & templates_cmd.subprocess.CREATE_NEW_PROCESS_GROUP
-        assert flags & templates_cmd.subprocess.DETACHED_PROCESS
+        assert flags & templates_cmd.subprocess.CREATE_NO_WINDOW
+        assert not flags & templates_cmd.subprocess.DETACHED_PROCESS
     else:
         assert kwargs["start_new_session"] is True
     assert kwargs["stdout"] is templates_cmd.subprocess.DEVNULL

@@ -283,6 +283,41 @@ def test_a_nested_selector_is_retained_when_only_its_descendant_has_a_marker():
     assert inputs["seed"] == 4242
 
 
+def test_a_nested_selector_with_only_a_descendant_marker_keeps_its_saved_order_after_gaining_an_optional():
+    """The nested option gained an optional ``height`` after the save. Its saved
+    layout is recorded by the ``model.variant.width`` marker alone, which is a
+    descendant of a selector the outer saved order already retains, so it is a
+    layout and not a promoted sub. Discarding it lets catalog order spend a slot
+    on ``height`` and shift the seed into it.
+    """
+    object_info = _nested_object_info()
+    option = object_info["N"]["input"]["required"]["model"][1]["options"][0]
+    variant = option["inputs"]["required"]["variant"][1]["options"][0]
+    variant["inputs"]["optional"] = {"height": ["INT", {"default": 256}]}
+    node = {
+        "id": 1,
+        "type": "N",
+        "widgets_values": ["Seedance 2.0", True, "a prompt", "wide", 512, 4242, "randomize"],
+        "inputs": [
+            {"name": n, "widget": {"name": n}}
+            for n in (
+                "model",
+                "model.auto_downscale",
+                "model.prompt",
+                "model.variant.width",
+                "seed",
+            )
+        ],
+    }
+
+    inputs = _convert(node, object_info)
+
+    assert inputs["model.variant"] == "wide"
+    assert inputs["model.variant.width"] == 512
+    assert inputs.get("model.variant.height", 256) == 256
+    assert inputs["seed"] == 4242
+
+
 # --------------------------------------------------------------------------- #
 # A PARTIAL set of markers is not a historical layout. A save that names only
 # some of an option's sub-inputs makes the saved-order walk consume too few

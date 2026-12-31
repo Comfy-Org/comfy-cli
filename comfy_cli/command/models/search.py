@@ -38,6 +38,7 @@ from typing import Annotated, Any, NoReturn
 import typer
 
 from comfy_cli import knowledge, tracking
+from comfy_cli.command.models import external_search
 from comfy_cli.deprecation import add_deprecated_alias
 from comfy_cli.http import ResponseTooLarge
 from comfy_cli.local_hints import LAUNCH_HINT, local_http_error_hint, local_unreachable_hint
@@ -187,6 +188,7 @@ def _emit_http_error(e: urllib.error.HTTPError, *, renderer, target, message: st
 # module stays free of a `cmdline` import cycle.
 _WHERE_SOURCE_PHRASES = {
     "flag": "targeting cloud via --where cloud",
+    "global_flag": "targeting cloud via --where cloud",
     "env": "targeting cloud via the COMFY_WHERE environment variable",
     "project": "targeting cloud via this project's configured default",
     "config": "targeting cloud via your saved `where_default` setting",
@@ -223,7 +225,9 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
     # the usage-error, ``where_invalid`` and ``host_flag_cloud`` rejections
     # and the verb's own downstream errors — names the same ``command`` as
     # the verb's success envelope rather than the renderer's group default.
-    renderer.command = command
+    effective_command = where_module.active_command_name(command)
+    renderer.command = effective_command
+    supported = ("cloud",) if effective_command.endswith(" show") else ("local", "cloud")
 
     # Validate the flags before resolving anything: the host lands verbatim in
     # ``http://{host}:{port}/...``, so a URL-special or control character is a
@@ -234,26 +238,24 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
     with report_usage_error(renderer):
         if host is not None:
             host = validate_host(host)
-            # ``validate_host`` only proves the host *can* be IDNA-encoded; it
-            # hands back the Unicode form. ``urllib`` copies the URL authority
-            # into the ``Host`` header, which ``http.client`` encodes as
-            # Latin-1, so ``--host 例え.test`` would raise an uncaught
-            # ``UnicodeEncodeError`` before connecting. Forward the ASCII
-            # (punycode) form instead; IP literals are already ASCII. IDNA's
-            # NFKC step can fold characters into ones ``validate_host`` rejects
-            # (fullwidth ``％`` becomes ``%``, so ``localhost％0d％0a`` turns into
-            # a percent-encoded CRLF), so validate the converted form too.
             if not host.isascii():
                 host = validate_host(host.encode("idna").decode("ascii"))
         if port is not None and not (1 <= port <= 65535):
             raise typer.BadParameter(f"invalid port: {port} is out of range (1-65535)")
 
-    # ``resolve_default_or_exit`` reads the persisted ``where_default``
-    # defensively (a broken config drops to the next precedence source, as
-    # ``resolve_target`` did before these flags existed) and turns a bad
-    # --where / COMFY_WHERE / project / config value into a ``where_invalid``
-    # envelope whose hint names all of those sources.
-    decision = where_module.resolve_default_or_exit(flag=where)
+    decision = where_module.resolve_default_or_exit(flag=where, command=effective_command, supported=supported)
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command=effective_command, supported=supported
+    )
+    if decision.is_deployment and command in ("models list-folder", "models list-folders"):
+        from comfy_cli.deployment_target import load_context
+
+        renderer.where = None
+        return load_context(decision, renderer=renderer, command=effective_command)
+    if decision.is_deployment:
+        from comfy_cli.command.cloud_http import deployment_workspace
+
+        return deployment_workspace(decision, renderer, command=effective_command)
 
     effective_where = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     # Routing is decided, so every error envelope from here down can name the
@@ -269,6 +271,8 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
         # so name the source rather than accusing the user of a flag they may
         # never have typed.
         source = _WHERE_SOURCE_PHRASES.get(decision.source, f"resolved to cloud by {decision.source}")
+        from comfy_cli.local_address import _redact_host_value
+
         renderer.error(
             code="host_flag_cloud",
             message=f"--host/--port target a local ComfyUI server, but this run is {source}",
@@ -276,7 +280,12 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
                 "pass --where local to aim at a local server; to reach a different cloud address "
                 "set COMFY_CLOUD_BASE_URL or run `comfy cloud set-base-url`"
             ),
-            details={"host": host, "port": port, "where": effective_where, "where_source": decision.source},
+            details={
+                "host": _redact_host_value(host) if host is not None else None,
+                "port": port,
+                "where": effective_where,
+                "where_source": decision.source,
+            },
         )
         raise typer.Exit(code=1)
 
@@ -288,6 +297,73 @@ def _resolve_and_stamp(renderer, where: str | None, *, command: str, host: str |
 # ---------------------------------------------------------------------------
 # list-folders / list-folder — runtime introspection
 # ---------------------------------------------------------------------------
+
+
+def deployment_model_folders(context, renderer) -> dict[str, set[str]]:
+    """Combine sealed model choices with ready additions and the enabled workspace store."""
+    import http.client
+
+    from comfy_cli import where
+    from comfy_cli.cloud_own_models import deployment_store_target
+    from comfy_cli.command.cloud_http import ResponseUnparseable
+    from comfy_cli.command.workflow_check import _fetch_model_assets
+    from comfy_cli.deploy_api_errors import DeployAPIError
+    from comfy_cli.workflow_coverage import catalog_model_folders
+
+    folders = catalog_model_folders(context.catalog.object_info)
+    deployment = context.catalog.deployment
+    for item in deployment.get("addedModels") or []:
+        if isinstance(item, dict) and item.get("status") == "ready":
+            folder = item.get("type") or item.get("folder")
+            name = item.get("filename")
+            if isinstance(folder, str) and isinstance(name, str):
+                folders.setdefault(folder, set()).add(name)
+    if deployment.get("readsWorkspaceModelStore") is True:
+        try:
+            store = deployment_store_target(context.deployment_id, context.endpoint_origin)
+            rows = _fetch_model_assets(store, "", include_public=False)
+        except DeployAPIError as exc:
+            where.emit_deployment_preflight_error(
+                renderer, exc, decision=context.decision, catalog_result=context.catalog
+            )
+            raise typer.Exit(1) from exc
+        except (OSError, ValueError, http.client.HTTPException, ResponseUnparseable, ResponseTooLarge) as exc:
+            renderer.error(
+                code="cloud_http_error",
+                message="Could not list the deployment workspace model library.",
+                details=where.deployment_preflight_details(context.decision, catalog_result=context.catalog),
+            )
+            raise typer.Exit(1) from exc
+        for asset in rows:
+            row = _asset_to_row(asset)
+            if row["name"] and "missing" not in asset["tags"]:
+                folders.setdefault(row["type"], set()).add(row["name"])
+    return folders
+
+
+def _list_deployment(context, renderer, *, folder=None, limit=None):
+    from comfy_cli.where import attach_deployment_target_fields
+
+    folders = deployment_model_folders(context, renderer)
+    payload = attach_deployment_target_fields(
+        {"mode": "deployment"}, decision=context.decision, catalog_result=context.catalog
+    )
+    if folder is None:
+        names = sorted(folders)
+        payload.update(count=len(names), folders=[{"name": name, "subfolders": []} for name in names])
+    else:
+        names = sorted(folders.get(folder, ()))
+        total = len(names)
+        if limit is not None:
+            names = names[: max(0, limit)]
+        payload.update(
+            folder=folder, total=total, shown=len(names), files=[{"name": name, "pathIndex": 0} for name in names]
+        )
+    if renderer.is_pretty():
+        for name in names:
+            renderer.console().print(sanitize_markup(name))
+        renderer.info(f"{len(names)} on {context.decision.raw} (catalogue: {context.catalog.coverage})")
+    renderer.emit(payload, command=renderer.command)
 
 
 @app.command(
@@ -312,7 +388,11 @@ def list_folders_cmd(
     ] = None,
 ):
     renderer = get_renderer()
+    from comfy_cli.deployment_target import DeploymentContext
+
     target = _resolve_and_stamp(renderer, where, command="models list-folders", host=host, port=port)
+    if isinstance(target, DeploymentContext):
+        return _list_deployment(target, renderer)
     url = target.url(*_models_path_parts(target))
 
     try:
@@ -396,7 +476,11 @@ def list_folder_cmd(
 ):
     renderer = get_renderer()
     _reject_unsafe_path_segment(folder, kind="folder", renderer=renderer)
+    from comfy_cli.deployment_target import DeploymentContext
+
     target = _resolve_and_stamp(renderer, where, command="models list-folder", host=host, port=port)
+    if isinstance(target, DeploymentContext):
+        return _list_deployment(target, renderer, folder=folder, limit=limit)
     # Percent-encoded for the same reason `_local_folder_matches` does it: the
     # relaxed validation above admits spaces, `?`/`#`, and non-ASCII, none of
     # which may be allowed to alter the request. Error payloads below carry the
@@ -826,6 +910,110 @@ def _local_search_failure_hint(e: BaseException, target, *, mcp_caller: bool) ->
     return local_unreachable_hint(e, target.base_url, launch=launch)
 
 
+_EXTERNAL_SOURCES = {"civitai": ["civitai"], "hf": ["hf"], "external": list(external_search.SOURCES)}
+
+
+def _external_search(renderer, *, source, text, type_, base, limit, allow_nsfw, check_access) -> None:
+    """``--source civitai|hf|external``: public models on Civitai or Hugging Face."""
+    sources = _EXTERNAL_SOURCES.get(source)
+    if sources is None:
+        renderer.error(
+            code="invalid_argument",
+            message=f"unknown --source {source!r}",
+            hint="use installed, civitai, hf or external",
+        )
+        raise typer.Exit(code=2)
+    if not text or not text.strip():
+        renderer.error(
+            code="invalid_argument",
+            message=f"--source {source} needs --text",
+            hint='name a style or subject, e.g. --text "pixel art" --type lora',
+        )
+        raise typer.Exit(code=2)
+    if base is not None and base not in external_search.BASE_FAMILIES:
+        renderer.error(
+            code="invalid_argument",
+            message=f"unknown --base {base!r}",
+            hint="use one of " + ", ".join(external_search.BASE_FAMILIES),
+        )
+        raise typer.Exit(code=2)
+    if type_ is not None:
+        norm = external_search.normalize_type(type_)
+        if norm is None:
+            renderer.error(
+                code="invalid_argument",
+                message=f"--source {source} cannot filter on --type {type_!r}",
+                hint="use --type " + " or ".join(external_search.TYPES) + ", or drop --type",
+            )
+            raise typer.Exit(code=2)
+        if source == "hf" and norm == "checkpoint":
+            renderer.error(
+                code="invalid_argument",
+                message=f"--source hf cannot filter on --type {type_!r}",
+                hint="use --source civitai for checkpoints, or drop --type",
+            )
+            raise typer.Exit(code=2)
+        type_ = norm
+    if limit < 1:
+        renderer.error(code="invalid_argument", message=f"--limit must be >= 1, got {limit}", hint="--limit 20")
+        raise typer.Exit(code=2)
+    limit = min(limit, 100)
+    hits, errors = external_search.search(
+        text.strip(), sources=sources, type_=type_, base=base, limit=limit, allow_nsfw=allow_nsfw
+    )
+    if errors and not hits and len(errors) == len(sources):
+        renderer.error(
+            code="external_search_failed",
+            message="models search failed: " + "; ".join(f"{k}: {v}" for k, v in errors.items()),
+            hint="check network access to civitai.com / huggingface.co",
+        )
+        raise typer.Exit(code=1)
+    if check_access:
+        external_search.check_access(hits)
+    rows = [h.as_row() for h in hits]
+    payload = {
+        "mode": "external",
+        "filters": {
+            "text": text,
+            "type": type_,
+            "source": source,
+            "base": base,
+            "allow_nsfw": allow_nsfw,
+            "check_access": check_access,
+        },
+        "total": len(rows),
+        "total_is_lower_bound": True,
+        "shown": len(rows),
+        "rows": rows,
+        "source_errors": errors,
+        "next_step": (
+            "install with `comfy model download --url <download_url>`; a row with needs_token true "
+            "(or null, unchecked) may need a token: a Civitai API token for civitai rows, a Hugging "
+            "Face token with the repo's access granted for hf rows"
+        ),
+    }
+    if renderer.is_pretty():
+        from rich.table import Table
+
+        tbl = Table(show_header=True, header_style="bold")
+        for col in ("source", "name", "type", "base", "needs token", "download url"):
+            tbl.add_column(col, overflow="fold" if col == "download url" else "ellipsis")
+        for r in rows:
+            tbl.add_row(
+                r["source"],
+                sanitize_markup(r["name"][:60]),
+                r["type"],
+                sanitize_markup(r["base_family"] or r["base_model"] or ""),
+                {True: "yes", False: "no", None: "?"}[r["needs_token"]],
+                sanitize_markup(r["download_url"] or r["page_url"]),
+            )
+        renderer.console().print(tbl)
+        for k, v in errors.items():
+            rprint(f"[yellow]{k} unavailable: {sanitize_markup(v)}[/yellow]")
+        rprint(f"[dim]{len(rows)} model(s) (external)[/dim]")
+    renderer.emit(payload, command="models search")
+
+
 @app.command(
     "search",
     help=(
@@ -874,9 +1062,64 @@ def search_cmd(
         int | None,
         typer.Option(help="Server port (defaults to COMFY_LOCAL_URL or 8188). Local targets only."),
     ] = None,
+    source: Annotated[
+        str,
+        typer.Option(
+            "--source",
+            help=(
+                "installed (default): models the target already has. "
+                "civitai, hf or external (both): public models to download, via `comfy model download --url`."
+            ),
+        ),
+    ] = "installed",
+    base: Annotated[
+        str | None,
+        typer.Option(
+            "--base",
+            show_default=False,
+            help="External sources only: base family, one of " + ", ".join(external_search.BASE_FAMILIES) + ".",
+        ),
+    ] = None,
+    allow_nsfw: Annotated[
+        bool,
+        typer.Option("--allow-nsfw", help="External sources only: keep results the provider marks NSFW."),
+    ] = False,
+    check_access: Annotated[
+        bool,
+        typer.Option(
+            "--check-access",
+            help="External sources only: probe each download URL and set needs_token (one HEAD request per row).",
+        ),
+    ] = False,
     ctx: typer.Context = None,
 ):
     renderer = get_renderer()
+    if source != "installed":
+        # External search routes nowhere, so stamp the command without resolving a target.
+        renderer.command = "models search"
+        # A target named on this command would be silently ignored, so refuse it. A
+        # target inherited from `comfy --where`, COMFY_WHERE or config is a default,
+        # not a request, and does not block external search. --host / --port only
+        # address a local ComfyUI and comfy-mcp forwards them on every target-aware
+        # call, so they are ignored here rather than refused.
+        if where is not None:
+            renderer.error(
+                code="invalid_argument",
+                message=f"--source {source} searches public sites, not a target; drop --where",
+                hint="external search contacts civitai.com / huggingface.co only; use --source installed to search a target",
+            )
+            raise typer.Exit(code=2)
+        _external_search(
+            renderer,
+            source=source,
+            text=text,
+            type_=type_,
+            base=base,
+            limit=limit,
+            allow_nsfw=allow_nsfw,
+            check_access=check_access,
+        )
+        return
     if type_ is not None:
         _reject_unsafe_path_segment(type_, kind="type", renderer=renderer)
     target = _resolve_and_stamp(renderer, where, command="models search", host=host, port=port)

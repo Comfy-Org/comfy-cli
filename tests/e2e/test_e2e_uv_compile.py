@@ -18,6 +18,7 @@ Usage:
 """
 
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -38,6 +39,35 @@ REPO_TEST1 = "https://github.com/ltdrdata/nodepack-test1-do-not-install"
 REPO_TEST2 = "https://github.com/ltdrdata/nodepack-test2-do-not-install"
 PACK_TEST1 = "nodepack-test1-do-not-install"
 PACK_TEST2 = "nodepack-test2-do-not-install"
+
+
+# ComfyUI-Manager 4.7 respelled the heading "by node pack" as "by nodepack".
+# Accept both. The attribution section is the run of indented lines after
+# the heading: a package line, then one line per pack that pins it, e.g.
+#   python_slugify:
+#     nodepack-test1-do-not-install  →  python-slugify==8.0.4
+# Both pack names also appear elsewhere in the output, so only entry lines
+# inside that section count.
+_CONFLICT_HEADING = re.compile(r"Conflicting packages \(by node ?pack\):")
+
+
+def _conflict_section(combined: str) -> list[str]:
+    match = _CONFLICT_HEADING.search(combined)
+    assert match, f"no conflict attribution heading in output:\n{combined}"
+    section = []
+    for line in combined[match.end() :].splitlines()[1:]:
+        if not line.startswith(" ") or not line.strip():
+            break
+        section.append(line)
+    return section
+
+
+def _assert_conflict_attribution(combined: str) -> None:
+    section = _conflict_section(combined)
+    for pack in (PACK_TEST1, PACK_TEST2):
+        assert any(line.split()[0] == pack for line in section), (
+            f"{pack} not attributed in conflict section:\n" + "\n".join(section)
+        )
 
 
 def _e2e_enabled():
@@ -300,9 +330,7 @@ def test_progressive_conflict(comfy_cli):
     # Step 3: Add second conflict test pack — conflict between test packs
     proc = exec(f"{comfy_cli} node install --uv-compile {REPO_TEST2}")
     combined = proc.stdout + proc.stderr
-    assert "Conflicting packages (by node pack):" in combined
-    assert PACK_TEST1 in combined
-    assert PACK_TEST2 in combined
+    _assert_conflict_attribution(combined)
 
 
 # ---------------------------------------------------------------------------
@@ -385,9 +413,7 @@ def test_node_uv_sync_standalone_conflict(comfy_cli):
     proc = exec(f"{comfy_cli} node uv-sync")
     combined = proc.stdout + proc.stderr
 
-    assert "Conflicting packages (by node pack):" in combined
-    assert PACK_TEST1 in combined
-    assert PACK_TEST2 in combined
+    _assert_conflict_attribution(combined)
 
 
 # ---------------------------------------------------------------------------

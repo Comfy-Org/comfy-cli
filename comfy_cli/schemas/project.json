@@ -10,7 +10,7 @@
     "action": {"type": "string", "enum": ["init", "status"]},
     "where_default": {
       "type": "string",
-      "enum": ["local", "cloud"],
+      "pattern": "^(local|cloud|deployment:dep[-_][A-Za-z0-9_-]+)$",
       "description": "Backend default written into comfy.yaml by `project init` (--where flag, else auto-detected from configured credentials)."
     },
     "root": {"type": "string", "description": "Absolute path of the project root (the dir holding comfy.yaml)."},
@@ -24,7 +24,7 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
-        "where": {"type": "string", "enum": ["local", "cloud"]}
+        "where": {"type": "string", "pattern": "^(local|cloud|deployment:dep[-_][A-Za-z0-9_-]+)$"}
       }
     },
     "blueprints": {

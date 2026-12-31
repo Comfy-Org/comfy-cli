@@ -99,7 +99,18 @@ def _handle_unreachable(renderer, e: Exception, *, target, operation: str) -> No
 
 def system_stats_execute(renderer, *, where: str | None = None) -> None:
     """Entry point wired from ``comfy system-stats`` in cmdline.py."""
-    target = resolve_target(where=where)
+    from comfy_cli import where as where_module
+
+    decision = where_module.resolve_default_or_exit(where, command="system-stats", supported=("local", "cloud"))
+    if decision.is_deployment:
+        where_module.refuse_deployment_target(
+            decision,
+            command="system-stats",
+            supported=("local", "cloud"),
+            message="system-stats reports one machine; a deployment has no single machine",
+            hint=f"use `comfy deploy status {decision.deployment_id}` for deployment health",
+        )
+    target = resolve_target(where=decision.raw)
     renderer.where = target.kind
     client = Client(target)
     try:
@@ -129,7 +140,18 @@ def free_execute(
     free_memory: bool = False,
 ) -> None:
     """Entry point wired from ``comfy free`` in cmdline.py."""
-    target = resolve_target(where=where)
+    from comfy_cli import where as where_module
+
+    decision = where_module.resolve_default_or_exit(where, command="free", supported=("local", "cloud"))
+    if decision.is_deployment:
+        where_module.refuse_deployment_target(
+            decision,
+            command="free",
+            supported=("local", "cloud"),
+            message="free addresses one machine; a deployment has no single machine",
+            hint=f"use `comfy deploy status {decision.deployment_id}` for deployment health",
+        )
+    target = resolve_target(where=decision.raw)
     renderer.where = target.kind
     client = Client(target)
     try:

@@ -1,0 +1,1 @@
+- Route `run-template`, `run-cli`, mapped `generate` workflows and all job commands to a deployment gateway with the global `--where deployment:<id>` flag.

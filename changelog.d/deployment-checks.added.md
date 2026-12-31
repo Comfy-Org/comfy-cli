@@ -1,0 +1,1 @@
+- Check workflow models and gallery templates against the deployment Release catalogue, including model additions and eligible workspace files.

@@ -23,6 +23,7 @@
           "superseded_by": { "type": "string" },
           "deprecated_on": { "type": "string" },
           "best_for": { "type": "array", "items": { "type": "string" } },
+          "fits": { "type": "object", "description": "Curated model constraints such as per-variant VRAM, reference limits or credit rates. Included on full rows when space permits. Absence does not imply compatibility." },
           "not_for": { "type": "array", "items": { "type": "string" } },
           "never_confuse_with": { "type": "array", "items": { "type": "string" } },
           "routing": {

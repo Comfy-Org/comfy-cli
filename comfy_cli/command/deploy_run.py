@@ -227,11 +227,16 @@ def run_deploy(ctx: typer.Context, request: DeployRunRequest) -> None:
             )
         endpoint_value = deployment.get("endpointUrl")
         endpoint_url = endpoint_value if isinstance(endpoint_value, str) else None
-        endpoint_origin = validate_endpoint_origin(deployment_id, endpoint_url)
         # platform-gateway reads a workspace API key only as a Bearer value, so a
         # control-plane client holding a key hands the endpoint that key. The job
         # then runs in the key's workspace, so partner nodes take the key as well.
         api_key = candidate.target.api_key
+        sign_in_base_url = None if api_key else getattr(candidate, "sign_in_base_url", None)
+        endpoint_origin = validate_endpoint_origin(
+            deployment_id,
+            endpoint_url,
+            sign_in_base_url=sign_in_base_url if isinstance(sign_in_base_url, str) else None,
+        )
         partner_credential = keyed_partner_credential(api_key) if api_key else resolve_partner_credential()
         data_credential = api_key or candidate.target.auth_token
         if not isinstance(data_credential, str) or not data_credential:
@@ -240,7 +245,6 @@ def run_deploy(ctx: typer.Context, request: DeployRunRequest) -> None:
         # step reads it afresh rather than carrying the one this run started
         # with: a run in flight when it expired lost its job's result to a 401.
         # A key never expires and is sent as is.
-        sign_in_base_url = None if api_key else getattr(candidate, "sign_in_base_url", None)
         token = DataPlaneToken(
             data_credential,
             refreshes=isinstance(sign_in_base_url, str),
@@ -328,5 +332,7 @@ def run_deploy(ctx: typer.Context, request: DeployRunRequest) -> None:
         renderer.error(code="deploy_not_signed_in", message=str(error))
         raise typer.Exit(code=1) from error
     except (ResponseTooLarge, TimeoutError, urllib.error.URLError, KeyError, OSError) as error:
-        renderer.error(code="deploy_server_error", message=str(error))
+        # After submit the job exists: keep its locator, as the deadline handler does.
+        details = {"job_id": state.job.get("id")} if state.job is not None else None
+        renderer.error(code="deploy_server_error", message=str(error), details=details)
         raise typer.Exit(code=1) from error

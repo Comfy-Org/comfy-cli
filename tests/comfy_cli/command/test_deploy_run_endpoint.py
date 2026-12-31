@@ -49,13 +49,22 @@ def test_untrusted_endpoint_stops_before_any_data_plane_request(
     assert job_client.requests == []
 
 
-@pytest.mark.parametrize("endpoint_url", ["https://dep-id.run.comfy.app", "https://dep-id.stg.run.comfy.app"])
+@pytest.mark.parametrize(
+    ("cloud_base_url", "endpoint_url"),
+    [
+        ("https://cloud.comfy.org", "https://dep-id.run.comfy.app"),
+        ("https://stagingcloud.comfy.org", "https://dep-id.stg.run.comfy.app"),
+    ],
+)
 def test_trusted_endpoint_submits_to_the_server_returned_origin(
+    cloud_base_url: str,
     endpoint_url: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Given
+    monkeypatch.delenv("COMFY_DEPLOY_HOST_SUFFIXES", raising=False)
+    monkeypatch.setenv("COMFY_CLOUD_BASE_URL", cloud_base_url)
     workflow = write_workflow(tmp_path / "workflow.json")
     job_client = FakeJobClient(job())
     install_run(monkeypatch, FakeControl(endpoint_url), job_client)
@@ -67,6 +76,44 @@ def test_trusted_endpoint_submits_to_the_server_returned_origin(
     assert result.exit_code == 0, result.stderr
     assert len(job_client.requests) == 1
     assert envelope_data(result)["deployment"] == {"id": "dep-id", "endpointUrl": endpoint_url}
+
+
+@pytest.mark.parametrize(
+    ("cloud_base_url", "deployment_id", "endpoint_url"),
+    [
+        ("https://cloud.comfy.org", "dep-id", "https://dep-id.stg.run.comfy.app"),
+        ("https://stagingcloud.comfy.org", "dep-id", "https://dep-id.run.comfy.app"),
+        ("https://cloud.comfy.org", "dep-id", "https://dep-id.other.comfy.app"),
+        ("https://cloud.comfy.org", "dep_legacy", None),
+        ("https://cloud.comfy.org", "dep_legacy", "https://dep_legacy.run.comfy.app"),
+    ],
+)
+def test_cross_environment_or_legacy_endpoint_stops_before_any_data_plane_request(
+    cloud_base_url: str,
+    deployment_id: str,
+    endpoint_url: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given
+    monkeypatch.delenv("COMFY_DEPLOY_HOST_SUFFIXES", raising=False)
+    monkeypatch.setenv("COMFY_CLOUD_BASE_URL", cloud_base_url)
+    workflow = write_workflow(tmp_path / "workflow.json")
+    control = FakeControl(endpoint_url)
+    job_client = FakeJobClient(job())
+    install_run(monkeypatch, control, job_client)
+
+    # When
+    result = invoke(workflow, "--deployment", deployment_id, "--no-wait")
+
+    # Then
+    error = envelope_error(result)
+    assert result.exit_code == 1
+    assert error["code"] == "deploy_endpoint_unknown"
+    assert error["details"]["deployment_id"] == deployment_id
+    assert deployment_id in error["message"]
+    assert control.calls == [f"get:{deployment_id}"]
+    assert job_client.requests == []
 
 
 def test_non_ready_deployment_reports_the_actual_status_without_data_plane_calls(

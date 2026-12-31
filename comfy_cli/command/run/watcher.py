@@ -138,7 +138,7 @@ def _spawn_watcher(
     Fully decoupled from the parent: stdio redirected to /dev/null, and a
     detached process group so a controlling terminal closing doesn't kill it.
     POSIX gets its own session; Windows gets
-    DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP (+ CREATE_BREAKAWAY_FROM_JOB,
+    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (+ CREATE_BREAKAWAY_FROM_JOB,
     see :mod:`comfy_cli.detach`) for the equivalent, because
     ``start_new_session`` is POSIX-only and CPython ignores it there. We don't
     track the PID — the watcher writes its own PID into the state file so

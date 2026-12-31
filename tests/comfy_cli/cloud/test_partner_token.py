@@ -1442,3 +1442,67 @@ class TestHandedInTokenForTheSameAccount:
         handed_in = self._hand_in(monkeypatch, **claims)
         assert _local_run() == ("auth_token_comfy_org", handed_in)
         assert server.calls == []
+
+
+class TestHandedInPartnerNodeToken:
+    """A local agent hands in Comfy Desktop's own renewable partner-node token."""
+
+    def _hand_in(self, monkeypatch, **kwargs) -> str:
+        token = _partner(**kwargs)
+        monkeypatch.setenv(credentials.PARTNER_NODE_TOKEN_ENV_VAR, token)
+        return token
+
+    def test_it_is_sent_for_a_loopback_run_without_a_sign_in(self, server, monkeypatch):
+        handed = self._hand_in(monkeypatch)
+        assert _local_run() == ("auth_token_comfy_org", handed)
+        assert server.calls == []
+
+    def test_it_outranks_the_handed_in_desktop_token_for_the_same_user(self, server, monkeypatch):
+        handed = self._hand_in(monkeypatch)
+        monkeypatch.setenv(credentials.CLOUD_BEARER_ENV_VAR, _access(client="comfy-desktop"))
+        assert _local_run() == ("auth_token_comfy_org", handed)
+        assert server.calls == []
+
+    def test_it_outranks_a_stored_sign_in_and_mints_nothing(self, server, monkeypatch):
+        _sign_in()
+        _cache(_partner(sid="cached"))
+        handed = self._hand_in(monkeypatch, sid="desktop")
+        assert _local_run() == ("auth_token_comfy_org", handed)
+        assert server.calls == []
+
+    def test_it_outranks_an_api_key(self, server, monkeypatch):
+        handed = self._hand_in(monkeypatch)
+        monkeypatch.setenv("COMFY_API_KEY", "partner-key")
+        assert _local_run() == ("auth_token_comfy_org", handed)
+
+    def test_it_is_not_sent_from_a_deploy_run(self, server, monkeypatch):
+        self._hand_in(monkeypatch)
+        desktop = _access(client="comfy-desktop")
+        monkeypatch.setenv(credentials.CLOUD_BEARER_ENV_VAR, desktop)
+        assert credentials.resolve_partner_credential() == ("auth_token_comfy_org", desktop)
+
+    def test_it_gives_way_to_the_desktop_token_for_another_user(self, server, monkeypatch):
+        self._hand_in(monkeypatch)
+        desktop = _access(user="user-2", client="comfy-desktop")
+        monkeypatch.setenv(credentials.CLOUD_BEARER_ENV_VAR, desktop)
+        assert _local_run() == ("auth_token_comfy_org", desktop)
+
+    @pytest.mark.parametrize(
+        "token",
+        [
+            "not-a-jwt",
+            _access(),  # a sign-in token, not a partner-node token
+            "  ",
+        ],
+    )
+    def test_an_unusable_value_falls_through(self, server, monkeypatch, token):
+        monkeypatch.setenv(credentials.PARTNER_NODE_TOKEN_ENV_VAR, token)
+        desktop = _access(client="comfy-desktop")
+        monkeypatch.setenv(credentials.CLOUD_BEARER_ENV_VAR, desktop)
+        assert _local_run() == ("auth_token_comfy_org", desktop)
+
+    def test_a_token_with_a_minute_or_less_left_falls_through(self, server, monkeypatch):
+        self._hand_in(monkeypatch, left=30)
+        desktop = _access(client="comfy-desktop")
+        monkeypatch.setenv(credentials.CLOUD_BEARER_ENV_VAR, desktop)
+        assert _local_run() == ("auth_token_comfy_org", desktop)

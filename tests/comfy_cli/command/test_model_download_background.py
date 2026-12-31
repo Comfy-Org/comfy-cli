@@ -4025,17 +4025,18 @@ class TestSpawnFlags:
         assert kwargs["start_new_session"] is True
         assert "creationflags" not in kwargs
 
-    def test_windows_uses_detached_process_flags(self, tmp_path, monkeypatch):
+    def test_windows_uses_hidden_console_flags(self, tmp_path, monkeypatch):
         monkeypatch.setattr(sys, "platform", "win32")
         # These constants only exist on Windows builds of the stdlib.
         monkeypatch.setattr(subprocess, "DETACHED_PROCESS", 0x8, raising=False)
         monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
+        monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
         popen = self._capture_popen(monkeypatch)
 
         models._spawn_download_worker(tmp_path / "s.json", tmp_path / "s.log")
 
         kwargs = popen.call_args.kwargs
-        assert kwargs["creationflags"] == 0x8 | 0x200 | 0x01000000
+        assert kwargs["creationflags"] == 0x08000000 | 0x200 | 0x01000000
         assert "start_new_session" not in kwargs
 
     def test_worker_argv_targets_the_hidden_command(self, tmp_path, monkeypatch):

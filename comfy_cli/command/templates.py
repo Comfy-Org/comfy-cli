@@ -10,13 +10,22 @@ Mirrors the shape of ``comfy nodes`` but queries the curated
     comfy templates refresh                            # re-fetch index.json
 
 The gallery file ``templates/index.json`` is cached under
-``~/.cache/comfy-cli/gallery/index.json``. The CLI side here parses the
+``~/.cache/comfy-cli/gallery/index.json``.
+
+**Source.** With an explicit target (``comfy --where cloud|local`` or
+``COMFY_WHERE``) the gallery and the per-template workflow JSONs come from that
+ComfyUI's own ``/templates/`` route, so a template is never newer than the
+server that will run it (a template on ``workflow_templates`` main can need a
+node or widget the target's ComfyUI does not ship yet). ``COMFY_TEMPLATES_BASE_URL``
+overrides the source outright. Without either, the source is ``workflow_templates``
+main on GitHub, as before. Each source has its own cache. The CLI side here parses the
 index in Python (no WASM needed); for the full CQL grammar over templates
 use the flag-based filters for browsing.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -33,7 +42,7 @@ from typing import Annotated, Any
 
 import typer
 
-from comfy_cli import knowledge, tracking, workflow_ops
+from comfy_cli import knowledge, node_address, tracking, workflow_ops
 from comfy_cli.caller import stream_is_tty
 from comfy_cli.detach import popen_detached
 from comfy_cli.file_utils import atomic_write_bytes, cache_dir
@@ -44,6 +53,12 @@ from comfy_cli.output import get_renderer, rprint
 app = typer.Typer(no_args_is_help=True, help="Browse the Comfy workflow-template gallery.")
 
 GALLERY_URL = "https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/index.json"
+
+# Overrides where the gallery and the per-template workflows are read from: a
+# base URL whose ``index.json`` and ``<name>.json`` children are the gallery
+# (e.g. ``https://cloud.comfy.org/templates``). Also how the detached background
+# refresh inherits the foreground's resolved source (it never sees ``--where``).
+ENV_TEMPLATES_BASE_URL = "COMFY_TEMPLATES_BASE_URL"
 
 # How long a cached gallery index stays fresh before ``_load_gallery`` transparently
 # re-fetches it. 24h (not the spec's 7 days): the gallery updates weekly-ish and the
@@ -85,15 +100,68 @@ _REFRESH_DEBOUNCE_SECONDS = 60.0
 # ---------------------------------------------------------------------------
 
 
+def _templates_base() -> str | None:
+    """The target-served templates base URL, or ``None`` for GitHub main.
+
+    Precedence: ``COMFY_TEMPLATES_BASE_URL`` > an explicit routing target (the
+    global ``--where`` flag, then ``COMFY_WHERE``) of ``cloud`` or ``local`` >
+    ``None``. Only an *explicit* target counts: a persisted ``where_default`` or
+    credential auto-detection does not move a plain ``comfy templates ls`` off
+    the public gallery. A deployment target, an unparseable value or any
+    resolution error also means ``None``; this never fails a command.
+    """
+    override = (os.environ.get(ENV_TEMPLATES_BASE_URL) or "").strip().rstrip("/")
+    if override:
+        return override
+    try:
+        from comfy_cli import where as where_module
+
+        raw = where_module.get_global_flag() or (os.environ.get(where_module.ENV_DEFAULT) or "").strip()
+        if not raw:
+            return None
+        target, _dep, _raw = where_module.parse_target(raw)
+        if target is where_module.WhereTarget.CLOUD:
+            from comfy_cli.cloud import get_base_url
+
+            return get_base_url().rstrip("/") + "/templates"
+        if target is where_module.WhereTarget.LOCAL:
+            from comfy_cli.host_port import resolve_host_port
+
+            # Same precedence as `run`/`templates run`: COMFY_LOCAL_URL >
+            # config.background > 127.0.0.1:8188 (host comes back bracketed).
+            host, port = resolve_host_port(None, None)
+            from comfy_cli.local_address import local_base_url
+
+            return f"{local_base_url(host, port)}/templates"
+    except Exception:  # noqa: BLE001 — a routing quirk must not break template browsing
+        return None
+    return None
+
+
+def _source_cache_dir() -> Path:
+    """The cache dir for the active source: ``gallery/`` for GitHub main (the
+    pre-existing location), ``gallery/sources/<hash>/`` for a target-served
+    source, so an index from one ComfyUI is never served for another."""
+    base = _templates_base()
+    root = cache_dir() / "gallery"
+    if base is None:
+        return root
+    return root / "sources" / hashlib.sha256(base.encode()).hexdigest()[:16]
+
+
 def _cache_path() -> Path:
     """Where the gallery index lives on disk."""
-    return cache_dir() / "gallery" / "index.json"
+    return _source_cache_dir() / "index.json"
 
 
-def _fetch_gallery(url: str = GALLERY_URL, timeout: float = 15.0) -> bytes:
-    """Pull the gallery index from GitHub raw. Bounded read — this is a body
-    from a host we don't control, so it goes through the shared cap rather than
-    letting the remote decide how much memory we buffer."""
+def _fetch_gallery(url: str | None = None, timeout: float = 15.0) -> bytes:
+    """Pull the gallery index from the active source (see ``_templates_base``).
+    Bounded read — this is a body from a host we don't control, so it goes
+    through the shared cap rather than letting the remote decide how much memory
+    we buffer."""
+    if url is None:
+        base = _templates_base()
+        url = f"{base}/index.json" if base else GALLERY_URL
     req = urllib.request.Request(url, headers={"User-Agent": "comfy-cli"})
     with plain_urlopen(req, timeout=timeout) as resp:
         if resp.status != 200:
@@ -374,6 +442,16 @@ def _spawn_background_refresh() -> bool:
         "COMFY_NO_TELEMETRY": "1",
         "DO_NOT_TRACK": "1",
     }
+    # The child never sees this process's `--where`, so pin the source it must
+    # refresh; otherwise it would refresh (and write) the GitHub-main cache.
+    base = _templates_base()
+    if base is not None:
+        child_env[ENV_TEMPLATES_BASE_URL] = base
+    else:
+        # GitHub main was chosen (e.g. a global `--where deployment:<id>` over an
+        # inherited `COMFY_WHERE=cloud`); the child must not re-resolve to a target.
+        child_env.pop(ENV_TEMPLATES_BASE_URL, None)
+        child_env.pop("COMFY_WHERE", None)
 
     kwargs: dict[str, Any] = dict(
         stdout=subprocess.DEVNULL,
@@ -1044,8 +1122,11 @@ def _resolve_template_models(wf: Any, input_path: str | None) -> dict[str, Any]:
 
 
 def _fetch_template_workflow(name: str, *, timeout: float = 15.0) -> bytes:
-    """Pull a single template's workflow JSON from the canonical GitHub raw URL."""
-    url = _TEMPLATE_WORKFLOW_URL.format(name=urllib.parse.quote(name, safe=""))
+    """Pull a single template's workflow JSON from the active source (the target
+    ComfyUI's ``/templates/`` when one is explicit, else GitHub main)."""
+    base = _templates_base()
+    quoted = urllib.parse.quote(name, safe="")
+    url = f"{base}/{quoted}.json" if base else _TEMPLATE_WORKFLOW_URL.format(name=quoted)
     req = urllib.request.Request(url, headers={"User-Agent": "comfy-cli"})
     with plain_urlopen(req, timeout=timeout) as resp:
         if resp.status != 200:
@@ -1341,8 +1422,30 @@ def get_cmd(
     resolves the same filter predicates and, when exactly ONE template matches,
     returns its workflow in the same envelope `fetch` uses.
     """
+    from comfy_cli import where as where_module
+
     renderer = get_renderer()
-    filters = _parse_get_filters(renderer, list(where or []))
+    # Keep --where key=value as filters. A standalone deployment token is a route.
+    terms = []
+    decision = None
+    for value in where or ():
+        if "=" not in value and value.lower().startswith(("deployment:", "dep-", "dep_")):
+            route = where_module.resolve_default_or_exit(value, command="templates get")
+            if decision and decision.raw != route.raw:
+                renderer.error(code="where_invalid", message="conflicting --where deployment targets")
+                raise typer.Exit(1)
+            decision = route
+        else:
+            if "=" not in value:
+                try:
+                    where_module.parse_target(value, source="flag")
+                except where_module.WhereUnsupportedError as exc:
+                    raise where_module.where_error_exit(exc, command="templates get") from exc
+                except ValueError:
+                    pass
+            terms.append(value)
+    decision = decision or where_module.ambient_deployment(command="templates get")
+    filters = _parse_get_filters(renderer, terms)
 
     try:
         cats = _load_gallery(gallery_path, refresh=refresh)
@@ -1426,6 +1529,9 @@ def get_cmd(
         "node_count": _workflow_node_count(wf),
         "workflow": wf,
     }
+    if decision:
+        check = _deployment_template_check(renderer, decision, match, wf)
+        payload.update(check)
     if renderer.is_pretty():
         # Pipeable, exactly like `fetch` with no --out.
         import sys
@@ -1451,7 +1557,23 @@ def _template_workflow_cache_path(name: str) -> Path:
     with no path separators, keeping the file strictly inside ``gallery/templates``.
     """
     safe_name = urllib.parse.quote(name, safe="")
-    return cache_dir() / "gallery" / "templates" / f"{safe_name}.json"
+    return _source_cache_dir() / "templates" / f"{safe_name}.json"
+
+
+def _cached_workflow_usable(cache_path: Path) -> bool:
+    """A cached per-template workflow is reused only while it is at least as new
+    as its source's gallery index. A refreshed index (every TTL, or after the
+    target ComfyUI rolled its template package back or forward) makes every older
+    workflow copy a miss, so ``check``/``ls --runnable`` never judge a graph the
+    target no longer serves."""
+    try:
+        wf_mtime = cache_path.stat().st_mtime
+    except OSError:
+        return False
+    try:
+        return wf_mtime >= _cache_path().stat().st_mtime
+    except OSError:
+        return True  # no index cached (e.g. --gallery <path>): keep the old behavior
 
 
 def _iter_workflow_nodes(wf: dict[str, Any]):
@@ -1629,7 +1751,7 @@ def _template_workflow(
 
     cache_path = _template_workflow_cache_path(name)
     body: bytes | None = None
-    if not refresh and cache_path.exists():
+    if not refresh and _cached_workflow_usable(cache_path):
         try:
             body = cache_path.read_bytes()
         except OSError:
@@ -1823,7 +1945,7 @@ def _batch_load_workflows(names: list[str], *, refresh: bool) -> dict[str, tuple
     for name in names:
         cache_path = _template_workflow_cache_path(name)
         body: bytes | None = None
-        if not refresh and cache_path.exists():
+        if not refresh and _cached_workflow_usable(cache_path):
             try:
                 body = cache_path.read_bytes()
             except OSError:
@@ -1891,6 +2013,7 @@ def _check_template(
     listings: dict[str, list[str] | None],
     *,
     graph: Any = None,
+    requirements: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Phase-1 runnable verdict for ONE template — the core shared by ``check``
     and ``ls --runnable``.
@@ -1911,7 +2034,7 @@ def _check_template(
     warning, exactly as the single-template ``check`` does.
     """
     name = row.get("name") or ""
-    required = _collect_model_requirements(wf)
+    required = requirements if requirements is not None else _collect_model_requirements(wf)
     node_types = _collect_node_class_types(wf)
 
     # API dependence: index heuristic, upgraded by object_info when a graph is
@@ -1982,6 +2105,54 @@ def _check_template(
         "custom_nodes_required": custom_nodes_required,
         "warnings": warnings,
     }
+
+
+def _deployment_template_check(renderer, decision, row, wf):
+    from comfy_cli import where, workflow_coverage
+    from comfy_cli.command.models.search import deployment_model_folders
+    from comfy_cli.cql.engine import Graph
+    from comfy_cli.deployment_target import load_context
+    from comfy_cli.workflow_to_api import WorkflowConversionError
+
+    context = load_context(decision, renderer=renderer, command=renderer.command)
+    catalog = context.catalog
+    graph = Graph.from_object_info(catalog.object_info)
+    try:
+        uses = workflow_coverage.find_uses(wf, catalog.object_info)
+    except (ValueError, WorkflowConversionError) as exc:
+        renderer.error(
+            code="workflow_conversion_failed",
+            message=str(exc),
+            details=where.deployment_preflight_details(decision, catalog_result=catalog),
+        )
+        raise typer.Exit(1) from exc
+    from comfy_cli.command.workflow_models import release_model_files
+
+    required = _collect_model_requirements(wf)
+    seen = {(req["directory"], _basename(req["name"])) for req in required}
+    workflow_coverage.add_sources(uses["models"], wf, None)
+    for model in uses["models"]:
+        key = (model["folder"], model["filename"])
+        if model["folder"] and key not in seen:
+            seen.add(key)
+            required.append({"directory": model["folder"], "name": model["value"], "url": model["url"] or ""})
+    folders = deployment_model_folders(context, renderer) if required else {}
+    if required:
+        for folder, files in release_model_files(catalog, renderer, decision).items():
+            folders.setdefault(folder, set()).update(files)
+    listings = {req["directory"]: sorted(folders.get(req["directory"], ())) for req in required}
+    payload = _check_template(row, wf, listings, graph=graph, requirements=required)
+    if catalog.coverage != "complete":
+        payload["models"]["missing"] = []
+        payload["verdict"] = "unknown"
+        payload["warnings"] = ["The Release catalogue cannot prove missing nodes or models."]
+    else:
+        missing = sorted(set(uses["nodes"]) - catalog.object_info.keys())
+        payload["nodes_missing"] = missing
+        if missing:
+            payload["verdict"] = "unknown"
+            payload["warnings"].append("Absent from the Release catalogue: " + ", ".join(missing))
+    return where.attach_deployment_target_fields(payload, decision=decision, catalog_result=catalog)
 
 
 def _unknown_verdict(row: dict[str, Any], reason: str) -> dict[str, Any]:
@@ -2107,7 +2278,10 @@ def check_cmd(
         typer.Option("--refresh", help="Re-fetch the gallery index AND the template workflow before checking."),
     ] = False,
 ):
+    from comfy_cli import where as where_module
+
     renderer = get_renderer()
+    decision = where_module.ambient_deployment(command="templates check", supported=("local", "deployment"))
 
     # 1-2. Resolve the name against the gallery index (same affordance as `fetch`)
     #      and read the per-template workflow JSON from cache or fetch it.
@@ -2116,6 +2290,15 @@ def check_cmd(
     except TemplateCheckError as e:
         renderer.error(code=e.code, message=e.message, hint=e.hint, details=e.details)
         raise typer.Exit(code=1) from e
+
+    if decision:
+        payload = _deployment_template_check(renderer, decision, match, wf)
+        if renderer.is_pretty():
+            renderer.info(f"{name}: {payload['verdict']} on {decision.raw}")
+            for warning in payload["warnings"]:
+                renderer.warn(warning)
+        renderer.emit(payload, command="templates check")
+        return
 
     # 3. Model requirements (top-level + subgraph walk) and node class types.
     required = _collect_model_requirements(wf)
@@ -2354,10 +2537,11 @@ def _resolve_param_addresses(
     renderer,
     overrides: dict[str, Any],
     slots: list[dict],
+    workflow: dict,
 ) -> dict[str, Any]:
     """Map ``--param KEY=VALUE`` keys onto slot addresses.
 
-    KEY may be a full slot address (``6.text``, ``62/34.text``) or a bare slot
+    KEY may be a full slot address (``6.text``, ``62:34.text``) or a bare slot
     name (``prompt``) when exactly one slot carries that name. Ambiguous or
     unknown keys error with the candidate list so agents can self-correct.
     """
@@ -2375,6 +2559,12 @@ def _resolve_param_addresses(
         if key in addresses:
             resolved[key] = value
             continue
+        target, dot, widget = key.partition(".")
+        if dot and "/" in target and (segments := node_address.resolved_segments(workflow, target)):
+            canonical = f"{node_address.format_execution_id(segments)}.{widget}"
+            if canonical in addresses:
+                resolved[canonical] = value
+                continue
         candidates = by_name.get(key.lower(), [])
         if len(candidates) == 1:
             resolved[candidates[0]] = value
@@ -2478,7 +2668,7 @@ def run_template_cmd(
         ),
     ] = False,
 ):
-    """Fetch a gallery template, fill its parameterized inputs, and run it on local ComfyUI.
+    """Fetch a gallery template, fill its parameterized inputs, and run it locally or on a deployment selected by global --where.
 
     OSS templates need their referenced models installed locally first
     (`comfy model download`); missing models surface through the normal run
@@ -2487,12 +2677,21 @@ def run_template_cmd(
     """
     import tempfile
 
+    from comfy_cli import where as where_module
     from comfy_cli.command import run as run_module
     from comfy_cli.env_checker import check_comfy_server_running
 
     renderer = get_renderer()
     if json_output:
         renderer.force_stream()
+    decision = where_module.ambient_deployment(
+        command="run-template", supported=("local", "deployment"), host=host, port=port
+    )
+    context = None
+    if decision:
+        from comfy_cli.deployment_target import load_context
+
+        context = load_context(decision, renderer=renderer, command="run-template")
 
     # -- Parse --param pairs up front so syntax errors fail before any I/O.
     overrides: dict[str, Any] = {}
@@ -2560,40 +2759,43 @@ def run_template_cmd(
         )
         raise typer.Exit(code=1) from e
 
-    # -- Resolve host/port through the shared resolver, exactly like `comfy
-    # run`'s local branch (cmdline.py). This validates the host (rejecting
-    # URL-injection characters), brackets IPv6 literals, and honors
-    # config.background — behavior the old hand-rolled block lacked.
-    from comfy_cli.host_port import parse_host_port_arg, report_usage_error, resolve_host_port
+    if context:
+        object_info = context.catalog.object_info
+    else:
+        # -- Resolve host/port through the shared resolver, exactly like `comfy
+        # run`'s local branch (cmdline.py). This validates the host (rejecting
+        # URL-injection characters), brackets IPv6 literals, and honors
+        # config.background — behavior the old hand-rolled block lacked.
+        from comfy_cli.host_port import parse_host_port_arg, report_usage_error, resolve_host_port
 
-    # ``report_usage_error``: a rejected ``--host``/``--port`` raises
-    # ``typer.BadParameter``, which click renders as a stderr usage panel and
-    # exit 2 — with nothing on stdout. Emit the terminating envelope first so
-    # JSON/NDJSON consumers still get a parseable final line (exit stays 2).
-    with report_usage_error(renderer):
-        if host:
-            host, parsed_port = parse_host_port_arg(host)
-            # ``port is None``, not ``not port``: a typed ``--port`` always wins over
-            # one embedded in ``--host h:p``, including ``--port 0``, which
-            # ``resolve_host_port`` then rejects as out of range instead of silently
-            # running against the embedded port.
-            if port is None and parsed_port is not None:
-                port = parsed_port
-        host, port = resolve_host_port(host, port)
+        # ``report_usage_error``: a rejected ``--host``/``--port`` raises
+        # ``typer.BadParameter``, which click renders as a stderr usage panel and
+        # exit 2 — with nothing on stdout. Emit the terminating envelope first so
+        # JSON/NDJSON consumers still get a parseable final line (exit stays 2).
+        with report_usage_error(renderer):
+            if host:
+                host, parsed_port = parse_host_port_arg(host)
+                # ``port is None``, not ``not port``: a typed ``--port`` always wins over
+                # one embedded in ``--host h:p``, including ``--port 0``, which
+                # ``resolve_host_port`` then rejects as out of range instead of silently
+                # running against the embedded port.
+                if port is None and parsed_port is not None:
+                    port = parsed_port
+            host, port = resolve_host_port(host, port)
 
-    if not check_comfy_server_running(port, host, timeout=timeout):
-        renderer.error(
-            code="server_not_running",
-            message=f"ComfyUI not running on specified address ({host}:{port})",
-            hint=local_not_running_hint(f"{host}:{port}", launch="run: comfy launch"),
-            details={"host": host, "port": port},
-        )
-        raise typer.Exit(code=1)
+        if not check_comfy_server_running(port, host, timeout=timeout):
+            renderer.error(
+                code="server_not_running",
+                message=f"ComfyUI not running on specified address ({host}:{port})",
+                hint=local_not_running_hint(f"{host}:{port}", launch="run: comfy launch"),
+                details={"host": host, "port": port},
+            )
+            raise typer.Exit(code=1)
 
-    # object_info powers both slot filling and paid-node detection. Fail-open
-    # ({}) keeps template runs working against bare servers — the gallery-index
-    # signals below still gate paid templates in that case.
-    object_info = run_module._fetch_object_info(host, port)
+        # object_info powers both slot filling and paid-node detection. Fail-open
+        # ({}) keeps template runs working against bare servers — the gallery-index
+        # signals below still gate paid templates in that case.
+        object_info = run_module._fetch_object_info(host, port)
 
     # -- Fill parameterized inputs via the CQL slot engine.
     if overrides:
@@ -2620,9 +2822,12 @@ def run_template_cmd(
         except (ValueError, KeyError) as e:
             renderer.error(code="workflow_slot_invalid", message=f"Could not extract slots: {e}")
             raise typer.Exit(code=1) from e
-        resolved = _resolve_param_addresses(renderer, overrides, schema.get("slots") or [])
         try:
+            resolved = _resolve_param_addresses(renderer, overrides, schema.get("slots") or [], workflow)
             workflow, warnings = graph.apply_slots(workflow, resolved)
+        except node_address.AmbiguousNodeAddress as e:
+            renderer.error(code=e.code, message=str(e), details=e.details)
+            raise typer.Exit(code=1) from e
         except ValueError as e:
             renderer.error(
                 code="workflow_slot_invalid",
@@ -2647,6 +2852,19 @@ def run_template_cmd(
         object_info=object_info,
         allow_spend=allow_spend,
     )
+
+    if context:
+        return run_module.execute_deployment(
+            None,
+            decision=decision,
+            context=context,
+            preloaded=(workflow, name, isinstance(workflow.get("nodes"), list), False),
+            wait=not async_,
+            verbose=verbose,
+            timeout=timeout,
+            api_key=api_key,
+            allow_spend=consented,
+        )
 
     # -- Hand off to the existing run path (UI→API conversion, partner
     # credential injection, preflight validation, execution, jobs state).

@@ -108,8 +108,9 @@ the `serving` worker counts and `jobsInQueue` describe only the sample time (`sa
 
 **`deploy_endpoint_unknown` and `deploy_insecure_url` are refusals to trust the
 server, not transport failures.** The CLI only talks to deployment hosts under its
-configured suffixes (`.run.comfy.app` and `.stg.run.comfy.app` by default,
-overridable via `COMFY_DEPLOY_HOST_SUFFIXES`) and downloads outputs only from its
+environment's trusted suffix (`.run.comfy.app` for `https://cloud.comfy.org` and
+`.stg.run.comfy.app` for `https://stagingcloud.comfy.org`, overridable via
+`COMFY_DEPLOY_HOST_SUFFIXES`) and downloads outputs only from its
 configured storage origins. Either code means the control plane handed back a URL
 the client will not follow.
 

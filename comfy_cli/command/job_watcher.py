@@ -83,12 +83,30 @@ def watch_job(
     cloud_project: CloudProjectOption = None,
     cloud_project_none: CloudProjectNoneOption = False,
 ):
+    from comfy_cli import where as where_module
+
+    try:
+        decision = where_module.resolve_default(flag=where)
+    except ValueError as exc:
+        raise where_module.where_error_exit(exc, command="_watch _watch-job", supported=("local", "cloud")) from exc
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command="_watch _watch-job", supported=("local", "cloud")
+    )
     state = jobs_state.read(prompt_id)
     if state is None:
         # No state file → nothing to watch. Submit must always write the
         # state file before spawning us, so this shouldn't happen in
         # practice; exit quietly.
         return
+
+    deployment = None
+    if decision.is_deployment:
+        from comfy_cli import deployment_target
+        from comfy_cli.output import get_renderer
+
+        if state.where != decision.raw:
+            return
+        deployment = deployment_target.load_context(decision, renderer=get_renderer(), command="_watch _watch-job")
 
     # Pid + create_time recorded together so the reaper can tell *this* watcher
     # from whatever inherits its pid later (see `_is_watcher_alive` in jobs.py).
@@ -149,7 +167,21 @@ def watch_job(
             jobs_state.write(state)
             break
 
-        if where == "cloud":
+        if deployment:
+            from comfy_cli.deploy_api_errors import DeployAPIError
+
+            try:
+                job = deployment_target.get_job(deployment, prompt_id)
+                state.status, _ = deployment_target.gateway_status(job)
+                state.error = job.get("error")
+                state.outputs = job.get("outputs") or []
+                terminal = state.is_terminal
+            except DeployAPIError as exc:
+                state.error = {"code": exc.code, "message": str(exc)}
+                terminal = exc.status in (401, 403, 404)
+                if terminal:
+                    state.status = "error"
+        elif where == "cloud":
             terminal = _poll_cloud_once(state, client=cloud_client)
         else:
             # A local server that is OOM-killed mid-job takes the queue and the
@@ -304,12 +336,19 @@ def _probe_local_server(host: str, port: int) -> str:
 
     try:
         # ``host`` arrives already bracketed from _resolve_watch_target.
+        from comfy_cli.local_address import local_base_url
+
         resp = requests.get(
-            f"http://{host}:{port}/history?max_items=1", headers=USAGE_SOURCE_HEADERS, timeout=_PROBE_TIMEOUT_S
+            f"{local_base_url(host, port)}/history?max_items=1", headers=USAGE_SOURCE_HEADERS, timeout=_PROBE_TIMEOUT_S
         )
     except requests.exceptions.Timeout:
         # Listed before ConnectionError: ConnectTimeout subclasses both, and a
         # timeout is never evidence that nothing is listening.
+        return _PROBE_UNRESPONSIVE
+    except requests.exceptions.SSLError:
+        # Also before ConnectionError, which it subclasses: with an https
+        # COMFY_LOCAL_URL something answered the port, so a TLS failure is not
+        # evidence the server died. Verification stays on.
         return _PROBE_UNRESPONSIVE
     except requests.exceptions.ConnectionError:
         return _PROBE_UNREACHABLE
