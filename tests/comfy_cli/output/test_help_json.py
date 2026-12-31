@@ -192,15 +192,24 @@ def test_every_param_type_is_a_nonempty_string():
     walk({"params": doc["root"]["params"], "subcommands": doc["commands"]})
 
 
-@pytest.mark.parametrize("flag", ["is_list", "is_variadic"])
-def test_repeatable_option_without_click_type_reports_element_type(flag):
+@pytest.mark.parametrize(
+    ("annotation", "flag", "expected"),
+    [
+        (list[int], "is_list", "int"),
+        (list[int], "is_variadic", "int"),
+        (tuple[int, ...], "is_variadic", "int"),
+        (tuple[str, int], None, "<str int>"),
+    ],
+)
+def test_collection_option_without_click_type(annotation, flag, expected):
     # Exercise the descriptor fallback even when CI installs the pinned Typer.
     @dataclass
     class Descriptor:
         annotation: object
         parameter_info: object
 
-    descriptor = Descriptor(list[int], typer.Option(None))
-    setattr(descriptor, flag, True)
+    descriptor = Descriptor(annotation, typer.Option(None))
+    if flag:
+        setattr(descriptor, flag, True)
     option = SimpleNamespace(type_descriptor=descriptor)
-    assert _param_type_info(option) == {"type": "int"}
+    assert _param_type_info(option) == {"type": expected}

@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime
 from pathlib import PurePath
-from typing import TYPE_CHECKING, Any, get_args
+from typing import TYPE_CHECKING, Any, get_args, get_origin
 from uuid import UUID
 
 import typer
@@ -158,7 +158,8 @@ def _type_from_descriptor(td: Any) -> dict[str, Any]:
     args = get_args(td.annotation)
     # A ``tuple[...]`` option is one composite value; the click path named every
     # component (``click.Tuple`` -> ``"<str int>"``), so do the same.
-    if _descriptor_flag(td, "is_tuple") and args:
+    # Typer 0.33 removed is_tuple. Exclude repeatable tuple[T, ...] options.
+    if get_origin(td.annotation) is tuple and args and args[-1] is not Ellipsis:
         return {"type": "<" + " ".join(_element_type_name(td, a) for a in args) + ">"}
     # ``multiple`` options carry a ``list[...]`` annotation; the click path
     # reported the element type, so unwrap to it. typer 0.31 renamed the flag
