@@ -634,6 +634,8 @@ def test_host_that_is_a_url_names_the_fix_without_echoing_it(value):
             check(value)
         msg = str(exc.value)
         assert "COMFY_LOCAL_URL" in msg and "not a number" not in msg
+        # A port-less https COMFY_LOCAL_URL falls back to 8188 on some versions.
+        assert "with the port" in msg
         assert "s3cret" not in msg and "proxy.example" not in msg
 
 

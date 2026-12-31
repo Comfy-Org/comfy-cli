@@ -189,7 +189,8 @@ def _reject_url_scheme(value: str) -> None:
         raise typer.BadParameter(
             # The value is not echoed: a URL may carry ``user:password@``.
             f"invalid host: got a {scheme}:// URL (--host takes a host name or host:port; "
-            "for https or a path prefix, set COMFY_LOCAL_URL instead)"
+            "for https or a path prefix, set COMFY_LOCAL_URL instead, with the port, "
+            "e.g. https://host:443/prefix)"
         )
 
 
