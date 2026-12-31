@@ -54,6 +54,7 @@ from comfy_cli.command.run.watcher import _tail_state_file as _tail_state_file
 # Re-exports — names patched by tests live at this namespace.
 from comfy_cli.credentials import resolve_partner_credential as _resolve_partner_credential
 from comfy_cli.env_checker import check_comfy_server_running
+from comfy_cli.local_address import local_base_url
 from comfy_cli.output import get_renderer
 from comfy_cli.output import rprint as pprint
 from comfy_cli.output.sanitize import sanitize_markup
@@ -544,6 +545,7 @@ def execute(
                 where="local",
                 host=host,
                 port=port,
+                base_url=local_base_url(host, port),
                 client_id_borrowed=execution.borrowed_client_id,
             )
             wait_state.item_map = (compose_meta or {}).get("items")
@@ -629,6 +631,7 @@ def execute(
                 compose_meta=compose_meta,
                 host=host,
                 port=port,
+                base_url=local_base_url(host, port),
                 client_id_borrowed=execution.borrowed_client_id,
             )
             # No record means nothing for a watcher to update: `_watch-job`
