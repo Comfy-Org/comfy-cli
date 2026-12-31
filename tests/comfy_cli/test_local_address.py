@@ -573,3 +573,23 @@ def test_local_base_url_matches_wildcard_env_host_after_loopback_rewrite():
     # ``comfy run`` turns ``0.0.0.0`` into ``127.0.0.1`` before building the URL.
     env = {ENV_LOCAL_URL: "https://0.0.0.0:8443/comfyui"}
     assert local_base_url("127.0.0.1", 8443, env=env) == "https://127.0.0.1:8443/comfyui"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://user:SECRET@proxy.test:bad?token=OTHER",
+        "http://user:SECRET@proxy.test:bad#token=OTHER",
+        "http://user:SECRET@proxy.test:bad?token=OTHER#frag=THIRD",
+    ],
+)
+def test_resolve_invalid_env_warning_hides_userinfo_and_query_or_fragment_secrets(capsys, value):
+    # Userinfo plus a token in the query or fragment: neither secret reaches stderr.
+    import comfy_cli.local_address as la
+
+    la._warned.clear()
+    resolve_local_host_port(None, None, env={ENV_LOCAL_URL: value})
+    err = capsys.readouterr().err
+    assert "warning: ignoring invalid" in err
+    for secret in ("SECRET", "OTHER", "THIRD"):
+        assert secret not in err
