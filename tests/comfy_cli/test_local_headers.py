@@ -137,3 +137,46 @@ def test_preflight_object_info_sends_the_headers(monkeypatch):
     req = op.call_args[0][0]
     assert req.full_url == "http://127.0.0.1:8188/object_info"
     assert req.get_header("X-api-key") == "k"
+
+
+def _capture_templates_request(monkeypatch, where, extra_env=None):
+    from comfy_cli.command import templates
+
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, json.dumps({"X-Api-Key": "k"}))
+    monkeypatch.setenv("COMFY_WHERE", where)
+    monkeypatch.delenv("COMFY_TEMPLATES_BASE_URL", raising=False)
+    for k, v in (extra_env or {}).items():
+        monkeypatch.setenv(k, v)
+    seen = {}
+    resp = MagicMock(status=200)
+    resp.__enter__.return_value = resp
+
+    def fake_urlopen(req, timeout):
+        seen["url"] = req.full_url
+        seen["key"] = req.get_header("X-api-key")
+        return resp
+
+    with (
+        patch.object(templates, "plain_urlopen", side_effect=fake_urlopen),
+        patch.object(templates, "read_capped", return_value=b"{}"),
+    ):
+        templates._fetch_template_workflow("flux_dev")
+    return seen
+
+
+def test_templates_local_target_sends_the_headers(monkeypatch):
+    seen = _capture_templates_request(monkeypatch, "local", {"COMFY_LOCAL_URL": "http://127.0.0.1:8189"})
+    assert seen["url"] == "http://127.0.0.1:8189/templates/flux_dev.json"
+    assert seen["key"] == "k"
+
+
+@pytest.mark.parametrize(
+    "where,extra",
+    [
+        ("", None),  # GitHub main
+        ("local", {"COMFY_TEMPLATES_BASE_URL": "https://example.com/t"}),  # explicit override is never local
+    ],
+)
+def test_templates_non_local_source_gets_no_headers(monkeypatch, where, extra):
+    seen = _capture_templates_request(monkeypatch, where, extra)
+    assert seen["key"] is None
