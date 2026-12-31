@@ -59,3 +59,17 @@ def test_loopback_spellings_still_match_with_base_url(env_prefix):
         base_url="http://localhost:8188",
     )
     assert jobs_mod._record_answers_for_local_target(st, "p1", host="127.0.0.1", port=8188)
+
+
+@pytest.mark.parametrize("bad", ["https://[", 123, ["x"]])
+def test_malformed_saved_base_url_does_not_answer_or_raise(env_prefix, bad):
+    st = _record("https://proxy.test:8443/a")
+    st.base_url = bad
+    assert not jobs_mod._record_answers_for_local_target(st, "p1", host="proxy.test", port=8443)
+
+
+def test_malformed_saved_base_url_is_skipped_by_state_lookup(env_prefix, monkeypatch):
+    st = _record("https://proxy.test:8443/a")
+    st.base_url = "https://["
+    monkeypatch.setattr(jobs_state, "read", lambda prompt_id: st)
+    assert jobs_mod._state_file_for_local_target("p1", host="proxy.test", port=8443) is None

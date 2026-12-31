@@ -1487,19 +1487,30 @@ def _record_answers_for_local_target(st: JobState, prompt_id: str, *, host: str,
     # Two ComfyUI instances behind one proxy share host:port and differ only
     # in path prefix (or scheme). base_url is None on local records written
     # before it was recorded, so those keep the host:port answer above.
-    if st.base_url is not None and _scheme_and_prefix(st.base_url) != _scheme_and_prefix(local_base_url(host, port)):
-        return False
+    # A malformed saved value (hand-edited, or a non-string the reader kept as
+    # is) cannot say which instance ran the job, so the record does not answer;
+    # it must not abort the query or a `jobs wait --all` scan either.
+    if st.base_url is not None:
+        saved = _scheme_and_prefix(st.base_url)
+        if saved is None or saved != _scheme_and_prefix(local_base_url(host, port)):
+            return False
     return True
 
 
-def _scheme_and_prefix(url: str) -> tuple[str, str]:
+def _scheme_and_prefix(url: object) -> tuple[str, str] | None:
     """The scheme and path prefix of a local base URL, for same-server checks.
 
     Host and port are compared separately with their own canonicalization
     (``localhost`` and ``127.0.0.1`` are one server), so only the parts that
-    tell two instances on one address apart are returned here.
+    tell two instances on one address apart are returned here. ``None`` when
+    ``url`` is not a parseable string.
     """
-    parts = urllib.parse.urlsplit(url)
+    if not isinstance(url, str):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
     return parts.scheme.lower(), parts.path.rstrip("/")
 
 
