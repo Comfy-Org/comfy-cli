@@ -63,7 +63,9 @@ def fetch_object_info(host, port, timeout):
     red panel in pretty mode) and raise ``typer.Exit(code=1)``.
     """
     renderer = get_renderer()
-    url = f"http://{host}:{port}/object_info"
+    from comfy_cli.local_address import local_base_url
+
+    url = f"{local_base_url(host, port)}/object_info"
     try:
         with plain_urlopen(url, timeout=timeout) as resp:
             body = resp.read(_MAX_OBJECT_INFO_BYTES)

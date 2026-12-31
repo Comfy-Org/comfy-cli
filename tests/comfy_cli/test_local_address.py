@@ -454,3 +454,30 @@ def test_jobs_requests_use_the_env_scheme_and_prefix(monkeypatch):
     monkeypatch.setattr(jobs, "_http_get_json", fake_get)
     jobs._gather_jobs("proxy.test", 8443, limit=5)
     assert seen and all(u.startswith("https://proxy.test:8443/comfyui/") for u in seen), seen
+
+
+def test_run_execution_urls_follow_the_env_scheme_and_prefix(monkeypatch):
+    # comfy run: POST /prompt, the websocket and /view links all reach the proxy URL.
+    from comfy_cli.command.run.execution import WorkflowExecution
+
+    monkeypatch.setenv(ENV_LOCAL_URL, "https://proxy.test:8443/comfyui")
+    ex = WorkflowExecution.__new__(WorkflowExecution)
+    ex.host, ex.port = "proxy.test", 8443
+    assert ex._base_url() == "https://proxy.test:8443/comfyui"
+    assert ex._view_url("a.png", "", "output").startswith("https://proxy.test:8443/comfyui/view?")
+    ex.host, ex.port = "127.0.0.1", 8188  # a --host elsewhere is unchanged
+    assert ex._view_url("a.png", "", "output").startswith("http://127.0.0.1:8188/view?")
+
+
+def test_run_websocket_follows_the_env_scheme_and_prefix(monkeypatch):
+    from comfy_cli.command import run as run_pkg
+    from comfy_cli.command.run.execution import WorkflowExecution
+
+    monkeypatch.setenv(ENV_LOCAL_URL, "https://proxy.test:8443/comfyui")
+    ws = MagicMock()
+    monkeypatch.setattr(run_pkg, "WebSocket", lambda: ws)
+    ex = WorkflowExecution.__new__(WorkflowExecution)
+    ex.host, ex.port, ex.client_id, ex.timeout = "proxy.test", 8443, "cid", 5
+    ex.borrowed_client_id = False
+    ex.connect()
+    assert ws.connect.call_args[0][0] == "wss://proxy.test:8443/comfyui/ws?clientId=cid"

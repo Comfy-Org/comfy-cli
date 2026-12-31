@@ -130,7 +130,9 @@ def _templates_base() -> str | None:
             # Same precedence as `run`/`templates run`: COMFY_LOCAL_URL >
             # config.background > 127.0.0.1:8188 (host comes back bracketed).
             host, port = resolve_host_port(None, None)
-            return f"http://{host}:{port}/templates"
+            from comfy_cli.local_address import local_base_url
+
+            return f"{local_base_url(host, port)}/templates"
     except Exception:  # noqa: BLE001 — a routing quirk must not break template browsing
         return None
     return None

@@ -249,12 +249,17 @@ class WorkflowExecution:
         # The local executor POSTs to http://{host}:{port}/prompt (see queue()),
         # so the websocket must use the matching plaintext ws:// scheme. Only
         # upgrade to wss:// when the host is explicitly an https/wss URL.
-        scheme = "wss" if self.host.lower().startswith(("https://", "wss://")) else "ws"
-        bare_host = self.host.split("://", 1)[-1]
-        self.ws.connect(
-            f"{scheme}://{bare_host}:{self.port}/ws?clientId={self.client_id}",
-            timeout=self.timeout,
-        )
+        if "://" in self.host:
+            scheme = "wss" if self.host.lower().startswith(("https://", "wss://")) else "ws"
+            bare_host = self.host.split("://", 1)[-1]
+            ws_url = f"{scheme}://{bare_host}:{self.port}/ws?clientId={self.client_id}"
+        else:
+            # Follows COMFY_LOCAL_URL's https scheme and path prefix when it
+            # names this address, so the websocket matches queue()'s POST.
+            from comfy_cli.local_address import local_ws_url
+
+            ws_url = local_ws_url(self.host, self.port, f"/ws?clientId={self.client_id}")
+        self.ws.connect(ws_url, timeout=self.timeout)
 
     def workflow_manifest(self) -> list[dict]:
         """Build the `nodes` array for the `queued` event — one entry per
@@ -284,7 +289,7 @@ class WorkflowExecution:
             data["extra_data"][jobs_state.BORROWED_CLIENT_ID_KEY] = True
         else:
             data["extra_data"].pop(jobs_state.BORROWED_CLIENT_ID_KEY, None)
-        req = request.Request(f"http://{self.host}:{self.port}/prompt", json.dumps(data).encode("utf-8"))
+        req = request.Request(f"{self._base_url()}/prompt", json.dumps(data).encode("utf-8"))
         req.add_header("Comfy-Usage-Source", "comfy-cli")
         try:
             # No-redirect, not ``plain_urlopen``: ``extra_data`` can carry a
@@ -504,7 +509,14 @@ class WorkflowExecution:
 
     def _view_url(self, filename: str, subfolder: str, file_type: str) -> str:
         params = {"filename": filename, "subfolder": subfolder, "type": file_type}
-        return f"http://{self.host}:{self.port}/view?{urllib.parse.urlencode(params)}"
+        return f"{self._base_url()}/view?{urllib.parse.urlencode(params)}"
+
+    def _base_url(self) -> str:
+        if "://" in self.host:
+            return f"http://{self.host}:{self.port}"
+        from comfy_cli.local_address import local_base_url
+
+        return local_base_url(self.host, self.port)
 
     def _text_mode_workspace_path(self) -> str | None:
         # workspace_manager.get_workspace_path() can print a warning and
