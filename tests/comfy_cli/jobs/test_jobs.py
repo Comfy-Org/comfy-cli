@@ -149,7 +149,8 @@ def test_snapshot_deadline_keeps_the_per_request_timeout_cap(monkeypatch: pytest
     """A long wait budget must not turn one stalled request into a long stall."""
     timeouts = []
 
-    def fake_get(url, *, timeout=10.0):
+    def fake_get(url, *, timeout=10.0, deadline):
+        assert deadline == 160.0
         timeouts.append(timeout)
         if url.endswith("/queue"):
             return {"queue_running": [], "queue_pending": []}
@@ -3900,7 +3901,8 @@ def test_wait_cmd_passes_one_total_deadline_to_local_snapshots(monkeypatch):
 
     deadlines = []
 
-    def snapshot(host, port, prompt_id, *, deadline=None):
+    def snapshot(host, port, prompt_id, *, deadline=None, inconclusive=None):
+        assert inconclusive is jobs_mod._WAIT_INCONCLUSIVE
         deadlines.append(deadline)
         return {"prompt_id": prompt_id, "status": "running", "outputs": []}
 
@@ -3976,7 +3978,8 @@ def test_wait_cmd_all_discovers_only_jobs_for_the_resolved_local_target(monkeypa
     )
 
     assert result.exit_code == 0, result.output
-    assert reads == {"current-target": 2, "other-target": 1}
+    # Discovery, the server-down "is every id tracked?" check, then the poll.
+    assert reads == {"current-target": 3, "other-target": 1}
 
 
 def test_wait_all_skips_unrelated_malformed_status_before_terminal_check(monkeypatch, tmp_path):
@@ -4062,7 +4065,7 @@ def test_wait_cmd_cloud_mixed_summary_projects_flat_code_as_node_diagnostics(mon
     }
 
     class _MixedCloudClient(_CompletedCloudClient):
-        def get_job_status(self, prompt_id):
+        def get_job_status(self, prompt_id, **kw):
             if prompt_id == "failed-prompt":
                 return {"status": "failed", "execution_error": failure}
             assert prompt_id == "completed-prompt"
@@ -4380,6 +4383,231 @@ def test_wait_cached_fallback_accepts_current_and_legacy_records_for_target(monk
     assert snap["error"]["message"] == "local failure"
 
 
+def _wait_json(capsys, ids, **kw):
+    """Run `jobs wait` in JSON mode; return (exit_code, last envelope)."""
+    from comfy_cli.output import Renderer, set_renderer
+    from comfy_cli.output.renderer import OutputMode
+
+    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs wait"))
+    code = 0
+    try:
+        jobs_mod.wait_cmd(ids, **kw)
+    except typer.Exit as e:
+        code = e.exit_code
+    env = json.loads([ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1])
+    return code, env
+
+
+def test_wait_cmd_local_id_the_server_disowns_settles_not_found(monkeypatch, capsys):
+    """An id local ComfyUI has never seen answers `prompt_not_found`, not a 30-minute `wait_timeout`."""
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", lambda *a, **kw: None)
+    confirms = []
+    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda h, p, pid, **kw: confirms.append(pid) or True)
+
+    code, env = _wait_json(capsys, ["nope"], where="local", poll_interval=0.0, timeout=30.0)
+
+    assert code == 1, env
+    assert env["error"]["code"] == "prompt_not_found"
+    details = env["error"]["details"]
+    assert details["not_found"] == 1 and details["timed_out"] == 0
+    assert details["jobs"] == [{"prompt_id": "nope", "status": "unknown", "ok": False, "reason": "not_found"}]
+    assert details["elapsed_seconds"] < 5
+    assert details["elapsed_seconds"] >= 1
+    assert confirms == ["nope", "nope"]
+
+
+def test_wait_cmd_local_unconfirmed_absence_keeps_waiting(monkeypatch, capsys):
+    """A failed /queue or /history read is not an absence: the id stays pending to the deadline."""
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", lambda *a, **kw: None)
+    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda *a, **kw: False)
+
+    code, env = _wait_json(capsys, ["flaky"], where="local", poll_interval=0.0, timeout=0.2)
+
+    assert code == 1, env
+    assert env["error"]["code"] == "wait_timeout"
+    assert env["error"]["details"]["jobs"][0]["status"] == "timed_out"
+
+
+def test_wait_cmd_local_single_absence_then_queued_is_not_not_found(monkeypatch, capsys):
+    """One disowning answer is not enough; a later sighting resets the count."""
+    seen = {"n": 0}
+
+    def snapshot(*a, **kw):
+        seen["n"] += 1
+        if seen["n"] == 2:
+            return {"prompt_id": "late", "status": "running"}
+        if seen["n"] >= 4:
+            return {"prompt_id": "late", "status": "completed", "outputs": []}
+        return None
+
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", snapshot)
+    monkeypatch.setattr(jobs_mod, "_record_terminal_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", lambda *a, **kw: None)
+    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda *a, **kw: True)
+
+    code, env = _wait_json(capsys, ["late"], where="local", poll_interval=0.0, timeout=30.0)
+
+    assert code == 0, env
+    assert env["data"]["jobs"][0]["status"] == "completed"
+    assert env["data"]["not_found"] == 0
+
+
+def test_wait_cmd_local_tracked_id_is_never_not_found(monkeypatch, capsys):
+    """A state file tracking the id is the watcher's to finalize; wait does not call it missing."""
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        jobs_mod,
+        "_state_file_for_local_target",
+        lambda *a, **kw: SimpleNamespace(status="running", outputs=[], error=None),
+    )
+    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda *a, **kw: True)
+
+    code, env = _wait_json(capsys, ["tracked"], where="local", poll_interval=0.0, timeout=0.2)
+
+    assert code == 1, env
+    assert env["error"]["code"] == "wait_timeout"
+
+
+def test_server_confirms_no_record_honours_the_deadline(monkeypatch):
+    """No request starts once the deadline has passed; each is capped to the time left."""
+    timeouts = []
+
+    def get(url, *, timeout=10.0, deadline=None):
+        timeouts.append(timeout)
+        return {"queue_running": [], "queue_pending": []} if url.endswith("/queue") else {}
+
+    monkeypatch.setattr(jobs_mod, "_http_get_json", get)
+    now = jobs_mod.time.monotonic()
+    assert jobs_mod._server_confirms_no_record("h", 1, "p", deadline=now - 1) is False
+    assert timeouts == []
+    assert jobs_mod._server_confirms_no_record("h", 1, "p", deadline=now + 3) is True
+    assert len(timeouts) == 2 and all(0 < t <= 3 for t in timeouts)
+    timeouts.clear()
+    assert jobs_mod._server_confirms_no_record("h", 1, "p") is True
+    assert timeouts == [10.0, 10.0]
+
+
+def test_wait_cmd_local_server_down_untracked_id_fails_fast(monkeypatch, capsys):
+    """Server down and no state file: nothing can ever answer, so say so instead of waiting."""
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: False)
+    monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", lambda *a, **kw: None)
+
+    def no_fetch(*a, **kw):
+        raise AssertionError("must not poll")
+
+    monkeypatch.setattr(jobs_mod, "_wait_fetch_snapshot", no_fetch)
+
+    code, env = _wait_json(capsys, ["ghost"], where="local", poll_interval=0.0)
+
+    assert code == 1, env
+    assert env["error"]["code"] == "server_not_running"
+    assert env["error"]["details"]["untracked_prompt_ids"] == ["ghost"]
+
+
+def test_wait_cmd_local_server_down_mixed_request_still_reports_tracked_ids(monkeypatch, capsys):
+    """Server down: a tracked id keeps its state-file result; the untracked id stays unconfirmed."""
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: False)
+
+    def state_for(pid, **kw):
+        if pid == "tracked":
+            return SimpleNamespace(status="completed", outputs=["o.png"], error=None)
+        return None
+
+    monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", state_for)
+
+    code, env = _wait_json(capsys, ["tracked", "typo"], where="local", poll_interval=0.0, timeout=0.0)
+
+    assert code == 1, env
+    assert env["error"]["code"] == "wait_timeout"
+    jobs = {r["prompt_id"]: r for r in env["error"]["details"]["jobs"]}
+    assert jobs["tracked"]["status"] == "completed" and jobs["tracked"]["ok"] is True
+    assert jobs["typo"] == {"prompt_id": "typo", "status": "timed_out", "ok": False}
+    assert env["error"]["details"]["not_found"] == 0
+
+
+def test_wait_cmd_cloud_id_missing_past_grace_settles_not_found(monkeypatch, capsys):
+    """Cloud 404s within the replication grace stay pending; past it the id is not found."""
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+    monkeypatch.setattr(jobs_mod, "_cloud_status_snapshot", lambda pid, **kw: kw["missing"])
+    monkeypatch.setattr(jobs_mod.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(jobs_mod.time, "time", lambda: clock["t"])
+
+    def sleep(_s):
+        clock["t"] += 10.0
+
+    monkeypatch.setattr(jobs_mod.time, "sleep", sleep)
+
+    code, env = _wait_json(capsys, ["typo"], where="cloud", poll_interval=1.0, timeout=70.0)
+
+    assert code == 1, env
+    assert env["error"]["code"] == "prompt_not_found"
+    assert env["error"]["details"]["jobs"] == [
+        {"prompt_id": "typo", "status": "unknown", "ok": False, "reason": "not_found"}
+    ]
+    assert clock["t"] - 1000.0 >= jobs_mod._WAIT_CLOUD_NOT_FOUND_GRACE_S
+
+
+def test_wait_cmd_cloud_empty_200_body_is_not_a_404(monkeypatch, capsys):
+    """An empty/null 200 body (snapshot None) never starts the absence timer: wait_timeout, not not_found."""
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+    monkeypatch.setattr(jobs_mod, "_cloud_status_snapshot", lambda pid, **kw: None)
+    monkeypatch.setattr(jobs_mod.time, "monotonic", lambda: clock["t"])
+    real_time = jobs_mod.time.time
+    t0 = real_time()
+    monkeypatch.setattr(jobs_mod.time, "time", lambda: t0 + (clock["t"] - 1000.0))
+    monkeypatch.setattr(jobs_mod.time, "sleep", lambda _s: clock.__setitem__("t", clock["t"] + 10.0))
+
+    code, env = _wait_json(capsys, ["odd"], where="cloud", poll_interval=1.0, timeout=200.0)
+
+    assert code == 1, env
+    assert env["error"]["code"] == "wait_timeout"
+    assert env["error"]["details"]["jobs"][0]["status"] == "timed_out"
+
+
+def test_cloud_status_snapshot_distinguishes_404_from_null_body(monkeypatch):
+    class _Client:
+        def __init__(self, result):
+            self.result = result
+
+        def get_job_status(self, pid, *, timeout=None, missing=None):
+            return missing if self.result == "404" else None
+
+    sentinel = object()
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _Client("404"))
+    assert jobs_mod._cloud_status_snapshot("x", missing=sentinel) is sentinel
+    assert jobs_mod._cloud_status_snapshot("x") is None
+    monkeypatch.setattr(jobs_mod, "_cloud_client", lambda: _Client("null"))
+    assert jobs_mod._cloud_status_snapshot("x", missing=sentinel) is None
+
+
+def test_wait_cmd_cloud_id_missing_briefly_then_completes(monkeypatch, capsys):
+    calls = {"n": 0}
+    clock = {"t": 0.0}
+
+    def snap(pid, **kw):
+        calls["n"] += 1
+        return kw["missing"] if calls["n"] < 3 else {"prompt_id": pid, "status": "completed", "outputs": []}
+
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+    monkeypatch.setattr(jobs_mod, "_cloud_status_snapshot", snap)
+    monkeypatch.setattr(jobs_mod.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(jobs_mod.time, "sleep", lambda _s: clock.__setitem__("t", clock["t"] + 5.0))
+
+    code, env = _wait_json(capsys, ["fresh"], where="cloud", poll_interval=1.0, timeout=100000.0)
+
+    assert code == 0, env
+    assert 0 < clock["t"] < jobs_mod._WAIT_CLOUD_NOT_FOUND_GRACE_S
+    assert env["data"]["jobs"][0]["status"] == "completed"
+
+
 def test_wait_cmd_no_ids_errors():
     from typer.testing import CliRunner
 
@@ -4415,6 +4643,29 @@ def test_wait_summary_validates_against_jobs_wait_schema():
         ],
     }
     jsonschema.Draft202012Validator(schema).validate(summary)
+
+
+def test_wait_not_found_row_keeps_the_closed_status_vocabulary(monkeypatch, capsys):
+    """A disowned id is `unknown` + additive `reason`; `not_found` is never a row status (envelope/1 stays closed)."""
+    import json as _json
+    from pathlib import Path
+
+    import jsonschema
+
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: True)
+    monkeypatch.setattr(jobs_mod, "_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", lambda *a, **kw: None)
+    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda *a, **kw: True)
+
+    _code, env = _wait_json(capsys, ["nope"], where="local", poll_interval=0.0, timeout=30.0)
+
+    schema = _json.loads((Path(jobs_mod.__file__).resolve().parents[1] / "schemas" / "jobs_wait.json").read_text())
+    validator = jsonschema.Draft202012Validator(schema)
+    validator.validate(env["error"]["details"])
+    assert "not_found" not in schema["properties"]["jobs"]["items"]["properties"]["status"]["enum"]
+    bad = _json.loads(_json.dumps(env["error"]["details"]))
+    bad["jobs"][0]["status"] = "not_found"
+    assert list(validator.iter_errors(bad))
 
 
 # ---------------------------------------------------------------------------
@@ -4990,7 +5241,8 @@ def test_snapshot_deadline_bounds_each_http_leg(monkeypatch):
     """Queue and history reads each receive only the deadline budget left."""
     calls = []
 
-    def get_json(url, *, timeout):
+    def get_json(url, *, timeout, deadline):
+        assert deadline == 12.0
         calls.append((url, timeout))
         if url.endswith("/queue"):
             return {}
@@ -6901,3 +7153,125 @@ def test_watch_cloud_failure_exits_before_showing_cached_rows(monkeypatch, failu
     with pytest.raises(typer.Exit) as exc:
         jobs_mod._watch_ls(host=None, port=None, limit=10, where="cloud", local_only=False)
     assert exc.value.exit_code == 1
+
+
+def test_confirmation_deadline_interrupts_a_trickling_body():
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            if self.path == "/queue":
+                self.wfile.write(b'{"queue_running":[],"queue_pending":[]}')
+                return
+            try:
+                self.wfile.write(b"{}")
+                for _ in range(80):
+                    self.wfile.write(b" ")
+                    time.sleep(0.025)
+            except OSError:
+                pass  # deadline closed the connection
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            start = time.monotonic()
+            confirmed = jobs_mod._server_confirms_no_record(
+                "127.0.0.1", server.server_port, "job", deadline=start + 0.5
+            )
+            assert time.monotonic() - start < 1.5
+            assert not confirmed
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize(
+    "queue",
+    [
+        {"error": "busy"},
+        {"queue_running": []},
+        {"queue_running": [], "queue_pending": 1},
+        {"queue_running": [None], "queue_pending": []},
+    ],
+)
+def test_incomplete_queue_cannot_disown_job(monkeypatch, queue):
+    monkeypatch.setattr(jobs_mod, "_http_get_json", lambda url: queue if url.endswith("/queue") else {})
+    assert not jobs_mod._server_confirms_no_record("h", 1, "job")
+
+
+def test_wait_retries_transient_state_read_with_server_down(monkeypatch, capsys):
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda *a, **kw: False)
+    state = SimpleNamespace(status="completed", outputs=[], error=None)
+    reads = iter([state, None, state])
+    monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", lambda *a, **kw: next(reads))
+    code, env = _wait_json(capsys, ["tracked"], where="local", poll_interval=0, timeout=2)
+    assert code == 0, env
+
+
+@pytest.mark.parametrize("argument", ["paid", " paid "])
+def test_wait_cloud_tracked_job_survives_404_grace(monkeypatch, capsys, tmp_path, argument):
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+    monkeypatch.setattr(jobs_mod, "_WAIT_CLOUD_NOT_FOUND_GRACE_S", 0)
+    monkeypatch.setattr(jobs_mod.jobs_state, "state_dir", lambda: tmp_path)
+    _write_state(tmp_path, "paid", where="cloud")
+    replies = iter([jobs_mod._WAIT_CLOUD_404, {"status": "completed"}])
+    monkeypatch.setattr(jobs_mod, "_cloud_status_snapshot", lambda *a, **kw: next(replies))
+    code, env = _wait_json(capsys, [argument], where="cloud", poll_interval=0, timeout=2)
+    assert code == 0, env
+
+
+def test_wait_missing_event_and_mixed_timeout_hint(monkeypatch, capsys):
+    from comfy_cli.output import Renderer, set_renderer
+    from comfy_cli.output.renderer import OutputMode
+
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+    monkeypatch.setattr(jobs_mod, "_WAIT_CLOUD_NOT_FOUND_GRACE_S", 0)
+    monkeypatch.setattr(
+        jobs_mod, "_cloud_status_snapshot", lambda pid, **kw: kw["missing"] if pid == "typo" else {"status": "running"}
+    )
+    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs wait"))
+    with pytest.raises(typer.Exit):
+        jobs_mod.wait_cmd(["typo", "live"], where="cloud", timeout=0)
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    event = next(line for line in lines if line.get("type") == "settled")
+    assert event["status"] == "unknown" and event["reason"] == "not_found"
+    hint = lines[-1]["error"]["hint"]
+    assert "live" in hint and "may still be running" in hint
+
+
+@pytest.mark.parametrize("server_up", [False, True])
+def test_wait_unreadable_local_receipt_stays_pending(tmp_path, monkeypatch, capsys, server_up):
+    monkeypatch.setattr(jobs_mod.jobs_state, "state_dir", lambda: tmp_path)
+    (tmp_path / "tracked.json").write_text("{")
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda *a, **kw: server_up)
+    monkeypatch.setattr(jobs_mod, "_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda *a, **kw: True)
+    monkeypatch.setattr(jobs_mod, "_WAIT_LOCAL_CONFIRM_DELAY_S", 0)
+    _, env = _wait_json(capsys, ["tracked"], where="local", poll_interval=0.01, timeout=0.1)
+    assert env["error"]["code"] == "wait_timeout"
+
+
+def test_wait_failed_intermediate_poll_resets_absence(monkeypatch, capsys):
+    clock = [1000.0]
+    monkeypatch.setattr(jobs_mod.time, "time", lambda: clock[0])
+    monkeypatch.setattr(jobs_mod.time, "monotonic", lambda: clock[0])
+
+    def sleep(delay):
+        clock[0] += delay
+
+    monkeypatch.setattr(jobs_mod.time, "sleep", sleep)
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda *a, **kw: True)
+
+    def get(url, **kw):
+        if clock[0] == 1000.25:
+            raise RuntimeError("temporary outage")
+        return {"queue_running": [], "queue_pending": []} if url.endswith("/queue") else {}
+
+    monkeypatch.setattr(jobs_mod, "_http_get_json", get)
+    _, env = _wait_json(capsys, ["ghost"], where="local", poll_interval=0.25, timeout=1.25)
+    assert env["error"]["code"] == "wait_timeout"

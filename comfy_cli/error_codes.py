@@ -293,7 +293,9 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "is returned as a normal result instead. When a matching file exists but that pair does not hold — "
         "the record is non-terminal, or `/queue` and `/history` did not answer — `details` carries "
         "`last_known_status`, `submitted_at`, `updated_at`, `workflow`, and `server_confirmed_no_record` "
-        "(false means the absence is unverified, so it is not the job's outcome).",
+        "(false means the absence is unverified, so it is not the job's outcome). `comfy jobs wait` raises it "
+        "when an id is disowned (local: /queue and /history answered without it twice at least one second apart and no state file "
+        "tracks it; cloud: 404 for 60s with no Cloud receipt); `details` is the wait summary, whose rows say `not_found`.",
         "`comfy jobs ls` to find a valid prompt_id",
     ),
     ErrorCode(

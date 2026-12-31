@@ -355,6 +355,26 @@ envelope discriminator. Both row forms omit `current_inputs`, saved workflow
 text and inputs, and arbitrary nested metadata. Building the row does not
 mutate the status snapshot it received.
 
+For an untracked local ID, `comfy jobs wait` requires two consecutive checks
+at least one second apart. Each `/queue` response must contain valid
+`queue_running` and `queue_pending` lists without the ID, and `/history/<id>`
+must return an empty object (`{}`). A failed or malformed response resets
+the count. When the state file is unreadable, `jobs wait` cannot confirm
+`not_found`. It still returns a terminal result from the local server. Without
+such a result, the job stays pending until timeout. A confirmed miss
+produces a row with status `unknown` and `reason: "not_found"`. An untracked
+Cloud ID gets the same result after 60 seconds of continuous 404 responses
+to allow for replication after submission. The row `status` vocabulary is
+unchanged (envelope/1 stays closed); consumers that ignore `reason` read these
+rows as `unknown`. The summary counts them in `not_found` and the command fails
+with `prompt_not_found`, but only when no row failed or was cancelled: a failed
+row makes the envelope `execution_error`, else a cancelled row makes it
+`cancelled`, else `prompt_not_found`, else `wait_timeout`. With local
+ComfyUI down, a request whose ids no state file tracks fails at once with
+`server_not_running` and `details.untracked_prompt_ids`, as `jobs status` does;
+in a mixed request the tracked ids still report from their state files and the
+unconfirmed ids stay pending until they have a result or time out.
+
 `jobs status` is the broader place to inspect backend diagnostics, not a
 lossless archive of the upstream error record. Cloud status removes
 `current_inputs` before publication, and local state-file errors remove it

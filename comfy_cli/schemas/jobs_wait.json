@@ -49,6 +49,10 @@
     "failed": {"type": "integer"},
     "cancelled": {"type": "integer"},
     "timed_out": {"type": "integer"},
+    "not_found": {
+      "type": "integer",
+      "description": "Ids the target positively disowned: local ComfyUI answered /queue and /history without them twice at least one second apart and no state file tracks them, or Comfy Cloud returned 404 for 60s with no Cloud receipt. Absent from payloads written before this key existed."
+    },
     "elapsed_seconds": {"type": "number"},
     "jobs": {
       "type": "array",
@@ -63,6 +67,11 @@
             "enum": ["completed", "error", "cancelled", "timed_out", "unknown"]
           },
           "ok": {"type": "boolean"},
+          "reason": {
+            "type": "string",
+            "enum": ["not_found"],
+            "description": "Optional, additive. `not_found` marks a row (status `unknown`) for an id the target positively disowned: local ComfyUI answered /queue and /history without it twice at least one second apart and no state file tracks it, or Comfy Cloud returned 404 for 60s with no Cloud receipt. Absent on every other row."
+          },
           "outputs": {"type": "array", "items": {"type": "string"}},
           "error_message": {"type": "string"},
           "error": {
