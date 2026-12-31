@@ -7184,3 +7184,17 @@ def test_confirmation_deadline_interrupts_a_trickling_body():
         finally:
             server.shutdown()
             thread.join()
+
+
+@pytest.mark.parametrize(
+    "queue",
+    [
+        {"error": "busy"},
+        {"queue_running": []},
+        {"queue_running": [], "queue_pending": 1},
+        {"queue_running": [None], "queue_pending": []},
+    ],
+)
+def test_incomplete_queue_cannot_disown_job(monkeypatch, queue):
+    monkeypatch.setattr(jobs_mod, "_http_get_json", lambda url: queue if url.endswith("/queue") else {})
+    assert not jobs_mod._server_confirms_no_record("h", 1, "job")

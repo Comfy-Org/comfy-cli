@@ -1599,12 +1599,17 @@ def _server_confirms_no_record(host: str, port: int, prompt_id: str, *, deadline
         return False
     if not isinstance(q, dict) or not isinstance(hist, dict):
         return False
-    if prompt_id in hist:
+    if hist:
+        # The per-id endpoint returns {} for a miss. An error object or a
+        # record for some other id is not confirmation.
         return False
     for key in ("queue_running", "queue_pending"):
-        for entry in q.get(key) or []:
+        entries = q.get(key)
+        if not isinstance(entries, list):
+            return False
+        for entry in entries:
             pid, _wf = _safe_queue_entry(entry)
-            if pid == prompt_id:
+            if pid in ("?", prompt_id) or not isinstance(entry[1], str):
                 return False
     return True
 
@@ -1782,7 +1787,10 @@ def _snapshot(host: str, port: int, prompt_id: str, *, deadline: float | None = 
     except RuntimeError:
         q = {}
     for state, key in (("running", "queue_running"), ("pending", "queue_pending")):
-        for entry in q.get(key) or []:
+        entries = q.get(key) if isinstance(q, dict) else None
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
             pid, wf = _safe_queue_entry(entry)
             if pid == prompt_id:
                 return {
