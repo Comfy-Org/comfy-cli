@@ -432,3 +432,12 @@ def test_external_search_failed_is_registered():
     from comfy_cli import error_codes
 
     assert "external_search_failed" in {c.code for c in error_codes.REGISTRY}
+
+
+def test_external_checkpoint_keeps_civitai_and_explains_missing_hf(fetched, capsys):
+    urls, routes = fetched
+    routes["civitai.com"] = {"items": [dict(_CIVITAI["items"][0], type="Checkpoint")]}
+    _, env = _run(["--source", "external", "--text", "pixel", "--type", "checkpoint"], capsys)
+    assert [row["source"] for row in _rows(env)] == ["civitai"]
+    assert "checkpoint" in env.get("data", env)["source_errors"]["hf"]
+    assert [urlsplit(url).hostname for url in urls] == ["civitai.com"]
