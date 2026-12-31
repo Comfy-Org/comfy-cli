@@ -37,7 +37,7 @@ If you're on a custom env (PR preview), set the base URL first:
 ```
 comfy cloud set-base-url https://fe-pr-NNNNN.testenvs.comfy.org
 ```
-**Do not confuse this with `transient_auth` (below).** `cloud_unauthorized` can occur at submission or while polling. If the job was accepted, fix the credential and run `comfy jobs watch <prompt_id> --where cloud`. Do not resubmit the job. An "Unauthorized" reported as a *job failure* indicates server-side token expiry, which signing in again cannot fix.
+**Do not confuse this with `transient_auth` (below).** `cloud_unauthorized` can occur at submission or while polling. If the job was accepted, fix the credential and run the `comfy jobs watch` command from the error hint, keeping any `--cloud-project` argument. Do not resubmit the job. An "Unauthorized" reported as a *job failure* indicates server-side token expiry, which signing in again cannot fix.
 
 ### `transient_auth` (cloud job failed with "Unauthorized: Please login first to use this node")
 An API node's **server-side** session token expired mid-execution. It is transient and has nothing to do with your local credentials — `comfy cloud login` will NOT fix it, and your auth was fine at submit time (often it strikes minutes into a long render, sometimes a whole batch at once).

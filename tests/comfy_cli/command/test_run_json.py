@@ -3006,7 +3006,8 @@ class TestPollRateLimitedIsNotTerminal:
         assert status == "error"
         assert error["code"] == "cloud_http_error"
 
-    def test_poll_401_records_cloud_unauthorized(self, monkeypatch, workflow_file, capsys):
+    @pytest.mark.parametrize("project_id", [None, "project one"])
+    def test_poll_401_records_cloud_unauthorized(self, monkeypatch, workflow_file, capsys, project_id):
         """The saved error matches the emitted one, so `jobs ls --local-only` shows it."""
         from comfy_cli import jobs_state as jobs_state_mod
         from comfy_cli.comfy_client import HTTPError
@@ -3018,6 +3019,7 @@ class TestPollRateLimitedIsNotTerminal:
                 raise HTTPError(401, "Unauthorized", '{"error":"invalid api key"}')
 
         _install_cloud_stubs(monkeypatch, client_cls=Rejected)
+        monkeypatch.setattr(_FakeTarget, "project_id", project_id)
         writes: list[tuple] = []
         monkeypatch.setattr(
             jobs_state_mod, "write", lambda state: writes.append((state.status, state.error)) or "/tmp/state.json"
@@ -3032,7 +3034,8 @@ class TestPollRateLimitedIsNotTerminal:
         assert error["details"] == rendered["details"] == {"status": 401, "prompt_id": "cloud-pid"}
         assert error["hint"] == rendered["hint"]
         assert "COMFY_CLOUD_API_KEY" in error["hint"]
-        assert "comfy jobs watch cloud-pid --where cloud" in error["hint"]
+        project_arg = " --cloud-project 'project one'" if project_id else ""
+        assert f"`comfy jobs watch cloud-pid --where cloud{project_arg}`" in error["hint"]
         assert "do not re-run" in error["hint"]
 
     def test_poll_403_insufficient_scope_records_the_relogin_reason(self, monkeypatch, workflow_file, capsys):
