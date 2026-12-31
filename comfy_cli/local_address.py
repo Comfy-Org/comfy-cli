@@ -189,7 +189,9 @@ def _env_local_host_port(env: Mapping[str, str] | None = None) -> tuple[str | No
             # value aren't echoed to stderr / captured in CI logs. The value
             # can also surface inside ``exc`` (e.g. an invalid-port token
             # ``s3cret@host``), so redact the whole composed line, not just raw.
-            msg = f"warning: ignoring invalid {ENV_LOCAL_URL}={raw!r}: {exc}"
+            # Query and fragment text is cut too: it can carry a token, and the
+            # parse error never needs it (both are dropped before validation).
+            msg = f"warning: ignoring invalid {ENV_LOCAL_URL}={_strip_query_fragment(raw)!r}: {exc}"
             print(_redact_userinfo(msg), file=sys.stderr)
         return None, None
     dropped = _dropped_parts(raw)
@@ -278,6 +280,12 @@ def _redact_userinfo(text: str) -> str:
 
 
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
+
+
+def _strip_query_fragment(raw: str) -> str:
+    """``raw`` cut at its first ``?`` or ``#``, with a marker when anything was cut."""
+    cut = min((i for i in (raw.find("?"), raw.find("#")) if i != -1), default=-1)
+    return raw if cut == -1 else raw[:cut] + "?<omitted>"
 
 
 def _redact_host_value(host: str) -> str:

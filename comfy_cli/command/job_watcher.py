@@ -342,6 +342,11 @@ def _probe_local_server(host: str, port: int) -> str:
         # Listed before ConnectionError: ConnectTimeout subclasses both, and a
         # timeout is never evidence that nothing is listening.
         return _PROBE_UNRESPONSIVE
+    except requests.exceptions.SSLError:
+        # Also before ConnectionError, which it subclasses: with an https
+        # COMFY_LOCAL_URL something answered the port, so a TLS failure is not
+        # evidence the server died. Verification stays on.
+        return _PROBE_UNRESPONSIVE
     except requests.exceptions.ConnectionError:
         return _PROBE_UNREACHABLE
     except Exception:  # noqa: BLE001
