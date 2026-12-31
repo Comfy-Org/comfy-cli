@@ -54,6 +54,9 @@ def test_background_launch_drives_coroutine_without_event_loop_error(
 
     mock_monitor.assert_awaited_once()
     mock_exit.assert_called_once_with(1)
+    # The port-in-use probe asks about this machine, never COMFY_LOCAL_URL's
+    # scheme or prefix.
+    assert mock_check_running.call_args.kwargs == {"plain": True}
 
 
 def test_background_launch_does_not_use_deprecated_get_event_loop():
