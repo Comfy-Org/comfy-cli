@@ -185,7 +185,7 @@ The most common error codes and what to do:
 |---|---|
 | `server_not_running` | `comfy launch` to start the local server, or switch to `--where cloud` |
 | `cloud_not_configured` | Ask the user to run `comfy cloud login` (opens browser, OAuth + PKCE) |
-| `cloud_unauthorized` | Your CLI session expired or token rejected *before submission*. Run `comfy cloud login` again. |
+| `cloud_unauthorized` | Replace or unset a rejected `COMFY_CLOUD_AUTH_TOKEN` or `COMFY_CLOUD_API_KEY` before signing in again. After a polling 401, fix the credential and run the hinted `comfy jobs watch` or `comfy jobs status` command. For a 403 with `insufficient_scope`, add the required scope to any custom scope list and run `comfy cloud login`. If the job ID is missing, run `comfy --json jobs ls --local-only --where cloud` on the submitting machine. If a local record exists, match the workflow and timestamp to recover its `prompt_id`. Check the job with `comfy jobs status <prompt_id> --where cloud`. Keep the original `--cloud-project` argument if present. Do not resubmit an accepted job. |
 | `transient_auth` | A cloud job died mid-run with "Unauthorized: Please login first to use this node" — server-side token expiry, NOT your login. Resubmit the same workflow; do NOT re-login. |
 | `node_not_found` | Read `details.close_matches` — pick the closest match and re-run |
 

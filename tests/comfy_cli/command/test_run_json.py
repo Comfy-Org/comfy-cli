@@ -2817,6 +2817,30 @@ class TestCloudRateLimited:
         assert err["details"]["required_scope"] == "comfy-cloud:agent:write"
         assert len(err["details"]["body"]) == 2000
 
+    def test_submit_401_is_cloud_unauthorized_not_a_workflow_problem(self, monkeypatch, workflow_file, capsys):
+        """A rejected API key is a credential problem. It used to get the
+        workflow hint, so an agent edited a valid workflow instead of the key."""
+        from comfy_cli.comfy_client import HTTPError
+
+        exc = HTTPError(401, "Unauthorized", '{"error":"invalid api key"}')
+        _install_cloud_stubs(monkeypatch, client_cls=_fake_client(submit_exc=exc))
+        lines, exit_code = _cloud_capture(capsys, workflow_file, wait=False, timeout=5)
+
+        assert exit_code == 1
+        err = _envelope(lines)["error"]
+        assert err["code"] == "cloud_unauthorized"
+        assert "credential" in err["message"]
+        assert "workflow" not in err["message"]
+        assert "comfy cloud set-key --key <KEY>" in err["hint"]
+        assert "workflow is valid" not in err["hint"]
+        assert "COMFY_CLOUD_API_KEY" in err["hint"]
+        # An env credential outranks a stored sign-in, so login alone cannot fix it.
+        assert "COMFY_CLOUD_AUTH_TOKEN" in err["hint"]
+        assert "replace or unset" in err["hint"]
+        assert "comfy cloud login" in err["hint"]
+        assert err["details"]["status"] == 401
+        assert "invalid api key" in err["details"]["body"]
+
     @pytest.mark.parametrize("status", [400, 500, 503])
     def test_submit_other_statuses_keep_cloud_http_error(self, monkeypatch, workflow_file, capsys, status):
         from comfy_cli.comfy_client import HTTPError
@@ -2981,6 +3005,38 @@ class TestPollRateLimitedIsNotTerminal:
         status, error = writes[-1]
         assert status == "error"
         assert error["code"] == "cloud_http_error"
+
+    @pytest.mark.parametrize("project_id", [None, "project one"])
+    def test_poll_401_records_cloud_unauthorized(self, monkeypatch, workflow_file, capsys, project_id):
+        """The saved error matches the emitted one, so `jobs ls --local-only` shows it."""
+        from comfy_cli import jobs_state as jobs_state_mod
+        from comfy_cli.comfy_client import HTTPError
+
+        base = _fake_client()
+
+        class Rejected(base):
+            def wait_for_completion(self, prompt_id, **k):
+                raise HTTPError(401, "Unauthorized", '{"error":"invalid api key"}')
+
+        _install_cloud_stubs(monkeypatch, client_cls=Rejected)
+        monkeypatch.setattr(_FakeTarget, "project_id", project_id)
+        writes: list[tuple] = []
+        monkeypatch.setattr(
+            jobs_state_mod, "write", lambda state: writes.append((state.status, state.error)) or "/tmp/state.json"
+        )
+        lines, exit_code = _cloud_capture(capsys, workflow_file, wait=True, timeout=5)
+
+        assert exit_code == 1
+        rendered = _envelope(lines)["error"]
+        status, error = writes[-1]
+        assert status not in jobs_state_mod.TERMINAL_STATUSES
+        assert error["code"] == rendered["code"] == "cloud_unauthorized"
+        assert error["details"] == rendered["details"] == {"status": 401, "prompt_id": "cloud-pid"}
+        assert error["hint"] == rendered["hint"]
+        assert "COMFY_CLOUD_API_KEY" in error["hint"]
+        project_arg = " --cloud-project 'project one'" if project_id else ""
+        assert f"`comfy jobs watch cloud-pid --where cloud{project_arg}`" in error["hint"]
+        assert "do not re-run" in error["hint"]
 
     def test_poll_403_insufficient_scope_records_the_relogin_reason(self, monkeypatch, workflow_file, capsys):
         """The job record keeps the same re-login verdict the envelope renders."""

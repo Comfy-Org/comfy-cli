@@ -287,10 +287,12 @@ def handle_cloud_http_error(
             if scope_error is not None:
                 renderer.error(**scope_error)
             else:
+                from comfy_cli.error_codes import CLOUD_401_HINT
+
                 renderer.error(
                     code="cloud_unauthorized",
                     message=f"HTTP {e.code} during {operation}",
-                    hint="re-run `comfy cloud login`",
+                    hint=CLOUD_401_HINT if e.code == 401 else "re-run `comfy cloud login`",
                     details={"status": e.code},
                 )
         else:

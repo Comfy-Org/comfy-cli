@@ -1340,6 +1340,7 @@ def execute_cloud(
     from comfy_cli.comfy_client import Client, CloudProjectRefused, HTTPError, Unauthenticated, _group_outputs
     from comfy_cli.command._cloud_errors import (
         cloud_project_refused_error,
+        cloud_unauthorized_error,
         emit_status_error,
         free_tier_refusal,
         insufficient_scope_error,
@@ -1748,6 +1749,11 @@ def execute_cloud(
                     {"status": e.status, "prompt_id": submit.prompt_id},
                     submitted_prompt_id=submit.prompt_id,
                 )
+            elif e.status == 401 and target.is_cloud:
+                # The server accepted the job. Keep it pollable after the user fixes the credential.
+                state.error = cloud_unauthorized_error(
+                    {"status": 401, "prompt_id": submit.prompt_id}, next_step=follow_up
+                )
             elif e.status == 429:
                 # Throttled polling says nothing about the job, which was
                 # accepted and may still be running. Leave the record
@@ -1799,6 +1805,7 @@ def execute_cloud(
                 hint=None,
                 details={"status": e.status, "prompt_id": submit.prompt_id},
                 rate_limited_next_step=follow_up,
+                unauthorized_next_step=follow_up,
                 scope_body=e.body,
                 www_authenticate=getattr(e, "www_authenticate", None),
                 is_cloud=target.is_cloud,

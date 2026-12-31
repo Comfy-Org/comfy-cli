@@ -2757,7 +2757,7 @@ class TestOpModel:
         # (`_autogrow_ranks` is stripped by `strip_internal`/`canonical`), so the
         # convergence asserted above is scoped to one replay session and
         # `detect_conflict` keeps the ask-to-merge net for the cross-invocation
-        # case it cannot distinguish. Amendment v1.21; #826 review, finding 2.
+        # case it cannot distinguish. Amendment v1.22; #826 review, finding 2.
         assert ops.detect_conflict(lower, higher) is True
 
     def test_p9_autogrow_display_order_ranks_on_source_slot_drift(self):

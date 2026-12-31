@@ -2010,12 +2010,53 @@ is now a `shape_mismatch` error.
 `tests/comfy_cli/test_bounding_box_widget_edit.py` pins the minted value, the
 warning, the replay and the refusals.
 
-## 30. Amendment v1.21 — 2026-11-27 (autogrow display order inside one replay session)
+## 30. Amendment v1.21 — 2026-12-30 (`promoted.repair` carries the resolved plan)
+
+A doc host on comfy-multi-player's promoted-repair contract applies a legacy
+`proxyWidgets` repair together with the host value, and refuses a repair that
+carries only `ids` (`promoted_repair_unresolved`). It cannot rebuild the
+migration itself: the socket type and which entries have a backing slot come
+from `object_info`. So every `set_widget` that attaches `promoted.repair`
+(§14.4 and §25) now also attaches `promoted.repair.plan`, the outcome of
+`plan_proxy_migration` for that instance, read before the flush:
+
+* `declarations[]`: each `createSubgraphInput` entry, with `entry` (the
+  `proxyWidgets` tuple), `input {id, name, type, label?}`, `links` (its one
+  boundary link) and `backing {node, slot, widget, create}`. `input.id` and the
+  link equal `ids[<node>.<widget>]`. `create` is true when the flush appends the
+  slot, at the node's input count plus earlier appends to that node.
+* `consumed[]`: `alreadyLinked` entries.
+* `skipped[]`: quarantined entries, with `reason` and `host_value` when the
+  host held one.
+* `remaining[]`: preview exposures and catalog-gap entries left pending.
+
+**No plan.** These cases keep the ids-only payload: a plan holding a
+`primitiveBypass` entry (several boundary links), a nested-instance source,
+an entry whose resolved node or widget differs from its tuple, two create
+entries that share a `<node>.<widget>` key (and so one id pair), an existing
+backing slot fed by an interior link (the flush drops it), a catalog-gap entry
+holding a value (the flush stashes it), or a plan that would push the op past
+the payload bounds (§20), checked before the local apply and again once
+`host_widgets_values` is in. A skipped entry that is already quarantined reports
+the record the flush keeps. The host refuses that op
+whole. It never stores a repair that differs from the one this applier writes.
+
+**Replay.** `apply_op` here still runs the flush from the live document and
+ignores `plan`, so an op with or without it replays the same. A doc host on a
+pin before that contract ignores `repair`, so sending `plan` is
+harmless there.
+
+**No change to §§2-8.** No op kind was added, removed, or re-scoped;
+`FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched.
+`tests/comfy_cli/command/test_workflow_edit_repair_plan.py` pins the plan
+against the host's checks and against the local flush.
+
+## 31. Amendment v1.22 — 2026-11-27 (autogrow display order inside one replay session)
 
 **Renumbered from v1.18 (§27) on 2026-12-04, from v1.19 (§28) on
-2026-12-28, and from v1.20 (§29) on 2026-12-29.** Amendments v1.18, v1.19
-and v1.20 landed on main first and took §27, §28 and §29. Nothing in the
-content changed.
+2026-12-28, from v1.20 (§29) on 2026-12-29, and from v1.21 (§30) on
+2026-12-31.** Amendments v1.18, v1.19, v1.20 and v1.21 landed on main first
+and took §27, §28, §29 and §30. Nothing in the content changed.
 
 **No op kind was added, removed, or re-scoped.** `FROZEN_OPS` / `DEFERRED_OPS` /
 `BATCHABLE_OPS`, the dispatch tables and §§1-8 are untouched. This amendment
@@ -2049,6 +2090,6 @@ amendment to §2's save contract **and** matching parity work in
 narrower claim was taken deliberately (`comfy-cli#826` review, finding 2);
 persisting the map stays available and unprejudiced.
 
-**No other section changes.** §§2-8 and amendments v1.1-v1.20 are untouched
+**No other section changes.** §§2-8 and amendments v1.1-v1.21 are untouched
 except for §2's bookkeeping bullet and §3's autogrow row, both named above, and
 no existing kind is removed or re-scoped.
