@@ -27,6 +27,8 @@ import urllib.error
 
 import typer
 
+from comfy_cli.error_codes import CLOUD_401_HINT
+
 # Cap on the server error body we surface in ``details.body``. ``base_url`` is
 # env-configurable, so a hostile or misbehaving endpoint must not be able to
 # OOM the CLI with an unbounded error response.
@@ -41,7 +43,7 @@ _MAX_SCOPE_BODY_BYTES = 64 * 1024
 # job, so pointing the user straight at re-login would be a misleading
 # remediation. Send them to the server's own explanation instead.
 _UNAUTHORIZED_HINTS = {
-    401: "re-run `comfy cloud login`",
+    401: CLOUD_401_HINT,
     403: "re-run `comfy cloud login` if your session expired; otherwise check `details.body` — the server may be denying access to this resource",
 }
 
@@ -590,6 +592,16 @@ def cloud_project_refused_error(
     )
 
 
+def cloud_unauthorized_error(details: dict, *, next_step: str | None = None) -> dict:
+    """A rejected credential does not establish whether an accepted job failed."""
+    return {
+        "code": "cloud_unauthorized",
+        "message": "Comfy Cloud rejected the credential (HTTP 401)",
+        "hint": CLOUD_401_HINT + (f"; then {next_step}" if next_step else ""),
+        "details": details,
+    }
+
+
 def emit_status_error(
     renderer,
     *,
@@ -600,6 +612,7 @@ def emit_status_error(
     hint: str | None,
     details: dict,
     rate_limited_next_step: str = _DEFAULT_RATE_LIMITED_NEXT_STEP,
+    unauthorized_next_step: str | None = None,
     scope_body: str | None = None,
     www_authenticate: tuple[str, ...] | str | None = None,
     is_cloud: bool,
@@ -624,6 +637,9 @@ def emit_status_error(
     ``rate_limited_next_step`` finishes the 429 hint for a caller that knows
     more (``run``'s submit: check the job list before re-running; its poll: the
     job exists, so follow it rather than re-running).
+    A cloud 401 is a rejected credential whatever the request: it gets
+    ``cloud_unauthorized`` with a credential hint, finished by
+    ``unauthorized_next_step`` when the caller has a follow-up worth keeping.
     ``scope_body`` / ``www_authenticate`` let a caller whose ``details`` omit
     the body (``run``'s poll) still have a 403 ``insufficient_scope`` detected.
     ``submitted_prompt_id`` marks a poll of an accepted job: a 402 there gets
@@ -651,6 +667,15 @@ def emit_status_error(
     )
     if scope_error is not None:
         renderer.error(**scope_error)
+        return
+    if status == 401 and is_cloud:
+        # A 401 says nothing about the request, only the credential. Routed to
+        # the generic envelope it carried the caller's request hint ("check the
+        # workflow is valid and the cloud server has the required nodes"), so a
+        # wrong or revoked API key sent an agent off to edit a valid workflow.
+        # ``Unauthenticated`` only covers a missing credential or a dead OAuth
+        # refresh; a rejected API key arrives here.
+        renderer.error(**cloud_unauthorized_error(details, next_step=unauthorized_next_step))
         return
     # Read from the whole body, like the scope check: ``run``'s poll carries it
     # only in ``scope_body`` and its submit truncates ``details.body``.

@@ -6557,7 +6557,7 @@ _FREE_TIER_BODY = json.dumps({"error": {"type": "FREE_TIER_NOT_ALLOWED", "messag
     [
         (402, _PAYMENT_BODY, "cloud_poll_payment_required"),
         (402, _GOOGLE_BODY, "cloud_poll_payment_required"),
-        (401, "", "cloud_http_error"),
+        (401, "", "cloud_unauthorized"),
         (403, _FREE_TIER_BODY, "cloud_api_key_not_allowed"),
         (429, "", "cloud_rate_limited"),
     ],

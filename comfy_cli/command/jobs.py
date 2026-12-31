@@ -3720,6 +3720,7 @@ def _emit_cloud_check_refused(prompt_id: str, e) -> None:
         hint=hint,
         details=details,
         rate_limited_next_step=next_step,
+        unauthorized_next_step=next_step,
         scope_body=e.body,
         www_authenticate=getattr(e, "www_authenticate", None),
         is_cloud=True,

@@ -97,10 +97,19 @@ def test_unauthorized_details_carry_body_and_resource_id(code: int):
     assert call["details"]["operation"] == "cancel"
 
 
-def test_401_hint_points_at_relogin():
+def test_401_hint_matches_discovery_and_covers_env_credentials():
+    from comfy_cli.command.cloud_http import handle_cloud_http_error as workflow_handler
+    from comfy_cli.error_codes import as_discover_rows
+
     renderer = _FakeRenderer()
     _handle(renderer, _http_error(401))
-    assert renderer.calls[0]["hint"] == "re-run `comfy cloud login`"
+    hint = renderer.calls[0]["hint"]
+    assert hint == next(row["hint"] for row in as_discover_rows() if row["code"] == "cloud_unauthorized")
+    workflow = _FakeRenderer()
+    workflow_handler(workflow, _http_error(401), operation="save", is_cloud=True)
+    assert workflow.calls[0]["hint"] == hint
+    assert "COMFY_CLOUD_API_KEY" in hint
+    assert "comfy cloud login" in hint
 
 
 def test_403_hint_is_softened():

@@ -1,0 +1,1 @@
+- A rejected Cloud credential now gives recovery steps for environment variables, stored keys and sign-in. If `comfy run --wait` receives HTTP 401 while polling, the job stays open and the CLI shows how to watch it without submitting a second job.

@@ -631,10 +631,12 @@ def _http_failure(
             details={"status": 401, "operation": operation, "reason": "account_replaced"},
         )
     elif e.code == 401:
+        from comfy_cli.error_codes import CLOUD_401_HINT
+
         renderer.error(
             code="cloud_unauthorized",
             message=f"HTTP 401 during {operation}",
-            hint="re-run `comfy cloud login`",
+            hint=CLOUD_401_HINT,
             details={"status": 401, "operation": operation},
         )
     else:
