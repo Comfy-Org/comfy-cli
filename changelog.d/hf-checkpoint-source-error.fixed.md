@@ -1,0 +1,1 @@
+- `comfy models search --source external --type checkpoint` now says in `source_errors.hf` that Hugging Face cannot filter checkpoints, instead of returning only Civitai results as if Hugging Face had none.

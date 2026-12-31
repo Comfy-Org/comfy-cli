@@ -225,6 +225,8 @@ class HuggingFaceProvider:
     name = "hf"
 
     def search(self, query, *, type_, base, limit, allow_nsfw):
+        if type_ == "checkpoint":
+            raise ValueError("Hugging Face search cannot filter by checkpoint.")
         params = [("search", query), ("limit", str(min(max(limit * 3, 10), 100))), ("sort", "downloads")]
         params.append(("full", "true"))
         if type_ == "lora":
@@ -242,8 +244,6 @@ class HuggingFaceProvider:
                 continue
             if hit is None or (hit.nsfw and not allow_nsfw):
                 continue
-            # HF has no checkpoint filter; a repo not tagged lora is "other" and
-            # so never matches --type checkpoint rather than matching silently.
             if type_ and hit.type != type_:
                 continue
             if base and hit.base_family != base:
