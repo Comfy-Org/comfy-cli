@@ -622,3 +622,21 @@ def test_run_host_flag_cloud_redacts_userinfo(tmp_path, host, secret, shown):
     assert env["error"]["code"] == "host_flag_cloud"
     assert env["error"]["details"]["host"] == shown
     mock_cloud.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["https://proxy.example", "http://h:8188", "https://u:s3cret@proxy.example/comfy", " ws://[::1]:8188 "],
+)
+def test_host_that_is_a_url_names_the_fix_without_echoing_it(value):
+    for check in (parse_host_port_arg, validate_host):
+        with pytest.raises(typer.BadParameter) as exc:
+            check(value)
+        msg = str(exc.value)
+        assert "COMFY_LOCAL_URL" in msg and "not a number" not in msg
+        assert "s3cret" not in msg and "proxy.example" not in msg
+
+
+@pytest.mark.parametrize("value", ["proxy.example", "proxy.example:9000", "[::1]:8188", "::1"])
+def test_plain_hosts_are_not_mistaken_for_urls(value):
+    parse_host_port_arg(value)
