@@ -33,7 +33,7 @@ from comfy_cli import jobs_state
 from comfy_cli.comfy_client import Client, Unauthenticated, extract_output_entries, extract_text_outputs
 from comfy_cli.credentials import DataPlaneToken
 from comfy_cli.host_port import report_usage_error, validate_host
-from comfy_cli.http import NoRedirectHandler, build_http_only_opener, same_origin
+from comfy_cli.http import NoRedirectHandler, add_target_local_headers, build_http_only_opener, same_origin
 from comfy_cli.http import target_auth_headers as _auth_headers
 from comfy_cli.output import get_renderer
 from comfy_cli.output import rprint as pprint
@@ -100,6 +100,17 @@ class _DownloadRedirectHandler(urllib.request.HTTPRedirectHandler):
                 if key.lower() in _AUTH_HEADERS_TO_STRIP:
                     del src[key]
         return new_req
+
+
+def _with_local_headers(auth_hdrs: dict[str, str], target) -> dict[str, str]:
+    """``auth_hdrs`` plus ``COMFY_LOCAL_HEADERS`` for a local target (the CLI's own names win)."""
+    if getattr(target, "kind", None) != "local":
+        return auth_hdrs
+    from comfy_cli.local_address import local_headers_for, merge_local_headers
+
+    if not local_headers_for(target.base_url):
+        return auth_hdrs
+    return merge_local_headers(auth_hdrs)
 
 
 _TRANSFER_OPENER = build_http_only_opener(NoRedirectHandler("redirect refused (auth leak prevention)"))
@@ -399,6 +410,7 @@ def _upload_file(path: Path, target: Any, *, overwrite: bool) -> dict:
     req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
     for hdr, val in _auth_headers(target).items():
         req.add_header(hdr, val)
+    add_target_local_headers(req, target)
 
     with _TRANSFER_OPENER.open(req, timeout=_UPLOAD_TIMEOUT_S) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -654,7 +666,10 @@ def _stream_http_one(
 
     req = urllib.request.Request(url)
     for hdr, val in auth_hdrs.items():
-        req.add_header(hdr, val)
+        # Unredirected, so a redirect never carries a header that
+        # _DownloadRedirectHandler's fixed strip list does not name (the
+        # user's COMFY_LOCAL_HEADERS); the listed auth names it strips anyway.
+        req.add_unredirected_header(hdr.capitalize(), val)
 
     # Stream into an exclusively-created temp file and rename it into
     # place only once the body is complete and verified, so
@@ -1040,7 +1055,7 @@ def execute_download(
     dest = Path(out_dir or _default_out_dir())
     dest.mkdir(parents=True, exist_ok=True)
 
-    auth_hdrs = _auth_headers(target)
+    auth_hdrs = _with_local_headers(_auth_headers(target), target)
     saved_files: list[dict[str, Any]] = []
     saved_paths: list[str] = []
     short_id = prompt_id[:8]
@@ -1060,7 +1075,7 @@ def execute_download(
 
     for idx, url in enumerate(output_urls):
         if idx and sign_in is not None:
-            auth_hdrs = _auth_headers(replace(target, auth_token=sign_in.current()))
+            auth_hdrs = _with_local_headers(_auth_headers(replace(target, auth_token=sign_in.current())), target)
         entry = _download_one_url(
             url,
             idx,

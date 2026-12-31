@@ -407,3 +407,86 @@ def test_requests_probe_without_headers_keeps_following_redirects(monkeypatch):
     with patch("requests.get", return_value=MagicMock(status_code=200)) as get:
         env_checker.check_comfy_server_running(8188, "127.0.0.1")
     assert get.call_args.kwargs["allow_redirects"] is True
+
+
+class _Resp:
+    def __init__(self, body=b"{}"):
+        self._body = body
+
+    def read(self, *a):
+        b, self._body = self._body, b""
+        return b
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_upload_sends_the_headers_to_local(monkeypatch, tmp_path):
+    from comfy_cli.command import transfer
+    from comfy_cli.target import local_target
+
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, _KEY)
+    seen = {}
+
+    def fake_open(req, timeout=None):
+        seen["req"] = req
+        return _Resp(b'{"name": "a.png"}')
+
+    monkeypatch.setattr(transfer._TRANSFER_OPENER, "open", fake_open)
+    f = tmp_path / "a.png"
+    f.write_bytes(b"\x89PNG")
+    transfer._upload_file(f, local_target("127.0.0.1", 8188), overwrite=False)
+    assert seen["req"].get_header("X-api-key") == "s3cret"
+    assert seen["req"].get_header("Content-type").startswith("multipart/form-data")
+
+
+def test_object_info_load_sends_the_headers_to_local(monkeypatch):
+    from comfy_cli.cql import engine
+
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, _KEY)
+    monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
+    seen = {}
+
+    def fake_open(req, timeout=None):
+        seen["req"] = req
+        return _Resp(b"{}")
+
+    monkeypatch.setattr(engine._opener, "open", fake_open)
+    try:
+        engine._load_from_target(mode="local", host="127.0.0.1", port=8188)
+    except Exception:
+        pass  # only the outgoing request matters here
+    assert seen["req"].get_header("X-api-key") == "s3cret"
+    assert seen["req"].get_header("Accept") == "application/json"
+
+
+def test_download_headers_local_only_and_unredirected(monkeypatch):
+    from comfy_cli.command import transfer
+    from comfy_cli.target import local_target
+
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, json.dumps({"X-Proxy-Token": "s3cret"}))
+    local = transfer._with_local_headers({}, local_target("127.0.0.1", 8188))
+    assert local == {"X-Proxy-Token": "s3cret"}
+    cloud = MagicMock(kind="cloud")
+    assert transfer._with_local_headers({"Authorization": "Bearer t"}, cloud) == {"Authorization": "Bearer t"}
+
+    seen = {}
+
+    def fake_open(req, timeout=None):
+        seen["req"] = req
+        raise OSError("stop")
+
+    monkeypatch.setattr(transfer._DOWNLOAD_OPENER, "open", fake_open)
+    try:
+        transfer._stream_http_one(
+            "http://127.0.0.1:8188/view?filename=a.png", 0, "/nonexistent/a.png", local, MagicMock()
+        )
+    except BaseException:
+        pass
+    req = seen["req"]
+    assert req.get_header("X-proxy-token") == "s3cret"
+    new = transfer._DownloadRedirectHandler().redirect_request(req, None, 302, "Found", {}, "https://cdn.example/a.png")
+    assert new.get_header("X-proxy-token") is None
