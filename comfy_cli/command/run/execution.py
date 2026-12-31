@@ -256,13 +256,11 @@ class WorkflowExecution:
         else:
             # Follows COMFY_LOCAL_URL's https scheme and path prefix when it
             # names this address, so the websocket matches queue()'s POST.
-            from comfy_cli.local_address import local_ws_headers, local_ws_url
+            from comfy_cli.local_address import local_ws_connect, local_ws_url
 
             ws_url = local_ws_url(self.host, self.port, f"/ws?clientId={self.client_id}")
-            ws_header = local_ws_headers()
-            if ws_header:
-                self.ws.connect(ws_url, timeout=self.timeout, header=ws_header)
-                return
+            local_ws_connect(self.ws, ws_url, timeout=self.timeout)
+            return
         self.ws.connect(ws_url, timeout=self.timeout)
 
     def workflow_manifest(self) -> list[dict]:

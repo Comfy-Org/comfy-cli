@@ -49,7 +49,7 @@ from comfy_cli.env_checker import check_comfy_server_running
 from comfy_cli.host_port import report_usage_error
 from comfy_cli.host_port import resolve_host_port as _resolve_host_port
 from comfy_cli.http import ResponseTooLarge, authed_urlopen, plain_urlopen, read_capped
-from comfy_cli.local_address import add_local_headers, local_base_url, local_ws_headers, local_ws_url
+from comfy_cli.local_address import add_local_headers, local_base_url, local_ws_connect, local_ws_url
 from comfy_cli.local_hints import local_not_running_hint
 from comfy_cli.output import get_renderer
 from comfy_cli.output.sanitize import sanitize, sanitize_markup
@@ -3381,11 +3381,7 @@ def watch_cmd(
         ws_client_id = attached_client_id or str(uuid.uuid4())
         try:
             ws_url = local_ws_url(h, p, f"/ws?clientId={urllib.parse.quote(ws_client_id, safe='')}")
-            ws_header = local_ws_headers()
-            if ws_header:
-                ws.connect(ws_url, header=ws_header)
-            else:
-                ws.connect(ws_url)
+            local_ws_connect(ws, ws_url)
         except (WebSocketException, ConnectionError, OSError) as e:
             renderer.error(
                 code="ws_disconnected",

@@ -301,12 +301,16 @@ def local_headers(env: Mapping[str, str] | None = None) -> dict[str, str]:
         problem = "not a JSON object"
     if problem is None:
         for name, value in parsed.items():
-            if not _HEADER_NAME_RE.match(name):
+            if not _HEADER_NAME_RE.fullmatch(name):
                 problem = f"invalid header name {name!r}"
             elif not isinstance(value, str):
                 problem = f"value for {name!r} is not a string"
             elif "\r" in value or "\n" in value or "\0" in value:
                 problem = f"value for {name!r} contains a line break"
+            elif not _latin1(value):
+                # http.client sends header values as Latin-1; anything else
+                # raises UnicodeEncodeError mid-request, far from the cause.
+                problem = f"value for {name!r} has characters HTTP headers cannot carry"
             if problem:
                 break
     if problem is not None:
@@ -340,9 +344,56 @@ def add_local_headers(req, *, env: Mapping[str, str] | None = None):
     return req
 
 
+def _latin1(value: str) -> bool:
+    try:
+        value.encode("latin-1")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def local_ws_headers(env: Mapping[str, str] | None = None) -> list[str]:
-    """``COMFY_LOCAL_HEADERS`` as the ``["Name: value", ...]`` list ``websocket-client`` takes as ``header=``."""
-    return [f"{name}: {value}" for name, value in local_headers(env).items()]
+    """``COMFY_LOCAL_HEADERS`` minus ``Host``, as the ``["Name: value", ...]`` list ``websocket-client`` takes as ``header=``.
+
+    ``Host`` is left out because websocket-client always writes its own Host
+    line; a configured one goes through its ``host=`` option instead (see
+    :func:`local_ws_connect`), so the handshake carries exactly one.
+    """
+    return [f"{name}: {value}" for name, value in local_headers(env).items() if name.lower() != "host"]
+
+
+def local_ws_connect(ws, url: str, *, env: Mapping[str, str] | None = None, **options) -> None:
+    """Open ``ws`` to the local ``url``, carrying ``COMFY_LOCAL_HEADERS`` when set.
+
+    With headers set, redirects are refused: websocket-client would replay the
+    whole handshake, headers included, to wherever a ``30x`` points (a login
+    page on another host, or anywhere an on-path attacker chooses on ``ws://``).
+    ``redirect_limit=0`` stops the replay, but websocket-client then treats the
+    ``30x`` as connected, so anything other than ``101`` closes the socket and
+    raises :class:`websocket.WebSocketException` for the caller's existing
+    connection-error handling. Without headers, behaviour is unchanged.
+    """
+    headers = local_headers(env)
+    if not headers:
+        ws.connect(url, **options)
+        return
+    from websocket import WebSocketException
+
+    opts = dict(options, redirect_limit=0)
+    rest = [f"{name}: {value}" for name, value in headers.items() if name.lower() != "host"]
+    if rest:
+        opts["header"] = rest
+    host = next((value for name, value in headers.items() if name.lower() == "host"), None)
+    if host is not None:
+        opts["host"] = host
+    ws.connect(url, **opts)
+    status = ws.getstatus()
+    if status != 101:
+        ws.close()
+        raise WebSocketException(
+            f"the local WebSocket handshake answered {status}, not 101; "
+            f"redirects are not followed while {ENV_LOCAL_HEADERS} is set"
+        )
 
 
 # ``[scheme://]userinfo@`` — the userinfo (with an optional ``:password``) is

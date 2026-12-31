@@ -121,9 +121,11 @@ def test_run_websocket_sends_the_headers(monkeypatch):
     ex.borrowed_client_id = False
     ex.host, ex.port, ex.client_id, ex.timeout = "127.0.0.1", 8188, "cid", 5
     ws = MagicMock()
+    ws.getstatus.return_value = 101
     with patch("comfy_cli.command.run.WebSocket", return_value=ws):
         ex.connect()
     assert ws.connect.call_args.kwargs["header"] == ["X-Api-Key: k"]
+    assert ws.connect.call_args.kwargs["redirect_limit"] == 0
 
 
 def test_preflight_object_info_sends_the_headers(monkeypatch):
@@ -252,3 +254,74 @@ def test_comfy_client_sends_the_headers_to_local_only(monkeypatch, target_fn, ex
         pass
     assert seen["req"].get_header("X-api-key") == expected
     assert seen["req"].get_header("Comfy-usage-source") == "comfy-cli"
+
+
+def test_header_name_must_match_whole_string(capsys):
+    # `$` matches before a trailing newline; the whole name must be a token.
+    assert local_headers(_env(json.dumps({"X-Test\n": "ok"}))) == {}
+    assert "invalid header name" in capsys.readouterr().err
+
+
+def test_value_http_cannot_encode_ignores_variable(capsys):
+    assert local_headers(_env(json.dumps({"X-Label": "☃"}))) == {}
+    err = capsys.readouterr().err
+    assert "cannot carry" in err and "☃" not in err
+    assert local_headers(_env(json.dumps({"X-Label": "café"}))) == {"X-Label": "café"}
+
+
+def test_ws_headers_leave_host_out():
+    assert local_ws_headers(_env(json.dumps({"Host": "h.test", "X-Api-Key": "k"}))) == ["X-Api-Key: k"]
+
+
+class _FakeWS:
+    def __init__(self, status=101):
+        self.status, self.calls, self.closed = status, [], False
+
+    def connect(self, url, **options):
+        self.calls.append((url, options))
+
+    def getstatus(self):
+        return self.status
+
+    def close(self):
+        self.closed = True
+
+
+def test_ws_connect_without_headers_is_unchanged():
+    ws = _FakeWS()
+    la.local_ws_connect(ws, "ws://h:1/ws", env={}, timeout=5)
+    assert ws.calls == [("ws://h:1/ws", {"timeout": 5})]
+
+
+def test_ws_connect_sends_one_host_and_refuses_redirects():
+    ws = _FakeWS()
+    la.local_ws_connect(ws, "ws://h:1/ws", env=_env(json.dumps({"host": "front.test", "X-Api-Key": "k"})), timeout=5)
+    assert ws.calls == [
+        ("ws://h:1/ws", {"timeout": 5, "redirect_limit": 0, "header": ["X-Api-Key: k"], "host": "front.test"})
+    ]
+
+
+def test_ws_connect_redirect_answer_closes_and_raises():
+    from websocket import WebSocketException
+
+    ws = _FakeWS(status=302)
+    with pytest.raises(WebSocketException, match="302"):
+        la.local_ws_connect(ws, "ws://h:1/ws", env=_env(json.dumps({"X-Api-Key": "k"})))
+    assert ws.closed
+
+
+def test_ws_connect_real_client_does_not_follow_redirect_with_headers():
+    # Drive websocket-client itself: a 302 handshake must not be replayed.
+    from websocket import WebSocket, WebSocketException
+
+    resp = MagicMock(status=302, headers={"location": "ws://elsewhere.test/ws"})
+    with (
+        patch("websocket._core.connect", return_value=(MagicMock(), ("h", 1, "/ws"))) as conn,
+        patch("websocket._core.handshake", return_value=resp),
+    ):
+        ws = WebSocket()
+        # The socket is a mock; a real close() would wait for a close frame.
+        with patch.object(ws, "close") as close, pytest.raises(WebSocketException):
+            la.local_ws_connect(ws, "ws://h:1/ws", env=_env(json.dumps({"X-Api-Key": "k"})))
+    assert conn.call_count == 1
+    close.assert_called_once()
