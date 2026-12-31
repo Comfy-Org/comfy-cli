@@ -158,7 +158,7 @@ def _env_local_host_port(env: Mapping[str, str] | None = None) -> tuple[str | No
     if not raw or not raw.strip():
         return None, None
     try:
-        return parse_local_url(raw)
+        parsed = parse_local_url(raw)
     except ValueError as exc:
         if raw not in _warned:
             _warned.add(raw)
@@ -169,6 +169,45 @@ def _env_local_host_port(env: Mapping[str, str] | None = None) -> tuple[str | No
             msg = f"warning: ignoring invalid {ENV_LOCAL_URL}={raw!r}: {exc}"
             print(_redact_userinfo(msg), file=sys.stderr)
         return None, None
+    dropped = _dropped_parts(raw)
+    if dropped and raw not in _warned:
+        _warned.add(raw)
+        # The address is still used: only the part after the authority is lost.
+        # Saying so turns a reverse-proxy prefix such as ``/comfyui`` from a
+        # silent 404 into a named limitation. Only the component NAMES are
+        # printed, never their text, because a query or fragment can carry a
+        # token and stderr is often captured in CI logs.
+        host, port = parsed
+        shown = f"[{host}]" if ":" in host else host
+        where = f"{shown}:{port}" if port is not None else shown
+        msg = (
+            f"warning: ignoring the {' and '.join(dropped)} in {ENV_LOCAL_URL}; "
+            f"using {where} at the server root (path prefixes are not supported)"
+        )
+        print(msg, file=sys.stderr)
+    return parsed
+
+
+def _dropped_parts(value: str) -> list[str]:
+    """Name what :func:`parse_local_url` discards after the authority.
+
+    Returns any of ``"path"``, ``"query"``, ``"fragment"`` that the value
+    carries. A bare trailing ``/`` carries nothing and is not reported.
+    """
+    v = value.strip()
+    if "://" in v:
+        v = v.partition("://")[2]
+    v, hash_, _ = v.partition("#")
+    v, qmark, _ = v.partition("?")
+    path = v[v.find("/") :] if "/" in v else ""
+    parts = []
+    if path not in ("", "/"):
+        parts.append("path")
+    if qmark:
+        parts.append("query")
+    if hash_:
+        parts.append("fragment")
+    return parts
 
 
 # ``[scheme://]userinfo@`` — the userinfo (with an optional ``:password``) is

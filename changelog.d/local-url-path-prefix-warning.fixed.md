@@ -1,0 +1,1 @@
+- `COMFY_LOCAL_URL` with a path prefix, such as `http://proxy:8080/comfyui`, now prints a one-line warning that the prefix is ignored. Previously the CLI dropped it without notice, so requests to a ComfyUI behind a reverse proxy failed with no hint why.
