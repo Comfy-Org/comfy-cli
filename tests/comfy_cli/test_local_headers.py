@@ -325,3 +325,85 @@ def test_ws_connect_real_client_does_not_follow_redirect_with_headers():
             la.local_ws_connect(ws, "ws://h:1/ws", env=_env(json.dumps({"X-Api-Key": "k"})))
     assert conn.call_count == 1
     close.assert_called_once()
+
+
+_KEY = json.dumps({"X-Api-Key": "s3cret"})
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://proxy.example:8188/prompt", "http://192.168.1.20:8188/queue"],
+)
+def test_headers_over_plain_http_to_another_host_warn_once_without_the_value(url, capsys):
+    add_local_headers(urllib.request.Request(url), env=_env(_KEY))
+    add_local_headers(urllib.request.Request(url), env=_env(_KEY))
+    err = capsys.readouterr().err
+    assert err.count("unencrypted http://") == 1
+    assert "s3cret" not in err
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://proxy.example/prompt",
+        "http://127.0.0.1:8188/prompt",
+        "http://127.3.4.5:8188/prompt",
+        "http://localhost:8188/prompt",
+        "http://[::1]:8188/prompt",
+    ],
+)
+def test_headers_over_https_or_loopback_do_not_warn(url, capsys):
+    req = add_local_headers(urllib.request.Request(url), env=_env(_KEY))
+    assert req.get_header("X-api-key") == "s3cret"
+    assert capsys.readouterr().err == ""
+
+
+def test_plain_http_without_headers_does_not_warn(capsys):
+    add_local_headers(urllib.request.Request("http://proxy.example:8188/prompt"), env={})
+    assert capsys.readouterr().err == ""
+
+
+def test_ws_connect_to_another_host_over_ws_warns(monkeypatch, capsys):
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, _KEY)
+    ws = MagicMock()
+    ws.getstatus.return_value = 101
+    la.local_ws_connect(ws, "ws://proxy.example:8188/ws?clientId=x")
+    la.local_ws_connect(MagicMock(getstatus=MagicMock(return_value=101)), "wss://proxy.example/ws")
+    err = capsys.readouterr().err
+    assert err.count("unencrypted ws://") == 1
+    assert "s3cret" not in err
+
+
+def test_urllib_redirect_drops_the_headers():
+    req = add_local_headers(urllib.request.Request("http://127.0.0.1:8188/api/templates"), env=_env(_KEY))
+    req.add_header("Accept", "application/json")
+    new = urllib.request.HTTPRedirectHandler().redirect_request(
+        req, None, 302, "Found", {}, "https://login.example/sso"
+    )
+    assert new.get_header("X-api-key") is None
+    assert new.get_header("Accept") == "application/json"
+    assert req.get_header("X-api-key") == "s3cret"
+
+
+@pytest.mark.parametrize("probe", ["env_checker", "job_watcher"])
+def test_requests_probes_do_not_follow_redirects_with_headers(monkeypatch, probe):
+    from comfy_cli import env_checker
+    from comfy_cli.command import job_watcher
+
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, _KEY)
+    with patch("requests.get", return_value=MagicMock(status_code=200)) as get:
+        if probe == "env_checker":
+            env_checker.check_comfy_server_running(8188, "127.0.0.1")
+        else:
+            job_watcher._probe_local_server("127.0.0.1", 8188)
+    assert get.call_args.kwargs["allow_redirects"] is False
+    assert get.call_args.kwargs["headers"] == {"X-Api-Key": "s3cret"}
+
+
+def test_requests_probe_without_headers_keeps_following_redirects(monkeypatch):
+    from comfy_cli import env_checker
+
+    monkeypatch.delenv(ENV_LOCAL_HEADERS, raising=False)
+    with patch("requests.get", return_value=MagicMock(status_code=200)) as get:
+        env_checker.check_comfy_server_running(8188, "127.0.0.1")
+    assert get.call_args.kwargs["allow_redirects"] is True

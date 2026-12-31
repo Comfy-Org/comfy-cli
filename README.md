@@ -226,6 +226,10 @@ Comfy provides commands that allow you to easily run the installed ComfyUI.
     itself (such as `Content-Type` or `Comfy-Usage-Source`) keeps comfy-cli's
     value. A value that is not a JSON object of strings is ignored with a
     one-line warning that never prints the values.
+    Sending them over plain `http://` to a host other than this machine prints
+    a one-line warning, since anyone on the network path can read them; use an
+    `https://` `COMFY_LOCAL_URL` unless the link is already encrypted (VPN, SSH
+    tunnel).
 
 - to run ComfyUI with a specific pull request:
 

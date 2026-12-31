@@ -109,9 +109,11 @@ def check_comfy_server_running(port=8188, host="localhost", timeout: float = 5.0
     import requests
 
     try:
-        from comfy_cli.local_address import local_base_url, local_headers
+        from comfy_cli.local_address import local_base_url, local_headers_for
 
-        response = requests.get(f"{local_base_url(host, port)}/history", headers=local_headers(), timeout=timeout)
+        url = f"{local_base_url(host, port)}/history"
+        headers = local_headers_for(url)
+        response = requests.get(url, headers=headers, allow_redirects=not headers, timeout=timeout)
         return response.status_code == 200
     except requests.exceptions.RequestException:
         return False

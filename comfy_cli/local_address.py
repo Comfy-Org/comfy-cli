@@ -27,11 +27,13 @@ rather than raised, so a typo in the env var can't hard-break every command.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
 import sys
 from collections.abc import Mapping
+from urllib.parse import urlsplit
 
 ENV_LOCAL_URL = "COMFY_LOCAL_URL"
 DEFAULT_HOST = "127.0.0.1"
@@ -338,10 +340,66 @@ def add_local_headers(req, *, env: Mapping[str, str] | None = None):
 
     Call it after the CLI has set its headers. Returns ``req`` for chaining.
     """
-    for name, value in local_headers(env).items():
+    headers = local_headers(env)
+    if headers:
+        _warn_if_cleartext(req.full_url)
+    for name, value in headers.items():
         if not req.has_header(name.capitalize()):
-            req.add_header(name, value)
+            # Unredirected: urllib's redirect handler copies only ``req.headers``
+            # to the next request, so a 30x to another host (a login page, a
+            # CDN) never receives the proxy credential.
+            req.add_unredirected_header(name.capitalize(), value)
     return req
+
+
+def local_headers_for(url: str, *, env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """:func:`local_headers` for a ``requests`` call to ``url``, with the cleartext warning.
+
+    Callers pass ``allow_redirects=not headers``: ``requests`` keeps custom
+    headers such as ``X-Api-Key`` on a cross-host redirect.
+    """
+    headers = local_headers(env)
+    if headers:
+        _warn_if_cleartext(url)
+    return headers
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _warn_if_cleartext(url: str) -> None:
+    """Warn once per host when ``COMFY_LOCAL_HEADERS`` go to a non-loopback host unencrypted.
+
+    A warning, not a refusal: plain ``http://`` to another machine is often
+    already encrypted underneath (a VPN, Tailscale, an SSH tunnel), and the
+    user set both variables on purpose. The warning names the host, never the
+    header values.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return
+    if parts.scheme not in ("http", "ws") or _is_loopback_host(host):
+        return
+    key = ENV_LOCAL_HEADERS + "\0cleartext\0" + (host or "")
+    if key in _warned:
+        return
+    _warned.add(key)
+    print(
+        f"warning: sending {ENV_LOCAL_HEADERS} to {host} over unencrypted {parts.scheme}://; "
+        f"anyone on the network path can read them. Use an https:// {ENV_LOCAL_URL} "
+        "unless the link is already encrypted (VPN, SSH tunnel).",
+        file=sys.stderr,
+    )
 
 
 def _latin1(value: str) -> bool:
@@ -379,6 +437,7 @@ def local_ws_connect(ws, url: str, *, env: Mapping[str, str] | None = None, **op
         return
     from websocket import WebSocketException
 
+    _warn_if_cleartext(url)
     opts = dict(options, redirect_limit=0)
     rest = [f"{name}: {value}" for name, value in headers.items() if name.lower() != "host"]
     if rest:
