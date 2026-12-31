@@ -95,6 +95,14 @@ def parse_local_url_parts(value: str) -> tuple[str, str, int | None, str]:
     if not v:
         raise ValueError("empty value")
 
+    # Query and fragment carry nothing for a base address; drop them before
+    # anything else so a ``/`` or ``://`` inside a query is never mistaken for
+    # a path or a scheme, and query text can never reach a parse error.
+    for sep in ("#", "?"):
+        i = v.find(sep)
+        if i != -1:
+            v = v[:i]
+
     scheme = "http"
     if "://" in v:
         raw_scheme, _, rest = v.partition("://")
@@ -102,13 +110,6 @@ def parse_local_url_parts(value: str) -> tuple[str, str, int | None, str]:
         if scheme not in ("http", "https"):
             raise ValueError(f"unsupported scheme {raw_scheme!r}: only 'http' and 'https' are supported")
         v = rest
-
-    # Query and fragment carry nothing for a base address; drop them first so
-    # a ``/`` inside a query is not mistaken for a path.
-    for sep in ("#", "?"):
-        i = v.find(sep)
-        if i != -1:
-            v = v[:i]
     authority, slash, path = v.partition("/")
     if not authority:
         raise ValueError("missing host")
@@ -192,7 +193,11 @@ def _env_local_host_port(env: Mapping[str, str] | None = None) -> tuple[str | No
             # ``s3cret@host``), so redact the whole composed line, not just raw.
             # Query and fragment text is cut too: it can carry a token, and the
             # parse error never needs it (both are dropped before validation).
-            msg = f"warning: ignoring invalid {ENV_LOCAL_URL}={_strip_query_fragment(raw)!r}: {exc}"
+            # Userinfo is masked BEFORE the cut: a ``?`` or ``#`` inside the
+            # password would otherwise remove the ``@`` the mask keys on.
+            shown = _strip_query_fragment(_redact_userinfo(raw))
+            detail = _mask_password_tokens(str(exc), raw)
+            msg = f"warning: ignoring invalid {ENV_LOCAL_URL}={shown!r}: {detail}"
             print(_redact_userinfo(msg), file=sys.stderr)
         return None, None
     dropped = _dropped_parts(raw)
@@ -354,6 +359,25 @@ def _redact_userinfo(text: str) -> str:
 
 
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
+
+
+def _mask_password_tokens(text: str, raw: str) -> str:
+    """Mask pieces of ``raw``'s password that a parse error may echo.
+
+    A password holding ``?`` or ``#`` is cut by the query/fragment strip before
+    parsing, so the error can quote the rest (``invalid port 'SECRET'``) with
+    no ``@`` left for :func:`_redact_userinfo`. Pieces under 4 characters are
+    left alone so masking cannot mangle the message's own words.
+    """
+    rest = _SCHEME_RE.sub("", raw.strip(), count=1)
+    head = rest.split("/", 1)[0]
+    if "@" not in head:
+        return text
+    _, _, password = head.rpartition("@")[0].partition(":")
+    for token in sorted(set(re.split(r"[?#]", password)), key=len, reverse=True):
+        if len(token) >= 4:
+            text = text.replace(token, "***")
+    return text
 
 
 def _strip_query_fragment(raw: str) -> str:
