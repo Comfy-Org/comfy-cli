@@ -12,7 +12,10 @@ from comfy_cli.local_address import (
     DEFAULT_HOST,
     DEFAULT_PORT,
     ENV_LOCAL_URL,
+    local_base_url,
+    local_ws_url,
     parse_local_url,
+    parse_local_url_parts,
     resolve_local_host_port,
 )
 
@@ -46,7 +49,7 @@ def test_parse_local_url_valid(value, expected):
     [
         "",  # empty
         "   ",  # whitespace only
-        "https://127.0.0.1:8189",  # non-http scheme
+        "ws://127.0.0.1:8189",  # unsupported scheme
         "ftp://host:21",  # non-http scheme
         "http://",  # missing host
         ":8189",  # empty host
@@ -139,11 +142,11 @@ def test_resolve_invalid_env_is_ignored_with_warning(capsys):
     import comfy_cli.local_address as la
 
     la._warned.clear()
-    env = {ENV_LOCAL_URL: "https://not-http:9000"}
+    env = {ENV_LOCAL_URL: "ftp://not-http:9000"}
     # Falls through to background/default; the bad value is ignored, not raised.
     assert resolve_local_host_port(None, None, background=("bghost", 9001), env=env) == ("bghost", 9001)
     err = capsys.readouterr().err
-    assert ENV_LOCAL_URL in err and "https://not-http:9000" in err
+    assert ENV_LOCAL_URL in err and "ftp://not-http:9000" in err
 
 
 def test_resolve_invalid_env_warning_is_deduplicated(capsys):
@@ -157,19 +160,73 @@ def test_resolve_invalid_env_warning_is_deduplicated(capsys):
     assert capsys.readouterr().err.count(ENV_LOCAL_URL) == 1
 
 
-def test_resolve_env_path_prefix_is_named_not_silently_dropped(capsys):
-    # A reverse-proxy prefix cannot be honoured yet; the address is still used,
-    # but the user is told the prefix was not applied instead of getting 404s.
+def test_resolve_env_path_prefix_is_kept_without_warning(capsys):
+    # A reverse-proxy prefix is now honoured, so it is no longer warned about.
     import comfy_cli.local_address as la
 
     la._warned.clear()
     env = {ENV_LOCAL_URL: "http://proxy.test:8080/comfyui"}
     assert resolve_local_host_port(None, None, env=env) == ("proxy.test", 8080)
-    err = capsys.readouterr().err
-    assert ENV_LOCAL_URL in err and "ignoring the path" in err and "proxy.test:8080" in err
-    assert "/comfyui" not in err
-    resolve_local_host_port(None, None, env=env)
-    assert capsys.readouterr().err == ""  # deduplicated per value
+    assert capsys.readouterr().err == ""
+    assert local_base_url("proxy.test", 8080, env=env) == "http://proxy.test:8080/comfyui"
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("http://h.test:8080/comfyui", ("http", "h.test", 8080, "/comfyui")),
+        ("http://h.test:8080/comfyui/", ("http", "h.test", 8080, "/comfyui")),
+        ("https://h.test:443/a/b/?x=1#y", ("https", "h.test", 443, "/a/b")),
+        ("HTTPS://h.test", ("https", "h.test", None, "")),
+        ("h.test:8189", ("http", "h.test", 8189, "")),
+        ("http://[::1]:8189/p", ("http", "::1", 8189, "/p")),
+        ("http://h.test:8080?next=/a/b", ("http", "h.test", 8080, "")),  # '/' inside a query is not a path
+    ],
+)
+def test_parse_local_url_parts(value, expected):
+    assert parse_local_url_parts(value) == expected
+
+
+def test_local_base_url_keeps_scheme_and_prefix_only_for_the_env_address():
+    env = {ENV_LOCAL_URL: "https://proxy.test:8443/comfyui"}
+    assert local_base_url("proxy.test", 8443, env=env) == "https://proxy.test:8443/comfyui"
+    assert local_base_url("PROXY.test", 8443, env=env) == "https://PROXY.test:8443/comfyui"
+    # A --host / --port naming another address is plain http at the root, as before.
+    assert local_base_url("127.0.0.1", 8188, env=env) == "http://127.0.0.1:8188"
+    assert local_base_url("proxy.test", 9000, env=env) == "http://proxy.test:9000"
+    assert local_base_url("127.0.0.1", 8188, env={}) == "http://127.0.0.1:8188"
+    # Host-only value: the prefix applies at whatever port the resolver chose.
+    env2 = {ENV_LOCAL_URL: "https://proxy.test/comfyui"}
+    assert local_base_url("proxy.test", 8188, env=env2) == "https://proxy.test:8188/comfyui"
+
+
+def test_local_base_url_brackets_ipv6_once():
+    env = {ENV_LOCAL_URL: "http://[::1]:8189/p"}
+    assert local_base_url("::1", 8189, env=env) == "http://[::1]:8189/p"
+    assert local_base_url("[::1]", 8189, env=env) == "http://[::1]:8189/p"
+    assert local_base_url("[::1]", 8188, env={}) == "http://[::1]:8188"
+
+
+def test_local_ws_url_follows_the_scheme():
+    assert local_ws_url("proxy.test", 8443, "/ws?clientId=a", env={ENV_LOCAL_URL: "https://proxy.test:8443/c"}) == (
+        "wss://proxy.test:8443/c/ws?clientId=a"
+    )
+    assert local_ws_url("127.0.0.1", 8188, "/ws", env={}) == "ws://127.0.0.1:8188/ws"
+
+
+def test_local_target_carries_https_and_prefix(monkeypatch):
+    from comfy_cli.target import local_target
+
+    monkeypatch.setenv(ENV_LOCAL_URL, "https://proxy.test:8443/comfyui")
+    with patch("comfy_cli.local_address.resolve_local_host_port", return_value=("proxy.test", 8443)):
+        t = local_target()
+    assert t.base_url == "https://proxy.test:8443/comfyui"
+    assert t.url("history") == "https://proxy.test:8443/comfyui/history"
+
+
+def test_parse_local_url_rejects_control_chars_in_path():
+    with pytest.raises(ValueError):
+        parse_local_url_parts("http://h.test:8080/a\nb")
 
 
 def test_resolve_env_query_text_is_never_echoed(capsys):
@@ -381,3 +438,19 @@ def test_explicit_wildcard_host_flag_is_not_rewritten(monkeypatch):
     downstream guards judge what they were actually given."""
     monkeypatch.delenv(ENV_LOCAL_URL, raising=False)
     assert resolve_local_host_port("0.0.0.0", None, background=("127.0.0.1", 8388, 42)) == ("0.0.0.0", 8388)
+
+
+def test_jobs_requests_use_the_env_scheme_and_prefix(monkeypatch):
+    # comfy jobs ls against a ComfyUI behind an https, path-prefixed proxy.
+    from comfy_cli.command import jobs
+
+    monkeypatch.setenv(ENV_LOCAL_URL, "https://proxy.test:8443/comfyui")
+    seen = []
+
+    def fake_get(url, **_kw):
+        seen.append(url)
+        return {"queue_running": [], "queue_pending": []} if url.endswith("/queue") else {}
+
+    monkeypatch.setattr(jobs, "_http_get_json", fake_get)
+    jobs._gather_jobs("proxy.test", 8443, limit=5)
+    assert seen and all(u.startswith("https://proxy.test:8443/comfyui/") for u in seen), seen

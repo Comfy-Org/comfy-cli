@@ -8,12 +8,15 @@ points EVERY local command at a different address — e.g. a ComfyUI started
 invocation. It is the local-address analogue of :data:`comfy_cli.where.ENV_DEFAULT`
 (``COMFY_WHERE``), which picks the backend but not its address.
 
-Two entry points:
+Entry points:
 
 - :func:`parse_local_url` — parse the env var's value (``http://host:port``,
-  ``host:port``, or ``http://host``; scheme optional and only ``http``; IPv6
-  literals bracketed) into ``(host, port)`` where ``port`` is ``None`` when the
-  value omits one. Raises ``ValueError`` on garbage.
+  ``host:port``, ``http://host``, or ``https://host/prefix``; scheme optional;
+  IPv6 literals bracketed) into ``(host, port)`` where ``port`` is ``None`` when
+  the value omits one. Raises ``ValueError`` on garbage.
+- :func:`local_base_url` — the URL to build requests on for a resolved
+  ``(host, port)``: keeps ``COMFY_LOCAL_URL``'s ``https`` scheme and path
+  prefix when it names that address, plain ``http`` at the root otherwise.
 - :func:`resolve_local_host_port` — the precedence resolver: explicit flag >
   ``COMFY_LOCAL_URL`` env > ``config.background`` > ``127.0.0.1:8188``, with
   host and port resolved independently.
@@ -66,34 +69,54 @@ def _connectable_bind_host(host: str | None) -> str | None:
 def parse_local_url(value: str) -> tuple[str, int | None]:
     """Parse a local ComfyUI address into ``(host, port)``.
 
-    Accepts ``http://host:port``, ``host:port``, or ``http://host``. When the
-    value omits a port the returned port is ``None`` (not a defaulted 8188) so
-    the resolver can fall a host-only override through to a recorded background
-    port before the default — see :func:`resolve_local_host_port`. The scheme
-    is optional and, when present, must be ``http``. Bracketed IPv6 literals
-    (``[::1]:8189``) are supported and the brackets are stripped from the
-    returned host. Raises ``ValueError`` on any input that isn't a well-formed
-    local address.
+    Accepts ``http://host:port``, ``host:port``, or ``http://host`` (``https``
+    too). When the value omits a port the returned port is ``None`` (not a
+    defaulted 8188) so the resolver can fall a host-only override through to a
+    recorded background port before the default — see
+    :func:`resolve_local_host_port`. Bracketed IPv6 literals (``[::1]:8189``)
+    are supported and the brackets are stripped from the returned host. Raises
+    ``ValueError`` on any input that isn't a well-formed local address. The
+    scheme and any path prefix are returned by :func:`parse_local_url_parts`.
+    """
+    _, host, port, _ = parse_local_url_parts(value)
+    return host, port
+
+
+def parse_local_url_parts(value: str) -> tuple[str, str, int | None, str]:
+    """Parse a local ComfyUI address into ``(scheme, host, port, path_prefix)``.
+
+    ``scheme`` is ``http`` or ``https`` (``http`` when the value has none).
+    ``path_prefix`` is the path a reverse proxy serves ComfyUI under, such as
+    ``/comfyui``, with no trailing slash; ``""`` when there is none. A query or
+    fragment is discarded (and warned about by the env reader).
     """
     v = value.strip()
     if not v:
         raise ValueError("empty value")
 
+    scheme = "http"
     if "://" in v:
-        scheme, _, rest = v.partition("://")
-        if scheme.lower() != "http":
-            raise ValueError(f"unsupported scheme {scheme!r}: only 'http' is supported")
+        raw_scheme, _, rest = v.partition("://")
+        scheme = raw_scheme.lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(f"unsupported scheme {raw_scheme!r}: only 'http' and 'https' are supported")
         v = rest
 
-    # Drop any path / query / fragment — only the authority carries host:port.
-    for sep in ("/", "?", "#"):
+    # Query and fragment carry nothing for a base address; drop them first so
+    # a ``/`` inside a query is not mistaken for a path.
+    for sep in ("#", "?"):
         i = v.find(sep)
         if i != -1:
             v = v[:i]
-    if not v:
+    authority, slash, path = v.partition("/")
+    if not authority:
         raise ValueError("missing host")
+    prefix = ("/" + path).rstrip("/") if slash else ""
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in prefix):
+        raise ValueError("invalid path: contains whitespace or control characters")
 
-    return _split_host_port(v)
+    host, port = _split_host_port(authority)
+    return scheme, host, port, prefix
 
 
 def _split_host_port(authority: str) -> tuple[str, int | None]:
@@ -172,42 +195,71 @@ def _env_local_host_port(env: Mapping[str, str] | None = None) -> tuple[str | No
     dropped = _dropped_parts(raw)
     if dropped and raw not in _warned:
         _warned.add(raw)
-        # The address is still used: only the part after the authority is lost.
-        # Saying so turns a reverse-proxy prefix such as ``/comfyui`` from a
-        # silent 404 into a named limitation. Only the component NAMES are
-        # printed, never their text, because a query or fragment can carry a
-        # token and stderr is often captured in CI logs.
+        # The address is still used: only the query or fragment is lost. Only
+        # the component NAMES are printed, never their text, because a query
+        # or fragment can carry a token and stderr is often captured in CI logs.
         host, port = parsed
         shown = f"[{host}]" if ":" in host else host
         where = f"{shown}:{port}" if port is not None else shown
-        msg = (
-            f"warning: ignoring the {' and '.join(dropped)} in {ENV_LOCAL_URL}; "
-            f"using {where} at the server root (path prefixes are not supported)"
-        )
+        msg = f"warning: ignoring the {' and '.join(dropped)} in {ENV_LOCAL_URL}; using {where}"
         print(msg, file=sys.stderr)
     return parsed
 
 
 def _dropped_parts(value: str) -> list[str]:
-    """Name what :func:`parse_local_url` discards after the authority.
-
-    Returns any of ``"path"``, ``"query"``, ``"fragment"`` that the value
-    carries. A bare trailing ``/`` carries nothing and is not reported.
-    """
+    """Name what :func:`parse_local_url_parts` discards: ``"query"`` and/or ``"fragment"``."""
     v = value.strip()
-    if "://" in v:
-        v = v.partition("://")[2]
     v, hash_, _ = v.partition("#")
-    v, qmark, _ = v.partition("?")
-    path = v[v.find("/") :] if "/" in v else ""
+    _, qmark, _ = v.partition("?")
     parts = []
-    if path not in ("", "/"):
-        parts.append("path")
     if qmark:
         parts.append("query")
     if hash_:
         parts.append("fragment")
     return parts
+
+
+def _env_local_url_parts(env: Mapping[str, str] | None = None) -> tuple[str, str, int | None, str] | None:
+    """``COMFY_LOCAL_URL`` as ``(scheme, host, port, prefix)``, or ``None`` when unset or malformed.
+
+    Silent: the malformed-value warning belongs to :func:`_env_local_host_port`,
+    which every resolver path already calls.
+    """
+    e = env if env is not None else os.environ
+    raw = e.get(ENV_LOCAL_URL)
+    if not raw or not raw.strip():
+        return None
+    try:
+        return parse_local_url_parts(raw)
+    except ValueError:
+        return None
+
+
+def local_base_url(host: str, port: int, *, env: Mapping[str, str] | None = None) -> str:
+    """The base URL for a resolved local ``host``/``port``, with no trailing slash.
+
+    ``http://{host}:{port}`` unless ``COMFY_LOCAL_URL`` names this same address,
+    in which case its scheme (``https``) and path prefix (``/comfyui``) are kept,
+    so a ComfyUI behind a TLS or path-prefixed reverse proxy is reached at the
+    URL the user gave. A ``--host`` naming a different address gets plain
+    ``http`` at the root, exactly as before. ``host`` may be bracketed or not.
+    """
+    raw_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    url_host = f"[{raw_host}]" if ":" in raw_host else raw_host
+    parts = _env_local_url_parts(env)
+    if parts is not None:
+        scheme, env_host, env_port, prefix = parts
+        if env_host.lower() == raw_host.lower() and (env_port is None or env_port == int(port)):
+            return f"{scheme}://{url_host}:{port}{prefix}"
+    return f"http://{url_host}:{port}"
+
+
+def local_ws_url(host: str, port: int, path: str, *, env: Mapping[str, str] | None = None) -> str:
+    """The websocket URL for ``path`` (e.g. ``/ws?clientId=...``) on the local server."""
+    base = local_base_url(host, port, env=env)
+    if base.startswith("https://"):
+        return "wss://" + base[len("https://") :] + path
+    return "ws://" + base[len("http://") :] + path
 
 
 # ``[scheme://]userinfo@`` — the userinfo (with an optional ``:password``) is
