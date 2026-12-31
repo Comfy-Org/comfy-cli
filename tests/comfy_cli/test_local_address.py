@@ -506,3 +506,37 @@ def test_resolve_invalid_env_warning_omits_query_and_fragment(capsys):
     err = capsys.readouterr().err
     assert "SECRET" not in err and "OTHER" not in err
     assert "proxy.test:8080/a b?<omitted>" in err
+
+
+def test_resolve_invalid_env_warning_masks_userinfo_holding_query_delimiter(capsys):
+    # A ``?`` inside the password must not stop the userinfo mask: redact first, then cut.
+    import comfy_cli.local_address as la
+
+    la._warned.clear()
+    env = {ENV_LOCAL_URL: "ftp://user:SECRET?x@proxy.test/path"}
+    resolve_local_host_port(None, None, env=env)
+    err = capsys.readouterr().err
+    assert "warning: ignoring invalid" in err
+    assert "SECRET" not in err
+
+
+def test_resolve_invalid_env_parse_error_masks_password_cut_by_query(capsys):
+    # The strip cuts ``user:SECRET?x@host`` to ``user:SECRET``; the port error must not quote SECRET.
+    import comfy_cli.local_address as la
+
+    la._warned.clear()
+    env = {ENV_LOCAL_URL: "http://user:SECRET?x@proxy.test"}
+    resolve_local_host_port(None, None, env=env)
+    err = capsys.readouterr().err
+    assert "invalid port" in err
+    assert "SECRET" not in err
+
+
+def test_parse_scheme_detection_ignores_scheme_marker_in_query(capsys):
+    # ``://`` inside a query is not a scheme: the address parses and the token is never echoed.
+    import comfy_cli.local_address as la
+
+    la._warned.clear()
+    assert parse_local_url_parts("proxy.test:8080/?next=x://TOKEN") == ("http", "proxy.test", 8080, "")
+    resolve_local_host_port(None, None, env={ENV_LOCAL_URL: "proxy.test:8080/?next=x://TOKEN"})
+    assert "TOKEN" not in capsys.readouterr().err
