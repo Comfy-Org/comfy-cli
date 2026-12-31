@@ -447,7 +447,22 @@ def build_authed_request(
         req.add_header(k, v)
     if content_type:
         req.add_header("Content-Type", content_type)
+    add_target_local_headers(req, target)
     return req
+
+
+def add_target_local_headers(req: urllib.request.Request, target) -> urllib.request.Request:
+    """Attach ``COMFY_LOCAL_HEADERS`` to ``req`` when ``target`` is the local server.
+
+    The counterpart of ``target_auth_headers``'s ``is_cloud`` gate: a header a
+    user set for their local reverse proxy only ever rides a ``local`` Target,
+    so it can never reach Cloud. Headers the CLI already set win.
+    """
+    if getattr(target, "kind", None) != "local":
+        return req
+    from comfy_cli.local_address import add_local_headers
+
+    return add_local_headers(req)
 
 
 def authed_urlopen(
@@ -565,6 +580,7 @@ def request_json(
         req.add_header(k, v)
     if data is not None:
         req.add_header("Content-Type", "application/json")
+    add_target_local_headers(req, target)
     with _AUTHED_OPENER.open(req, timeout=timeout) as resp:
         status = resp.status
         # ``read_capped``'s message names the URL and the cap — search

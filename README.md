@@ -222,7 +222,7 @@ Comfy provides commands that allow you to easily run the installed ComfyUI.
   - A proxy that needs a header to pass requests through can be given one with
     `COMFY_LOCAL_HEADERS`, a JSON object of header names to string values:
     `export COMFY_LOCAL_HEADERS='{"X-Api-Key": "<key>"}'`. The headers go on
-    local HTTP requests and websocket handshakes. A header comfy-cli sets
+    local HTTP requests and websocket handshakes, never on Cloud requests. A header comfy-cli sets
     itself (such as `Content-Type` or `Comfy-Usage-Source`) keeps comfy-cli's
     value. A value that is not a JSON object of strings is ignored with a
     one-line warning that never prints the values.

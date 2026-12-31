@@ -180,3 +180,75 @@ def test_templates_local_target_sends_the_headers(monkeypatch):
 def test_templates_non_local_source_gets_no_headers(monkeypatch, where, extra):
     seen = _capture_templates_request(monkeypatch, where, extra)
     assert seen["key"] is None
+
+
+def _local_target():
+    from comfy_cli.target import local_target
+
+    return local_target("127.0.0.1", 8188)
+
+
+def _cloud_target():
+    from comfy_cli.target import Target
+
+    return Target(kind="cloud", base_url="https://cloud.comfy.org", path_prefix="/api", auth_token="tok")
+
+
+def test_build_authed_request_local_target_gets_the_headers(monkeypatch):
+    from comfy_cli.http import build_authed_request
+
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, json.dumps({"X-Api-Key": "k", "Accept": "nope"}))
+    req = build_authed_request("http://127.0.0.1:8188/api/userdata", _local_target(), headers={"Accept": "a/b"})
+    assert req.get_header("X-api-key") == "k"
+    assert req.get_header("Accept") == "a/b"
+
+
+def test_build_authed_request_cloud_target_never_gets_the_headers(monkeypatch):
+    from comfy_cli.http import build_authed_request
+
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, json.dumps({"X-Api-Key": "k"}))
+    req = build_authed_request("https://cloud.comfy.org/api/x", _cloud_target())
+    assert req.get_header("X-api-key") is None
+    assert req.get_header("Authorization") == "Bearer tok"
+
+
+def _capture_opener(monkeypatch, module, attr):
+    seen = {}
+    resp = MagicMock()
+    resp.__enter__.return_value = resp
+    resp.status = 200
+    resp.read.side_effect = [b"{}", b""]
+    resp.headers = {}
+
+    def fake_open(req, timeout=None):
+        seen["req"] = req
+        return resp
+
+    monkeypatch.setattr(getattr(module, attr), "open", fake_open)
+    return seen
+
+
+def test_request_json_local_target_gets_the_headers(monkeypatch):
+    import comfy_cli.http as http_mod
+
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, json.dumps({"X-Api-Key": "k"}))
+    seen = _capture_opener(monkeypatch, http_mod, "_AUTHED_OPENER")
+    try:
+        http_mod.request_json("http://127.0.0.1:8188/api/x", _local_target(), max_bytes=1024)
+    except Exception:
+        pass
+    assert seen["req"].get_header("X-api-key") == "k"
+
+
+@pytest.mark.parametrize("target_fn, expected", [(_local_target, "k"), (_cloud_target, None)])
+def test_comfy_client_sends_the_headers_to_local_only(monkeypatch, target_fn, expected):
+    import comfy_cli.comfy_client as cc
+
+    monkeypatch.setenv(ENV_LOCAL_HEADERS, json.dumps({"X-Api-Key": "k", "Comfy-Usage-Source": "spoof"}))
+    seen = _capture_opener(monkeypatch, cc, "_OPENER")
+    try:
+        cc.Client(target_fn(), clear_session_on_auth_failure=False).get_system_stats()
+    except Exception:
+        pass
+    assert seen["req"].get_header("X-api-key") == expected
+    assert seen["req"].get_header("Comfy-usage-source") == "comfy-cli"
