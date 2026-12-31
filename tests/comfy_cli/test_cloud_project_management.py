@@ -611,3 +611,39 @@ def test_404_hint_depends_on_the_operation(server, args, hint, coded):
     )
     error = _envelope(_invoke(*args).output)["error"]
     assert hint in error["hint"]
+
+
+@pytest.mark.parametrize(
+    ("args", "command"),
+    [
+        (("list",), "cloud project list"),
+        (("create", "demo"), "cloud project create"),
+        (("members", "p1"), "cloud project members"),
+        (("set-role", "p1", "u1", "--role", "editor"), "cloud project set-role"),
+        (("remove-member", "p1", "u1"), "cloud project remove-member"),
+    ],
+)
+def test_a_refusal_envelope_names_the_subcommand(server, args, command):
+    server["answer"] = _refusal(403, "permission_denied", {"permission": "project_members write"})
+    env = _envelope(_invoke(*args).output)
+    assert env["ok"] is False
+    assert env["command"] == command
+
+
+def test_an_uncoded_refusal_envelope_names_the_subcommand(server):
+    server["answer"] = urllib.error.HTTPError(BASE, 403, "err", {}, io.BytesIO(b'{"message":"Forbidden"}'))
+    env = _envelope(_invoke("set-role", "p1", "u1", "--role", "editor").output)
+    assert env["error"]["code"] == "cloud_unauthorized"
+    assert env["command"] == "cloud project set-role"
+
+
+def test_no_credential_envelope_names_the_subcommand(server, monkeypatch):
+    from comfy_cli.target import Target
+
+    monkeypatch.setattr(
+        "comfy_cli.target.resolve_target", lambda **kw: Target(kind="cloud", base_url="https://cloud.comfy.org")
+    )
+    env = _envelope(_invoke("members", "p1").output)
+    assert env["error"]["code"] == "cloud_not_configured"
+    assert env["command"] == "cloud project members"
+    assert server["sent"] == []
