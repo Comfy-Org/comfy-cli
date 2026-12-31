@@ -7275,3 +7275,23 @@ def test_wait_failed_intermediate_poll_resets_absence(monkeypatch, capsys):
     monkeypatch.setattr(jobs_mod, "_http_get_json", get)
     _, env = _wait_json(capsys, ["ghost"], where="local", poll_interval=0.25, timeout=1.25)
     assert env["error"]["code"] == "wait_timeout"
+
+
+def test_probe_local_server_tls_failure_is_unresponsive_not_unreachable(monkeypatch):
+    # SSLError subclasses ConnectionError; with an https COMFY_LOCAL_URL a TLS
+    # failure means something answered, so it must never count toward a death.
+    import requests
+
+    from comfy_cli.command import job_watcher
+
+    def boom(*a, **k):
+        raise requests.exceptions.SSLError("certificate verify failed")
+
+    monkeypatch.setattr(requests, "get", boom)
+    assert job_watcher._probe_local_server("127.0.0.1", 8188) == job_watcher._PROBE_UNRESPONSIVE
+
+    def refused(*a, **k):
+        raise requests.exceptions.ConnectionError("refused")
+
+    monkeypatch.setattr(requests, "get", refused)
+    assert job_watcher._probe_local_server("127.0.0.1", 8188) == job_watcher._PROBE_UNREACHABLE

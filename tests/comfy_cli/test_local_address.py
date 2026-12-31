@@ -494,3 +494,15 @@ def test_server_probe_follows_the_env_scheme_and_prefix(monkeypatch):
     with patch.object(requests, "get", return_value=resp) as get:
         assert check_comfy_server_running(8443, "proxy.test") is True
     assert get.call_args[0][0] == "https://proxy.test:8443/comfyui/history"
+
+
+def test_resolve_invalid_env_warning_omits_query_and_fragment(capsys):
+    # A query or fragment can carry a token; the malformed-value warning must not echo it.
+    import comfy_cli.local_address as la
+
+    la._warned.clear()
+    env = {ENV_LOCAL_URL: "http://proxy.test:8080/a b?token=SECRET#OTHER"}
+    resolve_local_host_port(None, None, env=env)
+    err = capsys.readouterr().err
+    assert "SECRET" not in err and "OTHER" not in err
+    assert "proxy.test:8080/a b?<omitted>" in err
