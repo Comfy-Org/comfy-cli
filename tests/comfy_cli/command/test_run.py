@@ -3584,6 +3584,20 @@ class TestLocalExecuteItemMapAndGroupedOutputs:
         assert state is not None
         assert state.item_map == self.ITEMS
 
+    @pytest.mark.parametrize("wait", [True, False], ids=["wait", "async"])
+    def test_local_record_saves_prefixed_base_url(self, composed_workflow_file, monkeypatch, wait):
+        # Both submission paths must record the proxy prefix, or two instances
+        # behind one proxy answer each other's `comfy jobs` queries again.
+        from comfy_cli import jobs_state
+
+        monkeypatch.setenv("COMFY_LOCAL_URL", "https://127.0.0.1:8188/inst-a/")
+        prompt_id = f"local-base-url-{'wait' if wait else 'async'}"
+        self._run(composed_workflow_file, self._mock_exec(prompt_id), wait=wait)
+
+        state = jobs_state.read(prompt_id)
+        assert state is not None
+        assert state.base_url == "https://127.0.0.1:8188/inst-a"
+
     def _wait_envelope(self, workflow_file, mock_exec, capsys):
         from comfy_cli.output import Renderer, set_renderer
         from comfy_cli.output.renderer import OutputMode
