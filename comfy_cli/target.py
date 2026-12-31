@@ -162,16 +162,14 @@ def local_target(host: str | None = None, port: int | None = None) -> Target:
     literal, so a caller holding a bracketed host should unbracket before
     passing it if anything downstream reads that field.
     """
-    from comfy_cli.env_checker import _bracket_host
-    from comfy_cli.local_address import resolve_local_host_port
+    from comfy_cli.local_address import local_base_url, resolve_local_host_port
 
     resolved_host, resolved_port = resolve_local_host_port(host, port)
-    # Bracket IPv6 literals so the URL is well-formed (RFC 3986 §3.2.2).
-    # Delegates to the shared ``_bracket_host`` choke point.
-    url_host = _bracket_host(resolved_host)
+    # ``local_base_url`` brackets IPv6 literals (RFC 3986 §3.2.2) and keeps
+    # COMFY_LOCAL_URL's https scheme and path prefix when it names this address.
     return Target(
         kind="local",
-        base_url=f"http://{url_host}:{resolved_port}",
+        base_url=local_base_url(resolved_host, resolved_port),
         path_prefix="",
         history_path="history",
         jobs_path=None,

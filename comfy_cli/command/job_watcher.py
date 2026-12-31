@@ -335,10 +335,17 @@ def _probe_local_server(host: str, port: int) -> str:
 
     try:
         # ``host`` arrives already bracketed from _resolve_watch_target.
-        resp = requests.get(f"http://{host}:{port}/history?max_items=1", timeout=_PROBE_TIMEOUT_S)
+        from comfy_cli.local_address import local_base_url
+
+        resp = requests.get(f"{local_base_url(host, port)}/history?max_items=1", timeout=_PROBE_TIMEOUT_S)
     except requests.exceptions.Timeout:
         # Listed before ConnectionError: ConnectTimeout subclasses both, and a
         # timeout is never evidence that nothing is listening.
+        return _PROBE_UNRESPONSIVE
+    except requests.exceptions.SSLError:
+        # Also before ConnectionError, which it subclasses: with an https
+        # COMFY_LOCAL_URL something answered the port, so a TLS failure is not
+        # evidence the server died. Verification stays on.
         return _PROBE_UNRESPONSIVE
     except requests.exceptions.ConnectionError:
         return _PROBE_UNREACHABLE

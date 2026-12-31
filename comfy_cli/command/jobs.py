@@ -49,6 +49,7 @@ from comfy_cli.env_checker import check_comfy_server_running
 from comfy_cli.host_port import report_usage_error
 from comfy_cli.host_port import resolve_host_port as _resolve_host_port
 from comfy_cli.http import ResponseTooLarge, authed_urlopen, plain_urlopen, read_capped
+from comfy_cli.local_address import local_base_url, local_ws_url
 from comfy_cli.local_hints import local_not_running_hint
 from comfy_cli.output import get_renderer
 from comfy_cli.output.sanitize import sanitize, sanitize_markup
@@ -626,7 +627,7 @@ def _gather_jobs(host: str, port: int, *, limit: int) -> list[JobRow]:
     """Pull running + pending + recent history; merge into a single ordered list."""
     rows: list[JobRow] = []
     try:
-        queue = _http_get_json(f"http://{host}:{port}/queue")
+        queue = _http_get_json(f"{local_base_url(host, port)}/queue")
     except RuntimeError:
         queue = {"queue_running": [], "queue_pending": []}
 
@@ -656,7 +657,7 @@ def _gather_jobs(host: str, port: int, *, limit: int) -> list[JobRow]:
         )
 
     try:
-        history = _http_get_json(f"http://{host}:{port}/history")
+        history = _http_get_json(f"{local_base_url(host, port)}/history")
     except RuntimeError:
         history = {}
     if not isinstance(history, dict):
@@ -1622,8 +1623,8 @@ def _server_confirms_no_record(host: str, port: int, prompt_id: str, *, deadline
         return _http_get_json(url, timeout=min(10.0, remaining), deadline=deadline)
 
     try:
-        q = get_json(f"http://{host}:{port}/queue")
-        hist = get_json(f"http://{host}:{port}/history/{urllib.parse.quote(prompt_id, safe='')}")
+        q = get_json(f"{local_base_url(host, port)}/queue")
+        hist = get_json(f"{local_base_url(host, port)}/history/{urllib.parse.quote(prompt_id, safe='')}")
     except RuntimeError:
         return False
     return _responses_confirm_absence(q, hist, prompt_id)
@@ -1818,7 +1819,7 @@ def _snapshot(
 
     # First: is it in the queue?
     try:
-        q = get_json(f"http://{host}:{port}/queue")
+        q = get_json(f"{local_base_url(host, port)}/queue")
     except RuntimeError:
         q = {}
     for state, key in (("running", "queue_running"), ("pending", "queue_pending")):
@@ -1842,7 +1843,7 @@ def _snapshot(
 
     # Then: history.
     try:
-        h = get_json(f"http://{host}:{port}/history/{urllib.parse.quote(prompt_id, safe='')}")
+        h = get_json(f"{local_base_url(host, port)}/history/{urllib.parse.quote(prompt_id, safe='')}")
     except RuntimeError:
         return inconclusive
     if not isinstance(h, dict) or prompt_id not in h:
@@ -1869,7 +1870,7 @@ def _snapshot(
     node_outputs: list[dict] = []
     for entry in extract_output_entries(body):
         q = urllib.parse.urlencode({k: entry[k] for k in ("filename", "subfolder", "type")})
-        node_outputs.append({**entry, "url": f"http://{host}:{port}/view?{q}"})
+        node_outputs.append({**entry, "url": f"{local_base_url(host, port)}/view?{q}"})
     output_urls = [o["url"] for o in node_outputs]
     # The compose item_map (foreach item -> node ids) lives on the job state
     # file, written at submit time by `comfy run`.
@@ -2516,7 +2517,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
     typo'd id is indistinguishable from a real cancel.
     """
     renderer = get_renderer()
-    base = f"http://{host}:{port}"
+    base = local_base_url(host, port)
     from comfy_cli import jobs_state
 
     # 0. An empty/whitespace id can never name a real prompt, and it would turn
@@ -2885,7 +2886,7 @@ def _submitted_extra_data(host: str, port: int, prompt_id: str) -> _SubmittedRec
     treating a body that merely failed to mention the prompt as a conclusive
     absence, which is the very inference this exists to refuse.
     """
-    queue = _get_json_object(f"http://{host}:{port}/queue")
+    queue = _get_json_object(f"{local_base_url(host, port)}/queue")
     sections = [queue.get(key) for key in ("queue_running", "queue_pending")]
     # Both, not either: a borrowed run sitting in the section we could not walk
     # would be missing from the census without the census knowing it.
@@ -2911,7 +2912,7 @@ def _submitted_extra_data(host: str, port: int, prompt_id: str) -> _SubmittedRec
     if hit is not None:
         return _SubmittedRecord(hit[0], hit[1], frozenset(borrowed), queue_read)
 
-    history = _get_json_object(f"http://{host}:{port}/history/{urllib.parse.quote(prompt_id, safe='')}")
+    history = _get_json_object(f"{local_base_url(host, port)}/history/{urllib.parse.quote(prompt_id, safe='')}")
     body = history.get(prompt_id)
     prompt = body.get("prompt") if isinstance(body, dict) else None
     if isinstance(prompt, list) and len(prompt) > 3 and isinstance(prompt[3], dict):
@@ -3011,7 +3012,7 @@ def _history_completed_nodes(host: str, port: int, prompt_id: str) -> set[str]:
     """
     nodes: set[str] = set()
     try:
-        h = _http_get_json(f"http://{host}:{port}/history/{urllib.parse.quote(prompt_id, safe='')}")
+        h = _http_get_json(f"{local_base_url(host, port)}/history/{urllib.parse.quote(prompt_id, safe='')}")
     except RuntimeError:
         return nodes
     body = h.get(prompt_id) if isinstance(h, dict) else None
@@ -3188,7 +3189,7 @@ def _watch_executed(state: _WatchState, data: dict[str, Any]) -> None:
         for item in output.get(key) or []:
             if isinstance(item, dict) and "filename" in item:
                 q = urllib.parse.urlencode({k: item[k] for k in ("filename", "subfolder", "type") if k in item})
-                url = f"http://{state.host}:{state.port}/view?{q}"
+                url = f"{local_base_url(state.host, state.port)}/view?{q}"
                 state.outputs.append(url)
                 if renderer.is_pretty():
                     renderer.console().print(f"[bold green]✓[/bold green] output: [cyan]{url}[/cyan]")
@@ -3379,7 +3380,7 @@ def watch_cmd(
         ws = WebSocket()
         ws_client_id = attached_client_id or str(uuid.uuid4())
         try:
-            ws.connect(f"ws://{h}:{p}/ws?clientId={urllib.parse.quote(ws_client_id, safe='')}")
+            ws.connect(local_ws_url(h, p, f"/ws?clientId={urllib.parse.quote(ws_client_id, safe='')}"))
         except (WebSocketException, ConnectionError, OSError) as e:
             renderer.error(
                 code="ws_disconnected",
