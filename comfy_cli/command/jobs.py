@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -152,7 +154,34 @@ def _server_or_error(host: str, port: int, *, raise_on_missing: bool = True) -> 
     raise typer.Exit(code=1)
 
 
-def _http_get_json(url: str, *, timeout: float = 10.0) -> Any:
+def _read_before_deadline(resp, url: str, deadline: float) -> bytes:
+    # A socket timeout only limits idle time. Interrupt the underlying
+    # socket even if a buffered read keeps receiving individual bytes.
+    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or sock is None:
+        raise RuntimeError("cannot read response within deadline")
+
+    def interrupt() -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # response already closed
+
+    timer = threading.Timer(remaining, interrupt)
+    timer.daemon = True
+    timer.start()
+    try:
+        body = read_capped(resp, url)
+        # Shutdown can look like EOF even with a valid JSON prefix.
+        if time.monotonic() >= deadline:
+            raise RuntimeError("response deadline expired")
+        return body
+    finally:
+        timer.cancel()
+
+
+def _http_get_json(url: str, *, timeout: float = 10.0, deadline: float | None = None) -> Any:
     """GET a JSON body from the local ComfyUI server.
 
     The read is capped (``read_capped``) so a server streaming an endless
@@ -172,7 +201,11 @@ def _http_get_json(url: str, *, timeout: float = 10.0) -> Any:
     req = urllib.request.Request(url)
     try:
         with plain_urlopen(req, timeout=timeout) as resp:
-            return json.loads(read_capped(resp, url))
+            body = read_capped(resp, url) if deadline is None else _read_before_deadline(resp, url, deadline)
+            result = json.loads(body)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RuntimeError("response deadline expired")
+            return result
     except (OSError, http.client.HTTPException) as e:
         raise RuntimeError(f"failed to GET {url}: {e}") from e
     except ResponseTooLarge as e:
@@ -1557,7 +1590,7 @@ def _server_confirms_no_record(host: str, port: int, prompt_id: str, *, deadline
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError("confirmation deadline expired")
-        return _http_get_json(url, timeout=min(10.0, remaining))
+        return _http_get_json(url, timeout=min(10.0, remaining), deadline=deadline)
 
     try:
         q = get_json(f"http://{host}:{port}/queue")
@@ -1741,7 +1774,7 @@ def _snapshot(host: str, port: int, prompt_id: str, *, deadline: float | None = 
             raise RuntimeError("snapshot deadline expired")
         # Preserve the ordinary per-request cap while ensuring the request
         # cannot outlive the wait command's shared deadline.
-        return _http_get_json(url, timeout=min(10.0, remaining))
+        return _http_get_json(url, timeout=min(10.0, remaining), deadline=deadline)
 
     # First: is it in the queue?
     try:

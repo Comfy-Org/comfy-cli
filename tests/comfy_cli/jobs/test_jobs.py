@@ -149,7 +149,8 @@ def test_snapshot_deadline_keeps_the_per_request_timeout_cap(monkeypatch: pytest
     """A long wait budget must not turn one stalled request into a long stall."""
     timeouts = []
 
-    def fake_get(url, *, timeout=10.0):
+    def fake_get(url, *, timeout=10.0, deadline):
+        assert deadline == 160.0
         timeouts.append(timeout)
         if url.endswith("/queue"):
             return {"queue_running": [], "queue_pending": []}
@@ -4475,7 +4476,7 @@ def test_server_confirms_no_record_honours_the_deadline(monkeypatch):
     """No request starts once the deadline has passed; each is capped to the time left."""
     timeouts = []
 
-    def get(url, *, timeout=10.0):
+    def get(url, *, timeout=10.0, deadline=None):
         timeouts.append(timeout)
         return {"queue_running": [], "queue_pending": []} if url.endswith("/queue") else {}
 
@@ -5236,7 +5237,8 @@ def test_snapshot_deadline_bounds_each_http_leg(monkeypatch):
     """Queue and history reads each receive only the deadline budget left."""
     calls = []
 
-    def get_json(url, *, timeout):
+    def get_json(url, *, timeout, deadline):
+        assert deadline == 12.0
         calls.append((url, timeout))
         if url.endswith("/queue"):
             return {}
@@ -7147,3 +7149,38 @@ def test_watch_cloud_failure_exits_before_showing_cached_rows(monkeypatch, failu
     with pytest.raises(typer.Exit) as exc:
         jobs_mod._watch_ls(host=None, port=None, limit=10, where="cloud", local_only=False)
     assert exc.value.exit_code == 1
+
+
+def test_confirmation_deadline_interrupts_a_trickling_body():
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            if self.path == "/queue":
+                self.wfile.write(b'{"queue_running":[],"queue_pending":[]}')
+                return
+            try:
+                self.wfile.write(b"{}")
+                for _ in range(80):
+                    self.wfile.write(b" ")
+                    time.sleep(0.025)
+            except OSError:
+                pass  # deadline closed the connection
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            start = time.monotonic()
+            confirmed = jobs_mod._server_confirms_no_record(
+                "127.0.0.1", server.server_port, "job", deadline=start + 0.5
+            )
+            assert time.monotonic() - start < 1.5
+            assert not confirmed
+        finally:
+            server.shutdown()
+            thread.join()
