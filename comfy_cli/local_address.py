@@ -195,7 +195,7 @@ def _env_local_host_port(env: Mapping[str, str] | None = None) -> tuple[str | No
             # Userinfo is masked BEFORE the cut: a ``?`` or ``#`` inside the
             # password would otherwise remove the ``@`` the mask keys on.
             shown = _strip_query_fragment(_redact_userinfo(raw))
-            detail = _mask_password_tokens(str(exc), raw)
+            detail = _mask_userinfo_pieces(str(exc), raw)
             msg = f"warning: ignoring invalid {ENV_LOCAL_URL}={shown!r}: {detail}"
             print(_redact_userinfo(msg), file=sys.stderr)
         return None, None
@@ -287,8 +287,8 @@ def _redact_userinfo(text: str) -> str:
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
 
 
-def _mask_password_tokens(text: str, raw: str) -> str:
-    """Mask pieces of ``raw``'s password that a parse error may echo.
+def _mask_userinfo_pieces(text: str, raw: str) -> str:
+    """Mask pieces of ``raw``'s userinfo that a parse error may echo.
 
     A password holding ``?`` or ``#`` is cut by the query/fragment strip before
     parsing, so the error can quote the rest (``invalid port 'SECRET'``) with
@@ -299,8 +299,8 @@ def _mask_password_tokens(text: str, raw: str) -> str:
     head = rest.split("/", 1)[0]
     if "@" not in head:
         return text
-    _, _, password = head.rpartition("@")[0].partition(":")
-    for token in sorted(set(re.split(r"[?#]", password)), key=len, reverse=True):
+    _, _, tail = head.rpartition("@")[0].partition(":")
+    for token in sorted(set(re.split(r"[?#]", tail)), key=len, reverse=True):
         if len(token) >= 4:
             text = text.replace(token, "***")
     return text
