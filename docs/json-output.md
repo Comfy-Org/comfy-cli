@@ -359,7 +359,9 @@ For an untracked local ID, `comfy jobs wait` requires two consecutive checks
 at least one second apart. Each `/queue` response must contain valid
 `queue_running` and `queue_pending` lists without the ID, and `/history/<id>`
 must return an empty object (`{}`). A failed or malformed response resets
-the count. An unreadable state file keeps the job pending. A confirmed miss
+the count. When the state file is unreadable, `jobs wait` cannot confirm
+`not_found`. It still returns a terminal result from the local server. Without
+such a result, the job stays pending until timeout. A confirmed miss
 produces a row with status `unknown` and `reason: "not_found"`. An untracked
 Cloud ID gets the same result after 60 seconds of continuous 404 responses
 to allow for replication after submission. The row `status` vocabulary is
