@@ -95,7 +95,7 @@ def fetched(monkeypatch):
     def _fake(url, timeout=30.0):
         urls.append(url)
         for needle, payload in routes.items():
-            if needle in url:
+            if urlsplit(url).hostname == needle:
                 if isinstance(payload, Exception):
                     raise payload
                 return payload
@@ -344,6 +344,15 @@ def test_type_without_provider_filter_is_rejected(fetched, capsys):
     urls, _ = fetched
     _, env = _run(["--source", "external", "--text", "pixel", "--type", "vae"], capsys)
     assert "cannot filter on --type" in json.dumps(env) and urls == []
+
+
+@pytest.mark.parametrize("given", ["checkpoint", "checkpoints"])
+def test_hf_rejects_unsupported_checkpoint_filter_before_fetch(fetched, capsys, given):
+    urls, _ = fetched
+    _, env = _run(["--source", "hf", "--text", "pixel", "--type", given], capsys)
+    assert "invalid_argument" in json.dumps(env)
+    assert "--source civitai" in json.dumps(env)
+    assert urls == []
 
 
 def test_checkpoint_type_filters_rows_after_fetch(fetched, capsys):

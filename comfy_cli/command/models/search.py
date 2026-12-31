@@ -946,6 +946,13 @@ def _external_search(renderer, *, source, text, type_, base, limit, allow_nsfw, 
                 hint="use --type " + " or ".join(external_search.TYPES) + ", or drop --type",
             )
             raise typer.Exit(code=2)
+        if source == "hf" and norm == "checkpoint":
+            renderer.error(
+                code="invalid_argument",
+                message=f"--source hf cannot filter on --type {type_!r}",
+                hint="use --source civitai for checkpoints, or drop --type",
+            )
+            raise typer.Exit(code=2)
         type_ = norm
     if limit < 1:
         renderer.error(code="invalid_argument", message=f"--limit must be >= 1, got {limit}", hint="--limit 20")
