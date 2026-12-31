@@ -157,6 +157,29 @@ def test_resolve_invalid_env_warning_is_deduplicated(capsys):
     assert capsys.readouterr().err.count(ENV_LOCAL_URL) == 1
 
 
+def test_resolve_env_path_prefix_is_named_not_silently_dropped(capsys):
+    # A reverse-proxy prefix cannot be honoured yet; the address is still used,
+    # but the user is told the prefix was not applied instead of getting 404s.
+    import comfy_cli.local_address as la
+
+    la._warned.clear()
+    env = {ENV_LOCAL_URL: "http://proxy.test:8080/comfyui"}
+    assert resolve_local_host_port(None, None, env=env) == ("proxy.test", 8080)
+    err = capsys.readouterr().err
+    assert ENV_LOCAL_URL in err and "'/comfyui' is ignored" in err
+    resolve_local_host_port(None, None, env=env)
+    assert capsys.readouterr().err == ""  # deduplicated per value
+
+
+@pytest.mark.parametrize("value", ["http://127.0.0.1:8189", "http://127.0.0.1:8189/", "127.0.0.1:8189"])
+def test_resolve_env_without_path_does_not_warn(capsys, value):
+    import comfy_cli.local_address as la
+
+    la._warned.clear()
+    resolve_local_host_port(None, None, env={ENV_LOCAL_URL: value})
+    assert capsys.readouterr().err == ""
+
+
 # ---------------------------------------------------------------------------
 # Integration — the env var reaches the real resolution sites
 # ---------------------------------------------------------------------------

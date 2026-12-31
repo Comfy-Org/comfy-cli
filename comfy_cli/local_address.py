@@ -158,7 +158,7 @@ def _env_local_host_port(env: Mapping[str, str] | None = None) -> tuple[str | No
     if not raw or not raw.strip():
         return None, None
     try:
-        return parse_local_url(raw)
+        parsed = parse_local_url(raw)
     except ValueError as exc:
         if raw not in _warned:
             _warned.add(raw)
@@ -169,6 +169,35 @@ def _env_local_host_port(env: Mapping[str, str] | None = None) -> tuple[str | No
             msg = f"warning: ignoring invalid {ENV_LOCAL_URL}={raw!r}: {exc}"
             print(_redact_userinfo(msg), file=sys.stderr)
         return None, None
+    dropped = _dropped_suffix(raw)
+    if dropped and raw not in _warned:
+        _warned.add(raw)
+        # The address is still used, so this is not an "ignoring" warning: only
+        # the part after the authority is lost. Saying so turns a reverse-proxy
+        # prefix such as ``/comfyui`` from a silent 404 into a named limitation.
+        msg = (
+            f"warning: {ENV_LOCAL_URL}={raw!r}: {dropped!r} is ignored; local commands "
+            "send requests to the server root (path prefixes are not supported)"
+        )
+        print(_redact_userinfo(msg), file=sys.stderr)
+    return parsed
+
+
+def _dropped_suffix(value: str) -> str:
+    """Return what :func:`parse_local_url` discards after the authority.
+
+    A bare trailing ``/`` carries nothing and returns ``""``. Anything else
+    (a path prefix, a query, a fragment) is returned so the caller can warn
+    that it was not applied.
+    """
+    v = value.strip()
+    if "://" in v:
+        v = v.partition("://")[2]
+    cut = min((i for i in (v.find(c) for c in "/?#") if i != -1), default=-1)
+    if cut == -1:
+        return ""
+    suffix = v[cut:]
+    return "" if suffix == "/" else suffix
 
 
 # ``[scheme://]userinfo@`` — the userinfo (with an optional ``:password``) is
