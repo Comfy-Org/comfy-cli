@@ -3901,7 +3901,8 @@ def test_wait_cmd_passes_one_total_deadline_to_local_snapshots(monkeypatch):
 
     deadlines = []
 
-    def snapshot(host, port, prompt_id, *, deadline=None):
+    def snapshot(host, port, prompt_id, *, deadline=None, inconclusive=None):
+        assert inconclusive is jobs_mod._WAIT_INCONCLUSIVE
         deadlines.append(deadline)
         return {"prompt_id": prompt_id, "status": "running", "outputs": []}
 
@@ -4536,13 +4537,14 @@ def test_wait_cmd_cloud_id_missing_past_grace_settles_not_found(monkeypatch, cap
     monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
     monkeypatch.setattr(jobs_mod, "_cloud_status_snapshot", lambda pid, **kw: kw["missing"])
     monkeypatch.setattr(jobs_mod.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(jobs_mod.time, "time", lambda: clock["t"])
 
     def sleep(_s):
         clock["t"] += 10.0
 
     monkeypatch.setattr(jobs_mod.time, "sleep", sleep)
 
-    code, env = _wait_json(capsys, ["typo"], where="cloud", poll_interval=1.0, timeout=100000.0)
+    code, env = _wait_json(capsys, ["typo"], where="cloud", poll_interval=1.0, timeout=70.0)
 
     assert code == 1, env
     assert env["error"]["code"] == "prompt_not_found"
@@ -7211,13 +7213,15 @@ def test_wait_retries_transient_state_read_with_server_down(monkeypatch, capsys)
     assert code == 0, env
 
 
-def test_wait_cloud_tracked_job_survives_404_grace(monkeypatch, capsys):
+@pytest.mark.parametrize("argument", ["paid", " paid "])
+def test_wait_cloud_tracked_job_survives_404_grace(monkeypatch, capsys, tmp_path, argument):
     monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
     monkeypatch.setattr(jobs_mod, "_WAIT_CLOUD_NOT_FOUND_GRACE_S", 0)
-    monkeypatch.setattr(jobs_mod.jobs_state, "read", lambda pid: SimpleNamespace(prompt_id=pid, where="cloud"))
+    monkeypatch.setattr(jobs_mod.jobs_state, "state_dir", lambda: tmp_path)
+    _write_state(tmp_path, "paid", where="cloud")
     replies = iter([jobs_mod._WAIT_CLOUD_404, {"status": "completed"}])
     monkeypatch.setattr(jobs_mod, "_cloud_status_snapshot", lambda *a, **kw: next(replies))
-    code, env = _wait_json(capsys, ["paid"], where="cloud", poll_interval=0, timeout=2)
+    code, env = _wait_json(capsys, [argument], where="cloud", poll_interval=0, timeout=2)
     assert code == 0, env
 
 
@@ -7238,3 +7242,36 @@ def test_wait_missing_event_and_mixed_timeout_hint(monkeypatch, capsys):
     assert event["status"] == "unknown" and event["reason"] == "not_found"
     hint = lines[-1]["error"]["hint"]
     assert "live" in hint and "may still be running" in hint
+
+
+@pytest.mark.parametrize("server_up", [False, True])
+def test_wait_unreadable_local_receipt_stays_pending(tmp_path, monkeypatch, capsys, server_up):
+    monkeypatch.setattr(jobs_mod.jobs_state, "state_dir", lambda: tmp_path)
+    (tmp_path / "tracked.json").write_text("{")
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda *a, **kw: server_up)
+    monkeypatch.setattr(jobs_mod, "_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(jobs_mod, "_server_confirms_no_record", lambda *a, **kw: True)
+    monkeypatch.setattr(jobs_mod, "_WAIT_LOCAL_CONFIRM_DELAY_S", 0)
+    _, env = _wait_json(capsys, ["tracked"], where="local", poll_interval=0.01, timeout=0.1)
+    assert env["error"]["code"] == "wait_timeout"
+
+
+def test_wait_failed_intermediate_poll_resets_absence(monkeypatch, capsys):
+    clock = [1000.0]
+    monkeypatch.setattr(jobs_mod.time, "time", lambda: clock[0])
+    monkeypatch.setattr(jobs_mod.time, "monotonic", lambda: clock[0])
+
+    def sleep(delay):
+        clock[0] += delay
+
+    monkeypatch.setattr(jobs_mod.time, "sleep", sleep)
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda *a, **kw: True)
+
+    def get(url, **kw):
+        if clock[0] == 1000.25:
+            raise RuntimeError("temporary outage")
+        return {"queue_running": [], "queue_pending": []} if url.endswith("/queue") else {}
+
+    monkeypatch.setattr(jobs_mod, "_http_get_json", get)
+    _, env = _wait_json(capsys, ["ghost"], where="local", poll_interval=0.25, timeout=1.25)
+    assert env["error"]["code"] == "wait_timeout"

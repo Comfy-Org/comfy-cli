@@ -1411,7 +1411,23 @@ def _canonical_local_host(host: str) -> str:
     return "127.0.0.1" if h in _LOOPBACK_HOST_SPELLINGS else h
 
 
-def _state_file_for_local_target(prompt_id: str, *, host: str, port: int) -> JobState | None:
+def _read_wait_receipt(prompt_id: str) -> JobState | None:
+    """Only return None for a missing file. An unreadable receipt cannot prove absence."""
+    record = jobs_state.read(prompt_id)
+    if record is not None:
+        return record
+    # read() also returns None for malformed or unreadable files. stat()
+    # distinguishes a missing path from a permission or other I/O failure.
+    try:
+        jobs_state.state_path(prompt_id).stat()
+    except FileNotFoundError:
+        return None
+    raise OSError("unreadable job state")
+
+
+def _state_file_for_local_target(
+    prompt_id: str, *, host: str, port: int, require_readable: bool = False
+) -> JobState | None:
     """Read `prompt_id`'s state file, but only if it answers for THIS local target.
 
     The file is keyed by prompt_id alone, so an unscoped read will happily
@@ -1423,10 +1439,16 @@ def _state_file_for_local_target(prompt_id: str, *, host: str, port: int) -> Job
     from comfy_cli import jobs_state
 
     try:
-        st = jobs_state.read(prompt_id)
+        st = _read_wait_receipt(prompt_id) if require_readable else jobs_state.read(prompt_id)
+    except UnicodeDecodeError:
+        if require_readable:
+            raise
+        return None
     except ValueError:  # unsafe prompt_id — no state file to read
         return None
     except OSError:
+        if require_readable:
+            raise
         # `read` goes through `state_path` -> `state_dir`, which mkdirs the
         # config root and can fail (read-only or permission-denied home). A
         # traceback here would replace a clean envelope, so treat it as absent
@@ -1435,6 +1457,13 @@ def _state_file_for_local_target(prompt_id: str, *, host: str, port: int) -> Job
     if st is None or not _record_answers_for_local_target(st, prompt_id, host=host, port=port):
         return None
     return st
+
+
+def _wait_local_untracked(prompt_id: str, *, host: str, port: int) -> bool:
+    try:
+        return _state_file_for_local_target(prompt_id, host=host, port=port, require_readable=True) is None
+    except (OSError, UnicodeDecodeError):
+        return False
 
 
 def _record_answers_for_local_target(st: JobState, prompt_id: str, *, host: str, port: int) -> bool:
@@ -1597,6 +1626,10 @@ def _server_confirms_no_record(host: str, port: int, prompt_id: str, *, deadline
         hist = get_json(f"http://{host}:{port}/history/{urllib.parse.quote(prompt_id, safe='')}")
     except RuntimeError:
         return False
+    return _responses_confirm_absence(q, hist, prompt_id)
+
+
+def _responses_confirm_absence(q: Any, hist: Any, prompt_id: str) -> bool:
     if not isinstance(q, dict) or not isinstance(hist, dict):
         return False
     if hist:
@@ -1770,7 +1803,9 @@ def status_cmd(
     renderer.emit(snapshot, command="jobs status")
 
 
-def _snapshot(host: str, port: int, prompt_id: str, *, deadline: float | None = None) -> dict | None:
+def _snapshot(
+    host: str, port: int, prompt_id: str, *, deadline: float | None = None, inconclusive: Any = None
+) -> dict | None:
     def get_json(url: str) -> Any:
         if deadline is None:
             return _http_get_json(url)
@@ -1809,12 +1844,12 @@ def _snapshot(host: str, port: int, prompt_id: str, *, deadline: float | None = 
     try:
         h = get_json(f"http://{host}:{port}/history/{urllib.parse.quote(prompt_id, safe='')}")
     except RuntimeError:
-        return None
+        return inconclusive
     if not isinstance(h, dict) or prompt_id not in h:
-        return None
+        return None if _responses_confirm_absence(q, h, prompt_id) else inconclusive
     body = h[prompt_id]
     if not isinstance(body, dict):
-        return None
+        return inconclusive
     status_obj = body.get("status") or {}
     completed = bool(status_obj.get("completed"))
     error_detail = None
@@ -2039,20 +2074,21 @@ def _wait_fetch_snapshot(
     """
     if cloud:
         return _cloud_status_snapshot(prompt_id, missing=_WAIT_CLOUD_404)
+    snap = None
     if server_up and host is not None and port is not None:
         snap = (
-            _snapshot(host, port, prompt_id, deadline=deadline)
+            _snapshot(host, port, prompt_id, deadline=deadline, inconclusive=_WAIT_INCONCLUSIVE)
             if deadline is not None
             else _snapshot(host, port, prompt_id)
         )
-        if snap is not None:
+        if snap is not None and snap is not _WAIT_INCONCLUSIVE:
             _record_terminal_snapshot(prompt_id, snap, host=host, port=port)
             return snap
     if host is None or port is None:
         return None
     st = _state_file_for_local_target(prompt_id, host=host, port=port)
     if st is None:
-        return None
+        return snap
     err_msg = st.error.get("message") if isinstance(st.error, dict) else None
     return {
         "prompt_id": prompt_id,
@@ -2082,6 +2118,7 @@ _WAIT_CLOUD_NOT_FOUND_GRACE_S = 60.0
 # Returned by `_wait_fetch_snapshot` for an explicit cloud 404, as opposed to
 # None (an empty or `null` 200 body, which says nothing about absence).
 _WAIT_CLOUD_404: Any = object()
+_WAIT_INCONCLUSIVE: Any = object()
 
 
 def _wait_loop(prompt_ids, fetch, *, poll_interval: float, deadline: float, renderer):
@@ -2225,7 +2262,7 @@ def wait_cmd(
         if not server_up:
             # In a mixed request keep polling the state files. A failed
             # startup probe cannot establish that any id is missing.
-            untracked = [pid for pid in ids if _state_file_for_local_target(pid, host=h, port=p) is None]
+            untracked = [pid for pid in ids if _wait_local_untracked(pid, host=h, port=p)]
             if len(untracked) == len(ids):
                 renderer.error(
                     code="server_not_running",
@@ -2257,20 +2294,23 @@ def wait_cmd(
             server_up=server_up,
             deadline=snapshot_deadline,
         )
+        if snap is _WAIT_INCONCLUSIVE:
+            # A failed poll breaks the sequence even inside the one-second delay.
+            local_absences.pop(pid, None)
+            return None
         if snap is _WAIT_CLOUD_404:
             first_miss = cloud_missing_since.setdefault(pid, time.monotonic())
             if time.monotonic() - first_miss >= _WAIT_CLOUD_NOT_FOUND_GRACE_S:
                 # A receipt is evidence of submission even during a long
                 # replication delay. Do not invite a duplicate paid run.
                 try:
-                    record = jobs_state.read(pid)
-                    if record is None and jobs_state.state_path(pid).exists():
-                        return None  # unreadable receipt
-                except OSError:
+                    receipt_id = pid.strip()  # Client.get_job_status strips the same id.
+                    record = _read_wait_receipt(receipt_id)
+                except (OSError, UnicodeDecodeError):
                     return None
                 except ValueError:
                     record = None  # not a valid state file name
-                if record is not None and record.prompt_id == pid and record.where == "cloud":
+                if record is not None and record.prompt_id == receipt_id and record.where == "cloud":
                     return None
                 return {"prompt_id": pid, "status": _WAIT_NOT_FOUND}
             return None
@@ -2286,7 +2326,7 @@ def wait_cmd(
         # A failed fetch is not an absence: only a server that answered both
         # /queue and /history without this id, for an id no state file tracks,
         # counts (the same bar `jobs status` sets before saying not found).
-        if server_up and h is not None and p is not None and _state_file_for_local_target(pid, host=h, port=p) is None:
+        if server_up and h is not None and p is not None and _wait_local_untracked(pid, host=h, port=p):
             first = local_absences.get(pid)
             if first is not None and time.monotonic() - first < _WAIT_LOCAL_CONFIRM_DELAY_S:
                 return None

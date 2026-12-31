@@ -355,11 +355,14 @@ envelope discriminator. Both row forms omit `current_inputs`, saved workflow
 text and inputs, and arbitrary nested metadata. Building the row does not
 mutate the status snapshot it received.
 
-`comfy jobs wait` does not wait out `--timeout` on an id nothing will ever
-answer for. A local id that ComfyUI leaves off both `/queue` and `/history`
-on two consecutive polls at least one second apart, with no state file tracking it, settles as a row with status `unknown` and the additive row field `reason: "not_found"`; so
-does an untracked cloud id Comfy Cloud has returned 404 for over 60 seconds (the grace
-covers replication right after submit). The row `status` vocabulary is
+For an untracked local ID, `comfy jobs wait` requires two consecutive checks
+at least one second apart. Each `/queue` response must contain valid
+`queue_running` and `queue_pending` lists without the ID, and `/history/<id>`
+must return an empty object (`{}`). A failed or malformed response resets
+the count. An unreadable state file keeps the job pending. A confirmed miss
+produces a row with status `unknown` and `reason: "not_found"`. An untracked
+Cloud ID gets the same result after 60 seconds of continuous 404 responses
+to allow for replication after submission. The row `status` vocabulary is
 unchanged (envelope/1 stays closed); consumers that ignore `reason` read these
 rows as `unknown`. The summary counts them in `not_found` and the command fails
 with `prompt_not_found`, but only when no row failed or was cancelled: a failed
