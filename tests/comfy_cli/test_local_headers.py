@@ -315,8 +315,9 @@ def test_ws_connect_real_client_does_not_follow_redirect_with_headers():
     from websocket import WebSocket, WebSocketException
 
     resp = MagicMock(status=302, headers={"location": "ws://elsewhere.test/ws"})
+    sock = MagicMock()
     with (
-        patch("websocket._core.connect", return_value=(MagicMock(), ("h", 1, "/ws"))) as conn,
+        patch("websocket._core.connect", return_value=(sock, ("h", 1, "/ws"))) as conn,
         patch("websocket._core.handshake", return_value=resp),
     ):
         ws = WebSocket()
@@ -324,7 +325,9 @@ def test_ws_connect_real_client_does_not_follow_redirect_with_headers():
         with patch.object(ws, "close") as close, pytest.raises(WebSocketException):
             la.local_ws_connect(ws, "ws://h:1/ws", env=_env(json.dumps({"X-Api-Key": "k"})))
     assert conn.call_count == 1
-    close.assert_called_once()
+    # websocket-client 1.8 reports the 302 as connected and local_ws_connect closes it;
+    # 1.9 raises "Redirect limit exhausted" itself and closes the socket first.
+    assert close.call_count + sock.close.call_count == 1
 
 
 _KEY = json.dumps({"X-Api-Key": "s3cret"})
