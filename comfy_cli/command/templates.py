@@ -462,8 +462,15 @@ def _spawn_background_refresh() -> bool:
     }
     # The child never sees this process's `--where`, so pin the source it must
     # refresh; otherwise it would refresh (and write) the GitHub-main cache.
-    base = _templates_base()
-    if base is not None:
+    base, is_local = _templates_source()
+    if is_local:
+        # Pin the local target, not its URL: a COMFY_TEMPLATES_BASE_URL
+        # override never gets COMFY_LOCAL_HEADERS, so pinning the URL would
+        # make the child's refresh fail behind a proxy that needs them. The
+        # child inherits COMFY_LOCAL_URL and config, so it resolves the same base.
+        child_env.pop(ENV_TEMPLATES_BASE_URL, None)
+        child_env["COMFY_WHERE"] = "local"
+    elif base is not None:
         child_env[ENV_TEMPLATES_BASE_URL] = base
     else:
         # GitHub main was chosen (e.g. a global `--where deployment:<id>` over an

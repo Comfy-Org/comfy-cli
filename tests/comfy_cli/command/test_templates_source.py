@@ -114,6 +114,28 @@ def test_background_refresh_child_inherits_the_source(monkeypatch):
     assert seen["COMFY_TEMPLATES_BASE_URL"] == "https://cloud.comfy.org/templates"
 
 
+def test_background_refresh_child_of_a_local_source_stays_local(monkeypatch):
+    """The child must re-resolve to the local target, not to a pinned URL: a
+    ``COMFY_TEMPLATES_BASE_URL`` override never gets ``COMFY_LOCAL_HEADERS``."""
+    import comfy_cli.host_port as host_port
+
+    monkeypatch.setattr(host_port, "resolve_host_port", lambda h, p: ("127.0.0.1", 8190))
+    seen = {}
+    monkeypatch.setattr(templates_cmd, "popen_detached", lambda argv, **kw: seen.update(kw["env"]))
+    monkeypatch.setenv("COMFY_TEMPLATES_BASE_URL", "")
+    where_module.set_global_flag("local")
+    parent = templates_cmd._templates_source()
+    assert templates_cmd._spawn_background_refresh() is True
+    assert seen["COMFY_WHERE"] == "local"
+    assert "COMFY_TEMPLATES_BASE_URL" not in seen
+
+    # Replay the child's resolution: no global flag, only its env.
+    where_module.set_global_flag(None)
+    monkeypatch.setenv("COMFY_WHERE", seen["COMFY_WHERE"])
+    monkeypatch.delenv("COMFY_TEMPLATES_BASE_URL", raising=False)
+    assert templates_cmd._templates_source() == parent == ("http://127.0.0.1:8190/templates", True)
+
+
 def test_where_local_honors_the_saved_background_server(opened, monkeypatch):
     import comfy_cli.host_port as host_port
 
