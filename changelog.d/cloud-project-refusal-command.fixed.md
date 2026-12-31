@@ -1,0 +1,1 @@
+- `comfy cloud project list|create|members|set-role|remove-member`: a failure envelope now names the subcommand in `command` (for example `cloud project set-role`), not the bare `cloud` group, so an agent can tell which project operation was refused without reading `details.operation`.

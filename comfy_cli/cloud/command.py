@@ -856,10 +856,14 @@ RoleOption = Annotated[
 ]
 
 
-def _management_target(renderer):
-    """The signed-in cloud Target with no project selected: these calls name the project in the path."""
+def _management_target(renderer, command: str):
+    """The signed-in cloud Target with no project selected: these calls name the project in the path.
+
+    Sets ``renderer.command`` first, so a refusal's envelope names the subcommand, not the bare group.
+    """
     from comfy_cli.target import resolve_target
 
+    renderer.command = command
     target = resolve_target(where="cloud", with_project=False)
     renderer.where = target.kind
     if not target.auth_token and not target.api_key:
@@ -1040,7 +1044,7 @@ def _dicts(value: Any) -> list[dict]:
 @tracking.track_command("cloud")
 def project_list_cmd():
     renderer = get_renderer()
-    target = _management_target(renderer)
+    target = _management_target(renderer, "cloud project list")
     _, body = _management_call(renderer, target, "list")
     if not isinstance(body, dict) or not isinstance(body.get("projects"), list):
         raise _unexpected_response(renderer, "list")
@@ -1081,7 +1085,7 @@ def project_create_cmd(
     ] = None,
 ):
     renderer = get_renderer()
-    target = _management_target(renderer)
+    target = _management_target(renderer, "cloud project create")
     request: dict[str, str] = {"name": project_name}
     if project_description is not None:
         request["description"] = project_description
@@ -1107,7 +1111,7 @@ def project_create_cmd(
 @tracking.track_command("cloud")
 def project_members_cmd(project_id: ProjectIdArg):
     renderer = get_renderer()
-    target = _management_target(renderer)
+    target = _management_target(renderer, "cloud project members")
     _, body = _management_call(renderer, target, "members", project_id, "members")
     if not isinstance(body, dict) or not isinstance(body.get("members"), list):
         raise _unexpected_response(renderer, "members")
@@ -1136,7 +1140,7 @@ def project_members_cmd(project_id: ProjectIdArg):
 @tracking.track_command("cloud")
 def project_set_role_cmd(project_id: ProjectIdArg, user_id: UserIdArg, role: RoleOption):
     renderer = get_renderer()
-    target = _management_target(renderer)
+    target = _management_target(renderer, "cloud project set-role")
     _, body = _management_call(
         renderer, target, "set-role", project_id, "members", user_id, method="PUT", body={"role": role}
     )
@@ -1160,7 +1164,7 @@ def project_set_role_cmd(project_id: ProjectIdArg, user_id: UserIdArg, role: Rol
 @tracking.track_command("cloud")
 def project_remove_member_cmd(project_id: ProjectIdArg, user_id: UserIdArg):
     renderer = get_renderer()
-    target = _management_target(renderer)
+    target = _management_target(renderer, "cloud project remove-member")
     _management_call(renderer, target, "remove-member", project_id, "members", user_id, method="DELETE")
     if renderer.is_pretty():
         from comfy_cli.output.sanitize import sanitize_markup
