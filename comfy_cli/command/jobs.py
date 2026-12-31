@@ -2102,7 +2102,8 @@ def _wait_loop(prompt_ids, fetch, *, poll_interval: float, deadline: float, rend
             status = (snap or {}).get("status")
             if status in jobs_state.TERMINAL_STATUSES or status == _WAIT_NOT_FOUND:
                 snapshots[pid] = snap if isinstance(snap, dict) else {"prompt_id": pid, "status": status}
-                renderer.event("settled", prompt_id=pid, status=status, settled=len(snapshots), total=total)
+                fields = {"status": "unknown", "reason": status} if status == _WAIT_NOT_FOUND else {"status": status}
+                renderer.event("settled", prompt_id=pid, settled=len(snapshots), total=total, **fields)
             else:
                 still.append(pid)
         pending = still
@@ -2405,13 +2406,11 @@ def wait_cmd(
         else:
             hint = _hint_for_missing_local(
                 missing,
-                (
-                    f"{h}:{p} has no record of this id in /queue or /history and no local state file tracks it — "
-                    if server_up
-                    else f"ComfyUI is not running on {h}:{p} and no local state file tracks this id — "
-                )
-                + "check the prompt_id with `comfy jobs ls`",
+                f"{h}:{p} has no record of this id in /queue or /history and no local state file tracks it — "
+                "check the prompt_id with `comfy jobs ls`",
             )
+        if timed_out:
+            hint += f". Timed out and may still be running: {', '.join(pending)}. Check status before resubmitting."
         renderer.error(
             code="prompt_not_found", message=msg, hint=hint, details=summary, exit_code=1, command="jobs wait"
         )

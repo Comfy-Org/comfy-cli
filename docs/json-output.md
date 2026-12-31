@@ -357,8 +357,8 @@ mutate the status snapshot it received.
 
 `comfy jobs wait` does not wait out `--timeout` on an id nothing will ever
 answer for. A local id that ComfyUI leaves off both `/queue` and `/history`
-on two polls in a row, with no state file tracking it, settles as a row with status `unknown` and the additive row field `reason: "not_found"`; so
-does a cloud id Comfy Cloud has returned 404 for over 60 seconds (the grace
+on two consecutive polls at least one second apart, with no state file tracking it, settles as a row with status `unknown` and the additive row field `reason: "not_found"`; so
+does an untracked cloud id Comfy Cloud has returned 404 for over 60 seconds (the grace
 covers replication right after submit). The row `status` vocabulary is
 unchanged (envelope/1 stays closed); consumers that ignore `reason` read these
 rows as `unknown`. The summary counts them in `not_found` and the command fails
@@ -368,7 +368,7 @@ row makes the envelope `execution_error`, else a cancelled row makes it
 ComfyUI down, a request whose ids no state file tracks fails at once with
 `server_not_running` and `details.untracked_prompt_ids`, as `jobs status` does;
 in a mixed request the tracked ids still report from their state files and the
-untracked ones settle as `not_found` rows.
+unconfirmed ids stay pending until they have a result or time out.
 
 `jobs status` is the broader place to inspect backend diagnostics, not a
 lossless archive of the upstream error record. Cloud status removes

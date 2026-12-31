@@ -7219,3 +7219,22 @@ def test_wait_cloud_tracked_job_survives_404_grace(monkeypatch, capsys):
     monkeypatch.setattr(jobs_mod, "_cloud_status_snapshot", lambda *a, **kw: next(replies))
     code, env = _wait_json(capsys, ["paid"], where="cloud", poll_interval=0, timeout=2)
     assert code == 0, env
+
+
+def test_wait_missing_event_and_mixed_timeout_hint(monkeypatch, capsys):
+    from comfy_cli.output import Renderer, set_renderer
+    from comfy_cli.output.renderer import OutputMode
+
+    monkeypatch.setattr(jobs_mod, "cloud_preflight_or_exit", lambda: None)
+    monkeypatch.setattr(jobs_mod, "_WAIT_CLOUD_NOT_FOUND_GRACE_S", 0)
+    monkeypatch.setattr(
+        jobs_mod, "_cloud_status_snapshot", lambda pid, **kw: kw["missing"] if pid == "typo" else {"status": "running"}
+    )
+    set_renderer(Renderer(mode=OutputMode.NDJSON, command="jobs wait"))
+    with pytest.raises(typer.Exit):
+        jobs_mod.wait_cmd(["typo", "live"], where="cloud", timeout=0)
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    event = next(line for line in lines if line.get("type") == "settled")
+    assert event["status"] == "unknown" and event["reason"] == "not_found"
+    hint = lines[-1]["error"]["hint"]
+    assert "live" in hint and "may still be running" in hint
