@@ -73,6 +73,37 @@ BALANCE_UNAVAILABLE_NOTE = (
     "Couldn't reach the balance service, so no credit balance is shown. Everything else here is current."
 )
 
+# Shown when the balance endpoint answered 403 and ``GET /api/billing/capabilities``
+# confirms the caller's role cannot see it. Cloud's ingest openapi: in a team
+# workspace with Projects enabled only owners and Workspace admins see the
+# balance, and an ordinary member gets 403 ``FORBIDDEN``. That is a role limit,
+# not an outage, and not something signing in again or subscribing fixes.
+BALANCE_ROLE_LIMIT_NOTE = (
+    "Only workspace owners and Workspace admins can see this workspace's credit balance, "
+    "so none is shown. Ask a workspace owner or admin. Everything else here is current."
+)
+
+# Shown when the balance endpoint answered 403 and the role limit could not be
+# confirmed. Still a refusal, not an unreachable service.
+BALANCE_REFUSED_NOTE = (
+    "The balance service refused this request (HTTP 403), so no credit balance is shown. "
+    "Everything else here is current."
+)
+
+
+def balance_role_limited(capabilities_body: Any) -> bool:
+    """True when billing capabilities say this caller may not view workspace usage.
+
+    Reads ``capabilities.can_view_workspace_usage`` only. A missing or malformed
+    body is not a confirmation, so it returns False and the caller falls back
+    to the plain refusal.
+    """
+    if not isinstance(capabilities_body, Mapping):
+        return False
+    caps = capabilities_body.get("capabilities")
+    return isinstance(caps, Mapping) and caps.get("can_view_workspace_usage") is False
+
+
 # Values of ``subscription_status`` that mean "there is no subscription", as
 # opposed to one that exists but is lapsed/cancelled. Kept tight on purpose:
 # a lapsed subscription is confirmation the account is real, so it must not

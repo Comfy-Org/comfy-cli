@@ -20,7 +20,7 @@
     },
     "balance_confirmed": {
       "type": "boolean",
-      "description": "True only when a balance figure came back from a call that succeeded. False in three cases: the trust guard fired (no balance reported, no subscription, has_funds false), the balance call did not answer at all, or it answered with no balance fields. When false, the three balance fields are null rather than 0, so a consumer can never render '$0.00' for a workspace whose balance we could not establish. Note a failed balance fetch alone does NOT set `message`, because a transient error is not evidence the account is mid-migration."
+      "description": "True only when a balance figure came back from a call that succeeded. False in three cases: the trust guard fired (no balance reported, no subscription, has_funds false), the balance call did not answer at all, or it answered with no balance fields. When false, the three balance fields are null rather than 0, so a consumer can never render '$0.00' for a workspace whose balance we could not establish. A failed balance fetch alone sets `message` to a note naming why (see `balance_withheld_reason`), never the mid-migration copy, because a failed read is not evidence the account is mid-migration."
     },
     "credit_balance_usd": {
       "type": ["number", "null"],
@@ -118,6 +118,11 @@
     "manage_url": {
       "type": "string",
       "description": "Subscription page, derived from the resolved cloud base URL so a preview or staging env points at its own page."
+    },
+    "balance_withheld_reason": {
+      "type": ["string", "null"],
+      "enum": ["role", "refused", "unavailable", null],
+      "description": "Why no balance figure was published when the balance read itself failed. `role`: Cloud answered 403 and billing capabilities confirm only workspace owners and Workspace admins may see it; ask one of them, signing in again does not help. `refused`: 403 without that confirmation. `unavailable`: no answer or a non-403 error; retrying may help. Null when the balance read succeeded."
     },
     "message": {
       "type": ["string", "null"],
