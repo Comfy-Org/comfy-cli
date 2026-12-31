@@ -540,3 +540,36 @@ def test_parse_scheme_detection_ignores_scheme_marker_in_query(capsys):
     assert parse_local_url_parts("proxy.test:8080/?next=x://TOKEN") == ("http", "proxy.test", 8080, "")
     resolve_local_host_port(None, None, env={ENV_LOCAL_URL: "proxy.test:8080/?next=x://TOKEN"})
     assert "TOKEN" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["http://user:SECRET?x/y@proxy.test", "http://user:SECRET#x/y@proxy.test"],
+)
+def test_resolve_invalid_env_masks_password_holding_slash_after_delimiter(capsys, value):
+    # ``/`` after the ``?``/``#`` hid the ``@`` from both the value mask and the error mask.
+    import comfy_cli.local_address as la
+
+    la._warned.clear()
+    resolve_local_host_port(None, None, env={ENV_LOCAL_URL: value})
+    err = capsys.readouterr().err
+    assert "warning: ignoring invalid" in err
+    assert "SECRET" not in err
+
+
+def test_resolve_env_query_warning_never_names_an_overridden_destination(capsys):
+    # The warning runs before flag precedence, so it must not claim the env address is used.
+    import comfy_cli.local_address as la
+
+    la._warned.clear()
+    env = {ENV_LOCAL_URL: "https://proxy.test:8443/comfyui?mode=test"}
+    assert resolve_local_host_port("localhost", 9191, env=env) == ("localhost", 9191)
+    err = capsys.readouterr().err
+    assert err.count("ignoring the query") == 1
+    assert "proxy.test" not in err
+
+
+def test_local_base_url_matches_wildcard_env_host_after_loopback_rewrite():
+    # ``comfy run`` turns ``0.0.0.0`` into ``127.0.0.1`` before building the URL.
+    env = {ENV_LOCAL_URL: "https://0.0.0.0:8443/comfyui"}
+    assert local_base_url("127.0.0.1", 8443, env=env) == "https://127.0.0.1:8443/comfyui"

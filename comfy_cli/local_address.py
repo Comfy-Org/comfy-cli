@@ -195,7 +195,7 @@ def _env_local_host_port(env: Mapping[str, str] | None = None) -> tuple[str | No
             # parse error never needs it (both are dropped before validation).
             # Userinfo is masked BEFORE the cut: a ``?`` or ``#`` inside the
             # password would otherwise remove the ``@`` the mask keys on.
-            shown = _strip_query_fragment(_redact_userinfo(raw))
+            shown = _display_value(raw)
             detail = _mask_userinfo_pieces(str(exc), raw)
             msg = f"warning: ignoring invalid {ENV_LOCAL_URL}={shown!r}: {detail}"
             print(_redact_userinfo(msg), file=sys.stderr)
@@ -206,10 +206,9 @@ def _env_local_host_port(env: Mapping[str, str] | None = None) -> tuple[str | No
         # The address is still used: only the query or fragment is lost. Only
         # the component NAMES are printed, never their text, because a query
         # or fragment can carry a token and stderr is often captured in CI logs.
-        host, port = parsed
-        shown = f"[{host}]" if ":" in host else host
-        where = f"{shown}:{port}" if port is not None else shown
-        msg = f"warning: ignoring the {' and '.join(dropped)} in {ENV_LOCAL_URL}; using {where}"
+        # No destination is named: this runs before flag precedence, so a
+        # ``--host``/``--port`` may still override the address it would name.
+        msg = f"warning: ignoring the {' and '.join(dropped)} in {ENV_LOCAL_URL}"
         print(msg, file=sys.stderr)
     return parsed
 
@@ -257,7 +256,10 @@ def local_base_url(host: str, port: int, *, env: Mapping[str, str] | None = None
     parts = _env_local_url_parts(env)
     if parts is not None:
         scheme, env_host, env_port, prefix = parts
-        if env_host.lower() == raw_host.lower() and (env_port is None or env_port == int(port)):
+        # Compare connectable forms: ``comfy run`` rewrites a wildcard bind
+        # host (``0.0.0.0``) to loopback before it gets here.
+        same_host = (_connectable_bind_host(env_host) or "").lower() == (_connectable_bind_host(raw_host) or "").lower()
+        if same_host and (env_port is None or env_port == int(port)):
             return f"{scheme}://{url_host}:{port}{prefix}"
     return f"http://{url_host}:{port}"
 
@@ -370,14 +372,30 @@ def _mask_userinfo_pieces(text: str, raw: str) -> str:
     left alone so masking cannot mangle the message's own words.
     """
     rest = _SCHEME_RE.sub("", raw.strip(), count=1)
-    head = rest.split("/", 1)[0]
-    if "@" not in head:
+    if "@" not in rest:
         return text
-    _, _, tail = head.rpartition("@")[0].partition(":")
-    for token in sorted(set(re.split(r"[?#]", tail)), key=len, reverse=True):
+    # Everything before the LAST ``@`` may be userinfo: a password can hold
+    # ``/``, ``?`` or ``#``, so no delimiter bounds it reliably.
+    _, _, tail = rest.rpartition("@")[0].partition(":")
+    for token in sorted(set(re.split(r"[/?#]", tail)), key=len, reverse=True):
         if len(token) >= 4:
             text = text.replace(token, "***")
     return text
+
+
+def _display_value(raw: str) -> str:
+    """``raw`` as safe to echo in a warning.
+
+    With no ``@`` the value is shown cut at its query or fragment. With any
+    ``@`` the authority cannot be told apart from userinfo once a password may
+    hold ``/``, ``?`` or ``#``, so everything after the scheme is hidden.
+    """
+    v = raw.strip()
+    m = _SCHEME_RE.match(v)
+    scheme = m.group(0) if m else ""
+    if "@" in v[len(scheme) :]:
+        return f"{scheme}***"
+    return _strip_query_fragment(v)
 
 
 def _strip_query_fragment(raw: str) -> str:
