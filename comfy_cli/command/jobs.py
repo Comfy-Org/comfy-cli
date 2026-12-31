@@ -2222,13 +2222,8 @@ def wait_cmd(
                 h, p = _resolve_host_port(host, port)
         server_up = _server_or_error(h, p, raise_on_missing=False)
         if not server_up:
-            # With the server down, only a state file can ever answer for an
-            # id, and `server_up` is not re-probed. An id no state file tracks
-            # would sit "pending" for the whole timeout and then be reported
-            # as "may still be running"; `jobs status` says this in a second.
-            # Fail fast only when NO id can be answered; in a mixed request
-            # the untracked ids settle as `not_found` rows in `fetch` below
-            # while the tracked ids are still read from their state files.
+            # In a mixed request keep polling the state files. A failed
+            # startup probe cannot establish that any id is missing.
             untracked = [pid for pid in ids if _state_file_for_local_target(pid, host=h, port=p) is None]
             if len(untracked) == len(ids):
                 renderer.error(
@@ -2270,10 +2265,6 @@ def wait_cmd(
             local_absences.pop(pid, None)
             cloud_missing_since.pop(pid, None)
             return snap
-        if not cloud and not server_up and h is not None and p is not None:
-            # Server down and `_wait_fetch_snapshot` found no state file for
-            # this id: nothing can ever answer for it (see the fail-fast above).
-            return {"prompt_id": pid, "status": _WAIT_NOT_FOUND}
         if cloud:
             # An empty or `null` 200 body is not a 404: no verdict, and it
             # breaks any run of 404s.

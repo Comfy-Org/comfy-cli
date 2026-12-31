@@ -4510,7 +4510,7 @@ def test_wait_cmd_local_server_down_untracked_id_fails_fast(monkeypatch, capsys)
 
 
 def test_wait_cmd_local_server_down_mixed_request_still_reports_tracked_ids(monkeypatch, capsys):
-    """Server down: a tracked id keeps its state-file result; only the untracked id is not_found."""
+    """Server down: a tracked id keeps its state-file result; the untracked id stays unconfirmed."""
     monkeypatch.setattr(jobs_mod, "_server_or_error", lambda h, p, **kw: False)
 
     def state_for(pid, **kw):
@@ -4520,14 +4520,14 @@ def test_wait_cmd_local_server_down_mixed_request_still_reports_tracked_ids(monk
 
     monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", state_for)
 
-    code, env = _wait_json(capsys, ["tracked", "typo"], where="local", poll_interval=0.0, timeout=30.0)
+    code, env = _wait_json(capsys, ["tracked", "typo"], where="local", poll_interval=0.0, timeout=0.0)
 
     assert code == 1, env
-    assert env["error"]["code"] == "prompt_not_found"
+    assert env["error"]["code"] == "wait_timeout"
     jobs = {r["prompt_id"]: r for r in env["error"]["details"]["jobs"]}
     assert jobs["tracked"]["status"] == "completed" and jobs["tracked"]["ok"] is True
-    assert jobs["typo"] == {"prompt_id": "typo", "status": "unknown", "ok": False, "reason": "not_found"}
-    assert env["error"]["details"]["not_found"] == 1
+    assert jobs["typo"] == {"prompt_id": "typo", "status": "timed_out", "ok": False}
+    assert env["error"]["details"]["not_found"] == 0
 
 
 def test_wait_cmd_cloud_id_missing_past_grace_settles_not_found(monkeypatch, capsys):
@@ -7199,3 +7199,12 @@ def test_confirmation_deadline_interrupts_a_trickling_body():
 def test_incomplete_queue_cannot_disown_job(monkeypatch, queue):
     monkeypatch.setattr(jobs_mod, "_http_get_json", lambda url: queue if url.endswith("/queue") else {})
     assert not jobs_mod._server_confirms_no_record("h", 1, "job")
+
+
+def test_wait_retries_transient_state_read_with_server_down(monkeypatch, capsys):
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda *a, **kw: False)
+    state = SimpleNamespace(status="completed", outputs=[], error=None)
+    reads = iter([state, None, state])
+    monkeypatch.setattr(jobs_mod, "_state_file_for_local_target", lambda *a, **kw: next(reads))
+    code, env = _wait_json(capsys, ["tracked"], where="local", poll_interval=0, timeout=2)
+    assert code == 0, env
