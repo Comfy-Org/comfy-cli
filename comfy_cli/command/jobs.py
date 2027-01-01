@@ -49,7 +49,7 @@ from comfy_cli.env_checker import check_comfy_server_running
 from comfy_cli.host_port import report_usage_error
 from comfy_cli.host_port import resolve_host_port as _resolve_host_port
 from comfy_cli.http import USAGE_SOURCE_HEADERS, ResponseTooLarge, authed_urlopen, plain_urlopen, read_capped
-from comfy_cli.local_address import local_base_url, local_ws_url
+from comfy_cli.local_address import encode_path_prefix, local_base_url, local_ws_url
 from comfy_cli.local_hints import local_not_running_hint
 from comfy_cli.output import get_renderer
 from comfy_cli.output.sanitize import sanitize, sanitize_markup
@@ -1484,7 +1484,36 @@ def _record_answers_for_local_target(st: JobState, prompt_id: str, *, host: str,
         return False
     if st.port is not None and str(st.port) != str(port):
         return False
+    # Two ComfyUI instances behind one proxy share host:port and differ only
+    # in path prefix (or scheme). base_url is None on local records written
+    # before it was recorded, so those keep the host:port answer above.
+    # A malformed saved value (hand-edited, or a non-string the reader kept as
+    # is) cannot say which instance ran the job, so the record does not answer;
+    # it must not abort the query or a `jobs wait --all` scan either.
+    if st.base_url is not None:
+        saved = _scheme_and_prefix(st.base_url)
+        if saved is None or saved != _scheme_and_prefix(local_base_url(host, port)):
+            return False
     return True
+
+
+def _scheme_and_prefix(url: object) -> tuple[str, str] | None:
+    """The scheme and path prefix of a local base URL, for same-server checks.
+
+    Host and port are compared separately with their own canonicalization
+    (``localhost`` and ``127.0.0.1`` are one server), so only the parts that
+    tell two instances on one address apart are returned here. ``None`` when
+    ``url`` is not a parseable string.
+    """
+    if not isinstance(url, str):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    # Records written before prefixes were percent-encoded hold the raw
+    # spelling (`/a{b}`); encode both sides so they still match (`/a%7Bb%7D`).
+    return parts.scheme.lower(), encode_path_prefix(parts.path).rstrip("/")
 
 
 def _record_terminal_snapshot(prompt_id: str, snap: dict, *, host: str, port: int) -> None:

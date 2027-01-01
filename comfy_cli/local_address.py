@@ -30,6 +30,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import urllib.parse
 from collections.abc import Mapping
 
 ENV_LOCAL_URL = "COMFY_LOCAL_URL"
@@ -82,6 +83,20 @@ def parse_local_url(value: str) -> tuple[str, int | None]:
     return host, port
 
 
+_PATH_SAFE = "/%!$&'()*+,;=:@-._~"
+
+
+def encode_path_prefix(prefix: str) -> str:
+    """Percent-encode a path prefix the way ``COMFY_LOCAL_URL`` parsing does.
+
+    Characters outside RFC 3986 path characters are encoded; existing ``%XX``
+    escapes are kept, so applying it twice changes nothing. Job records written
+    before prefixes were encoded hold the raw spelling, and comparing them
+    through this function keeps them matching the server they came from.
+    """
+    return urllib.parse.quote(prefix, safe=_PATH_SAFE)
+
+
 def parse_local_url_parts(value: str) -> tuple[str, str, int | None, str]:
     """Parse a local ComfyUI address into ``(scheme, host, port, path_prefix)``.
 
@@ -115,8 +130,20 @@ def parse_local_url_parts(value: str) -> tuple[str, str, int | None, str]:
     prefix = ("/" + path).rstrip("/") if slash else ""
     if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in prefix):
         raise ValueError("invalid path: contains whitespace or control characters")
+    # Percent-encode anything outside RFC 3986 path characters, keeping existing
+    # ``%XX`` escapes. urllib's request line is ASCII-only (``/café`` raised a
+    # raw UnicodeEncodeError past every URLError handler), and ``[``/``]`` would
+    # otherwise reach Rich markup in ``jobs watch`` and ``comfy env``.
+    prefix = encode_path_prefix(prefix)
 
     host, port = _split_host_port(authority)
+    if port is None and scheme == "https":
+        # An https URL with no port means 443, as everywhere else. Leaving it
+        # None let the resolver fall through to a background port or 8188, so
+        # ``https://comfy.example.com/comfyui`` was reached at ``:8188``. A
+        # plain-http host-only value still falls through: a ``comfy launch
+        # --background`` server is http on its recorded port.
+        port = 443
     return scheme, host, port, prefix
 
 
@@ -241,6 +268,25 @@ def _env_local_url_parts(env: Mapping[str, str] | None = None) -> tuple[str, str
         return None
 
 
+_LOOPBACK_SPELLINGS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _same_local_host(a: str, b: str) -> bool:
+    """Whether two host spellings name one local server.
+
+    Case-insensitive, wildcard binds mapped to loopback, and every loopback
+    spelling folded together: ``COMFY_LOCAL_URL=https://localhost:8443/p`` with
+    ``--host 127.0.0.1`` is the same proxy, and dropping its https and prefix
+    would send requests as plain http to the root of a TLS port.
+    """
+
+    def fold(h: str) -> str:
+        h = (_connectable_bind_host(h) or "").lower()
+        return "127.0.0.1" if h in _LOOPBACK_SPELLINGS else h
+
+    return fold(a) == fold(b)
+
+
 def local_base_url(host: str, port: int, *, env: Mapping[str, str] | None = None) -> str:
     """The base URL for a resolved local ``host``/``port``, with no trailing slash.
 
@@ -257,7 +303,7 @@ def local_base_url(host: str, port: int, *, env: Mapping[str, str] | None = None
         scheme, env_host, env_port, prefix = parts
         # Compare connectable forms: ``comfy run`` rewrites a wildcard bind
         # host (``0.0.0.0``) to loopback before it gets here.
-        same_host = (_connectable_bind_host(env_host) or "").lower() == (_connectable_bind_host(raw_host) or "").lower()
+        same_host = _same_local_host(env_host, raw_host)
         if same_host and (env_port is None or env_port == int(port)):
             return f"{scheme}://{url_host}:{port}{prefix}"
     return f"http://{url_host}:{port}"
