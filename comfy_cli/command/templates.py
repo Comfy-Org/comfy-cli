@@ -147,9 +147,19 @@ def _templates_source() -> tuple[str | None, bool]:
 
 
 def _templates_request(url: str, base: str | None, is_local: bool) -> urllib.request.Request:
-    """A GET for ``url``, carrying ``COMFY_LOCAL_HEADERS`` only when it is under the local ComfyUI's base."""
+    """A GET for ``url``. Under a target-served base (Cloud or the local
+    ComfyUI) it carries ``Comfy-Usage-Source``; under the local ComfyUI's base
+    it also carries ``COMFY_LOCAL_HEADERS``. The GitHub gallery and a
+    ``COMFY_TEMPLATES_BASE_URL`` override get neither."""
     req = urllib.request.Request(url, headers={"User-Agent": "comfy-cli"})
-    if is_local and base and url.startswith(base + "/"):
+    under_base = bool(base) and url.startswith(f"{base}/")
+    overridden = bool((os.environ.get(ENV_TEMPLATES_BASE_URL) or "").strip())
+    if under_base and not overridden:
+        from comfy_cli.http import USAGE_SOURCE_HEADERS
+
+        for name, value in USAGE_SOURCE_HEADERS.items():
+            req.add_header(name, value)
+    if is_local and under_base:
         from comfy_cli.local_address import add_local_headers
 
         add_local_headers(req)

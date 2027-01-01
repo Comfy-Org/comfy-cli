@@ -155,6 +155,7 @@ def _capture_templates_request(monkeypatch, where, extra_env=None):
     def fake_urlopen(req, timeout):
         seen["url"] = req.full_url
         seen["key"] = req.get_header("X-api-key")
+        seen["usage_source"] = req.get_header("Comfy-usage-source")
         return resp
 
     with (
@@ -180,6 +181,20 @@ def test_templates_local_target_sends_the_headers(monkeypatch):
 )
 def test_templates_non_local_source_gets_no_headers(monkeypatch, where, extra):
     seen = _capture_templates_request(monkeypatch, where, extra)
+    assert seen["key"] is None
+    assert seen["usage_source"] is None
+
+
+def test_templates_local_target_sends_usage_source(monkeypatch):
+    seen = _capture_templates_request(monkeypatch, "local", {"COMFY_LOCAL_URL": "http://127.0.0.1:8189"})
+    assert seen["usage_source"] == "comfy-cli"
+
+
+def test_templates_cloud_target_sends_usage_source_but_not_local_headers(monkeypatch):
+    with patch("comfy_cli.cloud.get_base_url", return_value="https://cloud.comfy.org/api"):
+        seen = _capture_templates_request(monkeypatch, "cloud")
+    assert seen["url"] == "https://cloud.comfy.org/api/templates/flux_dev.json"
+    assert seen["usage_source"] == "comfy-cli"
     assert seen["key"] is None
 
 
