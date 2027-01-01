@@ -9,6 +9,7 @@ implicit main-thread loop creation was removed. `background_launch` now uses
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import typer
 
 from comfy_cli.caller import Caller
 from comfy_cli.command import launch
@@ -54,6 +55,9 @@ def test_background_launch_drives_coroutine_without_event_loop_error(
 
     mock_monitor.assert_awaited_once()
     mock_exit.assert_called_once_with(1)
+    # The port-in-use probe asks about this machine, never COMFY_LOCAL_URL's
+    # scheme or prefix.
+    assert mock_check_running.call_args_list[0].kwargs == {"plain": True}
 
 
 def test_background_launch_does_not_use_deprecated_get_event_loop():
@@ -167,3 +171,22 @@ def test_background_launch_refuses_when_already_running(mock_config_manager, moc
 
     with pytest.raises(typer.Exit):
         launch.background_launch(extra=[])
+
+
+@patch("comfy_cli.command.launch.os._exit")
+@patch("comfy_cli.command.launch.launch_and_monitor", new_callable=AsyncMock)
+@patch("comfy_cli.command.launch.ConfigManager")
+def test_background_launch_refuses_port_held_by_https_listener(mock_config_manager, mock_monitor, mock_exit):
+    """A plain-http probe cannot talk to a TLS listener; the configured-address
+    probe is the fallback, so an https ComfyUI on the port still blocks launch."""
+    mock_config_manager.return_value.background = None
+
+    def probe(port, *, plain=False, **_):
+        return not plain  # plain http fails, the https COMFY_LOCAL_URL answers
+
+    with patch("comfy_cli.command.launch.check_comfy_server_running", side_effect=probe) as mock_probe:
+        with pytest.raises(typer.Exit):
+            launch.background_launch(extra=[])
+    assert [c.kwargs for c in mock_probe.call_args_list] == [{"plain": True}, {}]
+    mock_monitor.assert_not_awaited()
+    mock_exit.assert_not_called()
