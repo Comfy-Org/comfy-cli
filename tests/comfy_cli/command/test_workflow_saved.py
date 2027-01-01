@@ -758,6 +758,29 @@ class TestSave:
         assert sent["name"] == "my workflow"
         assert sent["workflow_json"] == wf_data
 
+    @pytest.mark.parametrize(
+        "created",
+        [
+            pytest.param({"name": "x", "latest_version": 1}, id="no-id"),
+            pytest.param({"id": None}, id="null-id"),
+            pytest.param({"id": ""}, id="empty-id"),
+            pytest.param({"id": 7}, id="non-string-id"),
+            pytest.param([], id="list-body"),
+        ],
+    )
+    def test_a_save_with_no_record_id_says_so(self, cloud_target, tmp_path, monkeypatch, capsys, created):
+        # A 2xx with no usable id: the record probably exists, so this is not an
+        # error, but a clean "saved -> None" invites a retry that duplicates it.
+        wf_path = tmp_path / "wf.json"
+        wf_path.write_text(json.dumps({"1": {"class_type": "KSampler", "inputs": {"steps": 20}}}))
+        _patch_urlopen(monkeypatch, {"/api/features": _FLAG_OFF, "/api/workflows": created})
+        env = _run(["save", str(wf_path), "--name", "demo", "--where", "cloud"], capsys)
+        assert env["ok"] is True
+        assert env["data"]["workflow_id"] is None
+        codes = [w["code"] for w in env["data"].get("warnings", [])]
+        assert codes == ["workflow_id_missing"]
+        assert "workflow list --name 'demo'" in env["data"]["warnings"][0]["message"]
+
     def test_invalid_json_file_surfaces_workflow_invalid_json(self, cloud_target, tmp_path, monkeypatch, capsys):
         wf_path = tmp_path / "bad.json"
         wf_path.write_text("not valid json")

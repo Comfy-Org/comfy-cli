@@ -2893,6 +2893,8 @@ def save_cmd(
         raise _handle_cloud_http_error(renderer, e, is_cloud=target.is_cloud, operation="save") from e
 
     workflow_id = (resp or {}).get("id") if isinstance(resp, dict) else None
+    if not isinstance(workflow_id, str) or not workflow_id:
+        workflow_id = None
     payload = {
         "workflow_id": workflow_id,
         "name": name,
@@ -2900,6 +2902,18 @@ def save_cmd(
         "source": str(path),
     }
     warnings: list[dict[str, str]] = []
+    if workflow_id is None:
+        # Cloud answered 2xx, so the record probably exists, but nothing here
+        # says which one. Printing "-> None" read as a clean save, and a retry
+        # would add a second record of the same name.
+        warnings.append(
+            {
+                "code": "workflow_id_missing",
+                "message": "Cloud accepted the save but returned no workflow id, so this cannot say which record "
+                f"it made; check `comfy --json workflow list --name {name!r}` before saving again, or you may "
+                "add a second record of the same name",
+            }
+        )
     if sidebar:
         warnings.append(
             {
@@ -2920,7 +2934,10 @@ def save_cmd(
     if warnings:
         payload["warnings"] = warnings
     if renderer.is_pretty():
-        rprint(f"[green]✓[/green] saved {name!r} → [dim]{workflow_id}[/dim]")
+        if workflow_id is None:
+            rprint(f"[green]✓[/green] saved {name!r} [dim](no workflow id returned)[/dim]")
+        else:
+            rprint(f"[green]✓[/green] saved {name!r} → [dim]{workflow_id}[/dim]")
         for w in payload.get("warnings", []):
             rprint(f"[yellow]![/yellow] {sanitize_markup(w['message'])}")
     renderer.emit(payload, command="workflow save", where="cloud", changed=True)
