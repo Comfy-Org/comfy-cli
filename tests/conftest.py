@@ -64,6 +64,21 @@ def _neutralize_agent_attribution(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_posthog_key(monkeypatch):
+    """Strip ``$POSTHOG_API_KEY`` so the tracking provider resolves the
+    committed default, as in CI.
+
+    PostHog's own tooling exports that name for a personal ``phx_`` key, and
+    ``tracking._resolve_posthog_token`` logs an ERROR when it sees one. Run
+    from such a shell, every test that asserts a clean stderr fails (for
+    example ``test_json_mode_leaves_stderr_clean``) while passing in CI. The
+    token is resolved lazily when the provider is built, so a function-scoped
+    delenv is enough; tests that exercise the override set it themselves.
+    """
+    monkeypatch.delenv("POSTHOG_API_KEY", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_download_claims(tmp_path, monkeypatch):
     """Point the host-global download claims directory at this test's tmp_path.
 
