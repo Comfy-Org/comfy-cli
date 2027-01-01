@@ -446,6 +446,36 @@ def _billing_get_optional_status(url: str, target, *, timeout: float = 30.0) -> 
         return None, True, None
 
 
+# Cloud's session-guard refusal codes (services/ingest authentication) whose
+# repair is known. Matched case-insensitively; any other code gets the default.
+_STATUS_REFUSAL_HINTS = {
+    "sso_required": (
+        "this account signs in only through its organization's single sign-on: run `comfy cloud login` and "
+        "sign in with single sign-on. A personal API key (`COMFY_CLOUD_API_KEY` or a stored key) cannot pass "
+        "this check, so unset or replace it"
+    ),
+    "personal_workspace_disabled": (
+        "your organization does not allow personal workspaces: run `comfy cloud login` and choose the "
+        "organization's workspace"
+    ),
+    "account_outside_organization": (
+        "this account is not part of the organization that manages the workspace, so signing in again with it "
+        "will not help; ask an owner of that workspace to add the account, or sign in with an account on the "
+        "organization's domain"
+    ),
+}
+
+_STATUS_REFUSAL_DEFAULT_HINT = (
+    "this account cannot use the workspace it is signed in to: ask a workspace owner for access, or run "
+    "`comfy cloud login` and choose a workspace you can use; contact Comfy support if the workspace is blocked"
+)
+
+
+def _status_refusal_hint(server_code: str | None) -> str:
+    """Recovery for a 403 on billing status, by Cloud's refusal code."""
+    return _STATUS_REFUSAL_HINTS.get((server_code or "").lower(), _STATUS_REFUSAL_DEFAULT_HINT)
+
+
 def _refusal_code_and_message(body: str) -> tuple[str | None, str | None]:
     """``(code, message)`` from a Cloud refusal body, in either shape Cloud sends.
 
@@ -554,9 +584,9 @@ def status_cmd(
                 )
                 raise typer.Exit(code=1) from e
             # Any member of a workspace may read billing status, so a 403 here
-            # is not a role limit, and the credential was accepted: a fresh
-            # `comfy cloud login` returns the same refusal. Relay Cloud's own
-            # reason (no access to the workspace, a blocked workspace) instead.
+            # is not a role limit: Cloud accepted who the caller is and refused
+            # where or how. Relay Cloud's own reason, and pick the recovery from
+            # it, because some refusals are repaired by a sign-in and some not.
             server_code, server_message = _refusal_code_and_message(scope_body)
             renderer.error(
                 code="cloud_unauthorized",
@@ -564,11 +594,7 @@ def status_cmd(
                     "Comfy Cloud accepted the credential but refused the billing status read (HTTP 403)"
                     + (f": {server_message}" if server_message else ".")
                 ),
-                hint=(
-                    "signing in again will not change this; check that this account still belongs to the "
-                    "workspace it is using (`comfy cloud whoami`), or ask a workspace owner, or contact Comfy "
-                    "support if the workspace is blocked"
-                ),
+                hint=_status_refusal_hint(server_code),
                 details={"status": 403, "url": status_url, "reason": server_code, "body": display_body},
             )
             raise typer.Exit(code=1) from e

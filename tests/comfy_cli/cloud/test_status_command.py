@@ -450,7 +450,7 @@ def test_rejected_credential_401_uses_the_shared_credential_hint(monkeypatch, ca
     ],
 )
 def test_status_403_is_a_refusal_not_a_re_login(monkeypatch, capsys, body, reason, server_message):
-    """Every member may read billing status, so a 403 there is not fixed by signing in again."""
+    """Every member may read billing status, so a 403 there is a refusal, never "rejected the credential"."""
     url = f"{_BASE}/api/billing/status"
     _install(monkeypatch, {"/billing/status": urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(body))})
     set_renderer(Renderer(mode=OutputMode.JSON, command="cloud status", version="test"))
@@ -460,8 +460,10 @@ def test_status_403_is_a_refusal_not_a_re_login(monkeypatch, capsys, body, reaso
     err = json.loads(capsys.readouterr().out.strip().splitlines()[-1])["error"]
     assert err["code"] == "cloud_unauthorized"
     assert "rejected the credential" not in err["message"]
-    assert "comfy cloud login" not in err["hint"]
-    assert "will not change this" in err["hint"]
+    assert err["hint"] == command._STATUS_REFUSAL_DEFAULT_HINT
+    # whoami prints no workspace, so it is not a way to check membership.
+    assert "whoami" not in err["hint"]
+    assert "ask a workspace owner" in err["hint"]
     assert err["details"]["status"] == 403
     assert err["details"]["reason"] == reason
     if server_message:
@@ -1041,3 +1043,35 @@ def test_truncated_capabilities_body_keeps_the_refusal(monkeypatch, capsys):
     )
     assert env["ok"] is True
     assert env["data"]["balance_withheld_reason"] == "refused"
+
+
+@pytest.mark.parametrize(
+    ("code", "must", "must_not"),
+    [
+        # An SSO-held account with a non-SSO credential: an SSO sign-in is the repair,
+        # and a personal API key cannot pass the gate.
+        ("sso_required", ["comfy cloud login", "single sign-on", "COMFY_CLOUD_API_KEY"], ["will not help"]),
+        ("SSO_REQUIRED", ["comfy cloud login", "single sign-on"], ["will not help"]),
+        # Signing in to the organization's workspace repairs a refused personal workspace.
+        ("personal_workspace_disabled", ["comfy cloud login", "organization's workspace"], ["will not help"]),
+        # No sign-in with this account admits it to an organization it is outside of.
+        ("account_outside_organization", ["will not help", "ask an owner"], ["run `comfy cloud login`"]),
+    ],
+)
+def test_status_403_hint_follows_cloud_refusal_code(monkeypatch, capsys, code, must, must_not):
+    """Cloud's session-guard codes each get the repair that works for them."""
+    url = f"{_BASE}/api/billing/status"
+    body = json.dumps({"code": code, "message": "refused"}).encode()
+    _install(monkeypatch, {"/billing/status": urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(body))})
+    set_renderer(Renderer(mode=OutputMode.JSON, command="cloud status", version="test"))
+
+    with pytest.raises(typer.Exit):
+        command.status_cmd(plans=False)
+    err = json.loads(capsys.readouterr().out.strip().splitlines()[-1])["error"]
+    assert err["code"] == "cloud_unauthorized"
+    assert err["details"]["reason"] == code
+    assert err["hint"] != command._STATUS_REFUSAL_DEFAULT_HINT
+    for text in must:
+        assert text in err["hint"]
+    for text in must_not:
+        assert text not in err["hint"]
