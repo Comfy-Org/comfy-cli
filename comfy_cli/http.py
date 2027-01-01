@@ -369,6 +369,33 @@ def no_redirect_urlopen(url, *, timeout: float = 30.0):
     return _AUTHED_OPENER.open(url, timeout=timeout)
 
 
+def local_probe_status(url: str, *, headers: dict[str, str], timeout: float) -> int:
+    """The HTTP status one GET to a local ComfyUI *url* answers with.
+
+    The liveness probes go through the same openers, and so the same
+    :func:`ssl_context`, as the /object_info, /prompt, /queue and /history calls
+    they gate. A probe that trusted a different CA set (``requests`` reads
+    certifi and ``REQUESTS_CA_BUNDLE``, not the system store or
+    ``SSL_CERT_FILE``) would report a proxy behind a corporate or mkcert CA as
+    down while the real calls to it succeed.
+
+    Redirects are followed only when no header is attached, so a proxy key is
+    never replayed to wherever a 30x points; a refused redirect comes back as its
+    3xx status. An error status is returned, not raised. Transport failures
+    (``URLError``, ``TimeoutError``, ``ssl.SSLError``, ``http.client.HTTPException``)
+    and a URL urllib cannot encode (``ValueError``) propagate for the caller to
+    classify.
+    """
+    request = urllib.request.Request(url, headers=headers)
+    opener = no_redirect_urlopen if headers else plain_urlopen
+    try:
+        with opener(request, timeout=timeout) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        error.close()
+        return error.code
+
+
 def https_without_userinfo(url: str) -> bool:
     """Through an HTTP proxy urllib sends a link's userinfo, percent-decoded, in its
     clear-text ``CONNECT`` line, so an ``@`` or ``%`` before the path is refused

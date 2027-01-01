@@ -9,13 +9,14 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import ssl
 import subprocess
 import sys
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import requests
 import typer
 
 from comfy_cli.command import jobs as jobs_mod
@@ -5607,28 +5608,37 @@ def test_watcher_probe_targets_the_same_address_the_poll_uses(monkeypatch):
     "exc, expected",
     [
         # Nothing listening — the only signal that means "dead".
-        (requests.exceptions.ConnectionError("refused"), "unreachable"),
-        # Slow, not dead. ConnectTimeout subclasses ConnectionError as well as
-        # Timeout, so it would be misread as a death if the except order ever
-        # regressed — which is exactly the false server_died this guards.
-        (requests.exceptions.ReadTimeout("slow"), "unresponsive"),
-        (requests.exceptions.ConnectTimeout("slow"), "unresponsive"),
+        (urllib.error.URLError(ConnectionRefusedError("refused")), "unreachable"),
+        (ConnectionResetError("reset"), "unreachable"),
+        (http.client.RemoteDisconnected("closed"), "unreachable"),
+        # Slow, not dead: connect-time (wrapped) and read-time (bare) timeouts.
+        # TimeoutError is an OSError, so it would be misread as a death if the
+        # check order ever regressed — exactly the false server_died this guards.
+        (urllib.error.URLError(TimeoutError("timed out")), "unresponsive"),
+        (TimeoutError("timed out"), "unresponsive"),
+        # Something answered with TLS; verification stays on, and it is not a death.
+        (urllib.error.URLError(ssl.SSLCertVerificationError("certificate verify failed")), "unresponsive"),
+        (ssl.SSLError("wrong version number"), "unresponsive"),
+        # A string-reason URLError is not evidence nothing is listening.
+        (urllib.error.URLError("unknown url type: x"), "unresponsive"),
         # A probe must never crash the watcher, and never invent a death.
+        (UnicodeEncodeError("ascii", "café", 3, 4, "ordinal not in range"), "unresponsive"),
         (RuntimeError("probe exploded"), "unresponsive"),
     ],
 )
 def test_probe_classifies_failures_without_inventing_a_death(monkeypatch, exc, expected):
     """Only a refused connection counts as unreachable — a busy server (loading
     a model into VRAM) times out and must stay merely 'unresponsive'."""
+    from comfy_cli import http as cli_http
     from comfy_cli.command import job_watcher
 
     urls = []
 
-    def fake_get(url, **kw):
+    def fake_probe(url, **kw):
         urls.append(url)
         raise exc
 
-    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(cli_http, "local_probe_status", fake_probe)
 
     assert job_watcher._probe_local_server("127.0.0.1", 8188) == expected
     # ...and the probe stays cheap: the unbounded /history body grows without
@@ -5638,10 +5648,53 @@ def test_probe_classifies_failures_without_inventing_a_death(monkeypatch, exc, e
 
 @pytest.mark.parametrize("status, expected", [(200, "alive"), (404, "unresponsive"), (500, "unresponsive")])
 def test_probe_treats_only_http_200_as_alive(monkeypatch, status, expected):
+    from comfy_cli import http as cli_http
     from comfy_cli.command import job_watcher
 
-    monkeypatch.setattr(requests, "get", lambda url, **kw: SimpleNamespace(status_code=status))
+    monkeypatch.setattr(cli_http, "local_probe_status", lambda url, **kw: status)
     assert job_watcher._probe_local_server("127.0.0.1", 8188) == expected
+
+
+def test_probe_against_real_sockets(monkeypatch):
+    """End to end over the shared opener: a live server is alive, a closed port
+    is unreachable, and the same probe powers ``check_comfy_server_running``."""
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from comfy_cli.command import job_watcher
+    from comfy_cli.env_checker import check_comfy_server_running
+
+    monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
+    monkeypatch.delenv("COMFY_LOCAL_HEADERS", raising=False)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        assert job_watcher._probe_local_server("127.0.0.1", port) == job_watcher._PROBE_ALIVE
+        assert check_comfy_server_running(port, "127.0.0.1") is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed = sock.getsockname()[1]
+    assert job_watcher._probe_local_server("127.0.0.1", closed) == job_watcher._PROBE_UNREACHABLE
+    assert check_comfy_server_running(closed, "127.0.0.1") is False
 
 
 def test_watcher_keeps_polling_an_alive_but_unresponsive_server(monkeypatch):
@@ -7278,20 +7331,19 @@ def test_wait_failed_intermediate_poll_resets_absence(monkeypatch, capsys):
 
 
 def test_probe_local_server_tls_failure_is_unresponsive_not_unreachable(monkeypatch):
-    # SSLError subclasses ConnectionError; with an https COMFY_LOCAL_URL a TLS
-    # failure means something answered, so it must never count toward a death.
-    import requests
-
+    # With an https COMFY_LOCAL_URL a TLS failure means something answered, so
+    # it must never count toward a death.
+    from comfy_cli import http as cli_http
     from comfy_cli.command import job_watcher
 
     def boom(*a, **k):
-        raise requests.exceptions.SSLError("certificate verify failed")
+        raise urllib.error.URLError(ssl.SSLCertVerificationError("certificate verify failed"))
 
-    monkeypatch.setattr(requests, "get", boom)
+    monkeypatch.setattr(cli_http, "local_probe_status", boom)
     assert job_watcher._probe_local_server("127.0.0.1", 8188) == job_watcher._PROBE_UNRESPONSIVE
 
     def refused(*a, **k):
-        raise requests.exceptions.ConnectionError("refused")
+        raise urllib.error.URLError(ConnectionRefusedError("refused"))
 
-    monkeypatch.setattr(requests, "get", refused)
+    monkeypatch.setattr(cli_http, "local_probe_status", refused)
     assert job_watcher._probe_local_server("127.0.0.1", 8188) == job_watcher._PROBE_UNREACHABLE
