@@ -27,6 +27,7 @@ import pytest
 import typer
 
 from comfy_cli.cloud import billing, command
+from comfy_cli.error_codes import CLOUD_401_HINT
 from comfy_cli.output import Renderer, set_renderer
 from comfy_cli.output.renderer import OutputMode
 from comfy_cli.target import Target
@@ -417,6 +418,54 @@ def test_rejected_credential_maps_to_cloud_unauthorized(monkeypatch, capsys, sta
         command.status_cmd(plans=False)
     env = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert env["error"]["code"] == "cloud_unauthorized"
+
+
+def test_rejected_credential_401_uses_the_shared_credential_hint(monkeypatch, capsys):
+    """A 401 names the env credentials that outrank a stored sign-in, like every other cloud command."""
+    _install(monkeypatch, {"/billing/status": _http_error(f"{_BASE}/api/billing/status", 401)})
+    set_renderer(Renderer(mode=OutputMode.JSON, command="cloud status", version="test"))
+
+    with pytest.raises(typer.Exit):
+        command.status_cmd(plans=False)
+    err = json.loads(capsys.readouterr().out.strip().splitlines()[-1])["error"]
+    assert err["hint"] == CLOUD_401_HINT
+    assert err["details"]["status"] == 401
+
+
+@pytest.mark.parametrize(
+    ("body", "reason", "server_message"),
+    [
+        (b'{"code":"FORBIDDEN","message":"workspace access denied"}', "FORBIDDEN", "workspace access denied"),
+        (
+            b'{"code":"WORKSPACE_BLOCKED","message":"this workspace is blocked; contact support"}',
+            "WORKSPACE_BLOCKED",
+            "this workspace is blocked; contact support",
+        ),
+        (
+            b'{"error":{"type":"workspace_access_denied","message":"not a member"}}',
+            "workspace_access_denied",
+            "not a member",
+        ),
+        (b"<html>forbidden</html>", None, None),
+    ],
+)
+def test_status_403_is_a_refusal_not_a_re_login(monkeypatch, capsys, body, reason, server_message):
+    """Every member may read billing status, so a 403 there is not fixed by signing in again."""
+    url = f"{_BASE}/api/billing/status"
+    _install(monkeypatch, {"/billing/status": urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(body))})
+    set_renderer(Renderer(mode=OutputMode.JSON, command="cloud status", version="test"))
+
+    with pytest.raises(typer.Exit):
+        command.status_cmd(plans=False)
+    err = json.loads(capsys.readouterr().out.strip().splitlines()[-1])["error"]
+    assert err["code"] == "cloud_unauthorized"
+    assert "rejected the credential" not in err["message"]
+    assert "comfy cloud login" not in err["hint"]
+    assert "will not change this" in err["hint"]
+    assert err["details"]["status"] == 403
+    assert err["details"]["reason"] == reason
+    if server_message:
+        assert err["message"].endswith(f": {server_message}")
 
 
 def test_billing_status_server_error_maps_to_cloud_billing_unavailable(monkeypatch, capsys):

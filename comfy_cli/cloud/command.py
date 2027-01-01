@@ -18,6 +18,7 @@ live under ``comfy auth`` since they're not cloud-specific.
 
 from __future__ import annotations
 
+import json
 import re
 import urllib.error
 from datetime import datetime, timezone
@@ -445,6 +446,29 @@ def _billing_get_optional_status(url: str, target, *, timeout: float = 30.0) -> 
         return None, True, None
 
 
+def _refusal_code_and_message(body: str) -> tuple[str | None, str | None]:
+    """``(code, message)`` from a Cloud refusal body, in either shape Cloud sends.
+
+    Cloud's HTTP error handler writes ``{"code": "FORBIDDEN", "message": ...}``;
+    the job routes write ``{"error": {"type": ..., "message": ...}}``. Anything
+    else degrades to ``(None, None)``.
+    """
+    try:
+        parsed = json.loads(body) if body and body.strip() else None
+    except (ValueError, RecursionError):
+        return None, None
+    if not isinstance(parsed, dict):
+        return None, None
+    inner = parsed.get("error")
+    source = inner if isinstance(inner, dict) else parsed
+    code = source.get("code") if isinstance(source.get("code"), str) else source.get("type")
+    message = source.get("message")
+    return (
+        code if isinstance(code, str) and code else None,
+        message.strip()[:300] if isinstance(message, str) and message.strip() else None,
+    )
+
+
 def _balance_withheld_reason(balance_error, target) -> str:
     """Why a failed balance read published no figure: see ``balance_withheld_reason`` in the schema."""
     status = getattr(balance_error, "code", None)
@@ -519,11 +543,33 @@ def status_cmd(
             if scope_error is not None:
                 renderer.error(**scope_error)
                 raise typer.Exit(code=1) from e
+            if e.code == 401:
+                from comfy_cli.error_codes import CLOUD_401_HINT
+
+                renderer.error(
+                    code="cloud_unauthorized",
+                    message="Comfy Cloud rejected the credential (HTTP 401).",
+                    hint=CLOUD_401_HINT,
+                    details={"status": 401, "url": status_url},
+                )
+                raise typer.Exit(code=1) from e
+            # Any member of a workspace may read billing status, so a 403 here
+            # is not a role limit, and the credential was accepted: a fresh
+            # `comfy cloud login` returns the same refusal. Relay Cloud's own
+            # reason (no access to the workspace, a blocked workspace) instead.
+            server_code, server_message = _refusal_code_and_message(scope_body)
             renderer.error(
                 code="cloud_unauthorized",
-                message=f"Comfy Cloud rejected the credential (HTTP {e.code}).",
-                hint="run `comfy cloud login`",
-                details={"status": e.code, "url": status_url},
+                message=(
+                    "Comfy Cloud accepted the credential but refused the billing status read (HTTP 403)"
+                    + (f": {server_message}" if server_message else ".")
+                ),
+                hint=(
+                    "signing in again will not change this; check that this account still belongs to the "
+                    "workspace it is using (`comfy cloud whoami`), or ask a workspace owner, or contact Comfy "
+                    "support if the workspace is blocked"
+                ),
+                details={"status": 403, "url": status_url, "reason": server_code, "body": scope_body[:2048]},
             )
             raise typer.Exit(code=1) from e
         renderer.error(
