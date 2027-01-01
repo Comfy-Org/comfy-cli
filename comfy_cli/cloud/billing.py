@@ -124,11 +124,12 @@ def balance_role_limited(capabilities_body: Any) -> bool:
         return False
     caps = capabilities_body.get("capabilities")
     reasons = capabilities_body.get("denied_reasons")
+    reason = reasons.get("can_view_workspace_usage") if isinstance(reasons, Mapping) else None
     return (
         isinstance(caps, Mapping)
         and caps.get("can_view_workspace_usage") is False
-        and isinstance(reasons, Mapping)
-        and reasons.get("can_view_workspace_usage") in _ROLE_DENIAL_REASONS
+        and isinstance(reason, str)
+        and reason in _ROLE_DENIAL_REASONS
     )
 
 

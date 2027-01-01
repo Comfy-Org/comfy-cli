@@ -887,6 +887,26 @@ def test_balance_403_denied_for_a_non_role_reason_is_a_plain_refusal(monkeypatch
     assert env["data"]["balance_withheld_reason"] == "refused"
 
 
+@pytest.mark.parametrize("reason", [[], ["not_workspace_owner"], {}, {"reason": "not_workspace_owner"}, 1, None])
+def test_balance_403_malformed_denied_reason_is_a_plain_refusal(monkeypatch, capsys, reason):
+    """A non-string denial reason is not a role confirmation, and must not stop
+    `status` (an unhashable value used to raise TypeError on the set lookup)."""
+    env = _run(
+        monkeypatch,
+        capsys,
+        {
+            "/billing/status": _ACTIVE_CREATOR,
+            "/billing/balance": _forbidden("/billing/balance"),
+            "/billing/capabilities": {
+                "capabilities": {"can_view_workspace_usage": False},
+                "denied_reasons": {"can_view_workspace_usage": reason},
+            },
+        },
+    )
+    assert env["data"]["balance_withheld_reason"] == "refused"
+    assert env["data"]["message"] == billing.BALANCE_REFUSED_NOTE
+
+
 def test_balance_403_role_needs_the_denied_reason(monkeypatch, capsys):
     env = _run(
         monkeypatch,
