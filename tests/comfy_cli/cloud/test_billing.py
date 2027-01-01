@@ -122,6 +122,24 @@ def test_unconfirmed_message_carries_the_env_specific_url():
     assert "Couldn't confirm" in msg
 
 
+def test_unconfirmed_message_attributes_the_subscribe_link():
+    msg = billing.unconfirmed_message("https://cloud.comfy.org/billing")
+    assert (
+        "Subscribe at https://cloud.comfy.org/billing"
+        "?utm_source=comfy_cli&utm_medium=cli&utm_campaign=billing_subscribe." in msg
+    )
+
+
+def test_subscribe_link_appends_to_an_existing_query():
+    assert billing.subscribe_link("https://x.example/billing?a=1") == (
+        "https://x.example/billing?a=1&" + billing.SUBSCRIBE_LINK_QUERY
+    )
+
+
+def test_non_owner_message_carries_no_link():
+    assert "utm_" not in billing.unconfirmed_message("https://cloud.comfy.org/billing", role="member")
+
+
 def test_manage_url_derives_from_base_and_tolerates_a_trailing_slash():
     assert billing.manage_url("https://cloud.comfy.org") == "https://cloud.comfy.org/billing"
     assert billing.manage_url("https://cloud.comfy.org/") == "https://cloud.comfy.org/billing"

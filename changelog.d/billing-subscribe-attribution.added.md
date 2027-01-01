@@ -1,0 +1,1 @@
+- `comfy cloud status`: the "Subscribe at" link shown when a subscription cannot be confirmed now carries `utm_source=comfy_cli&utm_medium=cli&utm_campaign=billing_subscribe`, and the command's `command_finished` event records `handoff=billing_subscribe` when that link is offered. The JSON `manage_url` field is unchanged.

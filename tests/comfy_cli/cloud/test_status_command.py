@@ -507,6 +507,22 @@ def test_unconfirmed_owner_or_unknown_role_keeps_the_subscribe_link(monkeypatch,
     assert "Subscribe at" in env["data"]["message"]
 
 
+@pytest.mark.parametrize(
+    ("workspace", "offered"),
+    [({"id": "ws1", "type": "team", "role": "owner"}, True), (None, True), ({"id": "ws1", "role": "member"}, False)],
+)
+def test_subscribe_handoff_is_recorded_and_manage_url_stays_bare(monkeypatch, capsys, workspace, offered):
+    notes: list[dict[str, Any]] = []
+    monkeypatch.setattr(command.tracking, "note_finished", lambda **props: notes.append(props))
+    routes: dict[str, Any] = {"/billing/status": _SILENT_STATUS, "/billing/balance": {}}
+    if workspace is not None:
+        routes["/workspaces/current"] = workspace
+    env = _run(monkeypatch, capsys, routes)
+    assert env["data"]["manage_url"] == f"{_BASE}/billing"
+    assert ({"handoff": "billing_subscribe"} in notes) is offered
+    assert ("utm_campaign=billing_subscribe" in env["data"]["message"]) is offered
+
+
 def test_pretty_mode_renders_without_asserting_a_balance(monkeypatch, capsys):
     """The panel must not print a dollar figure for an unconfirmed workspace.
 
