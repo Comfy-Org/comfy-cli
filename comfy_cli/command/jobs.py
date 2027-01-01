@@ -49,7 +49,13 @@ from comfy_cli.env_checker import check_comfy_server_running
 from comfy_cli.host_port import report_usage_error
 from comfy_cli.host_port import resolve_host_port as _resolve_host_port
 from comfy_cli.http import ResponseTooLarge, authed_urlopen, plain_urlopen, read_capped
-from comfy_cli.local_address import encode_path_prefix, local_base_url, local_ws_url
+from comfy_cli.local_address import (
+    add_local_headers,
+    encode_path_prefix,
+    local_base_url,
+    local_ws_connect,
+    local_ws_url,
+)
 from comfy_cli.local_hints import local_not_running_hint
 from comfy_cli.output import get_renderer
 from comfy_cli.output.sanitize import sanitize, sanitize_markup
@@ -199,7 +205,7 @@ def _http_get_json(url: str, *, timeout: float = 10.0, deadline: float | None = 
     covers its siblings that are not ``OSError`` at all (``IncompleteRead``,
     ``BadStatusLine``).
     """
-    req = urllib.request.Request(url)
+    req = add_local_headers(urllib.request.Request(url))
     try:
         with plain_urlopen(req, timeout=timeout) as resp:
             body = read_capped(resp, url) if deadline is None else _read_before_deadline(resp, url, deadline)
@@ -2610,7 +2616,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
     )
     queue_ok = True
     try:
-        with plain_urlopen(queue_req, timeout=10) as resp:
+        with plain_urlopen(add_local_headers(queue_req), timeout=10) as resp:
             _ = resp.read()
     except (urllib.error.HTTPError, urllib.error.URLError, OSError):
         # Server refused the delete; common when the prompt isn't in queue.
@@ -2642,7 +2648,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
     if is_running:
         interrupt_req = urllib.request.Request(f"{base}/interrupt", method="POST")
         try:
-            with plain_urlopen(interrupt_req, timeout=10) as resp:
+            with plain_urlopen(add_local_headers(interrupt_req), timeout=10) as resp:
                 _ = resp.read()
         except (urllib.error.HTTPError, urllib.error.URLError, OSError):
             interrupt_ok = False
@@ -3409,7 +3415,8 @@ def watch_cmd(
         ws = WebSocket()
         ws_client_id = attached_client_id or str(uuid.uuid4())
         try:
-            ws.connect(local_ws_url(h, p, f"/ws?clientId={urllib.parse.quote(ws_client_id, safe='')}"))
+            ws_url = local_ws_url(h, p, f"/ws?clientId={urllib.parse.quote(ws_client_id, safe='')}")
+            local_ws_connect(ws, ws_url)
         except (WebSocketException, ConnectionError, OSError) as e:
             renderer.error(
                 code="ws_disconnected",

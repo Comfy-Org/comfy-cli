@@ -14,9 +14,11 @@ command is purely the worker that the foreground ``run`` detaches.
 from __future__ import annotations
 
 import shutil
+import ssl
 import subprocess
 import sys
 import time
+import urllib.error
 from typing import Annotated, Any
 
 import typer
@@ -331,27 +333,47 @@ def _probe_local_server(host: str, port: int) -> str:
     non-committal verdict), because a probe must not crash the watcher and must
     not be able to invent a death on its own.
     """
-    import requests
+    from comfy_cli import http as cli_http
 
     try:
         # ``host`` arrives already bracketed from _resolve_watch_target.
-        from comfy_cli.local_address import local_base_url
+        from comfy_cli.local_address import local_base_url, local_headers_for
 
-        resp = requests.get(f"{local_base_url(host, port)}/history?max_items=1", timeout=_PROBE_TIMEOUT_S)
-    except requests.exceptions.Timeout:
-        # Listed before ConnectionError: ConnectTimeout subclasses both, and a
-        # timeout is never evidence that nothing is listening.
+        url = f"{local_base_url(host, port)}/history?max_items=1"
+        headers = local_headers_for(url)
+        # Same opener and trust store as the /history and /queue reads the
+        # watcher polls with, so a CA those calls trust never reads as a probe
+        # failure here.
+        status = cli_http.local_probe_status(url, headers=headers, timeout=_PROBE_TIMEOUT_S)
+    except Exception as error:  # noqa: BLE001
+        return _classify_probe_failure(error)
+    return _PROBE_ALIVE if status == 200 else _PROBE_UNRESPONSIVE
+
+
+def _classify_probe_failure(error: BaseException) -> str:
+    """Map a probe exception to a verdict. Only "nothing is listening" is a death.
+
+    urllib wraps connect-time failures in ``URLError(reason)``; read failures
+    arrive bare. Order matters because ``TimeoutError`` and ``ssl.SSLError`` are
+    both ``OSError`` subclasses: a timeout is a slow server, and a TLS failure
+    means something answered the port (verification stays on). A refused, reset
+    or unresolvable connection is unreachable. Anything else -- including a URL
+    urllib cannot encode -- is the non-committal verdict, because a probe must
+    not be able to invent a death on its own.
+    """
+    reason: BaseException = error
+    if isinstance(error, urllib.error.URLError) and isinstance(error.reason, BaseException):
+        reason = error.reason
+    if isinstance(reason, (TimeoutError, ssl.SSLError)):
         return _PROBE_UNRESPONSIVE
-    except requests.exceptions.SSLError:
-        # Also before ConnectionError, which it subclasses: with an https
-        # COMFY_LOCAL_URL something answered the port, so a TLS failure is not
-        # evidence the server died. Verification stays on.
+    if isinstance(reason, urllib.error.URLError):
+        # A URLError whose reason is a string (e.g. "unknown url type").
         return _PROBE_UNRESPONSIVE
-    except requests.exceptions.ConnectionError:
+    if isinstance(reason, OSError):
+        # ConnectionRefusedError, a reset (http.client.RemoteDisconnected is a
+        # ConnectionResetError), or a name that no longer resolves.
         return _PROBE_UNREACHABLE
-    except Exception:  # noqa: BLE001
-        return _PROBE_UNRESPONSIVE
-    return _PROBE_ALIVE if resp.status_code == 200 else _PROBE_UNRESPONSIVE
+    return _PROBE_UNRESPONSIVE
 
 
 def _finalize_server_died(state: jobs_state.JobState, *, message: str, details: dict[str, Any]) -> jobs_state.JobState:

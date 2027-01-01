@@ -13,6 +13,7 @@ import functools
 import json
 import logging
 import urllib.error
+import urllib.request
 
 import typer
 
@@ -63,11 +64,13 @@ def fetch_object_info(host, port, timeout):
     red panel in pretty mode) and raise ``typer.Exit(code=1)``.
     """
     renderer = get_renderer()
-    from comfy_cli.local_address import local_base_url
+    from comfy_cli.local_address import add_local_headers, local_base_url, local_headers
 
     url = f"{local_base_url(host, port)}/object_info"
+    # A bare URL unless COMFY_LOCAL_HEADERS adds something to send.
+    target = add_local_headers(urllib.request.Request(url)) if local_headers() else url
     try:
-        with plain_urlopen(url, timeout=timeout) as resp:
+        with plain_urlopen(target, timeout=timeout) as resp:
             body = resp.read(_MAX_OBJECT_INFO_BYTES)
     except urllib.error.HTTPError as e:
         body_text = e.read(_MAX_OBJECT_INFO_BYTES).decode("utf-8", errors="replace").strip()
