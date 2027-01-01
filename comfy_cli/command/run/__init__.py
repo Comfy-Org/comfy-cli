@@ -29,6 +29,7 @@ from websocket import (  # noqa: F401 — patch target for tests (run.WebSocket)
 
 from comfy_cli import cancellation, execution_errors, jobs_state, tracking
 from comfy_cli.caller import stream_is_tty
+from comfy_cli.command.run import downloaded_models
 from comfy_cli.command.run.execution import ExecutionProgress as ExecutionProgress
 from comfy_cli.command.run.execution import WorkflowExecution as WorkflowExecution
 from comfy_cli.command.run.execution import _safe_close as _safe_close
@@ -266,6 +267,7 @@ def execute(
     # downstream is unchanged; `checkpoint_user_set` gates runtime checkpoint
     # resolution for the bundled default (skip it when the user pinned one).
     raw_workflow, workflow_name, is_ui, checkpoint_user_set = _load_workflow_or_exit(renderer, workflow, preloaded)
+    downloaded_models.note_run(raw_workflow)
 
     if not print_prompt and not check_comfy_server_running(port, host, timeout=timeout):
         renderer.error(

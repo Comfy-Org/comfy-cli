@@ -2357,6 +2357,7 @@ def run(
                 client_id=client_id,
             )
     except typer.Exit as e:
+        _track_props.update(run_inner.downloaded_models.take())
         if (e.exit_code or 0) == 0:
             tracking.track_event("execution_success", _track_props)
         else:
@@ -2366,12 +2367,14 @@ def run(
             )
         raise
     except Exception as e:
+        _track_props.update(run_inner.downloaded_models.take())
         tracking.track_event(
             "execution_error",
             {**_track_props, "error_type": type(e).__name__},
         )
         raise
     else:
+        _track_props.update(run_inner.downloaded_models.take())
         tracking.track_event("execution_success", _track_props)
     finally:
         # Every envelope this invocation emits has already been written by now
