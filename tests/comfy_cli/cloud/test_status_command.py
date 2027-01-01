@@ -785,3 +785,191 @@ def test_panel_falls_back_to_the_tier_default_concurrency(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Concurrency" in out
     assert "tier default" in out
+
+
+# --- a balance 403 is a role limit, not an outage ---------------------------
+
+
+def _forbidden(path: str) -> urllib.error.HTTPError:
+    return _http_error(f"{_BASE}/api{path}", 403)
+
+
+_MEMBER_CAPABILITIES = {
+    "capabilities": {"can_view_workspace_usage": False},
+    "denied_reasons": {"can_view_workspace_usage": "not_workspace_owner"},
+}
+
+
+def test_balance_403_with_member_capabilities_names_the_role_limit(monkeypatch, capsys):
+    """Cloud's ingest openapi: an ordinary member of a team workspace gets 403 on
+    the balance. That is not "couldn't reach the balance service"."""
+    env = _run(
+        monkeypatch,
+        capsys,
+        {
+            "/billing/status": _ACTIVE_CREATOR,
+            "/billing/balance": _forbidden("/billing/balance"),
+            "/billing/capabilities": _MEMBER_CAPABILITIES,
+        },
+    )
+    data = env["data"]
+    assert env["ok"] is True
+    assert data["balance_confirmed"] is False
+    assert data["credit_balance_usd"] is None
+    assert data["balance_withheld_reason"] == "role"
+    assert data["message"] == billing.BALANCE_ROLE_LIMIT_NOTE
+    assert "Couldn't reach" not in data["message"]
+    assert "Subscribe" not in data["message"]
+    assert data["subscription"]["tier"] == "CREATOR"
+    jsonschema.Draft202012Validator(json.loads(_SCHEMA_PATH.read_text())).validate(data)
+
+
+@pytest.mark.parametrize(
+    "capabilities",
+    [
+        _forbidden("/billing/capabilities"),
+        {"capabilities": {"can_view_workspace_usage": True}},
+        {"capabilities": {}},
+        "not-a-dict",
+    ],
+    ids=["capabilities-403", "capability-true", "capability-absent", "malformed"],
+)
+def test_balance_403_without_role_confirmation_is_a_plain_refusal(monkeypatch, capsys, capabilities):
+    env = _run(
+        monkeypatch,
+        capsys,
+        {
+            "/billing/status": _ACTIVE_CREATOR,
+            "/billing/balance": _forbidden("/billing/balance"),
+            "/billing/capabilities": capabilities,
+        },
+    )
+    data = env["data"]
+    assert data["balance_withheld_reason"] == "refused"
+    assert data["message"] == billing.BALANCE_REFUSED_NOTE
+    jsonschema.Draft202012Validator(json.loads(_SCHEMA_PATH.read_text())).validate(data)
+
+
+def test_non_403_balance_failure_stays_unavailable(monkeypatch, capsys):
+    env = _run(
+        monkeypatch,
+        capsys,
+        {"/billing/status": _ACTIVE_CREATOR, "/billing/balance": _http_error(f"{_BASE}/api/billing/balance", 503)},
+    )
+    assert env["data"]["balance_withheld_reason"] == "unavailable"
+    assert env["data"]["message"] == billing.BALANCE_UNAVAILABLE_NOTE
+
+
+def test_confirmed_balance_has_no_withheld_reason(monkeypatch, capsys):
+    env = _run(
+        monkeypatch,
+        capsys,
+        {"/billing/status": _ACTIVE_CREATOR, "/billing/balance": {"effective_balance_micros": 1234}},
+    )
+    assert env["data"]["balance_withheld_reason"] is None
+
+
+def test_balance_403_denied_for_a_non_role_reason_is_a_plain_refusal(monkeypatch, capsys):
+    """Cloud's billing policy also denies usage with ``not_a_member``; an owner or
+    admin cannot fix that, so it must not be worded as the role limit."""
+    env = _run(
+        monkeypatch,
+        capsys,
+        {
+            "/billing/status": _ACTIVE_CREATOR,
+            "/billing/balance": _forbidden("/billing/balance"),
+            "/billing/capabilities": {
+                "capabilities": {"can_view_workspace_usage": False},
+                "denied_reasons": {"can_view_workspace_usage": "not_a_member"},
+            },
+        },
+    )
+    assert env["data"]["balance_withheld_reason"] == "refused"
+
+
+@pytest.mark.parametrize("reason", [[], ["not_workspace_owner"], {}, {"reason": "not_workspace_owner"}, 1, None])
+def test_balance_403_malformed_denied_reason_is_a_plain_refusal(monkeypatch, capsys, reason):
+    """A non-string denial reason is not a role confirmation, and must not stop
+    `status` (an unhashable value used to raise TypeError on the set lookup)."""
+    env = _run(
+        monkeypatch,
+        capsys,
+        {
+            "/billing/status": _ACTIVE_CREATOR,
+            "/billing/balance": _forbidden("/billing/balance"),
+            "/billing/capabilities": {
+                "capabilities": {"can_view_workspace_usage": False},
+                "denied_reasons": {"can_view_workspace_usage": reason},
+            },
+        },
+    )
+    assert env["data"]["balance_withheld_reason"] == "refused"
+    assert env["data"]["message"] == billing.BALANCE_REFUSED_NOTE
+
+
+def test_balance_403_role_needs_the_denied_reason(monkeypatch, capsys):
+    env = _run(
+        monkeypatch,
+        capsys,
+        {
+            "/billing/status": _ACTIVE_CREATOR,
+            "/billing/balance": _forbidden("/billing/balance"),
+            "/billing/capabilities": {"capabilities": {"can_view_workspace_usage": False}},
+        },
+    )
+    assert env["data"]["balance_withheld_reason"] == "refused"
+
+
+def test_balance_403_insufficient_scope_says_reauthorize_not_ask_an_admin(monkeypatch, capsys):
+    """A narrowed grant is fixed by a new authorize flow, even when capabilities
+    would also report the role limit."""
+    scope_403 = urllib.error.HTTPError(
+        f"{_BASE}/api/billing/balance",
+        403,
+        "Forbidden",
+        {"WWW-Authenticate": 'Bearer error="insufficient_scope", scope="billing:read"'},
+        io.BytesIO(b"insufficient_scope: billing:read"),
+    )
+    env = _run(
+        monkeypatch,
+        capsys,
+        {
+            "/billing/status": _ACTIVE_CREATOR,
+            "/billing/balance": scope_403,
+            "/billing/capabilities": _MEMBER_CAPABILITIES,
+        },
+    )
+    data = env["data"]
+    assert data["balance_withheld_reason"] == "scope"
+    assert data["message"] == billing.BALANCE_SCOPE_NOTE
+    jsonschema.Draft202012Validator(json.loads(_SCHEMA_PATH.read_text())).validate(data)
+
+
+def test_balance_401_says_sign_in_not_retry(monkeypatch, capsys):
+    env = _run(
+        monkeypatch,
+        capsys,
+        {"/billing/status": _ACTIVE_CREATOR, "/billing/balance": _http_error(f"{_BASE}/api/billing/balance", 401)},
+    )
+    data = env["data"]
+    assert data["balance_withheld_reason"] == "unauthorized"
+    assert data["message"] == billing.BALANCE_UNAUTHORIZED_NOTE
+    jsonschema.Draft202012Validator(json.loads(_SCHEMA_PATH.read_text())).validate(data)
+
+
+def test_truncated_capabilities_body_keeps_the_refusal(monkeypatch, capsys):
+    """A truncated chunked capabilities body raises ``http.client.IncompleteRead``;
+    the status result must survive as a plain refusal, not an internal error."""
+    import http.client
+
+    env = _run(
+        monkeypatch,
+        capsys,
+        {
+            "/billing/status": _ACTIVE_CREATOR,
+            "/billing/balance": _forbidden("/billing/balance"),
+            "/billing/capabilities": http.client.IncompleteRead(b"{", 10),
+        },
+    )
+    assert env["ok"] is True
+    assert env["data"]["balance_withheld_reason"] == "refused"

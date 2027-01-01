@@ -412,20 +412,58 @@ def _billing_get_optional(url: str, target, *, timeout: float = 30.0) -> tuple[A
     URL without validation. Note ``JSONDecodeError`` is a ``ValueError``
     subclass, so naming the parent covers it.
     """
+    body, failed, _error = _billing_get_optional_status(url, target, timeout=timeout)
+    return body, failed
+
+
+def _billing_get_optional_status(url: str, target, *, timeout: float = 30.0) -> tuple[Any, bool, Any]:
+    """:func:`_billing_get_optional`, plus the ``HTTPError`` of a refusal.
+
+    The third value is the ``urllib.error.HTTPError`` when the server answered
+    with an HTTP error, and ``None`` on success or when no HTTP answer arrived.
+    The balance read needs it: a 403 there is a role limit or a scope
+    challenge, and a 401 is a dead credential, not an unreachable service.
+    ``http.client.HTTPException`` (for example a truncated chunked body) is a
+    failed read like any other, never an internal error.
+    """
+    import http.client
     import urllib.error
 
     from comfy_cli.http import ResponseTooLarge
 
     try:
-        return _billing_get(url, target, timeout=timeout), False
+        return _billing_get(url, target, timeout=timeout), False, None
+    except urllib.error.HTTPError as exc:
+        return None, True, exc
     except (
-        urllib.error.HTTPError,
         urllib.error.URLError,
         OSError,
         ValueError,
         ResponseTooLarge,
+        http.client.HTTPException,
     ):
-        return None, True
+        return None, True, None
+
+
+def _balance_withheld_reason(balance_error, target) -> str:
+    """Why a failed balance read published no figure: see ``balance_withheld_reason`` in the schema."""
+    status = getattr(balance_error, "code", None)
+    if status == 401:
+        return "unauthorized"
+    if status != 403:
+        return "unavailable"
+    from comfy_cli.cloud import billing
+    from comfy_cli.command._cloud_errors import insufficient_scope_error, read_unauthorized_body
+
+    scope_body, _ = read_unauthorized_body(balance_error)
+    if insufficient_scope_error(403, scope_body, getattr(balance_error, "headers", None)) is not None:
+        return "scope"
+    # A 403 is how Cloud tells an ordinary member of a team workspace that only
+    # owners and Workspace admins see the balance. Confirm the role limit from
+    # the capabilities read the openapi points to; anything short of that
+    # confirmation stays a plain refusal.
+    capabilities_body, _ = _billing_get_optional(target.url("billing", "capabilities"), target)
+    return "role" if billing.balance_role_limited(capabilities_body) else "refused"
 
 
 @app.command(
@@ -521,7 +559,8 @@ def status_cmd(
         raise typer.Exit(code=1)
 
     # Everything below degrades independently.
-    balance_body, balance_failed = _billing_get_optional(target.url("billing", "balance"), target)
+    balance_body, balance_failed, balance_error = _billing_get_optional_status(target.url("billing", "balance"), target)
+    balance_withheld_reason = _balance_withheld_reason(balance_error, target) if balance_failed else None
     features_body, _ = _billing_get_optional(target.url("features"), target)
     workspace_body, _ = _billing_get_optional(target.url("workspaces", "current"), target)
     plans_body, _ = _billing_get_optional(target.url("billing", "plans"), target)
@@ -561,7 +600,12 @@ def status_cmd(
     elif balance_failed:
         # A request-level failure, so say that plainly instead of borrowing the
         # mid-migration wording, which would be a claim about the account.
-        message = billing.BALANCE_UNAVAILABLE_NOTE
+        message = {
+            "role": billing.BALANCE_ROLE_LIMIT_NOTE,
+            "refused": billing.BALANCE_REFUSED_NOTE,
+            "scope": billing.BALANCE_SCOPE_NOTE,
+            "unauthorized": billing.BALANCE_UNAUTHORIZED_NOTE,
+        }.get(balance_withheld_reason or "", billing.BALANCE_UNAVAILABLE_NOTE)
         if legacy_rail:
             message = f"{message} {billing.LEGACY_RAIL_NOTE}"
     elif legacy_rail:
@@ -617,6 +661,7 @@ def status_cmd(
         "effective_balance_micros": balance_micros if balance_confirmed else None,
         "currency": "USD",
         "balance_confirmed": balance_confirmed,
+        "balance_withheld_reason": balance_withheld_reason,
         "subscription": {
             "tier": subscription_tier if isinstance(subscription_tier, str) else None,
             "status": subscription_status if isinstance(subscription_status, str) else None,

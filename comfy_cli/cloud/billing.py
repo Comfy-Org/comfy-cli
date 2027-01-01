@@ -73,6 +73,66 @@ BALANCE_UNAVAILABLE_NOTE = (
     "Couldn't reach the balance service, so no credit balance is shown. Everything else here is current."
 )
 
+# Shown when the balance endpoint answered 403 and ``GET /api/billing/capabilities``
+# confirms the caller's role cannot see it. Cloud's ingest openapi: in a team
+# workspace with Projects enabled only owners and Workspace admins see the
+# balance, and an ordinary member gets 403 ``FORBIDDEN``. That is a role limit,
+# not an outage, and not something signing in again or subscribing fixes.
+BALANCE_ROLE_LIMIT_NOTE = (
+    "Only workspace owners and Workspace admins can see this workspace's credit balance, "
+    "so none is shown. Ask a workspace owner or admin. Everything else here is current."
+)
+
+# Shown when the balance endpoint answered 403 with an RFC 6750
+# ``insufficient_scope`` challenge: this sign-in's grant lacks the balance
+# route's scope. Only a new authorize flow widens a grant.
+BALANCE_SCOPE_NOTE = (
+    "This sign-in was not granted permission to read the credit balance, so none is shown. "
+    "Run `comfy cloud login` to re-authorize. Everything else here is current."
+)
+
+# Shown when the balance endpoint answered 401: the credential stopped working
+# between the status read and the balance read. Retrying will not help.
+BALANCE_UNAUTHORIZED_NOTE = (
+    "Comfy Cloud rejected the credential when reading the credit balance (HTTP 401), so none is shown. "
+    "Run `comfy cloud login`. Everything else here is current."
+)
+
+# Shown when the balance endpoint answered 403 and the role limit could not be
+# confirmed. Still a refusal, not an unreachable service.
+BALANCE_REFUSED_NOTE = (
+    "The balance service refused this request (HTTP 403), so no credit balance is shown. "
+    "Everything else here is current."
+)
+
+
+# ``denied_reasons.can_view_workspace_usage`` values that mean "your role in this
+# workspace cannot see usage". Cloud's billing policy can also deny it with
+# ``not_a_member``, which is not something an owner or admin can fix.
+_ROLE_DENIAL_REASONS = frozenset({"not_workspace_owner"})
+
+
+def balance_role_limited(capabilities_body: Any) -> bool:
+    """True when billing capabilities say this caller's role may not view workspace usage.
+
+    Needs both ``capabilities.can_view_workspace_usage`` false and
+    ``denied_reasons.can_view_workspace_usage`` naming a role reason. Any other
+    reason, or a missing or malformed body, is not a confirmation, so it
+    returns False and the caller falls back to the plain refusal.
+    """
+    if not isinstance(capabilities_body, Mapping):
+        return False
+    caps = capabilities_body.get("capabilities")
+    reasons = capabilities_body.get("denied_reasons")
+    reason = reasons.get("can_view_workspace_usage") if isinstance(reasons, Mapping) else None
+    return (
+        isinstance(caps, Mapping)
+        and caps.get("can_view_workspace_usage") is False
+        and isinstance(reason, str)
+        and reason in _ROLE_DENIAL_REASONS
+    )
+
+
 # Values of ``subscription_status`` that mean "there is no subscription", as
 # opposed to one that exists but is lapsed/cancelled. Kept tight on purpose:
 # a lapsed subscription is confirmation the account is real, so it must not
