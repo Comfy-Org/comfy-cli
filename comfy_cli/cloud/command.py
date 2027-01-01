@@ -459,8 +459,8 @@ _STATUS_REFUSAL_HINTS = {
         "organization's workspace"
     ),
     "account_outside_organization": (
-        "this account is not part of the organization that manages the workspace, so signing in again with it "
-        "will not help; ask an owner of that workspace to add the account, or sign in with an account on the "
+        "this account's email is not on a domain of the organization that manages the workspace, so signing in "
+        "again with it will not help and workspace membership cannot admit it; sign in with an account on the "
         "organization's domain"
     ),
 }

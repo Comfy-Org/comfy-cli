@@ -1055,7 +1055,9 @@ def test_truncated_capabilities_body_keeps_the_refusal(monkeypatch, capsys):
         # Signing in to the organization's workspace repairs a refused personal workspace.
         ("personal_workspace_disabled", ["comfy cloud login", "organization's workspace"], ["will not help"]),
         # No sign-in with this account admits it to an organization it is outside of.
-        ("account_outside_organization", ["will not help", "ask an owner"], ["run `comfy cloud login`"]),
+        # Cloud admits the workspace by email domain only, so neither membership nor a sign-in with
+        # this account helps.
+        ("account_outside_organization", ["will not help", "organization's domain"], ["ask", "comfy cloud login"]),
     ],
 )
 def test_status_403_hint_follows_cloud_refusal_code(monkeypatch, capsys, code, must, must_not):
