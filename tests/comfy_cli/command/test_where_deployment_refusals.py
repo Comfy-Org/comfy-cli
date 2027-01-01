@@ -333,6 +333,16 @@ class TestIgnoreCommands:
             )
         )
         monkeypatch.chdir(proj)
+        # `comfy env` probes the local ComfyUI, not the deployment target. That probe
+        # goes through the CLI's own opener, which the fixture forbids, so stub it and
+        # check it only ever asked about the local address.
+        probed_hosts: list[str] = []
+
+        def _fake_probe(port: int = 8188, host: str = "localhost", **_kw: Any) -> bool:
+            probed_hosts.append(host)
+            return False
+
+        monkeypatch.setattr("comfy_cli.env_checker.check_comfy_server_running", _fake_probe)
         from comfy_cli.config_manager import ConfigManager
 
         monkeypatch.setattr(
@@ -356,6 +366,8 @@ class TestIgnoreCommands:
                     rc, env = _invoke_json(["--json", *prefix, *cmd_args], env=env_map)
                     assert rc == 0, f"Ignore command failed for {prefix + cmd_args} (env={env_map}): {env}"
                     assert env["ok"] is True
+        assert probed_hosts, "comfy env never probed the local ComfyUI"
+        assert not any("dep-" in host for host in probed_hosts), probed_hosts
 
     def test_workflow_slots_live_path_ignores_deployment_target_without_where_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
