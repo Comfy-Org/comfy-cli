@@ -91,7 +91,7 @@ def test_encoded_and_raw_different_prefixes_still_differ(env_prefix):
 
 
 def test_wait_all_skips_unencodable_saved_path(tmp_path, monkeypatch, env_prefix):
-    """BE-30645: a bad record sorted first must not hide later jobs."""
+    """An unencodable saved URL path sorted first must not hide later matching jobs."""
     from typer.testing import CliRunner
 
     monkeypatch.setattr(jobs_state, "state_dir", lambda: tmp_path)
