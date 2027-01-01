@@ -1,0 +1,1 @@
+- `comfy jobs wait --all` skips saved jobs with unreadable URL paths so it can still report jobs from the selected local server.

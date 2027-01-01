@@ -88,3 +88,24 @@ def test_encoded_and_raw_different_prefixes_still_differ(env_prefix):
     env_prefix("https://proxy.test:8443/a{c}")
     st = _record("https://proxy.test:8443/a{b}")
     assert not jobs_mod._record_answers_for_local_target(st, "p1", host="proxy.test", port=8443)
+
+
+def test_wait_all_skips_unencodable_saved_path(tmp_path, monkeypatch, env_prefix):
+    """An unencodable saved URL path sorted first must not hide later matching jobs."""
+    from typer.testing import CliRunner
+
+    monkeypatch.setattr(jobs_state, "state_dir", lambda: tmp_path)
+    env_prefix("https://proxy.test:8443/a{b}")
+    for prompt_id, path in [("bad", "/\ud800"), ("encoded", "/a%7Bb%7D"), ("other", "/b"), ("raw", "/a{b}")]:
+        state = _record("https://proxy.test:8443" + path)
+        state.prompt_id = prompt_id
+        jobs_state.write(state)
+
+    monkeypatch.setattr(jobs_mod, "_server_or_error", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        jobs_mod, "_wait_fetch_snapshot", lambda pid, **kwargs: {"prompt_id": pid, "status": "completed"}
+    )
+    result = CliRunner().invoke(jobs_mod.app, ["wait", "--all", "--where", "local", "--timeout", "0"])
+    assert result.exit_code == 0, result.exception
+    assert "encoded" in result.output and "raw" in result.output
+    assert "bad" not in result.output and "other" not in result.output

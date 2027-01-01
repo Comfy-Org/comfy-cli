@@ -1515,11 +1515,11 @@ def _scheme_and_prefix(url: object) -> tuple[str, str] | None:
         return None
     try:
         parts = urllib.parse.urlsplit(url)
+        # Records written before prefixes were percent-encoded hold the raw
+        # spelling (`/a{b}`); encode both sides so they still match (`/a%7Bb%7D`).
+        return parts.scheme.lower(), encode_path_prefix(parts.path).rstrip("/")
     except ValueError:
         return None
-    # Records written before prefixes were percent-encoded hold the raw
-    # spelling (`/a{b}`); encode both sides so they still match (`/a%7Bb%7D`).
-    return parts.scheme.lower(), encode_path_prefix(parts.path).rstrip("/")
 
 
 def _record_terminal_snapshot(prompt_id: str, snap: dict, *, host: str, port: int) -> None:
