@@ -971,6 +971,7 @@ def _external_search(renderer, *, source, text, type_, base, limit, allow_nsfw, 
     if check_access:
         external_search.check_access(hits)
     rows = [h.as_row() for h in hits]
+    tracking.note_finished(result_count=len(rows))
     payload = {
         "mode": "external",
         "filters": {

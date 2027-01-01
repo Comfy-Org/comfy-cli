@@ -2121,6 +2121,9 @@ def run(
     # Snapshot kwargs before the body mutates api_key/host/port — analytics should record what user actually supplied.
     _track_props = tracking.filter_command_kwargs(dict(locals()))
     tracking.track_event("execution_start", _track_props, mixpanel_name="run")
+    from comfy_cli import downloaded_models
+
+    downloaded_models.take()  # drop a match an earlier in-process run left behind
 
     # Resolved outside the try so `renderer` is always bound by the time the
     # `finally` below unstamps `where`, however early the body dies.
@@ -2357,6 +2360,7 @@ def run(
                 client_id=client_id,
             )
     except typer.Exit as e:
+        _track_props.update(downloaded_models.take())
         if (e.exit_code or 0) == 0:
             tracking.track_event("execution_success", _track_props)
         else:
@@ -2366,12 +2370,14 @@ def run(
             )
         raise
     except Exception as e:
+        _track_props.update(downloaded_models.take())
         tracking.track_event(
             "execution_error",
             {**_track_props, "error_type": type(e).__name__},
         )
         raise
     else:
+        _track_props.update(downloaded_models.take())
         tracking.track_event("execution_success", _track_props)
     finally:
         # Every envelope this invocation emits has already been written by now

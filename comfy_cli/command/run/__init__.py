@@ -27,7 +27,7 @@ from websocket import (  # noqa: F401 — patch target for tests (run.WebSocket)
     WebSocketTimeoutException,
 )
 
-from comfy_cli import cancellation, execution_errors, jobs_state, tracking
+from comfy_cli import cancellation, downloaded_models, execution_errors, jobs_state, tracking
 from comfy_cli.caller import stream_is_tty
 from comfy_cli.command.run.execution import ExecutionProgress as ExecutionProgress
 from comfy_cli.command.run.execution import WorkflowExecution as WorkflowExecution
@@ -362,6 +362,12 @@ def execute(
     # What actually runs: a targeted run executes only the targets' subgraph,
     # so a broken node in a skipped branch must not fail it.
     run_graph = target_subgraph(workflow, output_node_ids) if output_node_ids else workflow
+    from comfy_cli.cql._net import is_loopback_host
+
+    loopback = is_loopback_host(host.strip("[]"))
+    # Match the graph that runs, and only when its server can read this machine's files.
+    if loopback:
+        downloaded_models.note_run(run_graph)
 
     partner_nodes = _detect_partner_nodes(run_graph, object_info)
     # Spend gate: partner-API nodes spend Comfy credits. Require
@@ -379,9 +385,6 @@ def execute(
     extra_data: dict | None = None
     if api_key:
         extra_data = {"api_key_comfy_org": api_key}
-    from comfy_cli.cql._net import is_loopback_host
-
-    loopback = is_loopback_host(host.strip("[]"))
     # With no catalog, detections come only from the bundled list of names an
     # untrusted workflow can spell. Gate spend on them (above), but never use
     # them to send the user's stored credential to a non-loopback host over
