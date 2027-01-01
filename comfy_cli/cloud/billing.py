@@ -62,6 +62,16 @@ UNCONFIRMED_MESSAGE = (
     "New to Comfy Cloud? Subscribe at {url}."
 )
 
+# UNCONFIRMED_MESSAGE for a caller whose workspace role is known and is not
+# owner. Cloud lets only the workspace owner subscribe or change the plan
+# (`requireWorkspaceOwner`; a Workspace admin does not pass), so "Subscribe at"
+# is a step a member cannot take. Point them at the person who can.
+UNCONFIRMED_NON_OWNER_MESSAGE = (
+    "Couldn't confirm an active subscription or balance for this workspace. "
+    "If it already subscribes, it may be mid-migration; contact Comfy support. "
+    "Only the workspace owner can subscribe or change its plan, so ask them."
+)
+
 # Appended whenever the workspace is still on the pre-migration billing rail,
 # whether or not the trust guard fired: figures on that rail can be partial.
 LEGACY_RAIL_NOTE = "This workspace is on the legacy billing rail, so balance data may be incomplete pending migration."
@@ -351,8 +361,22 @@ def balance_is_confirmed(
     return balance_micros is not None
 
 
-def unconfirmed_message(manage_url: str) -> str:
+def unconfirmed_message(manage_url: str, *, role: Any = None) -> str:
+    """The trust-guard copy, without a subscribe step for a known non-owner.
+
+    ``role`` is ``cloud_workspace.role`` from ``GET /api/workspaces/current``.
+    Null (bare API-key auth, or the read failed) and ``owner`` keep the
+    subscribe link: an unknown role must not hide the only next step from an
+    owner.
+    """
+    if is_known_non_owner(role):
+        return UNCONFIRMED_NON_OWNER_MESSAGE
     return UNCONFIRMED_MESSAGE.format(url=manage_url)
+
+
+def is_known_non_owner(role: Any) -> bool:
+    """True only for a role string that is present and is not ``owner``."""
+    return isinstance(role, str) and bool(role.strip()) and role.strip().lower() != "owner"
 
 
 def manage_url(base_url: str) -> str:

@@ -594,7 +594,9 @@ def status_cmd(
 
     message: str | None = None
     if unconfirmed:
-        message = billing.unconfirmed_message(manage_url)
+        message = billing.unconfirmed_message(
+            manage_url, role=workspace_body.get("role") if isinstance(workspace_body, dict) else None
+        )
         if legacy_rail:
             message = f"{message} {billing.LEGACY_RAIL_NOTE}"
     elif balance_failed:

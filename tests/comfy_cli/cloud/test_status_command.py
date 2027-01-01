@@ -476,6 +476,37 @@ def test_unconfirmed_payload_also_validates(monkeypatch, capsys):
     jsonschema.Draft202012Validator(schema).validate(env["data"])
 
 
+_SILENT_STATUS = {"is_active": False, "has_funds": False, "subscription_status": None}
+
+
+@pytest.mark.parametrize("role", ["member", "Member", "admin"])
+def test_unconfirmed_non_owner_is_not_told_to_subscribe(monkeypatch, capsys, role):
+    """Only the workspace owner can subscribe, so a member gets the owner as the next step."""
+    env = _run(
+        monkeypatch,
+        capsys,
+        {
+            "/billing/status": _SILENT_STATUS,
+            "/billing/balance": {},
+            "/workspaces/current": {"id": "ws1", "name": "Team", "type": "team", "role": role},
+        },
+    )
+    message = env["data"]["message"]
+    assert "Subscribe" not in message
+    assert "workspace owner" in message
+    assert message == billing.UNCONFIRMED_NON_OWNER_MESSAGE
+
+
+@pytest.mark.parametrize("workspace", [{"id": "ws1", "type": "team", "role": "owner"}, {"id": "ws1"}, None])
+def test_unconfirmed_owner_or_unknown_role_keeps_the_subscribe_link(monkeypatch, capsys, workspace):
+    routes: dict[str, Any] = {"/billing/status": _SILENT_STATUS, "/billing/balance": {}}
+    if workspace is not None:
+        routes["/workspaces/current"] = workspace
+    env = _run(monkeypatch, capsys, routes)
+    assert env["data"]["message"] == billing.unconfirmed_message(f"{_BASE}/billing")
+    assert "Subscribe at" in env["data"]["message"]
+
+
 def test_pretty_mode_renders_without_asserting_a_balance(monkeypatch, capsys):
     """The panel must not print a dollar figure for an unconfirmed workspace.
 
