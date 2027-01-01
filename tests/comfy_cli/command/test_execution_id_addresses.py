@@ -108,6 +108,43 @@ def _interior(workflow: dict, node_id) -> dict:
     return next(n for n in nodes if str(n["id"]) == str(node_id))
 
 
+def _promoted_workflow(outer_id, host_id):
+    source = _encode(1, "default")
+    source["inputs"][1]["link"] = 2
+    host = _instance(host_id)
+    host["widgets_values"] = ["before"]
+    workflow = _workflow([host], [source])
+    definitions = workflow["definitions"]["subgraphs"]
+    definitions[0]["inputs"] = [{"name": "text", "type": "STRING", "linkIds": [2]}]
+    definitions[0]["links"] = [
+        {"id": 2, "origin_id": -10, "origin_slot": 0, "target_id": 1, "target_slot": 1, "type": "STRING"}
+    ]
+    if outer_id is not None:
+        outer = "5a1c362b-0000-4000-8000-0000000000bb"
+        definitions.append({"id": outer, "inputs": [], "outputs": [], "nodes": [host], "links": []})
+        workflow["nodes"] = [{**_instance(outer_id), "type": outer}]
+    return workflow
+
+
+@pytest.mark.parametrize("outer", [None, "insert:op-5:root:node:70"])
+def test_promoted_write_preserves_host_ids_in_the_wire_address(outer, tmp_path, capsys):
+    host = RAW_INTERIOR_ID
+    workflow = _promoted_workflow(outer, host)
+    path = _write(tmp_path, workflow)
+    address = f"{outer}:{host}" if outer else host
+    env = _run(["set-widget", str(path), f"{address}.text", "after"], capsys)
+    assert env["ok"] is True, env
+    op = env["data"]["op"]
+    assert op["promoted"]["instance_path"] == ([outer, host] if outer else [host])
+    assert op["promoted"]["host_widgets_values"] == ["after"]
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    hosts = saved["definitions"]["subgraphs"][1] if outer else saved
+    assert hosts["nodes"][0]["widgets_values"] == ["after"]
+    replayed = workflow_ops.apply_op(workflow, op, _graph())
+    assert workflow_ops.strip_internal(replayed) == saved
+    assert op["node_id"] == (f"{outer}/{host}" if outer else host)
+
+
 # ---------------------------------------------------------------------------
 # Heart case 1 — a raw id that itself contains colons
 # ---------------------------------------------------------------------------

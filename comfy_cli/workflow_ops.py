@@ -1952,9 +1952,9 @@ def _set_widget_impl(
             "set_widget",
             actor,
             base_version,
-            node_id=instance.get("id")
-            if len(target.segments) == 1
-            else node_address.format_execution_id(target.segments),
+            # The applier checks this register key against the slash-joined
+            # promoted.instance_path. Only the CLI address uses execution IDs.
+            node_id=instance.get("id") if len(target.segments) == 1 else "/".join(target.segments),
             widget=widget,
             value=value,
             old=None if old is _promoted.UNSET else old,
