@@ -27,11 +27,14 @@ rather than raised, so a typo in the env var can't hard-break every command.
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import os
 import re
 import sys
 import urllib.parse
 from collections.abc import Mapping
+from urllib.parse import urlsplit
 
 ENV_LOCAL_URL = "COMFY_LOCAL_URL"
 DEFAULT_HOST = "127.0.0.1"
@@ -315,6 +318,187 @@ def local_ws_url(host: str, port: int, path: str, *, env: Mapping[str, str] | No
     if base.startswith("https://"):
         return "wss://" + base[len("https://") :] + path
     return "ws://" + base[len("http://") :] + path
+
+
+ENV_LOCAL_HEADERS = "COMFY_LOCAL_HEADERS"
+
+# RFC 9110 field-name token characters.
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def local_headers(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Extra headers for local ComfyUI requests, from ``COMFY_LOCAL_HEADERS``.
+
+    The value is a JSON object of header name to string value, for a reverse
+    proxy that needs e.g. an API key to pass a request through. Unset or blank
+    gives ``{}``. A value that is not a JSON object of strings, or that holds an
+    invalid header name or a CR/LF in a value, is ignored whole with one stderr
+    warning, like a malformed ``COMFY_LOCAL_URL``. The warning names the
+    problem, never the header values: they are usually credentials.
+    """
+    e = env if env is not None else os.environ
+    raw = e.get(ENV_LOCAL_HEADERS)
+    if not raw or not raw.strip():
+        return {}
+    problem = None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed, problem = None, "not valid JSON"
+    if problem is None and not isinstance(parsed, dict):
+        problem = "not a JSON object"
+    if problem is None:
+        for name, value in parsed.items():
+            if not _HEADER_NAME_RE.fullmatch(name):
+                problem = f"invalid header name {name!r}"
+            elif not isinstance(value, str):
+                problem = f"value for {name!r} is not a string"
+            elif "\r" in value or "\n" in value or "\0" in value:
+                problem = f"value for {name!r} contains a line break"
+            elif not _latin1(value):
+                # http.client sends header values as Latin-1; anything else
+                # raises UnicodeEncodeError mid-request, far from the cause.
+                problem = f"value for {name!r} has characters HTTP headers cannot carry"
+            if problem:
+                break
+    if problem is not None:
+        key = ENV_LOCAL_HEADERS + "\0" + raw
+        if key not in _warned:
+            _warned.add(key)
+            print(f"warning: ignoring {ENV_LOCAL_HEADERS}: {problem}", file=sys.stderr)
+        return {}
+    return dict(parsed)
+
+
+def merge_local_headers(
+    headers: Mapping[str, str] | None = None, *, env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """``COMFY_LOCAL_HEADERS`` merged under ``headers``: a name the CLI sets wins, case-insensitively."""
+    own = dict(headers or {})
+    taken = {k.lower() for k in own}
+    merged = {k: v for k, v in local_headers(env).items() if k.lower() not in taken}
+    merged.update(own)
+    return merged
+
+
+def add_local_headers(req, *, env: Mapping[str, str] | None = None):
+    """Attach ``COMFY_LOCAL_HEADERS`` to a ``urllib.request.Request`` without overriding its own headers.
+
+    Call it after the CLI has set its headers. Returns ``req`` for chaining.
+    """
+    headers = local_headers(env)
+    if headers:
+        _warn_if_cleartext(req.full_url)
+    for name, value in headers.items():
+        if not req.has_header(name.capitalize()):
+            # Unredirected: urllib's redirect handler copies only ``req.headers``
+            # to the next request, so a 30x to another host (a login page, a
+            # CDN) never receives the proxy credential.
+            req.add_unredirected_header(name.capitalize(), value)
+    return req
+
+
+def local_headers_for(url: str, *, env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """:func:`local_headers` for a ``requests`` call to ``url``, with the cleartext warning.
+
+    Callers pass ``allow_redirects=not headers``: ``requests`` keeps custom
+    headers such as ``X-Api-Key`` on a cross-host redirect.
+    """
+    headers = local_headers(env)
+    if headers:
+        _warn_if_cleartext(url)
+    return headers
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _warn_if_cleartext(url: str) -> None:
+    """Warn once per host when ``COMFY_LOCAL_HEADERS`` go to a non-loopback host unencrypted.
+
+    A warning, not a refusal: plain ``http://`` to another machine is often
+    already encrypted underneath (a VPN, Tailscale, an SSH tunnel), and the
+    user set both variables on purpose. The warning names the host, never the
+    header values.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return
+    if parts.scheme not in ("http", "ws") or _is_loopback_host(host):
+        return
+    key = ENV_LOCAL_HEADERS + "\0cleartext\0" + (host or "")
+    if key in _warned:
+        return
+    _warned.add(key)
+    print(
+        f"warning: sending {ENV_LOCAL_HEADERS} to {host} over unencrypted {parts.scheme}://; "
+        f"anyone on the network path can read them. Use an https:// {ENV_LOCAL_URL} "
+        "unless the link is already encrypted (VPN, SSH tunnel).",
+        file=sys.stderr,
+    )
+
+
+def _latin1(value: str) -> bool:
+    try:
+        value.encode("latin-1")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def local_ws_headers(env: Mapping[str, str] | None = None) -> list[str]:
+    """``COMFY_LOCAL_HEADERS`` minus ``Host``, as the ``["Name: value", ...]`` list ``websocket-client`` takes as ``header=``.
+
+    ``Host`` is left out because websocket-client always writes its own Host
+    line; a configured one goes through its ``host=`` option instead (see
+    :func:`local_ws_connect`), so the handshake carries exactly one.
+    """
+    return [f"{name}: {value}" for name, value in local_headers(env).items() if name.lower() != "host"]
+
+
+def local_ws_connect(ws, url: str, *, env: Mapping[str, str] | None = None, **options) -> None:
+    """Open ``ws`` to the local ``url``, carrying ``COMFY_LOCAL_HEADERS`` when set.
+
+    With headers set, redirects are refused: websocket-client would replay the
+    whole handshake, headers included, to wherever a ``30x`` points (a login
+    page on another host, or anywhere an on-path attacker chooses on ``ws://``).
+    ``redirect_limit=0`` stops the replay, but websocket-client then treats the
+    ``30x`` as connected, so anything other than ``101`` closes the socket and
+    raises :class:`websocket.WebSocketException` for the caller's existing
+    connection-error handling. Without headers, behaviour is unchanged.
+    """
+    headers = local_headers(env)
+    if not headers:
+        ws.connect(url, **options)
+        return
+    from websocket import WebSocketException
+
+    _warn_if_cleartext(url)
+    opts = dict(options, redirect_limit=0)
+    rest = [f"{name}: {value}" for name, value in headers.items() if name.lower() != "host"]
+    if rest:
+        opts["header"] = rest
+    host = next((value for name, value in headers.items() if name.lower() == "host"), None)
+    if host is not None:
+        opts["host"] = host
+    ws.connect(url, **opts)
+    status = ws.getstatus()
+    if status != 101:
+        ws.close()
+        raise WebSocketException(
+            f"the local WebSocket handshake answered {status}, not 101; "
+            f"redirects are not followed while {ENV_LOCAL_HEADERS} is set"
+        )
 
 
 # ``[scheme://]userinfo@`` — the userinfo (with an optional ``:password``) is

@@ -256,9 +256,11 @@ class WorkflowExecution:
         else:
             # Follows COMFY_LOCAL_URL's https scheme and path prefix when it
             # names this address, so the websocket matches queue()'s POST.
-            from comfy_cli.local_address import local_ws_url
+            from comfy_cli.local_address import local_ws_connect, local_ws_url
 
             ws_url = local_ws_url(self.host, self.port, f"/ws?clientId={self.client_id}")
+            local_ws_connect(self.ws, ws_url, timeout=self.timeout)
+            return
         self.ws.connect(ws_url, timeout=self.timeout)
 
     def workflow_manifest(self) -> list[dict]:
@@ -292,6 +294,10 @@ class WorkflowExecution:
         req = request.Request(
             f"{self._base_url()}/prompt", json.dumps(data).encode("utf-8"), headers=USAGE_SOURCE_HEADERS
         )
+        if "://" not in self.host:
+            from comfy_cli.local_address import add_local_headers
+
+            add_local_headers(req)
         try:
             # No-redirect, not ``plain_urlopen``: ``extra_data`` can carry a
             # Comfy Org credential, so this submit gets the same refuse-a-30x

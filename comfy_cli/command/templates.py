@@ -101,7 +101,15 @@ _REFRESH_DEBOUNCE_SECONDS = 60.0
 
 
 def _templates_base() -> str | None:
-    """The target-served templates base URL, or ``None`` for GitHub main.
+    """The target-served templates base URL, or ``None`` for GitHub main. See :func:`_templates_source`."""
+    return _templates_source()[0]
+
+
+def _templates_source() -> tuple[str | None, bool]:
+    """``(base, is_local)``: the target-served templates base URL (``None`` for
+    GitHub main) and whether it is the local ComfyUI, the one source that gets
+    ``COMFY_LOCAL_HEADERS``. A ``COMFY_TEMPLATES_BASE_URL`` override is never
+    treated as local, so a proxy key cannot leak to an arbitrary URL.
 
     Precedence: ``COMFY_TEMPLATES_BASE_URL`` > an explicit routing target (the
     global ``--where`` flag, then ``COMFY_WHERE``) of ``cloud`` or ``local`` >
@@ -112,18 +120,18 @@ def _templates_base() -> str | None:
     """
     override = (os.environ.get(ENV_TEMPLATES_BASE_URL) or "").strip().rstrip("/")
     if override:
-        return override
+        return override, False
     try:
         from comfy_cli import where as where_module
 
         raw = where_module.get_global_flag() or (os.environ.get(where_module.ENV_DEFAULT) or "").strip()
         if not raw:
-            return None
+            return None, False
         target, _dep, _raw = where_module.parse_target(raw)
         if target is where_module.WhereTarget.CLOUD:
             from comfy_cli.cloud import get_base_url
 
-            return get_base_url().rstrip("/") + "/templates"
+            return get_base_url().rstrip("/") + "/templates", False
         if target is where_module.WhereTarget.LOCAL:
             from comfy_cli.host_port import resolve_host_port
 
@@ -132,10 +140,20 @@ def _templates_base() -> str | None:
             host, port = resolve_host_port(None, None)
             from comfy_cli.local_address import local_base_url
 
-            return f"{local_base_url(host, port)}/templates"
+            return f"{local_base_url(host, port)}/templates", True
     except Exception:  # noqa: BLE001 — a routing quirk must not break template browsing
-        return None
-    return None
+        return None, False
+    return None, False
+
+
+def _templates_request(url: str, base: str | None, is_local: bool) -> urllib.request.Request:
+    """A GET for ``url``, carrying ``COMFY_LOCAL_HEADERS`` only when it is under the local ComfyUI's base."""
+    req = urllib.request.Request(url, headers={"User-Agent": "comfy-cli"})
+    if is_local and base and url.startswith(base + "/"):
+        from comfy_cli.local_address import add_local_headers
+
+        add_local_headers(req)
+    return req
 
 
 def _source_cache_dir() -> Path:
@@ -159,10 +177,10 @@ def _fetch_gallery(url: str | None = None, timeout: float = 15.0) -> bytes:
     Bounded read — this is a body from a host we don't control, so it goes
     through the shared cap rather than letting the remote decide how much memory
     we buffer."""
+    base, is_local = _templates_source()
     if url is None:
-        base = _templates_base()
         url = f"{base}/index.json" if base else GALLERY_URL
-    req = urllib.request.Request(url, headers={"User-Agent": "comfy-cli"})
+    req = _templates_request(url, base, is_local)
     with plain_urlopen(req, timeout=timeout) as resp:
         if resp.status != 200:
             raise RuntimeError(f"gallery fetch failed: HTTP {resp.status}")
@@ -444,8 +462,15 @@ def _spawn_background_refresh() -> bool:
     }
     # The child never sees this process's `--where`, so pin the source it must
     # refresh; otherwise it would refresh (and write) the GitHub-main cache.
-    base = _templates_base()
-    if base is not None:
+    base, is_local = _templates_source()
+    if is_local:
+        # Pin the local target, not its URL: a COMFY_TEMPLATES_BASE_URL
+        # override never gets COMFY_LOCAL_HEADERS, so pinning the URL would
+        # make the child's refresh fail behind a proxy that needs them. The
+        # child inherits COMFY_LOCAL_URL and config, so it resolves the same base.
+        child_env.pop(ENV_TEMPLATES_BASE_URL, None)
+        child_env["COMFY_WHERE"] = "local"
+    elif base is not None:
         child_env[ENV_TEMPLATES_BASE_URL] = base
     else:
         # GitHub main was chosen (e.g. a global `--where deployment:<id>` over an
@@ -1124,10 +1149,10 @@ def _resolve_template_models(wf: Any, input_path: str | None) -> dict[str, Any]:
 def _fetch_template_workflow(name: str, *, timeout: float = 15.0) -> bytes:
     """Pull a single template's workflow JSON from the active source (the target
     ComfyUI's ``/templates/`` when one is explicit, else GitHub main)."""
-    base = _templates_base()
+    base, is_local = _templates_source()
     quoted = urllib.parse.quote(name, safe="")
     url = f"{base}/{quoted}.json" if base else _TEMPLATE_WORKFLOW_URL.format(name=quoted)
-    req = urllib.request.Request(url, headers={"User-Agent": "comfy-cli"})
+    req = _templates_request(url, base, is_local)
     with plain_urlopen(req, timeout=timeout) as resp:
         if resp.status != 200:
             raise RuntimeError(f"template workflow fetch failed: HTTP {resp.status}")

@@ -4808,10 +4808,11 @@ def _load_from_target(*, mode: str = "local", host: str | None = None, port: int
     req.add_header("Accept", "application/json")
 
     # Auth headers (cloud only — local has no auth)
-    from comfy_cli.http import target_auth_headers
+    from comfy_cli.http import add_target_local_headers, target_auth_headers
 
     for k, v in target_auth_headers(target).items():
         req.add_header(k, v)
+    add_target_local_headers(req, target)
 
     try:
         with _opener.open(req, timeout=30.0) as resp:

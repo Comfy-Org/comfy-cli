@@ -106,6 +106,7 @@ def validate_host(host: str) -> str:
     # parse path for the same reason; reject it here too so both agree.
     if not host.strip():
         raise typer.BadParameter(f"invalid host: {host!r} (empty host)")
+    _reject_url_scheme(host)
     # ``urllib.request.Request._parse`` percent-decodes the host it splits out
     # of the URL, so a ``%0d%0a`` payload only becomes a real CRLF *after* this
     # guard. Check the decoded form too rather than trusting the literal value.
@@ -176,6 +177,23 @@ def _reject_embedded_port(host: str) -> None:
         ) from None
 
 
+def _reject_url_scheme(value: str) -> None:
+    """Name the real problem when a full URL is passed where a host belongs.
+
+    ``--host https://proxy.example`` otherwise fails as "invalid port" (the
+    one colon splits off ``//proxy.example``) and ``--host http://h:8188`` as
+    "URL-special characters", neither of which says what to do instead.
+    """
+    scheme, sep, _ = value.strip().partition("://")
+    if sep and scheme and scheme.replace("+", "").replace("-", "").replace(".", "").isalnum():
+        raise typer.BadParameter(
+            # The value is not echoed: a URL may carry ``user:password@``.
+            f"invalid host: got a {scheme}:// URL (--host takes a host name, not a URL; "
+            "for https or a path prefix, set COMFY_LOCAL_URL instead, with the port, "
+            "e.g. https://host:443/prefix; the URL must not carry credentials)"
+        )
+
+
 def parse_host_port_arg(value: str) -> tuple[str, int | None]:
     """Split a user-typed combined ``host[:port]`` string, IPv6-aware.
 
@@ -183,6 +201,7 @@ def parse_host_port_arg(value: str) -> tuple[str, int | None]:
     ``'::1'``. Returns ``(host, port_or_None)``. Raises ``typer.BadParameter``
     on a non-numeric port or an unterminated bracket.
     """
+    _reject_url_scheme(value)
     v = value.strip()
     if v.startswith("["):
         end = v.find("]")

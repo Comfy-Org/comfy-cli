@@ -63,6 +63,40 @@ def _neutralize_agent_attribution(monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
 
+#: Env vars ``comfy_cli.tracking._telemetry_disabled_by_env`` reads as an opt-out.
+_TELEMETRY_OPT_OUT_ENV_VARS = ("DO_NOT_TRACK", "COMFY_NO_TELEMETRY")
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_telemetry_opt_out(monkeypatch):
+    """Strip the telemetry opt-out vars so tracking tests see consent decide, as in CI.
+
+    ``DO_NOT_TRACK`` is a cross-tool convention people export in their shell
+    profile. With it set, ``track_event`` and ``track_command`` short-circuit
+    before any provider call, and 105 of the 211 cases in
+    ``test_tracking.py`` fail locally while passing in CI. The opt-out is read
+    per call, so a function-scoped delenv is enough; tests that exercise the
+    opt-out set it themselves with ``monkeypatch.setenv``.
+    """
+    for var in _TELEMETRY_OPT_OUT_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_posthog_key(monkeypatch):
+    """Strip ``$POSTHOG_API_KEY`` so the tracking provider resolves the
+    committed default, as in CI.
+
+    PostHog's own tooling exports that name for a personal ``phx_`` key, and
+    ``tracking._resolve_posthog_token`` logs an ERROR when it sees one. Run
+    from such a shell, every test that asserts a clean stderr fails (for
+    example ``test_json_mode_leaves_stderr_clean``) while passing in CI. The
+    token is resolved lazily when the provider is built, so a function-scoped
+    delenv is enough; tests that exercise the override set it themselves.
+    """
+    monkeypatch.delenv("POSTHOG_API_KEY", raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_download_claims(tmp_path, monkeypatch):
     """Point the host-global download claims directory at this test's tmp_path.

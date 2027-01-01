@@ -375,6 +375,34 @@ def no_redirect_urlopen(url, *, timeout: float = 30.0):
     return _AUTHED_OPENER.open(url, timeout=timeout)
 
 
+def local_probe_status(url: str, *, headers: dict[str, str], timeout: float) -> int:
+    """The HTTP status one GET to a local ComfyUI *url* answers with.
+
+    The liveness probes go through the same openers, and so the same
+    :func:`ssl_context`, as the /object_info, /prompt, /queue and /history calls
+    they gate. A probe that trusted a different CA set (``requests`` reads
+    certifi and ``REQUESTS_CA_BUNDLE``, not the system store or
+    ``SSL_CERT_FILE``) would report a proxy behind a corporate or mkcert CA as
+    down while the real calls to it succeed.
+
+    Redirects are followed only when no header is attached, so a proxy key is
+    never replayed to wherever a 30x points; a refused redirect comes back as its
+    3xx status. An error status is returned, not raised. Transport failures
+    (``URLError``, ``TimeoutError``, ``ssl.SSLError``, ``http.client.HTTPException``)
+    and a URL urllib cannot encode (``ValueError``) propagate for the caller to
+    classify.
+    """
+    # The usage header is not a credential, so it does not turn redirects off.
+    request = urllib.request.Request(url, headers={**USAGE_SOURCE_HEADERS, **headers})
+    opener = no_redirect_urlopen if headers else plain_urlopen
+    try:
+        with opener(request, timeout=timeout) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        error.close()
+        return error.code
+
+
 def https_without_userinfo(url: str) -> bool:
     """Through an HTTP proxy urllib sends a link's userinfo, percent-decoded, in its
     clear-text ``CONNECT`` line, so an ``@`` or ``%`` before the path is refused
@@ -453,7 +481,22 @@ def build_authed_request(
         req.add_header(k, v)
     if content_type:
         req.add_header("Content-Type", content_type)
+    add_target_local_headers(req, target)
     return req
+
+
+def add_target_local_headers(req: urllib.request.Request, target) -> urllib.request.Request:
+    """Attach ``COMFY_LOCAL_HEADERS`` to ``req`` when ``target`` is the local server.
+
+    The counterpart of ``target_auth_headers``'s ``is_cloud`` gate: a header a
+    user set for their local reverse proxy only ever rides a ``local`` Target,
+    so it can never reach Cloud. Headers the CLI already set win.
+    """
+    if getattr(target, "kind", None) != "local":
+        return req
+    from comfy_cli.local_address import add_local_headers
+
+    return add_local_headers(req)
 
 
 def authed_urlopen(
@@ -571,6 +614,7 @@ def request_json(
         req.add_header(k, v)
     if data is not None:
         req.add_header("Content-Type", "application/json")
+    add_target_local_headers(req, target)
     with _AUTHED_OPENER.open(req, timeout=timeout) as resp:
         status = resp.status
         # ``read_capped``'s message names the URL and the cap — search
