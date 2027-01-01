@@ -304,8 +304,11 @@ def test_cloud_status_message_url_stays_one_hyperlink_when_folded():
     message = billing.unconfirmed_message("https://cloud.comfy.org/billing")
 
     text = _linked_text(message, style="yellow")
-    links = [span.style for span in text.spans if "link" in str(span.style)]
-    assert links == [f"link {url}"]  # trailing "." excluded, all three utm params kept
+    links = [(span.start, span.end, str(span.style)) for span in text.spans if "link" in str(span.style)]
+    start = message.index(url)
+    # One span over exactly the URL: every character linked, trailing "." not, all three utm params kept.
+    assert links == [(start, start + len(url), f"link {url}")]
+    assert text.plain[start : start + len(url)] == url
 
     buf = io.StringIO()
     console = Console(file=buf, width=60, force_terminal=True, color_system="truecolor")
