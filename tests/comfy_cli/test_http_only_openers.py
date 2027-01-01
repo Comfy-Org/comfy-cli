@@ -8,6 +8,7 @@ carries credentials. These tests mirror ``test_http.py``'s checks on the shared
 ``_AUTHED_OPENER`` for each of the other openers.
 """
 
+import os
 import urllib.error
 import urllib.request
 
@@ -17,6 +18,21 @@ from comfy_cli import comfy_client, http
 from comfy_cli.cloud import oauth
 from comfy_cli.command import transfer
 from comfy_cli.cql import engine
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_proxy(monkeypatch):
+    """Drop proxy settings inherited from the host.
+
+    Sandboxes and CI runners often export ``https_proxy`` and friends. urllib
+    prefers the lowercase name, so an inherited ``https_proxy`` overrides the
+    uppercase value a test sets, and any proxy adds a ``ProxyHandler`` ahead of
+    the handler a test expects to win dispatch. Tests set what they need.
+    """
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name, raising=False)
+
 
 NON_HTTP_URLS = ["file:///etc/passwd", "ftp://example.com/x", "data:text/plain,hi"]
 
