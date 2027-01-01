@@ -94,12 +94,18 @@ def _unbracket_host(host: str) -> str:
     return host
 
 
-def check_comfy_server_running(port=8188, host="localhost", timeout: float = 5.0):
+def check_comfy_server_running(port=8188, host="localhost", timeout: float = 5.0, *, plain: bool = False):
     """
     Checks if the Comfy server is running by making a GET request to the /history endpoint.
 
     `timeout` bounds the probe so a TCP-reachable but unresponsive server
     (e.g., stuck in a CUDA kernel) doesn't hang the caller.
+
+    `plain` probes ``http://host:port`` at the root, ignoring ``COMFY_LOCAL_URL``'s
+    scheme and path prefix. Use it to ask whether a ComfyUI on this machine
+    already holds a port (``comfy launch``): a host-only or same-address
+    ``COMFY_LOCAL_URL`` would otherwise send https or a prefixed path to a plain
+    server, fail, and report the port free.
 
     Returns:
         bool: True if the Comfy server is running, False otherwise.
@@ -111,8 +117,11 @@ def check_comfy_server_running(port=8188, host="localhost", timeout: float = 5.0
     try:
         from comfy_cli.local_address import local_base_url, local_headers_for
 
-        url = f"{local_base_url(host, port)}/history"
-        headers = local_headers_for(url)
+        base = f"http://{_bracket_host(host)}:{port}" if plain else local_base_url(host, port)
+        url = f"{base}/history"
+        # A plain probe asks about a port on this machine, not the configured proxy,
+        # so the proxy's headers are not sent there.
+        headers = {} if plain else local_headers_for(url)
         response = requests.get(url, headers=headers, allow_redirects=not headers, timeout=timeout)
         return response.status_code == 200
     except requests.exceptions.RequestException:

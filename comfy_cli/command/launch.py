@@ -533,7 +533,10 @@ def background_launch(extra, frontend_pr=None):
         raise typer.Exit(code=1)
     port = port_int
 
-    if check_comfy_server_running(port):
+    # Plain http at the root first: an https or prefixed COMFY_LOCAL_URL sent to
+    # a plain server fails and would call the port free. Then the configured
+    # address, so an https listener on this port is still seen as busy.
+    if check_comfy_server_running(port, plain=True) or check_comfy_server_running(port):
         print(f"[bold red]The {port} port is already in use. A new ComfyUI server cannot be launched.\n[bold red]\n")
         if renderer.is_json():
             renderer.error(

@@ -59,6 +59,35 @@ class TestCheckComfyServerRunning:
         assert mock_get.call_args.kwargs["timeout"] == 5.0
 
     @patch("requests.get")
+    def test_plain_probe_ignores_local_url_scheme_and_prefix(self, mock_get, monkeypatch):
+        # `comfy launch` asks whether a ComfyUI on this machine holds the port;
+        # https or a proxy prefix sent to a plain server would fail and call
+        # the port free.
+        monkeypatch.setenv("COMFY_LOCAL_URL", "https://localhost/comfyui")
+        mock_get.return_value.status_code = 200
+        check_comfy_server_running(8188, plain=True)
+        assert mock_get.call_args.args == ("http://localhost:8188/history",)
+        check_comfy_server_running(8188, host="::1", plain=True)
+        assert mock_get.call_args.args == ("http://[::1]:8188/history",)
+        # Without `plain`, the env address keeps its scheme and prefix.
+        check_comfy_server_running(443, host="localhost")
+        assert mock_get.call_args.args == ("https://localhost:443/comfyui/history",)
+
+    @patch("requests.get")
+    def test_plain_probe_does_not_send_proxy_headers(self, mock_get, monkeypatch):
+        # A plain probe asks about a port on this machine, not the proxy the
+        # headers are for; the non-plain probe still sends them.
+        monkeypatch.setenv("COMFY_LOCAL_URL", "https://localhost/comfyui")
+        monkeypatch.setenv("COMFY_LOCAL_HEADERS", '{"X-Api-Key": "secret"}')
+        mock_get.return_value.status_code = 200
+        check_comfy_server_running(8188, plain=True)
+        assert mock_get.call_args.kwargs["headers"] == {}
+        assert mock_get.call_args.kwargs["allow_redirects"] is True
+        check_comfy_server_running(443, host="localhost")
+        assert mock_get.call_args.kwargs["headers"] == {"X-Api-Key": "secret"}
+        assert mock_get.call_args.kwargs["allow_redirects"] is False
+
+    @patch("requests.get")
     def test_caller_can_override_timeout(self, mock_get):
         mock_get.return_value.status_code = 200
         check_comfy_server_running(port=8188, host="127.0.0.1", timeout=42)
