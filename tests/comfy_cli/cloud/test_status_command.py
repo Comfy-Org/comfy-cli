@@ -468,6 +468,25 @@ def test_status_403_is_a_refusal_not_a_re_login(monkeypatch, capsys, body, reaso
         assert err["message"].endswith(f": {server_message}")
 
 
+def test_status_403_body_detail_is_capped_in_bytes(monkeypatch, capsys):
+    """``details.body`` uses the shared byte cap, so a multibyte body cannot carry several times the limit."""
+    from comfy_cli.command._cloud_errors import _MAX_ERROR_BODY_BYTES
+
+    url = f"{_BASE}/api/billing/status"
+    body = json.dumps({"code": "FORBIDDEN", "message": "no", "pad": "\U0001f600" * 4000}, ensure_ascii=False)
+    _install(
+        monkeypatch,
+        {"/billing/status": urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(body.encode("utf-8")))},
+    )
+    set_renderer(Renderer(mode=OutputMode.JSON, command="cloud status", version="test"))
+
+    with pytest.raises(typer.Exit):
+        command.status_cmd(plans=False)
+    err = json.loads(capsys.readouterr().out.strip().splitlines()[-1])["error"]
+    assert len(err["details"]["body"].encode("utf-8")) <= _MAX_ERROR_BODY_BYTES + 3
+    assert err["details"]["reason"] == "FORBIDDEN"
+
+
 def test_billing_status_server_error_maps_to_cloud_billing_unavailable(monkeypatch, capsys):
     _install(monkeypatch, {"/billing/status": _http_error(f"{_BASE}/api/billing/status", 503)})
     set_renderer(Renderer(mode=OutputMode.JSON, command="cloud status", version="test"))

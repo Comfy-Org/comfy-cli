@@ -536,7 +536,7 @@ def status_cmd(
         if e.code in (401, 403):
             from comfy_cli.command._cloud_errors import insufficient_scope_error, read_unauthorized_body
 
-            scope_body, _ = read_unauthorized_body(e)
+            scope_body, display_body = read_unauthorized_body(e)
             scope_error = insufficient_scope_error(
                 e.code, scope_body, getattr(e, "headers", None), details={"url": status_url}
             )
@@ -569,7 +569,7 @@ def status_cmd(
                     "workspace it is using (`comfy cloud whoami`), or ask a workspace owner, or contact Comfy "
                     "support if the workspace is blocked"
                 ),
-                details={"status": 403, "url": status_url, "reason": server_code, "body": scope_body[:2048]},
+                details={"status": 403, "url": status_url, "reason": server_code, "body": display_body},
             )
             raise typer.Exit(code=1) from e
         renderer.error(
