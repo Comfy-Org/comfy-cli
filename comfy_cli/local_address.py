@@ -30,6 +30,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import urllib.parse
 from collections.abc import Mapping
 
 ENV_LOCAL_URL = "COMFY_LOCAL_URL"
@@ -82,6 +83,20 @@ def parse_local_url(value: str) -> tuple[str, int | None]:
     return host, port
 
 
+_PATH_SAFE = "/%!$&'()*+,;=:@-._~"
+
+
+def encode_path_prefix(prefix: str) -> str:
+    """Percent-encode a path prefix the way ``COMFY_LOCAL_URL`` parsing does.
+
+    Characters outside RFC 3986 path characters are encoded; existing ``%XX``
+    escapes are kept, so applying it twice changes nothing. Job records written
+    before prefixes were encoded hold the raw spelling, and comparing them
+    through this function keeps them matching the server they came from.
+    """
+    return urllib.parse.quote(prefix, safe=_PATH_SAFE)
+
+
 def parse_local_url_parts(value: str) -> tuple[str, str, int | None, str]:
     """Parse a local ComfyUI address into ``(scheme, host, port, path_prefix)``.
 
@@ -115,6 +130,11 @@ def parse_local_url_parts(value: str) -> tuple[str, str, int | None, str]:
     prefix = ("/" + path).rstrip("/") if slash else ""
     if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in prefix):
         raise ValueError("invalid path: contains whitespace or control characters")
+    # Percent-encode anything outside RFC 3986 path characters, keeping existing
+    # ``%XX`` escapes. urllib's request line is ASCII-only (``/café`` raised a
+    # raw UnicodeEncodeError past every URLError handler), and ``[``/``]`` would
+    # otherwise reach Rich markup in ``jobs watch`` and ``comfy env``.
+    prefix = encode_path_prefix(prefix)
 
     host, port = _split_host_port(authority)
     if port is None and scheme == "https":
