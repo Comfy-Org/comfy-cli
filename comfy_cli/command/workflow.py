@@ -1534,13 +1534,33 @@ def _local_save(renderer, target, workflow_file: str, name: str, description: st
         "size": info.get("size") if isinstance(info, dict) else None,
         "modified": info.get("modified") if isinstance(info, dict) else None,
     }
+    warnings: list[dict[str, str]] = []
+    # A 2xx whose body is not ComfyUI's FileInfo (a proxy page, an old server,
+    # a truncated reply) does not show the file was written. Say so instead of
+    # reporting a clean save, and name the check against the same server.
+    confirmed = isinstance(info, dict) and isinstance(info.get("path"), str)
+    if not confirmed:
+        warnings.append(
+            {
+                "code": "workflow_save_unconfirmed",
+                "message": (
+                    f"ComfyUI at {target.base_url} accepted the save but did not return the stored file's details;"
+                    f" check with `comfy --json workflow list --where local{_local_addr_flags(target)}`"
+                ),
+            }
+        )
     if description:
         # Local file-backed userdata has no metadata store for a description.
-        payload["warnings"] = [
+        warnings.append(
             {"code": "description_ignored", "message": "--description is ignored on the local path (no metadata store)"}
-        ]
+        )
+    if warnings:
+        payload["warnings"] = warnings
     if renderer.is_pretty():
-        rprint(f"[green]✓[/green] saved [dim]{stored_id}[/dim]")
+        mark = "[green]✓[/green]" if confirmed else "[yellow]?[/yellow]"
+        rprint(f"{mark} saved [dim]{stored_id}[/dim] on {target.base_url}")
+        if not confirmed:
+            rprint(f"[yellow]warning:[/yellow] {warnings[0]['message']}")
     renderer.emit(payload, command="workflow save", where="local", changed=True)
 
 

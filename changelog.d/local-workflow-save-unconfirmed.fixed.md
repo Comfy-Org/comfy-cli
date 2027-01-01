@@ -1,0 +1,1 @@
+- `comfy workflow save --where local` no longer reports a clean save when ComfyUI answers 2xx without the stored file's details (a proxy page or truncated reply). It warns `workflow_save_unconfirmed` with the `comfy --json workflow list` check for the same server, and the pretty line names the server it saved to.
