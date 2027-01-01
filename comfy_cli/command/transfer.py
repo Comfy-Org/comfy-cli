@@ -33,7 +33,13 @@ from comfy_cli import jobs_state
 from comfy_cli.comfy_client import Client, Unauthenticated, extract_output_entries, extract_text_outputs
 from comfy_cli.credentials import DataPlaneToken
 from comfy_cli.host_port import report_usage_error, validate_host
-from comfy_cli.http import NoRedirectHandler, add_target_local_headers, build_http_only_opener, same_origin
+from comfy_cli.http import (
+    USAGE_SOURCE_HEADERS,
+    NoRedirectHandler,
+    add_target_local_headers,
+    build_http_only_opener,
+    same_origin,
+)
 from comfy_cli.http import target_auth_headers as _auth_headers
 from comfy_cli.output import get_renderer
 from comfy_cli.output import rprint as pprint
@@ -408,7 +414,7 @@ def _upload_file(path: Path, target: Any, *, overwrite: bool) -> dict:
     url = target.url("upload/image")
     req = urllib.request.Request(url, data=body, method="POST")
     req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
-    for hdr, val in _auth_headers(target).items():
+    for hdr, val in {**USAGE_SOURCE_HEADERS, **_auth_headers(target)}.items():
         req.add_header(hdr, val)
     add_target_local_headers(req, target)
 
@@ -1055,7 +1061,7 @@ def execute_download(
     dest = Path(out_dir or _default_out_dir())
     dest.mkdir(parents=True, exist_ok=True)
 
-    auth_hdrs = _with_local_headers(_auth_headers(target), target)
+    auth_hdrs = _with_local_headers({**USAGE_SOURCE_HEADERS, **_auth_headers(target)}, target)
     saved_files: list[dict[str, Any]] = []
     saved_paths: list[str] = []
     short_id = prompt_id[:8]
@@ -1075,7 +1081,9 @@ def execute_download(
 
     for idx, url in enumerate(output_urls):
         if idx and sign_in is not None:
-            auth_hdrs = _with_local_headers(_auth_headers(replace(target, auth_token=sign_in.current())), target)
+            auth_hdrs = _with_local_headers(
+                {**USAGE_SOURCE_HEADERS, **_auth_headers(replace(target, auth_token=sign_in.current()))}, target
+            )
         entry = _download_one_url(
             url,
             idx,

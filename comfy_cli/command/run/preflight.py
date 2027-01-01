@@ -18,7 +18,7 @@ import urllib.request
 import typer
 
 from comfy_cli.command.run.loader import _MAX_BODY_PREVIEW
-from comfy_cli.http import plain_urlopen
+from comfy_cli.http import USAGE_SOURCE_HEADERS, plain_urlopen
 from comfy_cli.output import get_renderer
 from comfy_cli.output import rprint as pprint
 from comfy_cli.output.sanitize import sanitize_markup
@@ -64,11 +64,10 @@ def fetch_object_info(host, port, timeout):
     red panel in pretty mode) and raise ``typer.Exit(code=1)``.
     """
     renderer = get_renderer()
-    from comfy_cli.local_address import add_local_headers, local_base_url, local_headers
+    from comfy_cli.local_address import add_local_headers, local_base_url
 
     url = f"{local_base_url(host, port)}/object_info"
-    # A bare URL unless COMFY_LOCAL_HEADERS adds something to send.
-    target = add_local_headers(urllib.request.Request(url)) if local_headers() else url
+    target = add_local_headers(urllib.request.Request(url, headers=USAGE_SOURCE_HEADERS))
     try:
         with plain_urlopen(target, timeout=timeout) as resp:
             body = resp.read(_MAX_OBJECT_INFO_BYTES)

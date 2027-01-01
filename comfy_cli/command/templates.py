@@ -105,6 +105,12 @@ def _templates_base() -> str | None:
     return _templates_source()[0]
 
 
+def _templates_override() -> str:
+    """The ``COMFY_TEMPLATES_BASE_URL`` override, normalized, or ``""`` when unset.
+    The one reading of it, so the source and the header gate never disagree."""
+    return (os.environ.get(ENV_TEMPLATES_BASE_URL) or "").strip().rstrip("/")
+
+
 def _templates_source() -> tuple[str | None, bool]:
     """``(base, is_local)``: the target-served templates base URL (``None`` for
     GitHub main) and whether it is the local ComfyUI, the one source that gets
@@ -118,7 +124,7 @@ def _templates_source() -> tuple[str | None, bool]:
     the public gallery. A deployment target, an unparseable value or any
     resolution error also means ``None``; this never fails a command.
     """
-    override = (os.environ.get(ENV_TEMPLATES_BASE_URL) or "").strip().rstrip("/")
+    override = _templates_override()
     if override:
         return override, False
     try:
@@ -147,9 +153,21 @@ def _templates_source() -> tuple[str | None, bool]:
 
 
 def _templates_request(url: str, base: str | None, is_local: bool) -> urllib.request.Request:
-    """A GET for ``url``, carrying ``COMFY_LOCAL_HEADERS`` only when it is under the local ComfyUI's base."""
+    """A GET for ``url``. Under a target-served base (Cloud or the local
+    ComfyUI) it carries ``Comfy-Usage-Source``; under the local ComfyUI's base
+    it also carries ``COMFY_LOCAL_HEADERS``. The GitHub gallery and a
+    ``COMFY_TEMPLATES_BASE_URL`` override get neither: an override is never
+    ``is_local`` (see :func:`_templates_source`), and it is excluded from the
+    usage-source header here."""
     req = urllib.request.Request(url, headers={"User-Agent": "comfy-cli"})
-    if is_local and base and url.startswith(base + "/"):
+    under_base = bool(base) and url.startswith(f"{base}/")
+    overridden = bool(_templates_override())
+    if under_base and not overridden:
+        from comfy_cli.http import USAGE_SOURCE_HEADERS
+
+        for name, value in USAGE_SOURCE_HEADERS.items():
+            req.add_header(name, value)
+    if is_local and under_base:
         from comfy_cli.local_address import add_local_headers
 
         add_local_headers(req)
@@ -463,7 +481,10 @@ def _spawn_background_refresh() -> bool:
     # The child never sees this process's `--where`, so pin the source it must
     # refresh; otherwise it would refresh (and write) the GitHub-main cache.
     base, is_local = _templates_source()
-    if is_local:
+    if _templates_override():
+        # A user override: pass it through unchanged.
+        child_env[ENV_TEMPLATES_BASE_URL] = base
+    elif is_local:
         # Pin the local target, not its URL: a COMFY_TEMPLATES_BASE_URL
         # override never gets COMFY_LOCAL_HEADERS, so pinning the URL would
         # make the child's refresh fail behind a proxy that needs them. The
@@ -471,7 +492,12 @@ def _spawn_background_refresh() -> bool:
         child_env.pop(ENV_TEMPLATES_BASE_URL, None)
         child_env["COMFY_WHERE"] = "local"
     elif base is not None:
-        child_env[ENV_TEMPLATES_BASE_URL] = base
+        # Pin the Cloud target, not its URL: the child would read a pinned URL
+        # as a user override and drop `Comfy-Usage-Source`, which the foreground
+        # fetch of the same URL sends. The child inherits COMFY_CLOUD_BASE_URL
+        # and config, so it resolves the same base.
+        child_env.pop(ENV_TEMPLATES_BASE_URL, None)
+        child_env["COMFY_WHERE"] = "cloud"
     else:
         # GitHub main was chosen (e.g. a global `--where deployment:<id>` over an
         # inherited `COMFY_WHERE=cloud`); the child must not re-resolve to a target.
