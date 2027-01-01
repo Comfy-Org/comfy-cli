@@ -177,7 +177,7 @@ def test_resolve_env_path_prefix_is_kept_without_warning(capsys):
         ("http://h.test:8080/comfyui", ("http", "h.test", 8080, "/comfyui")),
         ("http://h.test:8080/comfyui/", ("http", "h.test", 8080, "/comfyui")),
         ("https://h.test:443/a/b/?x=1#y", ("https", "h.test", 443, "/a/b")),
-        ("HTTPS://h.test", ("https", "h.test", None, "")),
+        ("HTTPS://h.test", ("https", "h.test", 443, "")),  # https with no port is 443
         ("h.test:8189", ("http", "h.test", 8189, "")),
         ("http://[::1]:8189/p", ("http", "::1", 8189, "/p")),
         ("http://h.test:8080?next=/a/b", ("http", "h.test", 8080, "")),  # '/' inside a query is not a path
@@ -214,9 +214,29 @@ def test_local_base_url_keeps_scheme_and_prefix_only_for_the_env_address():
     assert local_base_url("127.0.0.1", 8188, env=env) == "http://127.0.0.1:8188"
     assert local_base_url("proxy.test", 9000, env=env) == "http://proxy.test:9000"
     assert local_base_url("127.0.0.1", 8188, env={}) == "http://127.0.0.1:8188"
-    # Host-only value: the prefix applies at whatever port the resolver chose.
-    env2 = {ENV_LOCAL_URL: "https://proxy.test/comfyui"}
-    assert local_base_url("proxy.test", 8188, env=env2) == "https://proxy.test:8188/comfyui"
+    # Host-only http value: the prefix applies at whatever port the resolver chose.
+    env2 = {ENV_LOCAL_URL: "http://proxy.test/comfyui"}
+    assert local_base_url("proxy.test", 8188, env=env2) == "http://proxy.test:8188/comfyui"
+    # An https value with no port means 443, not 8188.
+    env3 = {ENV_LOCAL_URL: "https://proxy.test/comfyui"}
+    assert local_base_url("proxy.test", 443, env=env3) == "https://proxy.test:443/comfyui"
+    assert local_base_url("proxy.test", 8188, env=env3) == "http://proxy.test:8188"
+
+
+def test_https_local_url_without_port_defaults_to_443():
+    assert parse_local_url_parts("https://comfy.example.com/comfyui") == ("https", "comfy.example.com", 443, "/comfyui")
+    assert parse_local_url("https://comfy.example.com") == ("comfy.example.com", 443)
+    # Plain http keeps "no port" so a background server's port can be used.
+    assert parse_local_url("http://comfy.example.com") == ("comfy.example.com", None)
+
+
+@pytest.mark.parametrize(
+    "env_host,flag_host", [("localhost", "127.0.0.1"), ("127.0.0.1", "localhost"), ("[::1]", "localhost")]
+)
+def test_local_base_url_folds_loopback_spellings(env_host, flag_host):
+    env = {ENV_LOCAL_URL: f"https://{env_host}:8443/comfyui"}
+    url_host = "[::1]" if flag_host == "::1" else flag_host
+    assert local_base_url(flag_host, 8443, env=env) == f"https://{url_host}:8443/comfyui"
 
 
 def test_local_base_url_brackets_ipv6_once():

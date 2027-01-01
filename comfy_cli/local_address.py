@@ -123,6 +123,13 @@ def parse_local_url_parts(value: str) -> tuple[str, str, int | None, str]:
     prefix = urllib.parse.quote(prefix, safe="/%!$&'()*+,;=:@-._~")
 
     host, port = _split_host_port(authority)
+    if port is None and scheme == "https":
+        # An https URL with no port means 443, as everywhere else. Leaving it
+        # None let the resolver fall through to a background port or 8188, so
+        # ``https://comfy.example.com/comfyui`` was reached at ``:8188``. A
+        # plain-http host-only value still falls through: a ``comfy launch
+        # --background`` server is http on its recorded port.
+        port = 443
     return scheme, host, port, prefix
 
 
@@ -247,6 +254,25 @@ def _env_local_url_parts(env: Mapping[str, str] | None = None) -> tuple[str, str
         return None
 
 
+_LOOPBACK_SPELLINGS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _same_local_host(a: str, b: str) -> bool:
+    """Whether two host spellings name one local server.
+
+    Case-insensitive, wildcard binds mapped to loopback, and every loopback
+    spelling folded together: ``COMFY_LOCAL_URL=https://localhost:8443/p`` with
+    ``--host 127.0.0.1`` is the same proxy, and dropping its https and prefix
+    would send requests as plain http to the root of a TLS port.
+    """
+
+    def fold(h: str) -> str:
+        h = (_connectable_bind_host(h) or "").lower()
+        return "127.0.0.1" if h in _LOOPBACK_SPELLINGS else h
+
+    return fold(a) == fold(b)
+
+
 def local_base_url(host: str, port: int, *, env: Mapping[str, str] | None = None) -> str:
     """The base URL for a resolved local ``host``/``port``, with no trailing slash.
 
@@ -263,7 +289,7 @@ def local_base_url(host: str, port: int, *, env: Mapping[str, str] | None = None
         scheme, env_host, env_port, prefix = parts
         # Compare connectable forms: ``comfy run`` rewrites a wildcard bind
         # host (``0.0.0.0``) to loopback before it gets here.
-        same_host = (_connectable_bind_host(env_host) or "").lower() == (_connectable_bind_host(raw_host) or "").lower()
+        same_host = _same_local_host(env_host, raw_host)
         if same_host and (env_port is None or env_port == int(port)):
             return f"{scheme}://{url_host}:{port}{prefix}"
     return f"http://{url_host}:{port}"
