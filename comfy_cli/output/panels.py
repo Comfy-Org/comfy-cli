@@ -295,7 +295,7 @@ def _fmt_usd(usd: float | None) -> str | None:
     return f"{sign}${abs(usd):,.2f}"
 
 
-_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+_URL_RE = re.compile(r"https?://[^\s<>\"]+", re.IGNORECASE)
 
 
 def _linked_text(value: str, *, style: str) -> Text:
@@ -308,7 +308,7 @@ def _linked_text(value: str, *, style: str) -> Text:
     """
     text = Text(value, style=style)
     for match in _URL_RE.finditer(value):
-        url = match.group(0).rstrip(".,;:!?)")
+        url = match.group(0).rstrip(".,;:!?)'")
         text.stylize(f"link {url}", match.start(), match.start() + len(url))
     return text
 

@@ -315,3 +315,16 @@ def test_cloud_status_message_url_stays_one_hyperlink_when_folded():
     console.print(cloud_status_panel(payload={"message": message}, version="0.0.0"))
     out = buf.getvalue()
     assert "\x1b]8;" in out and url in out  # OSC 8 target carries the full URL
+
+
+def test_linked_text_matches_uppercase_scheme_and_keeps_apostrophe():
+    from comfy_cli.output.panels import _linked_text
+
+    for msg, url in [
+        ("See HTTPS://example.com/x now.", "HTTPS://example.com/x"),
+        ("Go https://example.com/tenant'one/billing.", "https://example.com/tenant'one/billing"),
+    ]:
+        text = _linked_text(msg, style="")
+        links = [(s.start, s.end, str(s.style)) for s in text.spans if "link" in str(s.style)]
+        start = msg.index(url)
+        assert links == [(start, start + len(url), f"link {url}")]
