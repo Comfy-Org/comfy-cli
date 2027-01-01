@@ -63,6 +63,25 @@ def _neutralize_agent_attribution(monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
 
+#: Env vars ``comfy_cli.tracking._telemetry_disabled_by_env`` reads as an opt-out.
+_TELEMETRY_OPT_OUT_ENV_VARS = ("DO_NOT_TRACK", "COMFY_NO_TELEMETRY")
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_telemetry_opt_out(monkeypatch):
+    """Strip the telemetry opt-out vars so tracking tests see consent decide, as in CI.
+
+    ``DO_NOT_TRACK`` is a cross-tool convention people export in their shell
+    profile. With it set, ``track_event`` and ``track_command`` short-circuit
+    before any provider call, and 105 of the 211 cases in
+    ``test_tracking.py`` fail locally while passing in CI. The opt-out is read
+    per call, so a function-scoped delenv is enough; tests that exercise the
+    opt-out set it themselves with ``monkeypatch.setenv``.
+    """
+    for var in _TELEMETRY_OPT_OUT_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _neutralize_posthog_key(monkeypatch):
     """Strip ``$POSTHOG_API_KEY`` so the tracking provider resolves the
