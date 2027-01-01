@@ -1,0 +1,1 @@
+- A model upload refused because the workspace's model storage is full no longer suggests moving to a plan with more storage. Every plan has the same cap, so the hint now says to delete models in the Model Library and upload again, as `comfy model download --where cloud` already did.

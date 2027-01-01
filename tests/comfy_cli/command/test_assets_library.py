@@ -1119,6 +1119,10 @@ class TestUpload:
             "operation": "start",
         }
         assert storage.puts == [] and "/complete" not in "".join(cloud.paths())
+        # Every plan has the same model storage cap, so the hint must not send
+        # the user to a plan change that adds no space.
+        hint = env["error"]["hint"]
+        assert "Model Library" in hint and "plan" not in hint.lower()
 
     def test_412_means_the_bytes_already_landed(self, cloud_target, monkeypatch, capsys, model_file, no_wait):
         env, rc, cloud, storage, _ = _upload(
