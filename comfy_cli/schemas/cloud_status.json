@@ -121,8 +121,8 @@
     },
     "balance_withheld_reason": {
       "type": ["string", "null"],
-      "enum": ["role", "refused", "unavailable", null],
-      "description": "Why no balance figure was published when the balance read itself failed. `role`: Cloud answered 403 and billing capabilities confirm only workspace owners and Workspace admins may see it; ask one of them, signing in again does not help. `refused`: 403 without that confirmation. `unavailable`: no answer or a non-403 error; retrying may help. Null when the balance read succeeded."
+      "enum": ["role", "scope", "refused", "unauthorized", "unavailable", null],
+      "description": "Why no balance figure was published when the balance read itself failed. `role`: Cloud answered 403 and billing capabilities deny workspace usage with `not_workspace_owner`, so only workspace owners and Workspace admins may see it; ask one of them, signing in again does not help. `scope`: 403 with an `insufficient_scope` challenge; run `comfy cloud login` to re-authorize. `refused`: any other 403. `unauthorized`: 401, the credential was rejected; run `comfy cloud login`. `unavailable`: no answer, another HTTP error, or an unreadable or unsafe response; this field does not say whether a retry will help. Null when the balance read succeeded."
     },
     "message": {
       "type": ["string", "null"],

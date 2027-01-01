@@ -412,18 +412,21 @@ def _billing_get_optional(url: str, target, *, timeout: float = 30.0) -> tuple[A
     URL without validation. Note ``JSONDecodeError`` is a ``ValueError``
     subclass, so naming the parent covers it.
     """
-    body, failed, _status = _billing_get_optional_status(url, target, timeout=timeout)
+    body, failed, _error = _billing_get_optional_status(url, target, timeout=timeout)
     return body, failed
 
 
-def _billing_get_optional_status(url: str, target, *, timeout: float = 30.0) -> tuple[Any, bool, int | None]:
-    """:func:`_billing_get_optional`, plus the HTTP status of a refusal.
+def _billing_get_optional_status(url: str, target, *, timeout: float = 30.0) -> tuple[Any, bool, Any]:
+    """:func:`_billing_get_optional`, plus the ``HTTPError`` of a refusal.
 
-    The third value is the status code when the server answered with an HTTP
-    error, and ``None`` on success or when no HTTP answer arrived. The balance
-    read needs it: a 403 there is a role limit in team workspaces, not an
-    unreachable service.
+    The third value is the ``urllib.error.HTTPError`` when the server answered
+    with an HTTP error, and ``None`` on success or when no HTTP answer arrived.
+    The balance read needs it: a 403 there is a role limit or a scope
+    challenge, and a 401 is a dead credential, not an unreachable service.
+    ``http.client.HTTPException`` (for example a truncated chunked body) is a
+    failed read like any other, never an internal error.
     """
+    import http.client
     import urllib.error
 
     from comfy_cli.http import ResponseTooLarge
@@ -431,14 +434,36 @@ def _billing_get_optional_status(url: str, target, *, timeout: float = 30.0) -> 
     try:
         return _billing_get(url, target, timeout=timeout), False, None
     except urllib.error.HTTPError as exc:
-        return None, True, exc.code
+        return None, True, exc
     except (
         urllib.error.URLError,
         OSError,
         ValueError,
         ResponseTooLarge,
+        http.client.HTTPException,
     ):
         return None, True, None
+
+
+def _balance_withheld_reason(balance_error, target) -> str:
+    """Why a failed balance read published no figure: see ``balance_withheld_reason`` in the schema."""
+    status = getattr(balance_error, "code", None)
+    if status == 401:
+        return "unauthorized"
+    if status != 403:
+        return "unavailable"
+    from comfy_cli.cloud import billing
+    from comfy_cli.command._cloud_errors import insufficient_scope_error, read_unauthorized_body
+
+    scope_body, _ = read_unauthorized_body(balance_error)
+    if insufficient_scope_error(403, scope_body, getattr(balance_error, "headers", None)) is not None:
+        return "scope"
+    # A 403 is how Cloud tells an ordinary member of a team workspace that only
+    # owners and Workspace admins see the balance. Confirm the role limit from
+    # the capabilities read the openapi points to; anything short of that
+    # confirmation stays a plain refusal.
+    capabilities_body, _ = _billing_get_optional(target.url("billing", "capabilities"), target)
+    return "role" if billing.balance_role_limited(capabilities_body) else "refused"
 
 
 @app.command(
@@ -534,19 +559,8 @@ def status_cmd(
         raise typer.Exit(code=1)
 
     # Everything below degrades independently.
-    balance_body, balance_failed, balance_http_status = _billing_get_optional_status(
-        target.url("billing", "balance"), target
-    )
-    # A 403 on the balance is how Cloud tells an ordinary member of a team
-    # workspace that only owners and Workspace admins see it. Confirm the role
-    # limit from the capabilities read the openapi points to, so the message
-    # names the limit instead of claiming the service was unreachable.
-    balance_withheld_reason: str | None = None
-    if balance_failed:
-        balance_withheld_reason = "unavailable"
-        if balance_http_status == 403:
-            capabilities_body, _ = _billing_get_optional(target.url("billing", "capabilities"), target)
-            balance_withheld_reason = "role" if billing.balance_role_limited(capabilities_body) else "refused"
+    balance_body, balance_failed, balance_error = _billing_get_optional_status(target.url("billing", "balance"), target)
+    balance_withheld_reason = _balance_withheld_reason(balance_error, target) if balance_failed else None
     features_body, _ = _billing_get_optional(target.url("features"), target)
     workspace_body, _ = _billing_get_optional(target.url("workspaces", "current"), target)
     plans_body, _ = _billing_get_optional(target.url("billing", "plans"), target)
@@ -589,6 +603,8 @@ def status_cmd(
         message = {
             "role": billing.BALANCE_ROLE_LIMIT_NOTE,
             "refused": billing.BALANCE_REFUSED_NOTE,
+            "scope": billing.BALANCE_SCOPE_NOTE,
+            "unauthorized": billing.BALANCE_UNAUTHORIZED_NOTE,
         }.get(balance_withheld_reason or "", billing.BALANCE_UNAVAILABLE_NOTE)
         if legacy_rail:
             message = f"{message} {billing.LEGACY_RAIL_NOTE}"
