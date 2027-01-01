@@ -666,9 +666,12 @@ def status_cmd(
 
     message: str | None = None
     if unconfirmed:
-        message = billing.unconfirmed_message(
-            manage_url, role=workspace_body.get("role") if isinstance(workspace_body, dict) else None
-        )
+        role = workspace_body.get("role") if isinstance(workspace_body, dict) else None
+        message = billing.unconfirmed_message(manage_url, role=role)
+        if not billing.is_known_non_owner(role):
+            # The subscribe copy carries an attributed link; record that it was
+            # offered so landings can be read against offers.
+            tracking.note_finished(handoff="billing_subscribe")
         if legacy_rail:
             message = f"{message} {billing.LEGACY_RAIL_NOTE}"
     elif balance_failed:

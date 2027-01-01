@@ -289,3 +289,42 @@ def test_auth_empty_panel_shows_supported_and_hint():
     assert "Supported:" in out
     assert "comfy-cloud · civitai" in out
     assert "/tmp/x.json" in out
+
+
+def test_cloud_status_message_url_stays_one_hyperlink_when_folded():
+    """A subscribe link wider than the panel folds, but stays one clickable target."""
+    import io
+
+    from rich.console import Console
+
+    from comfy_cli.cloud import billing
+    from comfy_cli.output.panels import _linked_text, cloud_status_panel
+
+    url = billing.subscribe_link("https://cloud.comfy.org/billing")
+    message = billing.unconfirmed_message("https://cloud.comfy.org/billing")
+
+    text = _linked_text(message, style="yellow")
+    links = [(span.start, span.end, str(span.style)) for span in text.spans if "link" in str(span.style)]
+    start = message.index(url)
+    # One span over exactly the URL: every character linked, trailing "." not, all three utm params kept.
+    assert links == [(start, start + len(url), f"link {url}")]
+    assert text.plain[start : start + len(url)] == url
+
+    buf = io.StringIO()
+    console = Console(file=buf, width=60, force_terminal=True, color_system="truecolor")
+    console.print(cloud_status_panel(payload={"message": message}, version="0.0.0"))
+    out = buf.getvalue()
+    assert "\x1b]8;" in out and url in out  # OSC 8 target carries the full URL
+
+
+def test_linked_text_matches_uppercase_scheme_and_keeps_apostrophe():
+    from comfy_cli.output.panels import _linked_text
+
+    for msg, url in [
+        ("See HTTPS://example.com/x now.", "HTTPS://example.com/x"),
+        ("Go https://example.com/tenant'one/billing.", "https://example.com/tenant'one/billing"),
+    ]:
+        text = _linked_text(msg, style="")
+        links = [(s.start, s.end, str(s.style)) for s in text.spans if "link" in str(s.style)]
+        start = msg.index(url)
+        assert links == [(start, start + len(url), f"link {url}")]

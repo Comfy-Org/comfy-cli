@@ -361,6 +361,20 @@ def balance_is_confirmed(
     return balance_micros is not None
 
 
+# Query on the subscribe link inside the trust-guard ``message`` only, so a
+# landing from it can be counted apart from other billing visits. The envelope's
+# ``manage_url`` and the panel's Manage row stay bare: agents and comfy-mcp's
+# ``billing_status`` relay that field verbatim. Campaign naming follows
+# comfy-cloud-mcp-server's billing links (``pricing``, ``billing_manage``).
+SUBSCRIBE_LINK_QUERY = "utm_source=comfy_cli&utm_medium=cli&utm_campaign=billing_subscribe"
+
+
+def subscribe_link(manage_url: str) -> str:
+    """``manage_url`` with the subscribe-link attribution query appended."""
+    sep = "&" if "?" in manage_url else "?"
+    return f"{manage_url}{sep}{SUBSCRIBE_LINK_QUERY}"
+
+
 def unconfirmed_message(manage_url: str, *, role: Any = None) -> str:
     """The trust-guard copy, without a subscribe step for a known non-owner.
 
@@ -371,7 +385,7 @@ def unconfirmed_message(manage_url: str, *, role: Any = None) -> str:
     """
     if is_known_non_owner(role):
         return UNCONFIRMED_NON_OWNER_MESSAGE
-    return UNCONFIRMED_MESSAGE.format(url=manage_url)
+    return UNCONFIRMED_MESSAGE.format(url=subscribe_link(manage_url))
 
 
 def is_known_non_owner(role: Any) -> bool:
