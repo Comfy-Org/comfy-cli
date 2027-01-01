@@ -73,3 +73,18 @@ def test_malformed_saved_base_url_is_skipped_by_state_lookup(env_prefix, monkeyp
     st.base_url = "https://["
     monkeypatch.setattr(jobs_state, "read", lambda prompt_id: st)
     assert jobs_mod._state_file_for_local_target("p1", host="proxy.test", port=8443) is None
+
+
+@pytest.mark.parametrize("saved_prefix", ["/a{b}", "/café", "/a%7Bb%7D"])
+def test_record_saved_before_prefix_encoding_still_answers(env_prefix, saved_prefix):
+    # Records written before COMFY_LOCAL_URL prefixes were percent-encoded hold
+    # the raw spelling; the live prefix is now encoded. Both name one server.
+    env_prefix("https://proxy.test:8443" + saved_prefix.replace("%7B", "{").replace("%7D", "}"))
+    st = _record("https://proxy.test:8443" + saved_prefix)
+    assert jobs_mod._record_answers_for_local_target(st, "p1", host="proxy.test", port=8443)
+
+
+def test_encoded_and_raw_different_prefixes_still_differ(env_prefix):
+    env_prefix("https://proxy.test:8443/a{c}")
+    st = _record("https://proxy.test:8443/a{b}")
+    assert not jobs_mod._record_answers_for_local_target(st, "p1", host="proxy.test", port=8443)
