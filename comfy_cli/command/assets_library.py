@@ -403,7 +403,9 @@ _UNANSWERED_WINDOW_SECONDS = 60.0
 _TASK_DONE = frozenset({"completed", "failed", "cancelled"})
 _REFUSAL_HINTS = {
     "FEATURE_DISABLED": "this workspace cannot take model uploads yet",
-    "MODEL_STORAGE_LIMIT_REACHED": "delete models you no longer need, or move to a plan with more model storage",
+    # Every plan has the same cap today (cloud common/billing limits.go: 1 TB,
+    # no per-plan row), so upgrading frees nothing; same advice as the import path.
+    "MODEL_STORAGE_LIMIT_REACHED": "delete models you no longer use in the Model Library, then upload again",
     "UNSUPPORTED_FILE_TYPE": "convert the model to .safetensors",
     "UNSUPPORTED_MODEL_TYPE": "pass a --type from `model_upload_folders` in GET /api/features",
     "FILE_TOO_LARGE": "use a file within the size limit in the server message",
