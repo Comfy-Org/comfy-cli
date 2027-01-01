@@ -110,8 +110,42 @@ def test_background_refresh_child_inherits_the_source(monkeypatch):
     monkeypatch.setattr(templates_cmd, "popen_detached", _spawn)
     monkeypatch.setenv("COMFY_CLOUD_BASE_URL", "https://cloud.comfy.org")
     where_module.set_global_flag("cloud")
+    parent = templates_cmd._templates_source()
     assert templates_cmd._spawn_background_refresh() is True
-    assert seen["COMFY_TEMPLATES_BASE_URL"] == "https://cloud.comfy.org/templates"
+    assert seen["COMFY_WHERE"] == "cloud"
+    assert "COMFY_TEMPLATES_BASE_URL" not in seen
+
+    # Replay the child's resolution: no global flag, only its env. It must land
+    # on the same base, and its requests must carry Comfy-Usage-Source.
+    from comfy_cli.http import USAGE_SOURCE_HEADERS
+
+    where_module.set_global_flag(None)
+    monkeypatch.setenv("COMFY_WHERE", seen["COMFY_WHERE"])
+    monkeypatch.delenv("COMFY_TEMPLATES_BASE_URL", raising=False)
+    assert templates_cmd._templates_source() == parent == ("https://cloud.comfy.org/templates", False)
+    req = templates_cmd._templates_request(f"{parent[0]}/index.json", *parent)
+    for name, value in USAGE_SOURCE_HEADERS.items():
+        assert req.get_header(name.capitalize()) == value
+
+
+def test_background_refresh_child_keeps_a_user_override(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(templates_cmd, "popen_detached", lambda argv, **kw: seen.update(kw["env"]))
+    monkeypatch.setenv("COMFY_TEMPLATES_BASE_URL", "https://mirror.example/templates/")
+    where_module.set_global_flag("cloud")
+    assert templates_cmd._spawn_background_refresh() is True
+    assert seen["COMFY_TEMPLATES_BASE_URL"] == "https://mirror.example/templates"
+
+
+def test_a_slash_only_override_is_no_override_for_the_header_gate(monkeypatch):
+    """`_templates_source` and the header gate read the override the same way."""
+    monkeypatch.setenv("COMFY_CLOUD_BASE_URL", "https://cloud.comfy.org")
+    monkeypatch.setenv("COMFY_TEMPLATES_BASE_URL", "///")
+    where_module.set_global_flag("cloud")
+    base, is_local = templates_cmd._templates_source()
+    assert base == "https://cloud.comfy.org/templates"
+    req = templates_cmd._templates_request(f"{base}/index.json", base, is_local)
+    assert req.get_header("Comfy-usage-source")
 
 
 def test_background_refresh_child_of_a_local_source_stays_local(monkeypatch):
