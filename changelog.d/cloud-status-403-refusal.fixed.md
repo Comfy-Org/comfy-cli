@@ -1,0 +1,1 @@
+- `comfy cloud status` no longer says Comfy Cloud rejected the credential when the server refuses it with HTTP 403. It shows Cloud's reason and a repair for it: sign in through single sign-on, choose the organization's workspace, or ask a workspace owner for access.
