@@ -339,8 +339,10 @@ def test_cli_allow_reports_an_unwritable_data_dir_as_an_envelope(tmp_path: Path)
         ro.chmod(stat.S_IRWXU)
 
 
-def test_pretty_output_escapes_rich_markup_from_disk(tmp_path: Path):
+def test_pretty_output_escapes_rich_markup_from_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """A reason of ``notes [/] here`` came from a file; printed raw it raises MarkupError."""
+    # The folder name is asserted verbatim, so a long tmp path must not wrap it.
+    monkeypatch.setenv("COLUMNS", "500")
     root = tmp_path / "data"
     root.mkdir()
     folder = tmp_path / "[bold]draft"
