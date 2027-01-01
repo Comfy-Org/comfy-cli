@@ -48,7 +48,7 @@ from comfy_cli.cloud_project import CloudProjectOption
 from comfy_cli.env_checker import check_comfy_server_running
 from comfy_cli.host_port import report_usage_error
 from comfy_cli.host_port import resolve_host_port as _resolve_host_port
-from comfy_cli.http import ResponseTooLarge, authed_urlopen, plain_urlopen, read_capped
+from comfy_cli.http import USAGE_SOURCE_HEADERS, ResponseTooLarge, authed_urlopen, plain_urlopen, read_capped
 from comfy_cli.local_address import (
     add_local_headers,
     encode_path_prefix,
@@ -205,7 +205,7 @@ def _http_get_json(url: str, *, timeout: float = 10.0, deadline: float | None = 
     covers its siblings that are not ``OSError`` at all (``IncompleteRead``,
     ``BadStatusLine``).
     """
-    req = add_local_headers(urllib.request.Request(url))
+    req = add_local_headers(urllib.request.Request(url, headers=USAGE_SOURCE_HEADERS))
     try:
         with plain_urlopen(req, timeout=timeout) as resp:
             body = read_capped(resp, url) if deadline is None else _read_before_deadline(resp, url, deadline)
@@ -2612,7 +2612,10 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
     # 2. Remove from the pending queue (no-op if not pending).
     queue_body = json.dumps({"delete": [prompt_id]}).encode("utf-8")
     queue_req = urllib.request.Request(
-        f"{base}/queue", data=queue_body, method="POST", headers={"Content-Type": "application/json"}
+        f"{base}/queue",
+        data=queue_body,
+        method="POST",
+        headers={"Content-Type": "application/json", **USAGE_SOURCE_HEADERS},
     )
     queue_ok = True
     try:
@@ -2646,7 +2649,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
 
     interrupt_ok = True
     if is_running:
-        interrupt_req = urllib.request.Request(f"{base}/interrupt", method="POST")
+        interrupt_req = urllib.request.Request(f"{base}/interrupt", method="POST", headers=USAGE_SOURCE_HEADERS)
         try:
             with plain_urlopen(add_local_headers(interrupt_req), timeout=10) as resp:
                 _ = resp.read()

@@ -26,6 +26,12 @@ DEFAULT_HTTP_TIMEOUT = 30.0
 # capping a legitimately long transfer.
 DOWNLOAD_TIMEOUT = (10.0, 60.0)
 
+# Usage-source attribution, sent on every request to a Comfy-owned API (local
+# or cloud ComfyUI, the builder, deploy, the registry, sign-in) so the server
+# can tell CLI-originated traffic apart from the web UI (#468). Third-party
+# hosts (GitHub, PyPI, model hosts, pre-signed storage URLs) never get it.
+USAGE_SOURCE_HEADERS: Final[dict[str, str]] = {"Comfy-Usage-Source": "comfy-cli"}
+
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
 
 
@@ -386,7 +392,8 @@ def local_probe_status(url: str, *, headers: dict[str, str], timeout: float) -> 
     and a URL urllib cannot encode (``ValueError``) propagate for the caller to
     classify.
     """
-    request = urllib.request.Request(url, headers=headers)
+    # The usage header is not a credential, so it does not turn redirects off.
+    request = urllib.request.Request(url, headers={**USAGE_SOURCE_HEADERS, **headers})
     opener = no_redirect_urlopen if headers else plain_urlopen
     try:
         with opener(request, timeout=timeout) as response:
@@ -469,7 +476,7 @@ def build_authed_request(
     single ``is_cloud`` gate every other call site goes through, so a local
     Target can't carry a stray credential into this path either.
     """
-    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    req = urllib.request.Request(url, data=data, method=method, headers={**USAGE_SOURCE_HEADERS, **(headers or {})})
     for k, v in target_auth_headers(target).items():
         req.add_header(k, v)
     if content_type:
@@ -601,7 +608,7 @@ def request_json(
         assert_safe_url(url)
     data = encode_json_body(body) if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
-    for k, v in (headers or {}).items():
+    for k, v in {**USAGE_SOURCE_HEADERS, **(headers or {})}.items():
         req.add_header(k, v)
     for k, v in auth_headers.items():
         req.add_header(k, v)
