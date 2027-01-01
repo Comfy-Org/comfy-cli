@@ -1,10 +1,11 @@
 import os
+import ssl
 import sys
+import urllib.error
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import requests
 
 from comfy_cli.env_checker import EnvChecker, check_comfy_server_running, format_python_version
 
@@ -32,53 +33,57 @@ class TestFormatPythonVersion:
         assert "bold red" in result
 
 
+_PROBE = "comfy_cli.http.local_probe_status"
+
+
 class TestCheckComfyServerRunning:
-    @patch("requests.get")
-    def test_server_running(self, mock_get):
-        mock_get.return_value.status_code = 200
+    @patch(_PROBE, return_value=200)
+    def test_server_running(self, mock_probe):
         assert check_comfy_server_running() is True
 
-    @patch("requests.get")
-    def test_server_not_running(self, mock_get):
-        mock_get.side_effect = requests.exceptions.ConnectionError()
+    @patch(_PROBE, side_effect=urllib.error.URLError(ConnectionRefusedError()))
+    def test_server_not_running(self, mock_probe):
         assert check_comfy_server_running() is False
 
-    @patch("requests.get")
-    def test_non_200_status(self, mock_get):
-        mock_get.return_value.status_code = 500
+    @patch(_PROBE, side_effect=urllib.error.URLError(ssl.SSLCertVerificationError("certificate verify failed")))
+    def test_tls_failure_reads_as_not_running_without_raising(self, mock_probe):
         assert check_comfy_server_running() is False
 
-    @patch("requests.get")
-    def test_custom_port_and_host(self, mock_get):
-        mock_get.return_value.status_code = 200
+    @patch(_PROBE, side_effect=UnicodeEncodeError("ascii", "caf\u00e9", 3, 4, "ordinal not in range"))
+    def test_unencodable_url_reads_as_not_running_without_raising(self, mock_probe):
+        assert check_comfy_server_running() is False
+
+    @patch(_PROBE, return_value=500)
+    def test_non_200_status(self, mock_probe):
+        assert check_comfy_server_running() is False
+
+    @patch(_PROBE, return_value=200)
+    def test_custom_port_and_host(self, mock_probe):
         check_comfy_server_running(port=9999, host="0.0.0.0")
-        mock_get.assert_called_once()
-        assert mock_get.call_args.args == ("http://0.0.0.0:9999/history",)
+        mock_probe.assert_called_once()
+        assert mock_probe.call_args.args == ("http://0.0.0.0:9999/history",)
         # Pin the default timeout — a silent change to this value would
         # alter user-visible "is the server up?" behaviour on slow hosts.
-        assert mock_get.call_args.kwargs["timeout"] == 5.0
+        assert mock_probe.call_args.kwargs["timeout"] == 5.0
 
-    @patch("requests.get")
-    def test_caller_can_override_timeout(self, mock_get):
-        mock_get.return_value.status_code = 200
+    @patch(_PROBE, return_value=200)
+    def test_caller_can_override_timeout(self, mock_probe):
         check_comfy_server_running(port=8188, host="127.0.0.1", timeout=42)
-        assert mock_get.call_args.kwargs["timeout"] == 42
+        assert mock_probe.call_args.kwargs["timeout"] == 42
 
-    @patch("requests.get")
-    def test_bare_ipv6_host_is_bracketed_in_probe_url(self, mock_get):
+    @patch(_PROBE, return_value=200)
+    def test_bare_ipv6_host_is_bracketed_in_probe_url(self, mock_probe):
         # A bare IPv6 literal must be bracketed or the probe URL is malformed
         # (``http://::1:8189/history``) and the server always reads as "down".
-        mock_get.return_value.status_code = 200
         check_comfy_server_running(port=8189, host="::1")
-        assert mock_get.call_args.args == ("http://[::1]:8189/history",)
+        assert mock_probe.call_args.args == ("http://[::1]:8189/history",)
 
-    @patch("requests.get")
-    def test_already_bracketed_ipv6_host_is_not_double_bracketed(self, mock_get):
+    @patch(_PROBE, return_value=200)
+    def test_already_bracketed_ipv6_host_is_not_double_bracketed(self, mock_probe):
         # Callers that pre-bracket (e.g. host_port.resolve_host_port) must not
         # yield ``http://[[::1]]:8189``.
-        mock_get.return_value.status_code = 200
         check_comfy_server_running(port=8189, host="[::1]")
-        assert mock_get.call_args.args == ("http://[::1]:8189/history",)
+        assert mock_probe.call_args.args == ("http://[::1]:8189/history",)
 
 
 class TestEnvChecker:

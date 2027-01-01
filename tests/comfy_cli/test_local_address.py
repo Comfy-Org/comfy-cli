@@ -485,15 +485,12 @@ def test_run_websocket_follows_the_env_scheme_and_prefix(monkeypatch):
 
 def test_server_probe_follows_the_env_scheme_and_prefix(monkeypatch):
     # `comfy jobs` gates on this probe, so it must reach the proxy URL too.
-    import requests
-
     from comfy_cli.env_checker import check_comfy_server_running
 
     monkeypatch.setenv(ENV_LOCAL_URL, "https://proxy.test:8443/comfyui")
-    resp = MagicMock(status_code=200)
-    with patch.object(requests, "get", return_value=resp) as get:
+    with patch("comfy_cli.http.local_probe_status", return_value=200) as probe:
         assert check_comfy_server_running(8443, "proxy.test") is True
-    assert get.call_args[0][0] == "https://proxy.test:8443/comfyui/history"
+    assert probe.call_args[0][0] == "https://proxy.test:8443/comfyui/history"
 
 
 def test_resolve_invalid_env_warning_omits_query_and_fragment(capsys):

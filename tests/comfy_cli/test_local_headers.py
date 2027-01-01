@@ -107,10 +107,9 @@ def test_server_probe_sends_the_headers(monkeypatch):
     from comfy_cli import env_checker
 
     monkeypatch.setenv(ENV_LOCAL_HEADERS, json.dumps({"X-Api-Key": "k"}))
-    resp = MagicMock(status_code=200)
-    with patch("requests.get", return_value=resp) as get:
+    with patch("comfy_cli.http.local_probe_status", return_value=200) as probe:
         assert env_checker.check_comfy_server_running(8188, "127.0.0.1")
-    assert get.call_args.kwargs["headers"] == {"X-Api-Key": "k"}
+    assert probe.call_args.kwargs["headers"] == {"X-Api-Key": "k"}
 
 
 def test_run_websocket_sends_the_headers(monkeypatch):
@@ -389,27 +388,53 @@ def test_urllib_redirect_drops_the_headers():
 
 
 @pytest.mark.parametrize("probe", ["env_checker", "job_watcher"])
-def test_requests_probes_do_not_follow_redirects_with_headers(monkeypatch, probe):
-    from comfy_cli import env_checker
+def test_probes_do_not_follow_redirects_with_headers(monkeypatch, probe):
+    from comfy_cli import env_checker, http
     from comfy_cli.command import job_watcher
 
     monkeypatch.setenv(ENV_LOCAL_HEADERS, _KEY)
-    with patch("requests.get", return_value=MagicMock(status_code=200)) as get:
+    resp = MagicMock(status=200)
+    resp.__enter__.return_value = resp
+    with (
+        patch.object(http, "no_redirect_urlopen", return_value=resp) as no_redirect,
+        patch.object(http, "plain_urlopen") as plain,
+    ):
         if probe == "env_checker":
             env_checker.check_comfy_server_running(8188, "127.0.0.1")
         else:
             job_watcher._probe_local_server("127.0.0.1", 8188)
-    assert get.call_args.kwargs["allow_redirects"] is False
-    assert get.call_args.kwargs["headers"] == {"X-Api-Key": "s3cret"}
+    plain.assert_not_called()
+    request = no_redirect.call_args.args[0]
+    assert request.get_header("X-api-key") == "s3cret"
 
 
-def test_requests_probe_without_headers_keeps_following_redirects(monkeypatch):
-    from comfy_cli import env_checker
+def test_probe_without_headers_keeps_following_redirects(monkeypatch):
+    from comfy_cli import env_checker, http
 
     monkeypatch.delenv(ENV_LOCAL_HEADERS, raising=False)
-    with patch("requests.get", return_value=MagicMock(status_code=200)) as get:
-        env_checker.check_comfy_server_running(8188, "127.0.0.1")
-    assert get.call_args.kwargs["allow_redirects"] is True
+    resp = MagicMock(status=200)
+    resp.__enter__.return_value = resp
+    with (
+        patch.object(http, "plain_urlopen", return_value=resp) as plain,
+        patch.object(http, "no_redirect_urlopen") as no_redirect,
+    ):
+        assert env_checker.check_comfy_server_running(8188, "127.0.0.1")
+    no_redirect.assert_not_called()
+    assert plain.call_args.args[0].full_url == "http://127.0.0.1:8188/history"
+
+
+def test_refused_redirect_reads_as_its_status(monkeypatch):
+    # With a header attached the opener refuses a 30x; the probe reports the
+    # 3xx rather than raising, so the server reads as not alive.
+    import urllib.error
+
+    from comfy_cli import http
+
+    def refuse(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 302, "Found", {}, None)
+
+    monkeypatch.setattr(http, "no_redirect_urlopen", refuse)
+    assert http.local_probe_status("http://127.0.0.1:8188/history", headers={"X": "y"}, timeout=1) == 302
 
 
 class _Resp:
