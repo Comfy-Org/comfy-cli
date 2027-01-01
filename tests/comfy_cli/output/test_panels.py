@@ -289,3 +289,26 @@ def test_auth_empty_panel_shows_supported_and_hint():
     assert "Supported:" in out
     assert "comfy-cloud · civitai" in out
     assert "/tmp/x.json" in out
+
+
+def test_cloud_status_message_url_stays_one_hyperlink_when_folded():
+    """A subscribe link wider than the panel folds, but stays one clickable target."""
+    import io
+
+    from rich.console import Console
+
+    from comfy_cli.cloud import billing
+    from comfy_cli.output.panels import _linked_text, cloud_status_panel
+
+    url = billing.subscribe_link("https://cloud.comfy.org/billing")
+    message = billing.unconfirmed_message("https://cloud.comfy.org/billing")
+
+    text = _linked_text(message, style="yellow")
+    links = [span.style for span in text.spans if "link" in str(span.style)]
+    assert links == [f"link {url}"]  # trailing "." excluded, all three utm params kept
+
+    buf = io.StringIO()
+    console = Console(file=buf, width=60, force_terminal=True, color_system="truecolor")
+    console.print(cloud_status_panel(payload={"message": message}, version="0.0.0"))
+    out = buf.getvalue()
+    assert "\x1b]8;" in out and url in out  # OSC 8 target carries the full URL
