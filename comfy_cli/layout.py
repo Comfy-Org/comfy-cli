@@ -471,21 +471,40 @@ def _row_span(band: list[tuple], anchor_x: float) -> tuple[float, float, float, 
     return row_left, row_top, row_right, row_bottom
 
 
-def cascade_pos(workflow: dict, size: list[float]) -> list[float]:
+def cascade_pos(workflow: dict, size: list[float], obstacles: list[dict] = ()) -> list[float]:
     """Default position for a single minted node: beside the last placed node (see
     `free_spot`), sliding down past any collision.
 
     Returns a POS (body top-left). `_bbox` is in occupied space, which sits TITLE_H
     above the pos of its topmost node, so the vertical alignment converts back.
+
+    `obstacles` are boxes to clear that are not nodes to line up with (a
+    subgraph's input and output panels).
     """
     nodes = [n for n in workflow.get("nodes") or [] if isinstance(n, dict)]
     wh = _pair(size) or DEFAULT_SIZE
     spot = free_spot(nodes, wh[0])
     if spot is None:
-        return list(ORIGIN)
+        if not obstacles:
+            return list(ORIGIN)
+        spot = (float(ORIGIN[0]), float(ORIGIN[1]))
     x, y = spot
-    offset = _clear_down([occupied(spot, wh)], [_rect(n) for n in nodes])
+    offset = _clear_down([occupied(spot, wh)], [_rect(n) for n in [*nodes, *obstacles]])
     return [x, y + offset]
+
+
+def boundary_boxes(definition: dict) -> list[dict]:
+    """A subgraph definition's input and output panels, as `cascade_pos` obstacles."""
+    boxes = []
+    for key in ("inputNode", "outputNode"):
+        panel = definition.get(key)
+        bounding = panel.get("bounding") if isinstance(panel, dict) else None
+        if not isinstance(bounding, (list, tuple)) or len(bounding) != 4:
+            continue
+        pos, size = _pair(bounding[:2]), _pair(bounding[2:])
+        if pos and size and all(map(math.isfinite, (*pos, *size))) and min(size) > 0:
+            boxes.append({"pos": pos, "size": size})
+    return boxes
 
 
 def rebase_template(existing_nodes: list, template: dict) -> None:

@@ -244,3 +244,114 @@ def test_write_target_is_scoped_by_path():
     assert workflow_ops.detect_conflict(add, delete)
     top = {k: v for k, v in add.items() if k != "path"}
     assert not workflow_ops.detect_conflict(add, top)
+
+
+def _two_readings() -> dict:
+    """`5:70` is both an interior instance of 5 and a root instance with that raw id."""
+    wf = _nested()
+    wf["nodes"].append({"id": "5:70", "type": "other", "pos": [0, 0], "inputs": [], "outputs": []})
+    wf["definitions"]["subgraphs"].append(
+        {"id": "other", "name": "Other", "inputs": [], "outputs": [], "nodes": [], "links": []}
+    )
+    return wf
+
+
+def test_ambiguous_path_is_refused_even_after_an_earlier_delete(tmp_path, capsys):
+    before = _two_readings()
+    env, after = _apply(
+        tmp_path,
+        capsys,
+        before,
+        [{"op": "delete_node", "node": 5}, {"op": "add_node", "class_type": "StringSource", "path": "5:70"}],
+    )
+    assert env["ok"] is False, env
+    assert env["error"]["code"] == "workflow_node_address_ambiguous"
+    assert after == before
+
+
+def test_ambiguity_is_found_under_a_template_id_head():
+    wf = _nested()
+    wf["nodes"][0]["id"] = "insert:abc:root:node:5"
+    _, op = workflow_ops.add_node(copy.deepcopy(wf), _graph(), "StringSource", path="5:70")
+    assert op["path"] == ["insert:abc:root:node:5", "70"]
+    wf["nodes"].append({"id": "insert:abc:root:node:5:70", "type": "other"})
+    with pytest.raises(workflow_ops.node_address.AmbiguousNodeAddress):
+        workflow_ops.add_node(wf, _graph(), "StringSource", path="5:70")
+
+
+@pytest.mark.parametrize("path", ["70", ["70"]])
+def test_an_earlier_delete_cannot_redirect_the_path(tmp_path, capsys, path):
+    """Literal 70 and an inserted 70: the path means the literal one, or nothing."""
+    before = _workflow()
+    before["nodes"].append({"id": "insert:abc:root:node:70", "type": "other", "inputs": [], "outputs": []})
+    before["definitions"]["subgraphs"].append({"id": "other", "name": "Other", "nodes": [], "links": []})
+    env, after = _apply(
+        tmp_path,
+        capsys,
+        before,
+        [{"op": "delete_node", "node": 70}, {"op": "add_node", "class_type": "StringSource", "path": path}],
+    )
+    assert env["ok"] is False, env
+    assert after == before
+
+
+def test_summary_receipt_reports_the_interior_address(tmp_path, capsys):
+    specs = [
+        {"op": "add_node", "class_type": "StringSource", "path": "70", "as": "s"},
+        {"op": "add_node", "class_type": "StringSource", "as": "t"},
+    ]
+    env, _ = _apply(tmp_path, capsys, _workflow(), specs, "--ack", "summary")
+    assert env["data"]["nodes_added"] == [env["data"]["aliases"]["s"], env["data"]["aliases"]["t"]]
+    assert env["data"]["aliases"]["s"].startswith("70:")
+
+
+@pytest.mark.parametrize("path", [[], "", "70", 70, None, [70], [""]])
+def test_replay_refuses_a_malformed_path(path):
+    _, op = workflow_ops.add_node(_workflow(), _graph(), "StringSource", path="70")
+    target = _workflow()
+    with pytest.raises(ValueError, match="malformed_op"):
+        workflow_ops.apply_op(target, {**op, "path": path}, None)
+    assert target == _workflow()
+
+
+def test_replay_refuses_a_mismatched_node_id():
+    _, op = workflow_ops.add_node(_workflow(), _graph(), "StringSource", path="70")
+    with pytest.raises(ValueError, match="malformed_op"):
+        workflow_ops.apply_op(_workflow(), {**op, "node_id": 1}, None)
+
+
+def test_concurrent_interior_adds_converge():
+    base = _workflow()
+    _sg(base)["node_order"] = [2005, 2011, 2012]
+    _, a = workflow_ops.add_node(copy.deepcopy(base), _graph(), "StringSource", path="70", actor="a")
+    _, b = workflow_ops.add_node(copy.deepcopy(base), _graph(), "StringSource", path="70", actor="b")
+    ab, ba = copy.deepcopy(base), copy.deepcopy(base)
+    for op in (a, b):
+        workflow_ops.apply_op(ab, op, None)
+    for op in (b, a):
+        workflow_ops.apply_op(ba, op, None)
+    assert not workflow_ops.detect_conflict(a, b)
+    assert workflow_ops.canonical(ab) == workflow_ops.canonical(ba)
+
+
+def test_deleting_an_enclosing_instance_conflicts_with_the_add():
+    wf = _nested()
+    _, add = workflow_ops.add_node(copy.deepcopy(wf), _graph(), "StringSource", path="5:70")
+    _, inner = workflow_ops.delete_node(copy.deepcopy(wf), _graph(), "5:70")
+    _, outer = workflow_ops.delete_node(copy.deepcopy(wf), _graph(), 5)
+    for delete in (inner, outer):
+        assert workflow_ops.detect_conflict(add, delete)
+        assert workflow_ops.detect_conflict(delete, add)
+    assert not workflow_ops.detect_conflict(add, {**outer, "node_id": 6})
+
+
+def test_default_position_clears_the_output_panel():
+    wf = _workflow()
+    for i, node in enumerate(_sg(wf)["nodes"]):
+        node.update(pos=[i * 400, 0], size=[300, 100])
+    panel = [1200, -40, 130, 300]
+    _sg(wf)["outputNode"] = {"id": -20, "bounding": panel}
+    _, op = workflow_ops.add_node(wf, _graph(), "StringSource", path="70")
+    x, y = op["pos"]
+    w, h = op["node"]["size"]
+    assert x + w <= panel[0] or x >= panel[0] + panel[2] or y >= panel[1] + panel[3] or y + h <= panel[1]

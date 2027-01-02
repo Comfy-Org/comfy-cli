@@ -2065,21 +2065,28 @@ instance to add into: an execution ID or its segments.
 ```
 
 `comfy workflow add-node --path 90` is the standalone form. The head of the
-path may be a template id, resolved as for every other node target. An alias
+path may be a template id, resolved as for every other node target. A batch
+resolves every `path` before its first edit, so an earlier delete cannot change
+which instance it means. An address with two readings is refused. An alias
 declared with `path` stands for the interior address (`90:<node_id>`), so later
 specs in the batch can wire, set or delete the node.
 
 **Minted op.** The op carries `path`, the resolved instance path as a non-empty
 list of strings. `node_id` stays the bare id inside the definition. Without
-`at`, the position is chosen beside the nodes of that definition.
+`at`, the position is chosen beside the nodes of that definition, clear of its
+input and output panels.
 
 **Write target.** `("node", path, node_id)`, the same register an interior
-`delete_node` claims.
+`delete_node` claims. Deleting an instance on the add's `path` also conflicts
+with it: the definition outlives the instance, so the result depends on order.
 
 **Replay.** The node is appended to the definition's `nodes` (and to its
 `node_order` when it has one). The document's `last_node_id` does not move. A
 missing instance, a definition that is now shared, or a node id the definition
-already holds is a no-op.
+already holds is a no-op. A `path` that is present but is not a non-empty list of
+strings, or a `node.id` that differs from `node_id`, is a `malformed_op`.
+`canonical` orders a definition's nodes and `node_order` by id, as it does the
+top-level nodes.
 
 **Refused at mint time.** A `path` that is null or malformed, that names no
 node, or that names a node that is not a subgraph; a definition used by more

@@ -1507,7 +1507,13 @@ def apply_cmd(
         payload = {
             "count": len(ops),
             "ops_by_kind": ops_by_kind,
-            "nodes_added": [op["node_id"] for op in ops if op["op"] == "add_node"],
+            # An interior add is reported by its address; its bare id names
+            # nothing at the top level.
+            "nodes_added": [
+                node_address.format_execution_id([*op["path"], op["node_id"]]) if op.get("path") else op["node_id"]
+                for op in ops
+                if op["op"] == "add_node"
+            ],
             "nodes_deleted": [op["node_id"] for op in ops if op["op"] == "delete_node"],
             "aliases": aliases,
             "base_version": base_version,
@@ -1553,7 +1559,7 @@ def apply_cmd(
             if kinds:
                 rprint(f"  [dim]{kinds}[/dim]")
             for alias, node_id in aliases.items():
-                rprint(f"  [dim]alias {alias} → {node_id}[/dim]")
+                rprint(f"  [dim]alias {sanitize_markup(alias)} → {sanitize_markup(node_id)}[/dim]")
     renderer.emit(payload, command="workflow apply", changed=not stdout)
 
 
