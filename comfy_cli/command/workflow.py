@@ -1517,31 +1517,48 @@ def _local_save(renderer, target, workflow_file: str, name: str, description: st
     info = None
     try:
         info = json.loads(raw)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         pass
-    # ComfyUI returns FileInfo.path as "workflows/<key>"; strip the prefix back
-    # to the id the other verbs use. Fall back to the key we sent.
-    stored_id = key
-    if isinstance(info, dict) and isinstance(info.get("path"), str):
-        stored = info["path"]
-        prefix = f"{_WORKFLOWS_DIR}/"
-        stored_id = stored[len(prefix) :] if stored.startswith(prefix) else stored
-
+    # Older servers return the relative path as a JSON string instead of FileInfo.
+    # Never attribute another file's metadata to the requested workflow.
+    stored = info.get("path") if isinstance(info, dict) else info
+    if isinstance(stored, str):
+        stored = stored.replace("\\", "/")
+    confirmed = stored in (key, f"{_WORKFLOWS_DIR}/{key}")
+    details = info if confirmed and isinstance(info, dict) else {}
     payload: dict[str, Any] = {
-        "workflow_id": stored_id,
-        "name": stored_id,
+        "workflow_id": key,
+        "name": key,
+        "confirmed": confirmed,
         "source": str(path),
-        "size": info.get("size") if isinstance(info, dict) else None,
-        "modified": info.get("modified") if isinstance(info, dict) else None,
+        "size": details.get("size"),
+        "modified": details.get("modified"),
     }
+    warnings: list[dict[str, str]] = []
+    if not confirmed:
+        warnings.append(
+            {
+                "code": "workflow_save_unconfirmed",
+                "message": (
+                    f"ComfyUI at {target.base_url} accepted the request but did not confirm the saved path;"
+                    f" check with `comfy --json workflow get --where local{_local_addr_flags(target)} --`"
+                    f" and supply this workflow ID as one argument after -- (JSON string): {json.dumps(key)}"
+                ),
+            }
+        )
     if description:
         # Local file-backed userdata has no metadata store for a description.
-        payload["warnings"] = [
+        warnings.append(
             {"code": "description_ignored", "message": "--description is ignored on the local path (no metadata store)"}
-        ]
+        )
+    if warnings:
+        payload["warnings"] = warnings
     if renderer.is_pretty():
-        rprint(f"[green]✓[/green] saved [dim]{stored_id}[/dim]")
-    renderer.emit(payload, command="workflow save", where="local", changed=True)
+        status = "[green]✓[/green] saved" if confirmed else "[yellow]?[/yellow] save unconfirmed"
+        rprint(f"{status} [dim]{sanitize_markup(key)}[/dim] on {sanitize_markup(target.base_url)}")
+        if not confirmed:
+            rprint(f"[yellow]warning:[/yellow] {sanitize_markup(warnings[0]['message'])}")
+    renderer.emit(payload, command="workflow save", where="local", changed=True if confirmed else None)
 
 
 def _local_delete(renderer, target, workflow_id: str) -> None:

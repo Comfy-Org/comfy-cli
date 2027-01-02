@@ -1,0 +1,1 @@
+- `comfy workflow save --where local` now checks that ComfyUI returned the requested file path, including on older servers. If the reply is unreadable or names a different file, the CLI reports `confirmed: false`, omits `changed`, and offers a `workflow get` command for that file on the same server.
