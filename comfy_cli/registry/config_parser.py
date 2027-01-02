@@ -119,7 +119,7 @@ def create_comfynode_config():
 
     # Write the TOML document to a file
     try:
-        with open("pyproject.toml", "w") as toml_file:
+        with open("pyproject.toml", "w", encoding="utf-8") as toml_file:
             toml_file.write(tomlkit.dumps(document))
     except OSError as e:
         raise Exception("Failed to write 'pyproject.toml'") from e
@@ -467,7 +467,7 @@ def initialize_project_config():
 
     create_comfynode_config()
 
-    with open("pyproject.toml") as file:
+    with open("pyproject.toml", encoding="utf-8") as file:
         document = tomlkit.parse(file.read())
 
     project = document.get("project", tomlkit.table())
@@ -520,7 +520,7 @@ def initialize_project_config():
 
     # Handle dependencies
     if os.path.exists("requirements.txt"):
-        with open("requirements.txt") as req_file:
+        with open("requirements.txt", encoding="utf-8-sig") as req_file:
             dependencies: list[str] = []
             for raw in req_file:
                 # Strip inline/full-line comments, then skip pip-requirements-file
@@ -541,7 +541,7 @@ def initialize_project_config():
 
     # Write the updated config to a new file in the current directory
     try:
-        with open("pyproject.toml", "w") as toml_file:
+        with open("pyproject.toml", "w", encoding="utf-8") as toml_file:
             toml_file.write(tomlkit.dumps(document))
         print("pyproject.toml has been created successfully in the current directory.")
     except OSError as e:

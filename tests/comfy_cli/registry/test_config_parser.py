@@ -1200,6 +1200,68 @@ def test_initialize_project_config_without_git_repository(tmp_path, monkeypatch,
     assert "not required to publish" in out
 
 
+def test_initialize_project_config_writes_utf8_under_a_legacy_locale(tmp_path, monkeypatch):
+    """`comfy node init` writes the UTF-8 that `extract_node_configuration` reads.
+
+    On Windows with UTF-8 mode off, ``open()`` without an encoding uses the ANSI
+    code page (cp1252 on a Western install). That default is mocked here, since
+    the test machine's locale is usually UTF-8. A folder name with ``ó`` was
+    saved as cp1252 and could not be parsed back by `comfy node publish`; one
+    with ``ノード`` raised ``UnicodeEncodeError`` after the scaffold was written.
+    """
+    import builtins
+
+    from comfy_cli.registry import config_parser
+
+    def cp1252_default_open(file, mode="r", *args, **kwargs):
+        if "b" not in mode:
+            kwargs.setdefault("encoding", "cp1252")
+        return builtins.open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(config_parser, "open", cp1252_default_open, raising=False)
+
+    target = tmp_path / "ComfyUI-Nó-ノード"
+    target.mkdir()
+    monkeypatch.chdir(target)
+
+    initialize_project_config()
+
+    data = tomlkit.parse((target / "pyproject.toml").read_bytes().decode("utf-8"))
+    assert data["tool"]["comfy"]["DisplayName"] == "ComfyUI-Nó-ノード"
+    config = extract_node_configuration(str(target / "pyproject.toml"))
+    assert config is not None
+    assert config.tool_comfy.display_name == "ComfyUI-Nó-ノード"
+
+
+def test_initialize_project_config_reads_utf8_bom_requirements_under_a_legacy_locale(tmp_path, monkeypatch):
+    """A UTF-8 requirements.txt, BOM included, is read the same on every platform.
+
+    Without an encoding, ``open()`` on Windows uses the ANSI code page, which
+    glued the BOM bytes to the first package name and raised
+    ``UnicodeDecodeError`` on a byte such as 0x81 in a comment.
+    """
+    import builtins
+
+    from comfy_cli.registry import config_parser
+
+    def cp1252_default_open(file, mode="r", *args, **kwargs):
+        if "b" not in mode:
+            kwargs.setdefault("encoding", "cp1252")
+        return builtins.open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(config_parser, "open", cp1252_default_open, raising=False)
+
+    monkeypatch.chdir(tmp_path)
+    _init_git_repo_with_reqs(tmp_path, "")
+    requirements = "\ufeff# Área de dependências\nfoo>=1.0  # não Á\nbar\n"
+    (tmp_path / "requirements.txt").write_bytes(requirements.encode("utf-8"))
+
+    initialize_project_config()
+
+    data = tomlkit.parse((tmp_path / "pyproject.toml").read_bytes().decode("utf-8"))
+    assert [str(d) for d in data["project"]["dependencies"]] == ["foo>=1.0", "bar"]
+
+
 def test_initialize_project_config_git_repo_without_origin(tmp_path, monkeypatch, capsys):
     target = tmp_path / "ComfyUI-NoRemote"
     target.mkdir()
