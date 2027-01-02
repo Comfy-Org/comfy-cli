@@ -160,12 +160,15 @@ def execute(
     verified = False
     if not skip_verify:
         console.print()
-        verified = _do_verify(console, where)
+        # Probe the key the user just passed, not whichever credential
+        # precedence happens to pick: an env credential or a live session
+        # outranks a stored key, so a mistyped --api-key went untested.
+        verified = _do_verify(console, where, api_key=api_key.strip() if api_key else None)
 
     # ------------------------------------------------------------------
     # Done
     # ------------------------------------------------------------------
-    _print_done(console, where)
+    _print_done(console, where, check_failed=not skip_verify and not verified)
 
     # JSON envelope for agents
     renderer.emit(
@@ -614,7 +617,7 @@ def _pretty_target(kind: str) -> str:
     }.get(kind, kind)
 
 
-def _do_verify(console, where: str) -> bool:
+def _do_verify(console, where: str, *, api_key: str | None = None) -> bool:
     """Quick connectivity check. Returns True only if the check passed."""
     from comfy_cli.output.branding import BRAND_ACCENT
 
@@ -633,20 +636,33 @@ def _do_verify(console, where: str) -> bool:
         pprint(f"  [bold green]✓[/bold green] Deployment reachable, Release catalogue {catalog.coverage}")
         return True
     if where == "cloud":
-        return _verify_cloud(console)
+        return _verify_cloud(console, api_key=api_key)
     return _verify_local(console)
 
 
-def _verify_cloud(console) -> bool:
-    """Check cloud auth + count available nodes. True if Cloud accepted the credential."""
+def _verify_cloud(console, *, api_key: str | None = None) -> bool:
+    """Check cloud auth + count available nodes. True only if Cloud accepted the credential.
+
+    With ``api_key`` the probe sends that key, and setup says so when another
+    credential (env var or signed-in session) will be used ahead of it.
+    """
+    import dataclasses
+
     from comfy_cli.comfy_client import Client, CloudProjectRefused, HTTPError, Unauthenticated
+    from comfy_cli.command._cloud_errors import insufficient_scope_error
+    from comfy_cli.output.sanitize import sanitize_markup
     from comfy_cli.target import resolve_target
 
     try:
         target = resolve_target(where="cloud")
+        if api_key:
+            if target.api_key != api_key:
+                _warn_outranked_key(target)
+            target = dataclasses.replace(target, api_key=api_key, auth_token=None)
         client = Client(target)
+        # A made-up job id: an accepted credential gets "missing", which
+        # get_job_status returns rather than raises.
         client.get_job_status("00000000-0000-0000-0000-000000000000")
-        # If we get here (even 404), the cloud is reachable
         pprint("  [bold green]✓[/bold green] Cloud reachable")
     except Unauthenticated:
         pprint("  [bold red]✗[/bold red] Not authenticated — run [cyan]comfy cloud login[/cyan]")
@@ -656,24 +672,44 @@ def _verify_cloud(console) -> bool:
         # project is a refusal, not "reachable", and a 403 on it is about the
         # project, not the credential.
         from comfy_cli.command._cloud_errors import cloud_project_refused_error
-        from comfy_cli.output.sanitize import sanitize_markup
 
         err = cloud_project_refused_error(exc.project_id, exc.reason, exc.server_message, {"status": exc.status})
         pprint(f"  [bold red]✗[/bold red] {sanitize_markup(err['message'])} — {sanitize_markup(err['hint'])}")
         return False
     except HTTPError as exc:
-        if exc.status in (401, 403):
+        if exc.status == 401:
             # A stored-but-refused key used to print "Cloud reachable" here,
             # so a mistyped or revoked key passed setup silently.
             pprint(
-                f"  [bold red]✗[/bold red] Comfy Cloud refused the credential ({exc.status}) — "
+                "  [bold red]✗[/bold red] Comfy Cloud refused the credential (401) — "
                 "check the API key, or run [cyan]comfy cloud login[/cyan]"
             )
             return False
-        # Any other HTTP answer (e.g. 404 on the probe id) means we connected.
-        pprint("  [bold green]✓[/bold green] Cloud reachable")
+        if exc.status == 403:
+            # A 403 is not a bad key: a missing OAuth scope, a plan or a
+            # workspace limit answer the same status. Say what Cloud said.
+            scope = insufficient_scope_error(403, exc.body, {"WWW-Authenticate": list(exc.www_authenticate)})
+            if scope is not None:
+                pprint(f"  [bold red]✗[/bold red] {scope['message']} — {scope['hint']}")
+            else:
+                reason = sanitize_markup((exc.message or "")[:200]) or "no reason given"
+                pprint(f"  [bold red]✗[/bold red] Comfy Cloud refused access (403): {reason}")
+            return False
+        # Nothing else shows the credential was accepted: 429 and 5xx after
+        # retries, a refused redirect, 402, 407. Do not report "reachable".
+        pprint(
+            f"  [bold red]✗[/bold red] Cloud verification failed (HTTP {exc.status}) — try [cyan]comfy setup[/cyan] again"
+        )
+        return False
     except Exception as exc:  # noqa: BLE001
-        pprint(f"  [bold red]✗[/bold red] Could not reach Comfy Cloud ({type(exc).__name__})")
+        # Keep the reason: a malformed project id or an unsafe COMFY_CLOUD_URL
+        # is a local fix, not a network outage.
+        detail = sanitize_markup(str(exc)[:200])
+        pprint(
+            f"  [bold red]✗[/bold red] Could not verify Comfy Cloud ({type(exc).__name__}"
+            + (f": {detail}" if detail else "")
+            + ")"
+        )
         return False
 
     # Count nodes
@@ -682,11 +718,20 @@ def _verify_cloud(console) -> bool:
         import subprocess
         import sys
 
+        env = None
+        if api_key:
+            import os
+
+            # Count with the key just checked: an env API key outranks the
+            # session and the stored key, and the bearer var outranks it.
+            env = {k: v for k, v in os.environ.items() if k != "COMFY_CLOUD_AUTH_TOKEN"}
+            env["COMFY_CLOUD_API_KEY"] = api_key
         result = subprocess.run(
             [sys.executable, "-m", "comfy_cli", "--where", "cloud", "--json", "nodes", "ls", "--limit", "1"],
             capture_output=True,
             text=True,
             timeout=15,
+            env=env,
         )
         if result.returncode == 0:
             data = json.loads(result.stdout)
@@ -695,6 +740,24 @@ def _verify_cloud(console) -> bool:
     except Exception:
         pass
     return True
+
+
+def _warn_outranked_key(target) -> None:
+    """Say which credential later commands will use instead of the key just saved."""
+    from comfy_cli.credentials import resolve_cloud_credential
+
+    try:
+        cred = resolve_cloud_credential(purpose="cloud", base_url=target.base_url, refresh=False, allow_clear=False)
+    except Exception:  # noqa: BLE001 — a warning must never fail setup
+        cred = None
+    source = cred.source if cred is not None else ""
+    if source.startswith("env:"):
+        who, fix = f"the {source[4:]} env var", f"unset {source[4:]}"
+    elif source == "session":
+        who, fix = "your signed-in session", "run [cyan]comfy cloud logout[/cyan]"
+    else:
+        who, fix = "another credential", "run [cyan]comfy cloud whoami[/cyan] to see which"
+    pprint(f"  [yellow]⚠[/yellow] Checking the key you passed, but commands will use {who} ahead of it — {fix}")
 
 
 def _verify_local(console) -> bool:
@@ -712,8 +775,8 @@ def _verify_local(console) -> bool:
     return False
 
 
-def _print_done(console, where: str) -> None:
-    """Final success screen with next steps."""
+def _print_done(console, where: str, *, check_failed: bool = False) -> None:
+    """Final screen with next steps; says so when the connection check failed."""
     from rich.console import Group
     from rich.panel import Panel
     from rich.rule import Rule
@@ -728,7 +791,10 @@ def _print_done(console, where: str) -> None:
 
     console.print()
 
-    header = gradient_text("You're all set!", bold=True)
+    if check_failed:
+        header = Text("Setup saved, but the connection check failed (see above)", style="bold yellow")
+    else:
+        header = gradient_text("You're all set!", bold=True)
 
     if where == "cloud" or where.startswith("deployment:"):
         next_steps = Text.assemble(

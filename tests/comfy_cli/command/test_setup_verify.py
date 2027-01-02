@@ -41,13 +41,38 @@ def cloud(monkeypatch):
     return use
 
 
-@pytest.mark.parametrize("status", [401, 403])
-def test_refused_credential_is_not_verified(cloud, status):
-    printed = cloud(comfy_client.HTTPError(status, "refused"))
+def test_refused_credential_is_not_verified(cloud):
+    printed = cloud(comfy_client.HTTPError(401, "refused"))
     assert setup_inner._verify_cloud(None) is False
     text = "\n".join(printed)
     assert "refused the credential" in text
     assert "Cloud reachable" not in text
+
+
+def test_403_is_a_refusal_with_the_server_reason_not_a_bad_key(cloud):
+    # A plan or workspace limit answers 403 too; re-entering the key cannot fix it.
+    printed = cloud(comfy_client.HTTPError(403, "[b]workspace[/b] suspended\x1b[2J"))
+    assert setup_inner._verify_cloud(None) is False
+    text = "\n".join(printed)
+    assert "refused access (403)" in text
+    assert "check the API key" not in text
+    assert "\\[b]workspace" in text
+    assert "\x1b" not in text
+
+
+def test_403_insufficient_scope_says_re_authorize(cloud):
+    printed = cloud(
+        comfy_client.HTTPError(
+            403,
+            "insufficient_scope",
+            "insufficient_scope: comfy:jobs",
+            www_authenticate=('Bearer error="insufficient_scope", scope="comfy:jobs"',),
+        )
+    )
+    assert setup_inner._verify_cloud(None) is False
+    text = "\n".join(printed)
+    assert "predates a permission change" in text
+    assert "check the API key" not in text
 
 
 def test_unreachable_cloud_is_not_verified(cloud):
@@ -56,10 +81,125 @@ def test_unreachable_cloud_is_not_verified(cloud):
     assert "Cloud reachable" not in "\n".join(printed)
 
 
-def test_other_http_answer_means_connected(cloud):
-    printed = cloud(comfy_client.HTTPError(404, "no such job"))
-    assert setup_inner._verify_cloud(None) is True
-    assert "Cloud reachable" in "\n".join(printed)
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (302, False),
+        (401, False),
+        (402, False),
+        (403, False),
+        (404, True),
+        (407, False),
+        (429, False),
+        (500, False),
+        (503, False),
+    ],
+)
+def test_only_an_accepted_credential_is_verified(monkeypatch, status, expected):
+    # Through the real Client.get_job_status: a 404 on the made-up job id is
+    # "missing" (accepted credential); nothing else proves Cloud accepted it.
+    import subprocess
+    from types import SimpleNamespace
+
+    target = SimpleNamespace(is_cloud=True, api_key="test", auth_token=None, jobs_path="/jobs")
+    monkeypatch.setattr("comfy_cli.target.resolve_target", lambda **kw: target)
+
+    def fail(self, method, path, **kw):
+        raise comfy_client.HTTPError(status, "probe")
+
+    monkeypatch.setattr(comfy_client.Client, "_request", fail)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1))
+    messages: list[str] = []
+    monkeypatch.setattr(setup_inner, "pprint", lambda *a, **_k: messages.append(" ".join(map(str, a))))
+    assert setup_inner._verify_cloud(None) is expected
+    assert any("Cloud reachable" in line for line in messages) is expected
+
+
+def test_local_config_error_keeps_its_reason(monkeypatch):
+    import typer
+
+    printed: list[str] = []
+    monkeypatch.setattr(setup_inner, "pprint", lambda *a, **_k: printed.append(" ".join(map(str, a))))
+
+    def bad(**_k):
+        raise typer.BadParameter("COMFY_CLOUD_PROJECT_ID is not a valid id")
+
+    monkeypatch.setattr("comfy_cli.target.resolve_target", bad)
+    assert setup_inner._verify_cloud(None) is False
+    text = "\n".join(printed)
+    assert "COMFY_CLOUD_PROJECT_ID is not a valid id" in text
+
+
+def _probe_capture(monkeypatch, active):
+    """resolve_target returns ``active``; record the Target the probe used."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from comfy_cli.target import Target
+
+    seen: dict = {}
+
+    class _Client:
+        def __init__(self, target):
+            seen["target"] = target
+
+        def get_job_status(self, _pid, **_kw):
+            return {"status": "missing"}
+
+    monkeypatch.setattr("comfy_cli.target.resolve_target", lambda **_k: active)
+    monkeypatch.setattr(comfy_client, "Client", _Client)
+
+    def run(*a, **kw):
+        seen["env"] = kw.get("env")
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    printed: list[str] = []
+    monkeypatch.setattr(setup_inner, "pprint", lambda *a, **_k: printed.append(" ".join(map(str, a))))
+    return Target, seen, printed
+
+
+def test_supplied_key_is_the_one_probed_when_a_session_outranks_it(monkeypatch):
+    from types import SimpleNamespace
+
+    Target, seen, printed = _probe_capture(monkeypatch, None)
+    active = Target(kind="cloud", base_url="http://127.0.0.1:1", path_prefix="/api", jobs_path="jobs", auth_token="jwt")
+    monkeypatch.setattr("comfy_cli.target.resolve_target", lambda **_k: active)
+    monkeypatch.setattr(
+        "comfy_cli.credentials.resolve_cloud_credential",
+        lambda **_k: SimpleNamespace(kind="oauth", value="jwt", source="session"),
+    )
+    monkeypatch.setenv("COMFY_CLOUD_AUTH_TOKEN", "env-jwt")
+    assert setup_inner._verify_cloud(None, api_key="typed-key") is True
+    assert seen["target"].api_key == "typed-key"
+    assert seen["target"].auth_token is None
+    assert seen["env"]["COMFY_CLOUD_API_KEY"] == "typed-key"
+    assert "COMFY_CLOUD_AUTH_TOKEN" not in seen["env"]
+    text = "\n".join(printed)
+    assert "your signed-in session ahead of it" in text
+
+
+def test_no_outrank_warning_when_the_supplied_key_is_the_active_one(monkeypatch):
+    Target, seen, printed = _probe_capture(monkeypatch, None)
+    active = Target(kind="cloud", base_url="http://127.0.0.1:1", path_prefix="/api", jobs_path="jobs", api_key="k")
+    monkeypatch.setattr("comfy_cli.target.resolve_target", lambda **_k: active)
+    assert setup_inner._verify_cloud(None, api_key="k") is True
+    assert seen["target"].api_key == "k"
+    assert not any("ahead of it" in line for line in printed)
+
+
+def test_failed_check_changes_the_final_banner():
+    import io
+
+    from rich.console import Console
+
+    buf = io.StringIO()
+    setup_inner._print_done(Console(file=buf, width=120), "cloud", check_failed=True)
+    assert "connection check failed" in buf.getvalue()
+    assert "You're all set" not in buf.getvalue()
+    buf = io.StringIO()
+    setup_inner._print_done(Console(file=buf, width=120), "cloud")
+    assert "You're all set" in buf.getvalue()
 
 
 def test_unauthenticated_is_not_verified(cloud):
@@ -69,9 +209,9 @@ def test_unauthenticated_is_not_verified(cloud):
 
 def test_do_verify_returns_the_cloud_outcome(monkeypatch):
     monkeypatch.setattr(setup_inner, "pprint", lambda *a, **k: None)
-    monkeypatch.setattr(setup_inner, "_verify_cloud", lambda _c: False)
+    monkeypatch.setattr(setup_inner, "_verify_cloud", lambda _c, **_k: False)
     assert setup_inner._do_verify(None, "cloud") is False
-    monkeypatch.setattr(setup_inner, "_verify_cloud", lambda _c: True)
+    monkeypatch.setattr(setup_inner, "_verify_cloud", lambda _c, **_k: True)
     assert setup_inner._do_verify(None, "cloud") is True
 
 
