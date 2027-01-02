@@ -80,3 +80,24 @@ def test_do_verify_local_not_running_is_not_verified(monkeypatch):
     monkeypatch.setattr("comfy_cli.env_checker.check_comfy_server_running", lambda *_a: False)
     monkeypatch.setattr("comfy_cli.local_address.resolve_local_host_port", lambda *a, **k: ("127.0.0.1", 8188))
     assert setup_inner._do_verify(None, "local") is False
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [(404, "not_found"), (400, "project_id_invalid"), (403, "project_frozen")],
+)
+def test_refused_project_is_not_verified_and_names_the_project(cloud, status, reason):
+    printed = cloud(
+        comfy_client.CloudProjectRefused(
+            status, "refused", project_id="proj-stale", reason=reason, server_message="[no] such project"
+        )
+    )
+    assert setup_inner._verify_cloud(None) is False
+    text = "\n".join(printed)
+    assert "Cloud reachable" not in text
+    assert "proj-stale" in text
+    assert "comfy cloud project clear" in text
+    # A project refusal is not a credential problem.
+    assert "check the API key" not in text
+    # Server text is printed literally, not parsed as Rich markup.
+    assert "\\[no]" in text

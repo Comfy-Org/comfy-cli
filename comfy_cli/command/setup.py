@@ -639,7 +639,7 @@ def _do_verify(console, where: str) -> bool:
 
 def _verify_cloud(console) -> bool:
     """Check cloud auth + count available nodes. True if Cloud accepted the credential."""
-    from comfy_cli.comfy_client import Client, HTTPError, Unauthenticated
+    from comfy_cli.comfy_client import Client, CloudProjectRefused, HTTPError, Unauthenticated
     from comfy_cli.target import resolve_target
 
     try:
@@ -650,6 +650,17 @@ def _verify_cloud(console) -> bool:
         pprint("  [bold green]✓[/bold green] Cloud reachable")
     except Unauthenticated:
         pprint("  [bold red]✗[/bold red] Not authenticated — run [cyan]comfy cloud login[/cyan]")
+        return False
+    except CloudProjectRefused as exc:
+        # Before HTTPError, which it subclasses: a 404/400 on the selected
+        # project is a refusal, not "reachable", and a 403 on it is about the
+        # project, not the credential.
+        from rich.markup import escape
+
+        from comfy_cli.command._cloud_errors import cloud_project_refused_error
+
+        err = cloud_project_refused_error(exc.project_id, exc.reason, exc.server_message, {"status": exc.status})
+        pprint(f"  [bold red]✗[/bold red] {escape(err['message'])} — {escape(err['hint'])}")
         return False
     except HTTPError as exc:
         if exc.status in (401, 403):
