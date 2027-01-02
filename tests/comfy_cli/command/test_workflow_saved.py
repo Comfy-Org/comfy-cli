@@ -385,6 +385,23 @@ class TestLocalGet:
 
 
 class TestLocalSave:
+    def test_pretty_unconfirmed_names_literal_file(self, local_target, tmp_path, monkeypatch):
+        wf = tmp_path / "src.json"
+        wf.write_text(json.dumps(_LOCAL_WORKFLOW))
+        _patch_urlopen(monkeypatch, {"/userdata/": (b"\xff", 200)})
+        renderer = Renderer.resolve(
+            is_stdout_tty=True, env={}, caller=Caller(kind="user", agentic=False, source_env=None), json_flag=False
+        )
+        renderer.mode = OutputMode.PRETTY
+        set_renderer(renderer)
+        result = CliRunner().invoke(
+            workflow_cmd.app, ["save", str(wf), "--name", "[blue]draft", "--where", "local"], standalone_mode=False
+        )
+        assert result.exception is None
+        assert "save unconfirmed" in result.stdout
+        assert "[blue]draft.json" in result.stdout
+        assert "✓" not in result.stdout
+
     def test_posts_file_bytes_and_appends_json_ext(self, local_target, tmp_path, monkeypatch, capsys):
         monkeypatch.setenv("COMFY_WORKFLOW_SOURCE", "run_on_cloud")
         wf = tmp_path / "src.json"
@@ -409,23 +426,41 @@ class TestLocalSave:
         assert env["ok"] is True
         assert any(w["code"] == "description_ignored" for w in env["data"].get("warnings", []))
 
-    def test_unreadable_2xx_body_warns_save_unconfirmed(self, local_target, tmp_path, monkeypatch, capsys):
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            (b"<html>ok</html>", 200),
+            (b"\xff", 200),
+            {"path": ""},
+            {"path": "workflows/"},
+            {"path": "other.json", "size": 100},
+            "workflows/other.json",
+        ],
+    )
+    def test_unreadable_2xx_body_warns_save_unconfirmed(self, local_target, tmp_path, monkeypatch, capsys, reply):
         # A 2xx that is not FileInfo (proxy page, truncated reply) must not read as a clean save.
         wf = tmp_path / "src.json"
         wf.write_text(json.dumps(_LOCAL_WORKFLOW))
-        _patch_urlopen(monkeypatch, {"/userdata/": (b"<html>ok</html>", 200)})
+        _patch_urlopen(monkeypatch, {"/userdata/": reply})
         env = _run(["save", str(wf), "--name", "flux", "--where", "local"], capsys)
         assert env["ok"] is True
         codes = [w["code"] for w in env["data"]["warnings"]]
         assert codes == ["workflow_save_unconfirmed"]
-        assert "workflow list --where local" in env["data"]["warnings"][0]["message"]
+        assert "workflow get --where local" in env["data"]["warnings"][0]["message"]
+        assert "-- flux.json" in env["data"]["warnings"][0]["message"]
+        assert env["data"]["confirmed"] is False
+        assert env.get("changed") is None
+        assert env["data"]["size"] is None
         assert env["data"]["workflow_id"] == "flux.json"
 
-    def test_filinfo_body_has_no_unconfirmed_warning(self, local_target, tmp_path, monkeypatch, capsys):
+    @pytest.mark.parametrize("reply", [{"path": "workflows/flux.json", "size": 1}, "workflows/flux.json", "flux.json"])
+    def test_matching_path_confirms_save(self, local_target, tmp_path, monkeypatch, capsys, reply):
         wf = tmp_path / "src.json"
         wf.write_text(json.dumps(_LOCAL_WORKFLOW))
-        _patch_urlopen(monkeypatch, {"/userdata/": {"path": "workflows/flux.json", "size": 1}})
+        _patch_urlopen(monkeypatch, {"/userdata/": reply})
         env = _run(["save", str(wf), "--name", "flux", "--where", "local"], capsys)
+        assert env["data"]["confirmed"] is True
+        assert env["changed"] is True
         assert "warnings" not in env["data"]
 
     def test_invalid_json_file(self, local_target, tmp_path, monkeypatch, capsys):

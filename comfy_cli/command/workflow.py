@@ -1517,35 +1517,29 @@ def _local_save(renderer, target, workflow_file: str, name: str, description: st
     info = None
     try:
         info = json.loads(raw)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         pass
-    # ComfyUI returns FileInfo.path as "workflows/<key>"; strip the prefix back
-    # to the id the other verbs use. Fall back to the key we sent.
-    stored_id = key
-    if isinstance(info, dict) and isinstance(info.get("path"), str):
-        stored = info["path"]
-        prefix = f"{_WORKFLOWS_DIR}/"
-        stored_id = stored[len(prefix) :] if stored.startswith(prefix) else stored
-
+    # Older servers return the relative path as a JSON string instead of FileInfo.
+    # Never attribute another file's metadata to the requested workflow.
+    stored = info.get("path") if isinstance(info, dict) else info
+    confirmed = stored in (key, f"{_WORKFLOWS_DIR}/{key}")
+    details = info if confirmed and isinstance(info, dict) else {}
     payload: dict[str, Any] = {
-        "workflow_id": stored_id,
-        "name": stored_id,
+        "workflow_id": key,
+        "name": key,
+        "confirmed": confirmed,
         "source": str(path),
-        "size": info.get("size") if isinstance(info, dict) else None,
-        "modified": info.get("modified") if isinstance(info, dict) else None,
+        "size": details.get("size"),
+        "modified": details.get("modified"),
     }
     warnings: list[dict[str, str]] = []
-    # A 2xx whose body is not ComfyUI's FileInfo (a proxy page, an old server,
-    # a truncated reply) does not show the file was written. Say so instead of
-    # reporting a clean save, and name the check against the same server.
-    confirmed = isinstance(info, dict) and isinstance(info.get("path"), str)
     if not confirmed:
         warnings.append(
             {
                 "code": "workflow_save_unconfirmed",
                 "message": (
-                    f"ComfyUI at {target.base_url} accepted the save but did not return the stored file's details;"
-                    f" check with `comfy --json workflow list --where local{_local_addr_flags(target)}`"
+                    f"ComfyUI at {target.base_url} accepted the request but did not confirm the saved path;"
+                    f" check with `comfy --json workflow get --where local{_local_addr_flags(target)} -- {shlex.quote(key)}`"
                 ),
             }
         )
@@ -1557,11 +1551,11 @@ def _local_save(renderer, target, workflow_file: str, name: str, description: st
     if warnings:
         payload["warnings"] = warnings
     if renderer.is_pretty():
-        mark = "[green]✓[/green]" if confirmed else "[yellow]?[/yellow]"
-        rprint(f"{mark} saved [dim]{stored_id}[/dim] on {target.base_url}")
+        status = "[green]✓[/green] saved" if confirmed else "[yellow]?[/yellow] save unconfirmed"
+        rprint(f"{status} [dim]{sanitize_markup(key)}[/dim] on {sanitize_markup(target.base_url)}")
         if not confirmed:
-            rprint(f"[yellow]warning:[/yellow] {warnings[0]['message']}")
-    renderer.emit(payload, command="workflow save", where="local", changed=True)
+            rprint(f"[yellow]warning:[/yellow] {sanitize_markup(warnings[0]['message'])}")
+    renderer.emit(payload, command="workflow save", where="local", changed=True if confirmed else None)
 
 
 def _local_delete(renderer, target, workflow_id: str) -> None:
