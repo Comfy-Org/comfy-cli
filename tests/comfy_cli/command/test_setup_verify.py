@@ -255,3 +255,100 @@ def test_refused_project_message_cannot_drive_the_terminal(cloud):
     text = "\n".join(printed)
     assert "\x1b" not in text
     assert "proj-stale" in text
+
+
+def test_403_reason_comes_from_the_body(cloud):
+    # The real client puts the status text in `message` and the payload in `body`.
+    printed = cloud(comfy_client.HTTPError(403, "Forbidden", '{"error":{"message":"workspace suspended"}}'))
+    assert setup_inner._verify_cloud(None) is False
+    assert "workspace suspended" in "\n".join(printed)
+
+
+def test_header_error_never_prints_the_key(cloud):
+    key = "synthetic-key\nextra"
+    printed = cloud(ValueError(f"Invalid header value {key.encode()!r}"))
+    assert setup_inner._verify_cloud(None) is False
+    text = "\n".join(printed)
+    assert "synthetic-key" not in text
+    assert "extra" not in text
+    assert "invalid characters" in text
+
+
+def test_other_exception_prints_only_its_type(cloud):
+    printed = cloud(RuntimeError("token=secret-value in a url"))
+    assert setup_inner._verify_cloud(None) is False
+    text = "\n".join(printed)
+    assert "secret-value" not in text
+    assert "RuntimeError" in text
+
+
+def test_key_with_control_characters_is_not_saved(monkeypatch):
+    from comfy_cli.auth import store
+
+    saved = []
+    monkeypatch.setattr(store, "set", lambda *a: saved.append(a))
+    printed: list[str] = []
+    monkeypatch.setattr(setup_inner, "pprint", lambda *a, **_k: printed.append(" ".join(map(str, a))))
+    assert setup_inner._auth_api_key_direct("abc\ndef") is False
+    assert saved == []
+    assert "control characters" in "\n".join(printed)
+    assert "abc" not in "\n".join(printed)
+
+
+@pytest.mark.parametrize(
+    ("status", "skip", "passed"),
+    [
+        (404, False, True),
+        (429, False, False),
+        (500, False, False),
+        (401, False, False),
+        (403, False, False),
+        (None, True, False),
+    ],
+)
+def test_setup_emits_the_check_outcome_through_execute(monkeypatch, status, skip, passed):
+    """Drives `setup.execute`, not the helper: the emitted `verified`, the key
+    probed and the banner all follow the check's outcome."""
+    import subprocess
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from comfy_cli import config_manager, credentials, target, where
+
+    @dataclass
+    class Route:
+        is_cloud: bool = True
+        jobs_path: str = "/jobs"
+        api_key: str = "other"
+        auth_token: str = "dummy"
+        base_url: str = "http://127.0.0.1:1"
+
+    renderer = MagicMock()
+    monkeypatch.setattr(credentials, "resolve_cloud_credential", lambda **kw: None)
+    monkeypatch.setattr(setup_inner, "get_renderer", lambda: renderer)
+    for name in (
+        "_auth_api_key_direct",
+        "_do_project_dir",
+        "_do_preview",
+        "_do_consent",
+        "_print_welcome",
+        "_print_done",
+        "pprint",
+    ):
+        monkeypatch.setattr(setup_inner, name, MagicMock(return_value=True))
+    monkeypatch.setattr(config_manager, "ConfigManager", MagicMock())
+    monkeypatch.setattr(where, "get_global_flag", lambda: None)
+    monkeypatch.setattr(target, "resolve_target", lambda **kw: Route())
+    observed = []
+
+    def request(self, *a, **kw):
+        observed.append((self.target.api_key, self.target.auth_token))
+        raise comfy_client.HTTPError(status, "probe")
+
+    monkeypatch.setattr(comfy_client.Client, "_request", request)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1))
+    setup_inner.execute(where="cloud", api_key="dummy-input", non_interactive=True, skip_skills=True, skip_verify=skip)
+    assert observed == ([] if skip else [("dummy-input", None)])
+    assert renderer.emit.call_args.args[0]["verified"] is passed
+    assert setup_inner._print_done.call_args.kwargs["check_failed"] is (not skip and not passed)

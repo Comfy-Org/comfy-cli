@@ -306,6 +306,10 @@ def _auth_api_key_direct(key: str) -> bool:
     if not key.strip():
         pprint("  [bold red]✗[/bold red] Empty API key")
         return False
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in key.strip()):
+        # It would be stored, then fail header validation on every request.
+        pprint("  [bold red]✗[/bold red] API key contains control characters (a pasted newline?) — not saved")
+        return False
 
     try:
         store.set(CLOUD_API_KEY_PROVIDER, key.strip())
@@ -692,7 +696,7 @@ def _verify_cloud(console, *, api_key: str | None = None) -> bool:
             if scope is not None:
                 pprint(f"  [bold red]✗[/bold red] {scope['message']} — {scope['hint']}")
             else:
-                reason = sanitize_markup((exc.message or "")[:200]) or "no reason given"
+                reason = sanitize_markup(_refusal_reason(exc)[:200]) or "no reason given"
                 pprint(f"  [bold red]✗[/bold red] Comfy Cloud refused access (403): {reason}")
             return False
         # Nothing else shows the credential was accepted: 429 and 5xx after
@@ -702,14 +706,7 @@ def _verify_cloud(console, *, api_key: str | None = None) -> bool:
         )
         return False
     except Exception as exc:  # noqa: BLE001
-        # Keep the reason: a malformed project id or an unsafe COMFY_CLOUD_URL
-        # is a local fix, not a network outage.
-        detail = sanitize_markup(str(exc)[:200])
-        pprint(
-            f"  [bold red]✗[/bold red] Could not verify Comfy Cloud ({type(exc).__name__}"
-            + (f": {detail}" if detail else "")
-            + ")"
-        )
+        pprint(f"  [bold red]✗[/bold red] Could not verify Comfy Cloud ({_failure_detail(exc)})")
         return False
 
     # Count nodes
@@ -740,6 +737,45 @@ def _verify_cloud(console, *, api_key: str | None = None) -> bool:
     except Exception:
         pass
     return True
+
+
+def _refusal_reason(exc) -> str:
+    """Cloud's reason for a refusal: the JSON body's message, else the status text."""
+    import json
+
+    try:
+        body = json.loads(exc.body) if exc.body else None
+    except (ValueError, RecursionError):
+        body = None
+    if isinstance(body, dict):
+        err = body.get("error")
+        for candidate in (err.get("message") if isinstance(err, dict) else err, body.get("message")):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+    return exc.message or ""
+
+
+def _failure_detail(exc: Exception) -> str:
+    """What to print for a non-HTTP verify failure, never the raw exception text.
+
+    A local config error (a malformed project id, an unsafe COMFY_CLOUD_URL) is
+    a ``click`` exception whose message is the fix, so it is kept. Anything
+    else may quote a request header: an API key with a control character fails
+    header validation with a ``ValueError`` that repeats the key.
+    """
+    import click
+    import typer
+
+    from comfy_cli.comfy_client import _redact
+    from comfy_cli.output.sanitize import sanitize_markup
+
+    # typer vendors its own click, so its BadParameter is not a click.ClickException.
+    if isinstance(exc, (click.ClickException, typer.BadParameter)):
+        detail = sanitize_markup(_redact(exc.format_message())[:200])
+        return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+    if isinstance(exc, ValueError) and "header" in str(exc).lower():
+        return "the API key or a request header contains invalid characters"
+    return type(exc).__name__
 
 
 def _warn_outranked_key(target) -> None:
