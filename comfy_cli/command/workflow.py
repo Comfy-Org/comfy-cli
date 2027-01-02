@@ -1522,6 +1522,8 @@ def _local_save(renderer, target, workflow_file: str, name: str, description: st
     # Older servers return the relative path as a JSON string instead of FileInfo.
     # Never attribute another file's metadata to the requested workflow.
     stored = info.get("path") if isinstance(info, dict) else info
+    if isinstance(stored, str):
+        stored = stored.replace("\\", "/")
     confirmed = stored in (key, f"{_WORKFLOWS_DIR}/{key}")
     details = info if confirmed and isinstance(info, dict) else {}
     payload: dict[str, Any] = {
@@ -1539,7 +1541,8 @@ def _local_save(renderer, target, workflow_file: str, name: str, description: st
                 "code": "workflow_save_unconfirmed",
                 "message": (
                     f"ComfyUI at {target.base_url} accepted the request but did not confirm the saved path;"
-                    f" check with `comfy --json workflow get --where local{_local_addr_flags(target)} -- {shlex.quote(key)}`"
+                    f" check with `comfy --json workflow get --where local{_local_addr_flags(target)} --`"
+                    f" and supply this workflow ID as one argument after -- (JSON string): {json.dumps(key)}"
                 ),
             }
         )

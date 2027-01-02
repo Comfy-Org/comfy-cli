@@ -385,6 +385,20 @@ class TestLocalGet:
 
 
 class TestLocalSave:
+    @pytest.mark.parametrize("key", ["my draft.json", "a&b%value%^$draft.json", "folder/my draft.json"])
+    def test_unconfirmed_hint_keeps_id_separate_from_shell_command(
+        self, local_target, tmp_path, monkeypatch, capsys, key
+    ):
+        wf = tmp_path / "src.json"
+        wf.write_text(json.dumps(_LOCAL_WORKFLOW))
+        _patch_urlopen(monkeypatch, {"/userdata/": (b"invalid", 200)})
+        data = _run(["save", str(wf), "--name", key, "--where", "local"], capsys)["data"]
+        message = data["warnings"][0]["message"]
+        assert "workflow get --where local" in message
+        assert "one argument" in message
+        assert message.endswith(json.dumps(key))
+        assert data["workflow_id"] == key
+
     def test_pretty_unconfirmed_names_literal_file(self, local_target, tmp_path, monkeypatch):
         wf = tmp_path / "src.json"
         wf.write_text(json.dumps(_LOCAL_WORKFLOW))
@@ -447,13 +461,22 @@ class TestLocalSave:
         codes = [w["code"] for w in env["data"]["warnings"]]
         assert codes == ["workflow_save_unconfirmed"]
         assert "workflow get --where local" in env["data"]["warnings"][0]["message"]
-        assert "-- flux.json" in env["data"]["warnings"][0]["message"]
+        assert env["data"]["warnings"][0]["message"].endswith(json.dumps("flux.json"))
         assert env["data"]["confirmed"] is False
         assert env.get("changed") is None
         assert env["data"]["size"] is None
         assert env["data"]["workflow_id"] == "flux.json"
 
-    @pytest.mark.parametrize("reply", [{"path": "workflows/flux.json", "size": 1}, "workflows/flux.json", "flux.json"])
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            {"path": "workflows/flux.json", "size": 1},
+            "workflows/flux.json",
+            "flux.json",
+            r"workflows\flux.json",
+            {"path": r"workflows\flux.json"},
+        ],
+    )
     def test_matching_path_confirms_save(self, local_target, tmp_path, monkeypatch, capsys, reply):
         wf = tmp_path / "src.json"
         wf.write_text(json.dumps(_LOCAL_WORKFLOW))
