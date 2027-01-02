@@ -1227,6 +1227,14 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "match is usually enough.",
         "continue from the source window already on the match, or request a smaller range at the same commit",
     ),
+    ErrorCode(
+        "search_unavailable",
+        "`comfy code-search --json` got a search response it could not turn into pinned results: a "
+        "result entry, file path, line match, stats block, or commit id (indexed or default-branch) was "
+        "malformed. No partial result is returned, because a match without a valid pinned commit cannot "
+        "be expanded or cited. The human diagnostic goes to stderr.",
+        "retry the search later; if it persists, narrow the query with --repo or a more specific pattern",
+    ),
     # --- file transfer (upload / download) -----------------------------------
     ErrorCode(
         "upload_failed",
