@@ -2274,7 +2274,7 @@ def _emit_cloud_sidebar_save(
         workflow_id=link_workflow_id,
     )
     url_opens = None if url is None else ("workflow" if link_workflow_id else "folder")
-    if url is not None:
+    if url is not None and not is_run_on_cloud():
         tracking.note_finished(handoff=SAVE_LINK_CAMPAIGN)
     folder_link_reason = None
     if url_opens == "folder":
@@ -2350,7 +2350,7 @@ def _emit_cloud_sidebar_save(
             + (f" → [dim]{sanitize_markup(workflow_id)}[/dim]" if workflow_id else "")
         )
         if url is not None:
-            rprint(f"open it: {sanitize_markup(url)}")
+            renderer.console().print(f"open it: {url}", markup=False, soft_wrap=True, highlight=False)
         for w in warnings:
             rprint(f"[yellow]![/yellow] {sanitize_markup(w['message'])}")
     renderer.emit(payload, command="workflow save", where="cloud", changed=True)

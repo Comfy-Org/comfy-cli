@@ -990,6 +990,15 @@ class TestSaveToSidebarFolder:
         assert env["data"]["latest_version"] is None
         assert [w["code"] for w in env["data"]["warnings"]] == ["workflow_record_unknown"]
 
+    def test_run_on_cloud_link_does_not_record_cli_handoff(self, cloud_target, wf_path, monkeypatch, capsys):
+        monkeypatch.setenv("COMFY_WORKFLOW_SOURCE", "run_on_cloud")
+        notes = []
+        monkeypatch.setattr(workflow_cmd.tracking, "note_finished", lambda **props: notes.append(props))
+        _patch_cloud(monkeypatch, _sidebar())
+        env = _run(["save", str(wf_path), "--name", "flux", "--where", "cloud"], capsys)
+        assert "utm_medium=run_on_cloud" in env["data"]["url"]
+        assert all("handoff" not in props for props in notes)
+
     def test_offered_link_records_the_save_handoff(self, cloud_target, wf_path, monkeypatch, capsys):
         notes = []
         monkeypatch.setattr(workflow_cmd.tracking, "note_finished", lambda **props: notes.append(props))
@@ -1438,8 +1447,7 @@ class TestSaveLinksTheWorkflow:
         )
         assert result.exception is None
         out = capsys.readouterr().out + (result.stdout or "")
-        # Rich may wrap the long URL; compare with whitespace removed.
-        assert f"openit:{json_url}" in "".join(out.split())
+        assert f"open it: {json_url}" in out.splitlines()
 
     def test_a_numbered_folder_links_its_own_record(self, cloud_target, wf_path, monkeypatch, capsys):
         _patch_cloud(monkeypatch, _sidebar(_LINKS_ON, taken={"flux"}, ids={"flux (2)/flux": _WORKFLOW_UUID}))
