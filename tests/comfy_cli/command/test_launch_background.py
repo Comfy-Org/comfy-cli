@@ -192,6 +192,10 @@ def test_background_launch_refuses_port_held_by_https_listener(mock_config_manag
     assert [c.kwargs for c in mock_probe.call_args_list] == [{"plain": True}, {}]
     mock_monitor.assert_not_awaited()
     mock_exit.assert_not_called()
+
+
+@patch("comfy_cli.command.launch.os._exit")
+@patch("comfy_cli.command.launch.launch_and_monitor", new_callable=AsyncMock)
 @patch("comfy_cli.command.launch.check_comfy_server_running", return_value=False)
 @patch("comfy_cli.command.launch.ConfigManager")
 def test_background_launch_threads_log_file_to_monitor(
