@@ -1957,6 +1957,68 @@ class TestCodeSearchCLI:
         assert result.exit_code == 1
         assert "unavailable" in result.output.lower()
 
+    @pytest.mark.parametrize(
+        "file_match",
+        [
+            pytest.param(
+                {
+                    "repository": {
+                        "name": "github.com/Comfy-Org/ComfyUI",
+                        "defaultBranch": {"displayName": "main", "target": {"commit": {"oid": "short"}}},
+                    },
+                    "file": {"path": "nodes.py"},
+                },
+                id="malformed-fallback-oid",
+            ),
+            pytest.param(
+                {
+                    "repository": {"name": "github.com/Comfy-Org/ComfyUI"},
+                    "file": {"path": "nodes.py", "commit": {"oid": "short"}},
+                },
+                id="malformed-indexed-oid",
+            ),
+        ],
+    )
+    @patch("comfy_cli.command.code_search._fetch_results")
+    def test_json_mode_provenance_rejection_is_machine_readable(self, mock_fetch, file_match):
+        """Under --json, a provenance validation failure must keep stdout
+        parseable: a structured error object, nonzero exit, and the human
+        diagnostic on stderr only (PR #1387 review)."""
+        mock_fetch.return_value = {"data": {"search": {"results": {"results": [file_match]}}}}
+
+        result = runner.invoke(app, ["--json", "LoadImage"])
+
+        assert result.exit_code == 1
+        payload = json.loads(result.stdout)
+        assert payload == {
+            "ok": False,
+            "error": {"code": "search_unavailable", "message": "Code search is unavailable."},
+        }
+        assert "Code search is unavailable." in result.stderr
+
+    @patch("comfy_cli.command.code_search._fetch_results")
+    def test_human_mode_provenance_rejection_keeps_stdout_message(self, mock_fetch):
+        mock_fetch.return_value = {
+            "data": {
+                "search": {
+                    "results": {
+                        "results": [
+                            {
+                                "repository": {"name": "github.com/Comfy-Org/ComfyUI"},
+                                "file": {"path": "nodes.py", "commit": {"oid": "short"}},
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+
+        result = runner.invoke(app, ["LoadImage"])
+
+        assert result.exit_code == 1
+        assert "Error: Code search is unavailable." in result.stdout
+        assert result.stderr == ""
+
 
 # ---------------------------------------------------------------------------
 # Control-char stripping helper

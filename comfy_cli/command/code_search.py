@@ -18,6 +18,7 @@ from comfy_cli.caller import detect_caller
 
 app = typer.Typer()
 console = Console()
+err_console = Console(stderr=True)
 
 API_URL = "https://comfy-codesearch.vercel.app/api/search/code"
 DEFAULT_COUNT = 20
@@ -748,7 +749,14 @@ def code_search(
         results = _format_results(search)
         stats = _get_stats(search)
     except SearchUnavailableError:
-        console.print("[bold red]Error: Code search is unavailable.[/bold red]")
+        message = "Code search is unavailable."
+        if json_output:
+            # Keep stdout parseable for --json consumers; the human
+            # diagnostic goes to stderr.
+            print(json.dumps({"ok": False, "error": {"code": "search_unavailable", "message": message}}))
+            err_console.print(f"[bold red]Error: {message}[/bold red]")
+        else:
+            console.print(f"[bold red]Error: {message}[/bold red]")
         raise typer.Exit(code=1)
     if json_output:
         _attach_context(results, agent_origin=agent_origin)
