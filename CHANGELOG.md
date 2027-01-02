@@ -15,6 +15,94 @@ history.
 
 ## [Unreleased]
 
+### Fixed
+
+- `comfy model download --where cloud` stopped with Ctrl-C or SIGTERM while waiting on the import now reports `model_import_interrupted` (exit 130 or 143) with the task id, and says that running the same command again re-attaches to the import. Before, it exited with nothing on stdout, so a `--json` caller lost the task.
+- `comfy model downloads`, `download-status` and `download-cancel` refuse an explicit `--where cloud` or `--where deployment:<id>` with `where_unsupported` instead of answering about this machine (`--where cloud model downloads` reported 0 downloads while a cloud import ran). The hint names the way back to a cloud import: run the same `model download --where cloud` again. Their `download_not_found` envelopes now name the leaf in `command`.
+- `comfy --json model list` and `comfy --json model remove` now put one `envelope/1` on stdout. `model list` used to print its table there; it now returns `data.models`, each with `name`, `path`, `type` and `size_bytes`. `model remove` used to print plain text and exit 0 even when it deleted nothing; it now returns `data.deleted`, `data.not_found` and `data.invalid`. Where nothing can answer its prompts, it exits 1 with `model_remove_needs_names` (no `--model-names`), `model_remove_needs_confirm` (no `--confirm`, nothing deleted) or `model_remove_not_found` (none of the names is a model file). Without `--json`, both commands behave as before.
+
+## [1.33.0] - 2026-12-22
+
+[Full notes](https://github.com/Comfy-Org/comfy-cli/releases/tag/v1.33.0) · 22 commits since v1.32.0. Breaking changes are marked **Breaking** under Changed.
+
+### Added
+
+- `workflow apply` takes `agent_note: true` on an `add_node` of a `Note` or `MarkdownNote`, stored as `properties.agent_note`; `comfy workflow notes` reports `agent_note` for each note, so an agent can tell its own notes from a person's.
+- Full search results now include curated model requirements such as per-variant VRAM and reference limits when space permits. Existing results keep their place under the same response size limit.
+- `comfy storage grant offer`, `accept`, `show` and `revoke`: one of Comfy's admins offers a storage location to a workspace or a person with `offer <location id> --scope <scope>`, the person accepts it with `accept <grant id>`, and either side shows or revokes the grant. A revoke reads the grant first and names the location and scope it ends, `--yes` included; without `--yes`, where nothing can answer its prompt, it exits 1 with `storage_grant_revoke_needs_confirm`. Each refusal exits 1 with its own code: `storage_invalid_scope`, `storage_implicit_grant`, `storage_grant_not_found` and `storage_grant_revoked`. The commands sign in and choose their address as `comfy storage daemon-credential` does.
+- `comfy storage location ls`, `show` and `test`, for Comfy's admins: list Comfy's storage locations, show one, and test one, which has one of Comfy's storage daemons write, read and delete an object there. A test waits up to 30 seconds for the daemon's result. One that ran and did not succeed exits 1 with code `storage_location_test_failed`, the whole answer in its details; one no daemon answered within 30 seconds exits 1 with `storage_location_unavailable`. The commands sign in and choose their address as `comfy storage daemon-credential` does.
+- `comfy storage location register <id> --bucket <bucket>` and `comfy storage location remove <id>`: one of Comfy's admins registers a whole Google Cloud Storage bucket as a storage location, pending, and is shown its principal and the `gcloud` command the bucket's owner runs to add its IAM binding, then removes a location nothing uses. A remove warns that removal is final, then asks; `--yes`, or the global `--skip-prompt` from a person at a terminal, answers yes, as for the other storage commands' prompts; from an agent or a pipe it does not. Without either, where nothing can answer its prompt, it exits 1 with `storage_remove_needs_confirm`. Each refusal exits 1 with its own code: `storage_invalid_location`, `storage_location_id_taken` and `storage_location_in_use`, whose details count what still uses the location. `comfy storage location show` prints the binding.
+- `comfy validate` now includes the catalog class of the node identified by `node_id` in `class_type`. For grouped warnings this describes the first node only. Unknown classes are omitted from this field but may appear in diagnostic messages.
+- Warn during validation when a literal LTX or Wan video length silently rounds down in the temporal latent. Show aligned frame counts without changing or blocking the workflow.
+
+### Changed
+
+- **Breaking:** `comfy nodes path --exact` (the default) can return routes in a different order for distinct source and target types. The planner now prioritizes direct non-API converters with one required link before applying the result limit. Save nodes, optional entry points and possible passthroughs keep their original relative order. For example, `VIDEO AUDIO` can offer soundtrack extraction ahead of audio generation. Check the operation before applying a route.
+- When no node has every word of the query, `comfy nodes search` lists up to 10 nodes that match at least half of the words, or a rare one in the name, best first, with `partial_match: true` and each row's `matched_words`. A misspelt class name returns close-name rows with `close_match: true` instead. A query with no qualifying match can still return no rows.
+- **Breaking:** `knowledge pick` and search enrichment now exclude the opposite conversion for explicit directions such as “video to image”. A reversed match can now yield a zero hit or a different capability.
+
+### Fixed
+
+- Workflow conversion no longer feeds a bypassed node's incompatible input to the nodes downstream of it. A bypassed `VAEDecode` used to pass its `LATENT` on to an `IMAGE` input, so a switch node handed a latent to `SaveImage`, which failed with `KeyError: 0` on a graph that runs in the UI. When no input of a bypassed node matches its output type, the link now resolves to nothing, as it does in the frontend ([#1350](https://github.com/Comfy-Org/comfy-cli/issues/1350)).
+- `comfy --json model download` without `--background` now ends a successful download with one `ok: true` envelope on stdout (`download_id`, `dest`, `total_bytes`, `status: "completed"`, `elapsed_seconds`), as every other `--json` command does. It used to print only the `Done in …` line to stderr and leave stdout empty.
+- Keep both copies usable after editing a node inside a shared subgraph. Workflow print and UI-to-API conversion now expand the CLI's private copy and preserve its promoted inputs and downstream connections.
+- `comfy workflow notes` and `comfy workflow print` read a note whose text is saved by widget name; it used to come back empty.
+- Video capability search now recognizes paired start and end frames, including in an image-to-video request. The picker and tool suggestions use the same match.
+- Workflow conversion no longer shifts a node's saved values when the save predates a trailing optional widget the node gained later and also promotes a dynamic-combo sub-input. TextGenerate in the Qwen Image 2.1 template used to convert with `seed` set to `0.3` and later values each moved one slot; the saved values now land on their own inputs and the new trailing widget takes its default ([#1152](https://github.com/Comfy-Org/comfy-cli/issues/1152)).
+
+## [1.32.0] - 2026-12-15
+
+[Full notes](https://github.com/Comfy-Org/comfy-cli/releases/tag/v1.32.0) · 24 commits since v1.31.0. Breaking changes are marked **Breaking** under Changed.
+
+### Added
+
+- `comfy storage daemon-credential issue`, `ls` and `revoke`, for Comfy's admins: issue, list and revoke the credentials Comfy's own storage daemons poll Asset Manager with, the tools of the 90-day rotation (issue a new one, move the daemons to it, revoke the old). `issue --secret-file <path>` writes the secret to a new file only you can read and never prints it; an existing file is refused before anything is issued. The commands send only your `comfy cloud login` sign-in or `COMFY_CLOUD_AUTH_TOKEN`, never a workspace API key, to `COMFY_ASSET_MANAGER_URL`, else the production platform API.
+- `COMFY_DOWNLOAD_STATE_DIR` moves `comfy model download`'s records, logs and duplicate-download guard out of the workspace, so `--background` works where the ComfyUI install is read-only (a system-wide package, say). Set it to an absolute directory you can write; records go in `.comfy-downloads` inside it. A relative or empty value is ignored. Unset, nothing changes. (#1285)
+- Changelog entries can be added as one file per change in `changelog.d/`
+  (`<slug>.<section>.md`) instead of editing `## [Unreleased]`, so PRs stop
+  conflicting with each other on `CHANGELOG.md`.
+  `scripts/fold_changelog_fragments.py` folds them in at release time, and CI
+  checks fragment names and bodies.
+- `comfy model download --type <kind>` now works locally: the file goes into the folder the running ComfyUI scans for that kind (Comfy Desktop's model library, `extra_model_paths`), else `<workspace>/models/<kind>`. `--host/--port` pick which local ComfyUI is asked. Not combined with `--relative-path`.
+
+### Fixed
+
+- On Windows, background workers (the daily templates cache refresh, the `comfy run` job watcher, `comfy model download --background`) no longer flash one or two terminal windows when comfy-cli runs without a console of its own, for example when a desktop app starts it through `uvx`. They now start with a hidden console instead of none, so the venv's `python.exe` launcher no longer opens a visible one ([#1304](https://github.com/Comfy-Org/comfy-cli/issues/1304)).
+- `comfy skills install` with no skill names writes only the `comfy` skill into an AGENTS.md (`--target codex` and the default `agents-md` target), with a line telling the agent to read a sibling through `comfy skills show <name>`. Every AGENTS.md loads whole each session, so the full set cost Codex about 54.6k tokens before the first prompt; the file drops from about 219 KB to about 81 KB. Claude Code and Cursor still get every skill, since they load a body only when it matches. Naming skills still writes exactly those.
+- Workflow conversion reads a required input that declares the legacy `defaultInput` option the way the frontend does: as a widget that owns its saved value. Impact Pack's `ImpactSchedulerAdapter` saved as `["karras", "AYS SDXL"]` used to convert to `scheduler: "simple"` and `extra_scheduler: "karras"` (not a valid choice); it now converts to the values that were saved.
+- Reverts the 1.31.0 change that made a `NUMBER` input without a `widgetType` override a socket. The widget catalog listed those inputs as widgets before, and documents the cloud agent already stores depend on that layout, so the change is held back until the agent can migrate them. Setting a value on one (for example `Number to String.number`) is accepted again, as in 1.30.0.
+- `comfy generate --download` no longer lets the partner's answer choose where the file is written. The job id and the URL's file extension come from the partner, so they are now reduced to one plain file name inside the folder you named: a job id such as `../../x` or `/etc/x` is saved as `_.._x_0.png` or `_etc_x_0.png` there. Your own `--download` template, including its folders, is used as typed.
+- `comfy workflow models` and `comfy workflow check --where cloud` match a download note to the loader that names the file. Two loaders naming one file name for different folders (a VAE and a checkpoint, say) each get their own folder and link, so `missing[]` offers two downloads instead of sending both to the first folder. When notes disagree and the loader implies no folder, no link is offered rather than a guess.
+- `comfy deploy models rm` no longer says a file is deleted from the deployment's disk where the deployment uses its workspace's model storage: there it asks "It is removed from this deployment and stays in your workspace's model storage", as comfy-deploy's `readsWorkspaceModelStore` says. Where comfy-deploy does not send that field, or the read fails, it asks as before.
+- `comfy workflow list/get/save/delete --where local` name the address they could not reach, and stop telling you to `comfy launch` (which starts a server on this machine) when `--host` or `COMFY_LOCAL_URL` points at another machine.
+
+## [1.31.0] - 2026-12-12
+
+[Full notes](https://github.com/Comfy-Org/comfy-cli/releases/tag/v1.31.0) · 8 commits since v1.30.0. Breaking changes are marked **Breaking** under Changed.
+
+### Added
+
+- `comfy workflow models <workflow>` lists the model files a workflow needs that the local ComfyUI does not have, with the models folder each belongs in and the download link from the workflow's own notes (`missing[].download` holds the `comfy model download` arguments; offered only for an https link and a plain folder name). An empty model folder still reports its files. `--host`/`--port` pick the server; `--input` compares against a saved `object_info.json`. Run it again after downloading to prove the files arrived.
+- `comfy node validate` records how its advisory agent-pack checks ended: one
+  `node:validate_advisory` telemetry event with `hygiene`
+  (`clean`/`findings`/`incomplete`/`error`/`skipped`) and `catalog`
+  (`clean`/`changes`/`incomplete`/`no_agent`/`error`/`skipped`), finding and
+  change counts (changes split by `breaking`/`migrates`/`compatible`/`other`),
+  `forced` for `--agent-pack`, and on error the exception type. Sent only when a
+  check ran, so ordinary registry packs add no event. No path, node class name,
+  finding or message text is sent; nothing is sent with telemetry off.
+
+- `comfy workflow list/get/save/delete --where local` take `--host` (`host` or `host:port`) and `--port`, like `comfy run`, so the saved-workflow store on a ComfyUI that is not at `127.0.0.1:8188` or `COMFY_LOCAL_URL` can be read and written. Passing either with the cloud store is refused rather than ignored.
+- `COMFY_PARTNER_NODE_TOKEN`: a caller can hand in a renewable partner-node token for runs on a loopback ComfyUI (a local agent on Comfy Desktop, which has no comfy-cli sign-in). It is sent ahead of `COMFY_CLOUD_AUTH_TOKEN` while it has more than a minute left.
+- `comfy knowledge playbook <name>` lists a sliced playbook's slices, and `--slice <id>` loads one (same 8 KiB slice bound as `comfy knowledge authoring`). Existing knowledge commands are unchanged.
+- `comfy build push` records where a build came from (`uiOrigin`): `comfy-cli` at a terminal, `comfy-cli/<agent>` under an agent, written into the spec's definition so later pushes keep it.
+
+### Fixed
+
+- `comfy workflow check --where cloud` checks a model against its own widget's dropdown: a file one dropdown of a node lists no longer counts as installed for another dropdown of the same node.
+- Converting a UI workflow no longer sends a declared default for an unconnected optional socket input (for example `null` for `WanVideoModelLoader.lora`).
+- A `NUMBER` input with no `widgetType` override is a connection socket, not a widget, matching the frontend and the workflow converter. Setting a value on one (for example `Number to String.number`) is now refused. A `NUMBER` input that declares a `widgetType` (for example `"FLOAT"`) is still an editable widget.
+
 ## [1.30.0] - 2026-12-10
 
 [Full notes](https://github.com/Comfy-Org/comfy-cli/releases/tag/v1.30.0) · 86 commits since v1.29.0. Breaking changes are marked **Breaking** under Changed.
@@ -2278,7 +2366,10 @@ from the terminal. Additive and backward-compatible for interactive use.
 [releases page](https://github.com/Comfy-Org/comfy-cli/releases) with
 auto-generated pull-request lists.
 
-[Unreleased]: https://github.com/Comfy-Org/comfy-cli/compare/v1.30.0...HEAD
+[Unreleased]: https://github.com/Comfy-Org/comfy-cli/compare/v1.33.0...HEAD
+[1.33.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.32.0...v1.33.0
+[1.32.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.31.0...v1.32.0
+[1.31.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.30.0...v1.31.0
 [1.30.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.29.0...v1.30.0
 [1.29.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.28.0...v1.29.0
 [1.28.0]: https://github.com/Comfy-Org/comfy-cli/compare/v1.27.0...v1.28.0

@@ -208,8 +208,10 @@ Comfy provides commands that allow you to easily run the installed ComfyUI.
   `export COMFY_LOCAL_URL=http://127.0.0.1:8189`
 
   - Accepts `http://host:port`, `host:port`, or `http://host` (the port
-    defaults to `8188`; the scheme is optional and, if present, must be
-    `http`). IPv6 literals are bracketed: `COMFY_LOCAL_URL=http://[::1]:8189`.
+    defaults to `8188`; the scheme is optional and may be `http` or `https`).
+    A path prefix is kept for a ComfyUI behind a reverse proxy, as in
+    `https://proxy:8443/comfyui`. IPv6 literals are bracketed:
+    `COMFY_LOCAL_URL=http://[::1]:8189`.
   - Honored by `comfy env`, `comfy run`, `comfy jobs`, `comfy upload`/`download`,
     `comfy nodes`, and every other local-targeting command, so `comfy env`'s
     "Comfy Server Running" line now probes and reports the resolved address.
@@ -217,6 +219,17 @@ Comfy provides commands that allow you to easily run the installed ComfyUI.
     `COMFY_LOCAL_URL`, then a comfy-cli-launched background server, then the
     `127.0.0.1:8188` default. A malformed value is ignored with a one-line
     stderr warning rather than breaking the command.
+  - A proxy that needs a header to pass requests through can be given one with
+    `COMFY_LOCAL_HEADERS`, a JSON object of header names to string values:
+    `export COMFY_LOCAL_HEADERS='{"X-Api-Key": "<key>"}'`. The headers go on
+    local HTTP requests and websocket handshakes, never on Cloud requests. A header comfy-cli sets
+    itself (such as `Content-Type` or `Comfy-Usage-Source`) keeps comfy-cli's
+    value. A value that is not a JSON object of strings is ignored with a
+    one-line warning that never prints the values.
+    Sending them over plain `http://` to a host other than this machine prints
+    a one-line warning, since anyone on the network path can read them; use an
+    `https://` `COMFY_LOCAL_URL` unless the link is already encrypted (VPN, SSH
+    tunnel).
 
 - to run ComfyUI with a specific pull request:
 
@@ -499,6 +512,10 @@ comfy download <prompt_id> --where cloud                  # fetch the outputs
 Notes:
 
 - `--where cloud` is per-invocation. Make it the default with `comfy set-default --where cloud`; every command then honors it without the flag, and `--where local` overrides it for one call. Clear it again with `comfy set-default --clear-where`.
+- Use `comfy upload input.png --where deployment:<id>` or `comfy assets push --where deployment:<id>` to resolve inputs by hash on the deployment host. The result includes each asset ID.
+- To run on one of your managed deployments (from `comfy deploy`) instead, pass `--where deployment:<id>` to `comfy run` (with or without `--wait`), `comfy jobs ls/status/wait/watch/cancel` and `comfy download`. Put the flag before `run-template`, `run-cli` or `generate` (models with a workflow mapping). The workflow is checked against the deployment's Release catalogue and sent to its endpoint. The JSON envelope's `where` is `null`, and the result names `deployment_id`, `release_id` and `prompt_id` instead. Pass both IDs to later `jobs`/`download` calls. Commands that cannot use a deployment refuse it with `where_unsupported`.
+- Save the full target with `comfy set-default --where deployment:<id>`, `comfy setup --where deployment:<id>`, or `comfy project init --where deployment:<id>`. The project’s `defaults.where` takes precedence over the user’s `where_default`. A flag or `COMFY_WHERE` overrides either.
+- For deployment targets, schema-based workflow edits, template checks and model listings use the Release catalogue. Library and saved workflow commands use the deployment’s Cloud workspace and report its ID and the account ID. `comfy logs --where deployment:<id>` reads the captured ComfyUI log.
 - Add `--wait` to `comfy run` to block until the job completes instead of returning immediately.
 - `comfy run --prompt "<text>"` (no `--workflow`) runs a bundled default text2img graph. **That graph loads the SD1.5 checkpoint `v1-5-pruned-emaonly.ckpt`, which comfy-cli does not download for you** — install it into `models/checkpoints`, or point the graph at a checkpoint you do have with `comfy run --prompt "…" --set checkpoint=<name>`. The same applies on cloud, where the checkpoint must exist in your cloud assets.
 - `comfy download` also reads a `prompt_id` from piped stdin, so `comfy run ... --where cloud | comfy download --where cloud` works.

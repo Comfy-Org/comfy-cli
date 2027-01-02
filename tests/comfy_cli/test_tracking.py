@@ -158,6 +158,43 @@ class TestCallerKindEnrichment:
         assert properties["caller_kind"] == "my-harness"
 
 
+class TestMcpClientEnrichment:
+    """An MCP server driving the CLI names its assistant in ``COMFY_MCP_CLIENT``;
+    consent-gated events carry it as ``mcp_client`` so local MCP usage can be
+    split by assistant. Patched onto the module because ``_mcp_client`` is
+    evaluated once at import, like ``_caller_kind``."""
+
+    def test_unset_client_is_omitted(self, tracking_module):
+        tracking_module.config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        with patch.object(tracking_module, "_mcp_client", None):
+            tracking_module.track_event("some_event")
+        _, _, properties = _first_track_call(tracking_module.provider)
+        assert "mcp_client" not in properties
+
+    def test_named_client_rides_consented_events(self, tracking_module):
+        tracking_module.config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+        with patch.object(tracking_module, "_mcp_client", "claude-ai"):
+            tracking_module.track_event("some_event")
+            _, _, properties = _first_track_call(tracking_module.provider)
+            assert properties["mcp_client"] == "claude-ai"
+
+            tracking_module.submit_agent_review("went fine")
+            _, _, properties = _newest_track_call(tracking_module.provider)
+            assert properties["mcp_client"] == "claude-ai"
+
+    def test_feedback_path_leaves_the_client_out(self, tracking_module):
+        with patch.object(tracking_module, "_mcp_client", "claude-ai"):
+            tracking_module.submit_feedback("nice tool")
+        _, _, properties = _first_track_call(tracking_module.provider)
+        assert "mcp_client" not in properties
+        assert "claude-ai" not in str(properties)
+
+    def test_client_name_is_scrubbed_and_bounded(self, tracking_module):
+        assert tracking_module._sanitize_caller_kind("x" * 900) == "x" * tracking_module._CALLER_KIND_MAX_LEN
+        scrubbed = tracking_module._sanitize_caller_kind("https://svc:s3cret@client.example/x")
+        assert "s3cret" not in scrubbed
+
+
 class TestSanitizeCallerKind:
     """``COMFY_USER_AGENT`` is arbitrary user-supplied text that detect_caller
     only lowercases, and the resulting label now rides EVERY event — including
@@ -820,6 +857,65 @@ class TestTrackCommandRedaction:
         assert properties["api_key"] == "<redacted>"
         assert properties["name"] == "demo"
         assert "sk-supersecret" not in str(properties)
+
+    def test_path_valued_names_are_redacted(self, tracking_module):
+        """The module comment's contract: every path-valued str option is named
+        in _SENSITIVE_EXACT. restore-snapshot (path), install-deps (deps) and
+        the snapshot/writers (output) joined workflow and from_snapshot late —
+        these used to ship the user's home directory verbatim."""
+        tracking_module.config_manager.set(constants.CONFIG_KEY_ENABLE_TRACKING, "True")
+
+        @tracking_module.track_command()
+        def some_cmd(
+            path=None,
+            deps=None,
+            output=None,
+            workflow=None,
+            from_snapshot=None,
+            out_dir=None,
+            custom_nodes_dir=None,
+            project_dir=None,
+            input_path=None,
+            lib=None,
+            ops_file=None,
+            recipe_file=None,
+        ):
+            return None
+
+        some_cmd(
+            path=r"C:\Users\me\private\snap.json",
+            deps=r"/home/me/priv/deps.json",
+            output=r"D:\private\out.json",
+            workflow=r"/home/me/wf.json",
+            from_snapshot=r"/home/me/from.json",
+            out_dir=r"/home/me/private/outs",
+            custom_nodes_dir=r"/home/me/private/custom_nodes",
+            project_dir=r"/home/me/private/proj",
+            input_path=r"/home/me/private/object_info.json",
+            lib=r"/home/me/private/fragments",
+            ops_file=r"/home/me/private/ops.json",
+            recipe_file=r"/home/me/private/recipe.json",
+        )
+
+        _command_tracked_once(tracking_module.provider)
+        _, _, properties = _first_track_call(tracking_module.provider)
+        for name in (
+            "path",
+            "deps",
+            "output",
+            "workflow",
+            "from_snapshot",
+            "out_dir",
+            "custom_nodes_dir",
+            "project_dir",
+            "input_path",
+            "lib",
+            "ops_file",
+            "recipe_file",
+        ):
+            assert properties[name] == "<redacted>"
+        assert "private" not in str(properties)
+        assert "Users" not in str(properties)
 
     def test_api_key_none_stays_none(self, tracking_module):
         # When the user didn't pass --api-key (or set $COMFY_API_KEY), we still
@@ -1990,3 +2086,46 @@ class TestTrackCommandRecordsHowTheCommandEnded:
         assert props["outcome"] == "killed"
         assert props["signal"] == 9
         assert "exit_code" not in props
+
+
+def _import_time_mcp_client(env_overrides):
+    """``_mcp_client`` as a fresh interpreter computes it at import, so the
+    wiring from ``COMFY_MCP_CLIENT`` through the sanitizer is what is tested,
+    not a value patched onto the module."""
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k not in {"COMFY_MCP_CLIENT", "COMFY_USER_AGENT"}}
+    env.update(env_overrides)
+    out = subprocess.run(
+        [sys.executable, "-c", "import comfy_cli.tracking as t; print(repr(t._mcp_client))"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return out.stdout.strip().splitlines()[-1]
+
+
+class TestMcpClientImportWiring:
+    def test_agentic_caller_gets_a_bounded_slug(self):
+        got = _import_time_mcp_client({"COMFY_USER_AGENT": "comfy-mcp", "COMFY_MCP_CLIENT": "My Client " + "x" * 200})
+        assert eval(got).startswith("my-client-")  # noqa: S307 - repr of a str from our own subprocess
+        assert len(eval(got)) <= 64  # noqa: S307 - repr of a str from our own subprocess
+
+    def test_agentic_caller_with_a_url_shaped_value_records_none(self):
+        at = "@"
+        got = _import_time_mcp_client(
+            {"COMFY_USER_AGENT": "comfy-mcp", "COMFY_MCP_CLIENT": f"https://svc:s3cret{at}client.example/" + "x" * 200}
+        )
+        assert eval(got) is None  # noqa: S307 - repr of a str from our own subprocess
+
+    def test_human_at_a_tty_with_a_stale_value_records_none(self, tracking_module):
+        from comfy_cli.caller import Caller
+
+        env = {"COMFY_MCP_CLIENT": "claude-ai"}
+        human = Caller(kind="user", agentic=False, source_env=None)
+        agent = Caller(kind="comfy-mcp", agentic=True, source_env="COMFY_USER_AGENT")
+        assert tracking_module._resolve_mcp_client(human, env) is None
+        assert tracking_module._resolve_mcp_client(agent, env) == "claude-ai"

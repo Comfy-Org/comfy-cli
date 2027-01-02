@@ -1,0 +1,1 @@
+- The server-running check that `comfy run` and `comfy jobs` start with, and the job watcher's liveness probe, now verify TLS against the same CA store as the requests they gate (the system store, `SSL_CERT_FILE` and `SSL_CERT_DIR`, plus certifi). A ComfyUI proxy behind a corporate or mkcert CA no longer reads as "server not running" while every real call to it would succeed.

@@ -22,7 +22,10 @@ import urllib.request
 import uuid
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from comfy_cli.deployment_target import DeploymentContext
 
 import typer
 
@@ -30,11 +33,12 @@ from comfy_cli import jobs_state
 from comfy_cli.comfy_client import Client, Unauthenticated, extract_output_entries, extract_text_outputs
 from comfy_cli.credentials import DataPlaneToken
 from comfy_cli.host_port import report_usage_error, validate_host, validate_port
-from comfy_cli.http import NoRedirectHandler, build_http_only_opener, same_origin
+from comfy_cli.http import NoRedirectHandler, add_target_local_headers, build_http_only_opener, same_origin
 from comfy_cli.http import target_auth_headers as _auth_headers
+from comfy_cli.local_address import local_headers, parse_local_url_parts
 from comfy_cli.output import get_renderer
 from comfy_cli.output import rprint as pprint
-from comfy_cli.target import local_target, resolve_target
+from comfy_cli.target import Target, local_target, resolve_target
 
 
 def _default_out_dir() -> str:
@@ -97,6 +101,17 @@ class _DownloadRedirectHandler(urllib.request.HTTPRedirectHandler):
                 if key.lower() in _AUTH_HEADERS_TO_STRIP:
                     del src[key]
         return new_req
+
+
+def _with_local_headers(auth_hdrs: dict[str, str], target) -> dict[str, str]:
+    """``auth_hdrs`` plus ``COMFY_LOCAL_HEADERS`` for a local target (the CLI's own names win)."""
+    if getattr(target, "kind", None) != "local":
+        return auth_hdrs
+    from comfy_cli.local_address import local_headers_for, merge_local_headers
+
+    if not local_headers_for(target.base_url):
+        return auth_hdrs
+    return merge_local_headers(auth_hdrs)
 
 
 _TRANSFER_OPENER = build_http_only_opener(NoRedirectHandler("redirect refused (auth leak prevention)"))
@@ -396,9 +411,35 @@ def _upload_file(path: Path, target: Any, *, overwrite: bool) -> dict:
     req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
     for hdr, val in _auth_headers(target).items():
         req.add_header(hdr, val)
+    add_target_local_headers(req, target)
 
     with _TRANSFER_OPENER.open(req, timeout=_UPLOAD_TIMEOUT_S) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def upload_deployment_input(path: Path, context: DeploymentContext, *, command: str) -> dict[str, Any]:
+    """Resolve an explicitly requested input by hash on the validated deployment host."""
+    from comfy_cli import where
+    from comfy_cli.command.deploy_types import server_shape_error
+    from comfy_cli.deploy_api_errors import DeployAPIError
+    from comfy_cli.deploy_assets import AssetResolveRequest, DeployAssetClient
+
+    client = DeployAssetClient(context.endpoint_origin, context.token)
+    try:
+        resolved = client.resolve_asset(AssetResolveRequest(path, path.name))
+        asset_id = resolved.asset.get("id")
+        if not isinstance(asset_id, str) or not asset_id:
+            raise server_shape_error("the deployment returned an asset without an id")
+    except DeployAPIError as exc:
+        where.emit_deployment_preflight_error(
+            get_renderer(), exc, decision=context.decision, command=command, catalog_result=context.catalog
+        )
+        raise typer.Exit(code=1) from exc
+    return {
+        "name": resolved.asset.get("file_path") or path.name,
+        "asset_id": asset_id,
+        "uploaded": bool(resolved.uploaded),
+    }
 
 
 def execute_upload(
@@ -408,6 +449,7 @@ def execute_upload(
     overwrite: bool = False,
     host: str | None = None,
     port: int | None = None,
+    deployment: DeploymentContext | None = None,
 ) -> list[str]:
     """Upload one or more local files to the ComfyUI server's input directory.
 
@@ -437,12 +479,8 @@ def execute_upload(
             host = validate_host(host)
         if port is not None and not (1 <= port <= 65535):
             raise typer.BadParameter(f"invalid port: {port} is out of range (1-65535)")
-    target = resolve_target(where=where, host=host, port=port)
-    # Same defence-in-depth as the validation above: ``cmdline.upload`` already
-    # stamps the renderer with its own resolved target (it has to — its
-    # `host_flag_cloud` rejection fires before we're called), but a direct
-    # caller like comfy-mcp never goes through that path, so stamp here too.
-    renderer.where = target.kind
+    target = None if deployment else resolve_target(where=where, host=host, port=port)
+    renderer.where = target.kind if target else None
 
     uploads: list[dict[str, Any]] = []
     cloud_names: list[str] = []
@@ -470,7 +508,10 @@ def execute_upload(
             )
             raise typer.Exit(code=1)
         try:
-            result = _upload_file(path, target, overwrite=overwrite)
+            if deployment:
+                result = upload_deployment_input(path, deployment, command="upload")
+            else:
+                result = _upload_file(path, target, overwrite=overwrite)
         except urllib.error.HTTPError as e:
             status = e.code
             renderer.error(
@@ -515,6 +556,7 @@ def execute_upload(
             {
                 "local_path": str(path.resolve()),
                 "cloud_name": cloud_name,
+                **({"asset_id": result["asset_id"], "uploaded": result["uploaded"]} if deployment else {}),
                 "subfolder": subfolder,
                 "type": file_type,
             }
@@ -524,7 +566,12 @@ def execute_upload(
         if renderer.is_pretty():
             pprint(f"✓ uploaded {filename} → {cloud_name} ({file_type})")
 
-    renderer.emit({"uploads": uploads}, command="upload")
+    payload = {"uploads": uploads}
+    if deployment:
+        from comfy_cli.where import attach_deployment_target_fields
+
+        attach_deployment_target_fields(payload, decision=deployment.decision, catalog_result=deployment.catalog)
+    renderer.emit(payload, command="upload")
     return cloud_names
 
 
@@ -620,7 +667,10 @@ def _stream_http_one(
 
     req = urllib.request.Request(url)
     for hdr, val in auth_hdrs.items():
-        req.add_header(hdr, val)
+        # Unredirected, so a redirect never carries a header that
+        # _DownloadRedirectHandler's fixed strip list does not name (the
+        # user's COMFY_LOCAL_HEADERS); the listed auth names it strips anyway.
+        req.add_unredirected_header(hdr.capitalize(), val)
 
     # Stream into an exclusively-created temp file and rename it into
     # place only once the body is complete and verified, so
@@ -835,6 +885,43 @@ def _job_outcome(state: Any, record: Any) -> str | None:
     return None
 
 
+def _recorded_local_target(state: jobs_state.JobState) -> Target | None:
+    """Resolve a recorded local job address, with a fallback only for legacy records.
+
+    Newer records carry the actual scheme and proxy prefix as well as host
+    and port. Validate the complete address against those separate fields
+    rather than reconstructing it using today's proxy configuration.
+    """
+    if state.where != "local":
+        return None
+    try:
+        if not isinstance(state.host, str) or type(state.port) is not int:
+            raise ValueError("missing or invalid saved host/port")
+        host = validate_host(state.host).strip("[]")
+        port = validate_port(state.port)
+        if state.base_url is None:
+            return local_target(host, port)
+        if not isinstance(state.base_url, str) or not state.base_url.startswith(("http://", "https://")):
+            raise ValueError("invalid saved base URL")
+        if "?" in state.base_url or "#" in state.base_url:
+            raise ValueError("invalid saved base URL")
+        scheme, saved_host, saved_port, prefix = parse_local_url_parts(state.base_url)
+        validate_host(saved_host)
+        if saved_host.lower() != host.lower() or saved_port != port:
+            raise ValueError("saved base URL does not match host/port")
+        url_host = f"[{host}]" if ":" in host else host
+        return replace(
+            local_target(host, port),
+            base_url=f"{scheme}://{url_host}:{port}{prefix}",
+        )
+    except (ValueError, typer.BadParameter):
+        if state.base_url is not None:
+            raise ValueError("invalid recorded job address") from None
+        # Old records may have no address, or a malformed host/port pair.
+        # Preserve the configured-target behavior for those records.
+        return None
+
+
 def execute_download(
     prompt_id: str | None = None,
     *,
@@ -935,20 +1022,30 @@ def execute_download(
             # Fall back to querying the API. Download is an observer command —
             # often running in concurrent retry loops — so it must never clear
             # the shared OAuth session on a fatal refresh error.
-            if (
-                not target.is_cloud
-                and state is not None
-                and state.where == "local"
-                and isinstance(state.host, str)
-                and type(state.port) is int
-            ):
-                # Async jobs can have a recorded address before their watcher
-                # saves output URLs. Use both parts, or neither, to avoid
-                # looking up the prompt on another local ComfyUI instance.
+            recorded_target = None
+            if not target.is_cloud and state is not None and state.prompt_id == prompt_id:
                 try:
-                    target = local_target(validate_host(state.host), validate_port(state.port))
-                except typer.BadParameter:
-                    pass  # Keep the configured route for invalid old state.
+                    recorded_target = _recorded_local_target(state)
+                except ValueError as exc:
+                    renderer.error(
+                        code="download_failed",
+                        message="The recorded job address is invalid",
+                        hint="check the saved job record and restore its original ComfyUI address",
+                        details={"prompt_id": prompt_id, "stage": "history"},
+                    )
+                    raise typer.Exit(code=1) from exc
+                if recorded_target is not None:
+                    # A local proxy credential belongs to the configured
+                    # server, not a different address from a saved job.
+                    if recorded_target.base_url != target.base_url and local_headers():
+                        renderer.error(
+                            code="download_failed",
+                            message="The recorded job address differs from the configured local ComfyUI address",
+                            hint="configure the recorded ComfyUI address and its matching headers, then retry",
+                            details={"prompt_id": prompt_id, "stage": "history"},
+                        )
+                        raise typer.Exit(code=1)
+                    target = recorded_target
             try:
                 client = Client(target, clear_session_on_auth_failure=False)
                 record = client.get_history(prompt_id)
@@ -968,6 +1065,16 @@ def execute_download(
                     message=f"Job {prompt_id} not found in local state files and cloud auth is missing",
                     hint="run 'comfy cloud login' or check the prompt_id",
                     details={"prompt_id": prompt_id},
+                )
+                raise typer.Exit(code=1) from exc
+            except (OSError, http.client.HTTPException) as exc:
+                if recorded_target is None:
+                    raise
+                renderer.error(
+                    code="download_failed",
+                    message="Could not read job history from the recorded local ComfyUI server",
+                    hint="restore that server's connection and retry the download",
+                    details={"prompt_id": prompt_id, "stage": "history"},
                 )
                 raise typer.Exit(code=1) from exc
 
@@ -1008,6 +1115,9 @@ def execute_download(
             {
                 "prompt_id": prompt_id,
                 "urls": output_urls,
+                # Cloud /api/view answers 401 without the caller's credential,
+                # so a downstream tool handed these URLs cannot open them.
+                "urls_need_credential": bool(target.is_cloud),
             },
             command="download",
         )
@@ -1017,7 +1127,7 @@ def execute_download(
     dest = Path(out_dir or _default_out_dir())
     dest.mkdir(parents=True, exist_ok=True)
 
-    auth_hdrs = _auth_headers(target)
+    auth_hdrs = _with_local_headers(_auth_headers(target), target)
     saved_files: list[dict[str, Any]] = []
     saved_paths: list[str] = []
     short_id = prompt_id[:8]
@@ -1037,7 +1147,7 @@ def execute_download(
 
     for idx, url in enumerate(output_urls):
         if idx and sign_in is not None:
-            auth_hdrs = _auth_headers(replace(target, auth_token=sign_in.current()))
+            auth_hdrs = _with_local_headers(_auth_headers(replace(target, auth_token=sign_in.current())), target)
         entry = _download_one_url(
             url,
             idx,

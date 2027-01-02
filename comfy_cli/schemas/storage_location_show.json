@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/storage_location_show.json",
+  "title": "comfy storage location show --json data payload",
+  "description": "One of Comfy's storage locations, in any state, as the admin API answered it.",
+  "type": "object",
+  "required": [
+    "storage_location_id",
+    "provider",
+    "bucket",
+    "prefix",
+    "state",
+    "created_at"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "storage_location_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "provider": {
+      "type": "string",
+      "description": "The storage service holding the bucket, such as gcs."
+    },
+    "bucket": {
+      "type": "string"
+    },
+    "prefix": {
+      "type": "string",
+      "description": "Where in the bucket the location's files sit; empty for the whole bucket."
+    },
+    "principal": {
+      "type": "string",
+      "description": "The identity Comfy's storage daemons act as in the bucket; absent where none is recorded."
+    },
+    "binding": {
+      "$ref": "#/$defs/binding",
+      "description": "Absent where no principal is recorded."
+    },
+    "state": {
+      "type": "string",
+      "description": "pending, active, denied, removing or removed; treat any other state as one the location cannot be used in."
+    },
+    "created_at": {
+      "type": "string",
+      "description": "When it was registered, RFC 3339."
+    }
+  },
+  "$defs": {
+    "binding": {
+      "type": "object",
+      "description": "The IAM binding the bucket's owner adds on the whole bucket so the principal may read, write, delete and sign its objects. Until it is added, a test of the location fails.",
+      "required": [
+        "member",
+        "role"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "member": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The principal as an IAM member, such as serviceAccount:<name>@<project>.iam.gserviceaccount.com."
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The role to grant, such as roles/storage.objectUser."
+        }
+      }
+    }
+  }
+}

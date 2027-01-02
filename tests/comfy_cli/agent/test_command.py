@@ -241,10 +241,18 @@ def test_cli_allow_and_permissions_round_trip(tmp_path: Path):
     _validate(env["data"])
 
 
-def test_cli_allow_does_not_warn_when_an_agent_published_itself(tmp_path: Path):
+@pytest.fixture
+def inactive_agent_port():
+    """Keep the discovery port reserved without listening so the real probe gets a refusal."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        yield sock.getsockname()[1]
+
+
+def test_cli_allow_does_not_warn_when_an_agent_published_itself(tmp_path: Path, inactive_agent_port: int):
     root = tmp_path / "data"
     root.mkdir()
-    (root / "agent.json").write_text(json.dumps({"port": 8190}))
+    (root / "agent.json").write_text(json.dumps({"port": inactive_agent_port}))
     res = CliRunner().invoke(app, ["allow", "--host", "models.example.com", "--data-dir", str(root)])
     assert res.exit_code == 0, res.stdout
     data = _envelope(res)["data"]
@@ -339,8 +347,10 @@ def test_cli_allow_reports_an_unwritable_data_dir_as_an_envelope(tmp_path: Path)
         ro.chmod(stat.S_IRWXU)
 
 
-def test_pretty_output_escapes_rich_markup_from_disk(tmp_path: Path):
+def test_pretty_output_escapes_rich_markup_from_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """A reason of ``notes [/] here`` came from a file; printed raw it raises MarkupError."""
+    # The folder name is asserted verbatim, so a long tmp path must not wrap it.
+    monkeypatch.setenv("COLUMNS", "500")
     root = tmp_path / "data"
     root.mkdir()
     folder = tmp_path / "[bold]draft"
@@ -730,12 +740,12 @@ def test_cli_permissions_lists_pending_and_names_approve_first(tmp_path: Path):
     assert "".join(f'comfy agent deny --data-dir "{root}" 0123456789abcdef'.split()) in flat
 
 
-def test_cli_allow_approve_round_trip(tmp_path: Path):
+def test_cli_allow_approve_round_trip(tmp_path: Path, inactive_agent_port: int):
     root = tmp_path / "data"
     folder = tmp_path / "refs"
     folder.mkdir()
     _write_pending(root, _req("0123456789abcdef", "path", str(folder), "reference photos"))
-    (root / "agent.json").write_text(json.dumps({"port": 8190}))
+    (root / "agent.json").write_text(json.dumps({"port": inactive_agent_port}))
     runner = CliRunner()
     res = runner.invoke(app, ["allow", "--approve", "0123456789abcdef", "--data-dir", str(root)])
     assert res.exit_code == 0, res.stdout
@@ -887,6 +897,7 @@ def test_permissions_grant_makes_a_relative_data_dir_absolute(tmp_path: Path, ho
         # Anything else (a test runner, an embedding host) is not a way to call
         # the CLI, so the hint names the installed entry point instead.
         ("/usr/bin/pytest", "comfy"),
+        ("/opt/venv/lib/python3.10/site-packages/pytest/__main__.py", "comfy"),
     ],
 )
 def test_permissions_grant_names_the_cli_as_it_was_invoked(home: Path, monkeypatch, argv0: str, want: str):

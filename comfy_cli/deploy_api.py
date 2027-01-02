@@ -229,11 +229,20 @@ class DeployClient:
         return self._get("list", ("deployments",), {"status": status, "limit": limit})
 
     def iter_deployments(
-        self, *, status: str | None = None, limit: int | None = None, before_page: Callable[[], None] | None = None
+        self,
+        *,
+        status: str | None = None,
+        limit: int | None = None,
+        before_page: Callable[[], None] | None = None,
+        after: str | None = None,
+        build_id: str | None = None,
+        name: str | None = None,
     ) -> Iterator[dict]:
-        """``before_page`` runs before each request, a sign-in retry included, and stops the walk by raising."""
-        after: str | None = None
-        seen: set[str] = set()
+        """``before_page`` runs before each request, a sign-in retry included, and stops the walk by raising.
+
+        ``after`` is the cursor of the first page. ``build_id`` and ``name`` are
+        comfy-deploy's own filters (a name needs a Build), resent with every page."""
+        seen: set[str] = set() if after is None else {after}
         for _ in range(_MAX_PAGES):
             if before_page is not None:
                 before_page()
@@ -241,7 +250,7 @@ class DeployClient:
                 _Request(
                     operation="list",
                     parts=("deployments",),
-                    params={"status": status, "limit": limit, "after": after},
+                    params={"status": status, "limit": limit, "after": after, "buildId": build_id, "name": name},
                     before_retry=before_page,
                 )
             )

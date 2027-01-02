@@ -3,7 +3,7 @@
 ``start_new_session`` is POSIX-only — CPython silently ignores it on Windows,
 which left the watcher in the parent's console and process group despite the
 docstring promising otherwise. Windows needs
-``DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`` instead, the same way
+``CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`` instead, the same way
 ``models._spawn_download_worker`` does it.
 """
 
@@ -32,17 +32,18 @@ class TestWatcherSpawnFlags:
         assert kwargs["start_new_session"] is True
         assert "creationflags" not in kwargs
 
-    def test_windows_uses_detached_process_flags(self, monkeypatch):
+    def test_windows_uses_hidden_console_flags(self, monkeypatch):
         monkeypatch.setattr(sys, "platform", "win32")
         # These constants only exist on Windows builds of the stdlib.
         monkeypatch.setattr(subprocess, "DETACHED_PROCESS", 0x8, raising=False)
         monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
+        monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
         popen = self._capture_popen(monkeypatch)
 
         assert watcher._spawn_watcher("abc123", where="local", host="127.0.0.1", port=8188) is True
 
         kwargs = popen.call_args.kwargs
-        assert kwargs["creationflags"] == 0x8 | 0x200 | 0x01000000
+        assert kwargs["creationflags"] == 0x08000000 | 0x200 | 0x01000000
         assert "start_new_session" not in kwargs
 
     def test_stdio_stays_detached_from_the_parent(self, monkeypatch):

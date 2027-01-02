@@ -1,0 +1,1 @@
+- Use `upload` and `assets push` with a deployment target to resolve inputs by hash and return their asset IDs.

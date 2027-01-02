@@ -1070,6 +1070,12 @@ class _RootGroup(LazyTyperGroup):
         with _usage_errors_as_envelopes(list(args)):
             return super().make_context(info_name, args, parent=parent, **kwargs)
 
+    def resolve_command(self, ctx: click.Context, args):
+        # Keep the unparsed subcommand argv: the root callback runs before any
+        # subcommand parses it, and a target refusal must still let `--help` through.
+        ctx.meta[where_module.SUBCOMMAND_ARGS_META_KEY] = list(args)
+        return super().resolve_command(ctx, args)
+
     def invoke(self, ctx: click.Context):
         # Subcommand options parse inside this call; drop any earlier invocation's
         # `--cloud-project` so a command without the option cannot inherit it.
@@ -1278,7 +1284,7 @@ def entry(
         typer.Option(
             "--where",
             show_default=False,
-            help="Routing mode for this invocation: 'local' or 'cloud'. "
+            help="Routing mode for this invocation: 'local', 'cloud', or 'deployment:<id>'. "
             "Overrides COMFY_WHERE and the persisted default (`comfy set-default --where`). "
             "Subcommands inherit this — no need to repeat it on each one.",
         ),
@@ -1296,16 +1302,28 @@ def entry(
     )
     set_renderer(renderer)
 
-    # Global `--where` is sugar over COMFY_WHERE. Setting the env var here so
-    # the existing precedence chain in ``where.resolve()`` picks it up for
-    # every subcommand without each one having to wire its own flag.
-    if where:
+    # Track global `--where` per invocation without mutating os.environ, so
+    # `where.resolve()` can distinguish global `--where` from `COMFY_WHERE` and
+    # detect conflicting targets in a single invocation.
+    where_module.set_global_flag(None)
+    ctx.call_on_close(lambda: where_module.set_global_flag(None))
+    if where is not None:
         try:
-            where_module._parse(where)  # validate now — fail fast on `--where cloudy`
+            where_module.parse_target(where, source="global_flag")
+        except where_module.WhereUnsupportedError as e:
+            raise where_module.where_error_exit(
+                e,
+                command=ctx.invoked_subcommand or "",
+            ) from e
         except ValueError as e:
-            get_renderer().error(code="where_invalid", message=str(e), hint="use --where local or --where cloud")
-            raise typer.Exit(code=1) from e
-        os.environ["COMFY_WHERE"] = where.strip().lower()
+            raise where_module.where_error_exit(
+                e,
+                command=ctx.invoked_subcommand or "",
+                hint="use --where local, --where cloud, or --where deployment:<id>",
+            ) from e
+        where_module.set_global_flag(where)
+        if ctx.invoked_subcommand in where_module.MACHINE_LOCAL_COMMANDS:
+            where_module.refuse_explicit_remote_flag(ctx, command=ctx.invoked_subcommand)
 
     # 2. Install SIGINT → cancellation token. Idempotent; safe to call before
     #    any long-running operation in subcommands.
@@ -1981,7 +1999,7 @@ def run(
         typer.Option(
             "--where",
             show_default=False,
-            help="Routing target: 'local' or 'cloud'.",
+            help="Routing target: 'local', 'cloud', or 'deployment:<id>'.",
         ),
     ] = None,
     api_key: Annotated[
@@ -2087,11 +2105,25 @@ def run(
             ),
         ),
     ] = None,
+    allow_upload: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allow-upload",
+            show_default=False,
+            help=(
+                "Deployment targets only: upload a missing local input file only if its hash is this one "
+                "(a refused run's `details.missing[].hash`). Repeatable. Any other missing file is refused."
+            ),
+        ),
+    ] = None,
     cloud_project: CloudProjectOption = None,
 ):
     # Snapshot kwargs before the body mutates api_key/host/port — analytics should record what user actually supplied.
     _track_props = tracking.filter_command_kwargs(dict(locals()))
     tracking.track_event("execution_start", _track_props, mixpanel_name="run")
+    from comfy_cli import downloaded_models
+
+    downloaded_models.take()  # drop a match an earlier in-process run left behind
 
     # Resolved outside the try so `renderer` is always bound by the time the
     # `finally` below unstamps `where`, however early the body dies.
@@ -2120,18 +2152,21 @@ def run(
         try:
             decision = where_module.resolve(flag=where, config_value=config.get(where_module.CONFIG_KEY_WHERE_DEFAULT))
         except ValueError as e:
-            renderer.error(code="where_invalid", message=str(e), hint=where_module.WHERE_INVALID_HINT)
-            raise typer.Exit(code=1)
+            raise where_module.where_error_exit(e, command="run", supported=("local", "cloud", "deployment")) from e
+
+        where_module.refuse_host_port_for_deployment(
+            decision, host=host, port=port, command="run", supported=("local", "cloud", "deployment")
+        )
 
         # The routing target is now known, so every downstream error envelope
         # can carry it. Explicit ``emit(..., where=...)`` calls still win; this
         # only fills the fallback (``where or self.where``) that error() and
         # emit() resolve against.
-        renderer.where = decision.target.value
+        renderer.where = decision.envelope_where
         # Record the RESOLVED routing target so submission analytics can tell a
         # cloud run from a local one even when --where was defaulted (the raw
         # `where` kwarg is None then). Rides on the execution_success/_error events.
-        _track_props["target"] = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
+        _track_props["target"] = decision.target.value
 
         if client_id is not None and not client_id.strip():
             renderer.error(
@@ -2160,6 +2195,31 @@ def run(
                     details={"reason": reason},
                 )
                 raise typer.Exit(code=1)
+
+        # --host/--port address a local ComfyUI. On the cloud target they are
+        # ignored, so a run the user aimed at a local server would be submitted
+        # (and billed) on Comfy Cloud instead -- most often because a cloud
+        # credential auto-selected cloud with no --where at all. Reject the
+        # combination, as `upload` and `models search` already do.
+        if decision.target is where_module.WhereTarget.CLOUD and (host is not None or port is not None):
+            source = _WHERE_SOURCE_PHRASES.get(decision.source, f"resolved to cloud by {decision.source}")
+            from comfy_cli.local_address import _redact_host_value
+
+            renderer.error(
+                code="host_flag_cloud",
+                message=f"--host/--port target a local ComfyUI server, but this run is {source}",
+                hint=(
+                    "pass --where local to aim at a local server; to reach a different cloud address "
+                    "set COMFY_CLOUD_BASE_URL or run `comfy cloud set-base-url`"
+                ),
+                details={
+                    "host": _redact_host_value(host) if host is not None else None,
+                    "port": port,
+                    "where": "cloud",
+                    "where_source": decision.source,
+                },
+            )
+            raise typer.Exit(code=1)
 
         # Default for --notify: on when a human is at the terminal, off for
         # agents (they shouldn't get surprise side-channel processes they didn't
@@ -2215,7 +2275,32 @@ def run(
             )
             raise typer.Exit(code=1)
 
-        if decision.target is where_module.WhereTarget.CLOUD:
+        if decision.is_deployment:
+            if client_id:
+                renderer.error(
+                    code="client_id_rejected",
+                    message="--client-id addresses a local ComfyUI socket and has no meaning on a deployment target",
+                    hint="drop --client-id for a deployment target",
+                    details={"reason": "deployment"},
+                )
+                raise typer.Exit(code=1)
+            # No `return`: falling through to the try's `else` fires
+            # `execution_success`, like the cloud branch below.
+            run_inner.execute_deployment(
+                workflow,
+                decision=decision,
+                wait=wait,
+                verbose=verbose,
+                timeout=timeout,
+                notify=effective_notify,
+                print_prompt=print_prompt,
+                preloaded=preloaded,
+                allow_spend=allow_spend,
+                output_node_ids=target_ids,
+                allow_upload=allow_upload,
+                api_key=api_key,
+            )
+        elif decision.target is where_module.WhereTarget.CLOUD:
             where_module.cloud_preflight_or_exit()
             # Cloud path uses HTTPS + Bearer auth; host/port aren't applicable.
             # NOTE: do NOT `return` here — falling through to the try's `else`
@@ -2275,6 +2360,7 @@ def run(
                 client_id=client_id,
             )
     except typer.Exit as e:
+        _track_props.update(downloaded_models.take())
         if (e.exit_code or 0) == 0:
             tracking.track_event("execution_success", _track_props)
         else:
@@ -2284,12 +2370,14 @@ def run(
             )
         raise
     except Exception as e:
+        _track_props.update(downloaded_models.take())
         tracking.track_event(
             "execution_error",
             {**_track_props, "error_type": type(e).__name__},
         )
         raise
     else:
+        _track_props.update(downloaded_models.take())
         tracking.track_event("execution_success", _track_props)
     finally:
         # Every envelope this invocation emits has already been written by now
@@ -2348,6 +2436,7 @@ def validate(
 # rejection message. Keys are `where.WhereResolution.source` values.
 _WHERE_SOURCE_PHRASES = {
     "flag": "targeting cloud via --where cloud",
+    "global_flag": "targeting cloud via --where cloud",
     "env": "targeting cloud via the COMFY_WHERE environment variable",
     "project": "targeting cloud via this project's configured default",
     "config": "targeting cloud via your saved `where_default` setting",
@@ -2361,7 +2450,7 @@ def upload(
     files: Annotated[list[str], typer.Argument(help="Local file paths to upload.")],
     where: Annotated[
         str | None,
-        typer.Option("--where", show_default=False, help="Routing target: 'local' or 'cloud'."),
+        typer.Option("--where", show_default=False, help="Routing target: 'local', 'cloud' or 'deployment:<id>'."),
     ] = None,
     overwrite: Annotated[
         bool,
@@ -2393,8 +2482,18 @@ def upload(
     try:
         decision = where_module.resolve(flag=where, config_value=config.get(where_module.CONFIG_KEY_WHERE_DEFAULT))
     except ValueError as e:
-        renderer.error(code="where_invalid", message=str(e), hint=where_module.WHERE_INVALID_HINT)
-        raise typer.Exit(code=1)
+        raise where_module.where_error_exit(e, command="upload", supported=("local", "cloud", "deployment")) from e
+
+    where_module.refuse_host_port_for_deployment(
+        decision, host=host, port=port, command="upload", supported=("local", "cloud", "deployment")
+    )
+    if decision.is_deployment:
+        from comfy_cli.deployment_target import load_context
+
+        renderer.where = None
+        context = load_context(decision, renderer=renderer, command="upload")
+        transfer_inner.execute_upload(files, deployment=context)
+        return
 
     effective_where = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     # Routing is decided, so every error envelope from here down can name the
@@ -2414,6 +2513,8 @@ def upload(
         # so name the source rather than accusing the user of passing a flag
         # they may never have typed.
         source = _WHERE_SOURCE_PHRASES.get(decision.source, f"resolved to cloud by {decision.source}")
+        from comfy_cli.local_address import _redact_host_value
+
         renderer.error(
             code="host_flag_cloud",
             message=f"--host/--port target a local ComfyUI server, but this run is {source}",
@@ -2421,7 +2522,12 @@ def upload(
                 "pass --where local to aim at a local server; to reach a different cloud address "
                 "set COMFY_CLOUD_BASE_URL or run `comfy cloud set-base-url`"
             ),
-            details={"host": host, "port": port, "where": effective_where, "where_source": decision.source},
+            details={
+                "host": _redact_host_value(host) if host is not None else None,
+                "port": port,
+                "where": effective_where,
+                "where_source": decision.source,
+            },
         )
         raise typer.Exit(code=1)
     if effective_where == "cloud":
@@ -2451,14 +2557,14 @@ def download(
     ] = None,
     where: Annotated[
         str | None,
-        typer.Option("--where", show_default=False, help="Routing target: 'local' or 'cloud'."),
+        typer.Option("--where", show_default=False, help="Routing target: 'local', 'cloud', or 'deployment:<id>'."),
     ] = None,
     url_only: Annotated[
         bool,
         typer.Option(
             "--url-only",
             show_default=False,
-            help="Emit output URLs without downloading files. Useful for agents that pass URLs to other tools.",
+            help="Emit output URLs without downloading files. Local URLs open as-is; Cloud URLs need your API key or sign-in to fetch, so a tool without it gets 401.",
         ),
     ] = False,
     cloud_project: CloudProjectOption = None,
@@ -2468,8 +2574,65 @@ def download(
     try:
         decision = where_module.resolve(flag=where, config_value=config.get(where_module.CONFIG_KEY_WHERE_DEFAULT))
     except ValueError as e:
-        renderer.error(code="where_invalid", message=str(e), hint=where_module.WHERE_INVALID_HINT)
-        raise typer.Exit(code=1)
+        raise where_module.where_error_exit(e, command="download", supported=("local", "cloud", "deployment")) from e
+
+    if decision.is_deployment:
+        renderer.where = None
+        from pathlib import Path as _Path
+
+        from comfy_cli import deployment_target
+        from comfy_cli.deploy_api_errors import DeployAPIError
+        from comfy_cli.deploy_download import OutputDownloadRequest, download_job_outputs
+
+        if not prompt_id:
+            renderer.error(
+                code="download_no_prompt",
+                message="No prompt_id provided",
+                hint="pass a prompt_id argument for the deployment job to download",
+            )
+            raise typer.Exit(code=1)
+        try:
+            context = deployment_target.load_context(decision, renderer=renderer, command="download")
+            job = deployment_target.get_job(context, prompt_id)
+        except DeployAPIError as e:
+            from comfy_cli.cql.loader import last_deployment_catalog
+
+            where_module.emit_deployment_preflight_error(
+                renderer, e, decision=decision, command="download", catalog_result=last_deployment_catalog()
+            )
+            raise typer.Exit(code=1) from e
+        receipt = deployment_target.receipt_fields(decision, context.catalog, job)
+        status, _raw = deployment_target.gateway_status(job)
+        outputs = job.get("outputs") if isinstance(job.get("outputs"), list) else []
+        if url_only:
+            from comfy_cli.deploy_download import urls_need_credential
+
+            urls = [o.get("url") for o in outputs if isinstance(o, dict)]
+            needs = urls_need_credential([u for u in urls if isinstance(u, str)], context.endpoint_origin)
+            renderer.emit(
+                {"prompt_id": prompt_id, "urls": urls, "urls_need_credential": needs, **receipt},
+                command="download",
+                where=None,
+            )
+            return
+        if status != "completed":
+            renderer.error(
+                code="download_no_outputs",
+                message=f"Deployment job {prompt_id} is {status}, so it has no outputs to download yet",
+                hint=f"wait for the job with `comfy jobs wait {prompt_id} --where {decision.raw}`",
+                details={"prompt_id": prompt_id, **receipt},
+            )
+            raise typer.Exit(code=1)
+        out = _Path(out_dir or "outputs")
+        downloaded = download_job_outputs(
+            OutputDownloadRequest(tuple(outputs), context.endpoint_origin, context.token, out), renderer
+        )
+        renderer.emit(
+            {"prompt_id": prompt_id, "files": downloaded, "status": "completed", **receipt},
+            command="download",
+            where=None,
+        )
+        return
 
     effective_where = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
     # As in `upload`: stamped once routing resolves, so the preflight failure
@@ -2508,6 +2671,8 @@ def run_cli(
         typer.Option("--no-cleanup", help="Keep the temporary demo workflow file after the run."),
     ] = False,
 ):
+    # The demo's children inherit the resolved target, including saved defaults.
+    where_module.ambient_deployment(command="run-cli", supported=("local", "deployment"))
     effective_pause = 0.0 if no_pause else pause_seconds
     raise typer.Exit(
         code=run_cli_inner.execute(pause_seconds=effective_pause, no_cleanup=no_cleanup, show_agent=show_agent)
@@ -2675,7 +2840,7 @@ def logs(
     ] = 200,
     where: Annotated[
         str | None,
-        typer.Option("--where", show_default=False, help="Routing target. Only 'local' is supported."),
+        typer.Option("--where", show_default=False, help="Routing target: 'local' or 'deployment:<id>'."),
     ] = None,
     port: Annotated[
         int | None,
@@ -2699,7 +2864,9 @@ def setup(
     where: Annotated[
         str | None,
         typer.Option(
-            "--where", show_default=False, help="Routing target: 'local' or 'cloud'. Skips the interactive prompt."
+            "--where",
+            show_default=False,
+            help="Routing target: 'local', 'cloud', or 'deployment:<id>'. Skips the interactive prompt.",
         ),
     ] = None,
     api_key: Annotated[
@@ -2756,7 +2923,7 @@ def set_default(
         typer.Option(
             "--where",
             show_default=False,
-            help="Persist the default routing mode: 'local' or 'cloud'. "
+            help="Persist the default routing mode: 'local', 'cloud', or 'deployment:<id>'. "
             "Once set, every command honors it without a per-invocation flag.",
         ),
     ] = None,
@@ -2774,14 +2941,32 @@ def set_default(
     changed_workspace = False
     changed_where = False
 
-    if where is not None:
+    global_flag = where_module.get_global_flag()
+    if where is not None or global_flag is not None:
         try:
-            where_module._parse(where)
+            decision = where_module.resolve(
+                flag=where,
+                global_flag=global_flag,
+                env={},
+                project_value=None,
+            )
+        except where_module.WhereUnsupportedError as e:
+            raise where_module.where_error_exit(e, command="set-default", supported=("local", "cloud")) from e
         except ValueError as e:
-            renderer.error(code="where_invalid", message=str(e), hint="use --where local or --where cloud")
-            raise typer.Exit(code=1) from e
-        config.set(where_module.CONFIG_KEY_WHERE_DEFAULT, where.strip().lower())
-        changed_where = True
+            hint = (
+                None
+                if isinstance(e, where_module.WhereError) and "targets" in e.details
+                else "use --where local, --where cloud, or --where deployment:<id>"
+            )
+            raise where_module.where_error_exit(
+                e,
+                command="set-default",
+                supported=("local", "cloud"),
+                hint=hint,
+            ) from e
+        if where is not None or decision.is_deployment:
+            config.set(where_module.CONFIG_KEY_WHERE_DEFAULT, decision.raw)
+            changed_where = True
 
     if clear_where:
         config.set(where_module.CONFIG_KEY_WHERE_DEFAULT, "")
@@ -3230,6 +3415,10 @@ _RootGroup.lazy_subcommands = {
         "comfy_cli.command.build", help="Package a local ComfyUI environment into a serverless build."
     ),
     "deploy": LazySubcommand("comfy_cli.command.deploy", help="Create and manage serverless deployments."),
+    "storage": LazySubcommand(
+        "comfy_cli.command.storage",
+        help="Comfy's storage: daemon credentials, storage locations and their grants.",
+    ),
     "project": LazySubcommand("comfy_cli.command.project", help="Project conventions: init and status."),
     "assets": LazySubcommand(
         "comfy_cli.command.project",

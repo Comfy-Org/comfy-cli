@@ -10,6 +10,7 @@ choosing the right Console (stdout in pretty mode, stderr in JSON mode).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -294,6 +295,24 @@ def _fmt_usd(usd: float | None) -> str | None:
     return f"{sign}${abs(usd):,.2f}"
 
 
+_URL_RE = re.compile(r"https?://[^\s<>\"]+", re.IGNORECASE)
+
+
+def _linked_text(value: str, *, style: str) -> Text:
+    """``value`` as Text with each URL marked as one terminal hyperlink.
+
+    A URL longer than the panel is wide gets folded across lines; the link
+    style keeps it clickable as a single target in terminals that support
+    hyperlinks, instead of only its first fragment. Trailing sentence
+    punctuation is left out of the link.
+    """
+    text = Text(value, style=style)
+    for match in _URL_RE.finditer(value):
+        url = match.group(0).rstrip(".,;:!?)'")
+        text.stylize(f"link {url}", match.start(), match.start() + len(url))
+    return text
+
+
 def cloud_status_panel(*, payload: Mapping[str, Any], version: str, show_plans: bool = False) -> Panel:
     """Pretty-mode rendering of the ``comfy cloud status`` payload.
 
@@ -407,7 +426,7 @@ def cloud_status_panel(*, payload: Mapping[str, Any], version: str, show_plans: 
 
     manage_url = payload.get("manage_url")
     if manage_url:
-        rows.append(("Manage", Text(str(sanitize_value(manage_url)), style="cyan")))
+        rows.append(("Manage", _linked_text(str(sanitize_value(manage_url)), style="cyan")))
 
     tbl = Table.grid(padding=(0, 2), expand=False)
     tbl.add_column(justify="right", style="bold cyan", no_wrap=True)
@@ -420,7 +439,7 @@ def cloud_status_panel(*, payload: Mapping[str, Any], version: str, show_plans: 
     message = payload.get("message")
     if message:
         blocks.append(Text(""))
-        blocks.append(Text(str(sanitize_value(message)), style="yellow"))
+        blocks.append(_linked_text(str(sanitize_value(message)), style="yellow"))
 
     if shown_concurrency is not None:
         # API-key callers get the tier limit; a browser session can differ

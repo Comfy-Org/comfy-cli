@@ -68,6 +68,8 @@ def _validator_for(name: str) -> jsonschema.Validator:
         "deploy_progress_event.json",
         # Enums on verdict / status / identity and a oneOf for blocking rows.
         "workflow_check.json",
+        # missing[] rows carry a nullable download object and a reason enum.
+        "workflow_models.json",
     ],
 )
 def test_schemas_are_well_formed(schema_name):
@@ -241,3 +243,11 @@ def test_bare_comfy_real_agent_keeps_json_welcome():
     doc = json.loads([ln for ln in result.stdout.splitlines() if ln.strip()][-1])
     assert doc["command"] == "welcome"
     assert doc["ok"] is True
+
+
+def test_completed_background_download_accepts_elapsed_seconds():
+    """Adding timing to a background receipt must not invalidate it."""
+    receipt = {"download_id": "job-1", "pid": 42, "dest": "/tmp/model.bin", "total_bytes": 7, "status": "completed"}
+    schema = _load_schema("download.json")
+    jsonschema.validate(receipt, schema)
+    jsonschema.validate({**receipt, "elapsed_seconds": 1.5}, schema)

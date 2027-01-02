@@ -13,6 +13,7 @@ import functools
 import json
 import logging
 import urllib.error
+import urllib.request
 
 import typer
 
@@ -63,9 +64,13 @@ def fetch_object_info(host, port, timeout):
     red panel in pretty mode) and raise ``typer.Exit(code=1)``.
     """
     renderer = get_renderer()
-    url = f"http://{host}:{port}/object_info"
+    from comfy_cli.local_address import add_local_headers, local_base_url, local_headers
+
+    url = f"{local_base_url(host, port)}/object_info"
+    # A bare URL unless COMFY_LOCAL_HEADERS adds something to send.
+    target = add_local_headers(urllib.request.Request(url)) if local_headers() else url
     try:
-        with plain_urlopen(url, timeout=timeout) as resp:
+        with plain_urlopen(target, timeout=timeout) as resp:
             body = resp.read(_MAX_OBJECT_INFO_BYTES)
     except urllib.error.HTTPError as e:
         body_text = e.read(_MAX_OBJECT_INFO_BYTES).decode("utf-8", errors="replace").strip()
@@ -270,7 +275,12 @@ def _fetch_object_info(host: str, port: int) -> dict:
         return {}
 
 
-def _detect_partner_nodes(workflow: dict, object_info: dict) -> list[str]:
+def _detect_partner_nodes(
+    workflow: dict,
+    object_info: dict,
+    *,
+    catalog_complete: bool = True,
+) -> list[str]:
     """Return sorted unique class_types in ``workflow`` that are partner-API
     nodes (Veo, Kling, BFL, Gemini, ByteDance, Bria, etc.). Pure function —
     tests pass object_info directly.
@@ -280,8 +290,11 @@ def _detect_partner_nodes(workflow: dict, object_info: dict) -> list[str]:
     that don't surface the flag. When the catalog is ``{}`` (unavailable),
     every class type is checked against the bundled list from
     ``_static_partner_class_types``. A class type missing from a NON-empty
-    catalog is one the server cannot run, so it is left to preflight
-    validation (``workflow_unknown_nodes``) rather than flagged here.
+    complete catalog is one the server cannot run, so it is left to preflight
+    validation (``workflow_unknown_nodes``) rather than flagged here; when
+    ``catalog_complete`` is False (a partial deployment Release catalog),
+    missing class types also check ``_static_partner_class_types`` so paid
+    partner nodes omitted from the partial catalog are still detected.
 
     A partner-API node call requires an ``api_key_comfy_org`` (or the
     OAuth-equivalent ``auth_token_comfy_org``) in ``extra_data`` at
@@ -302,9 +315,12 @@ def _detect_partner_nodes(workflow: dict, object_info: dict) -> list[str]:
         # assuming every node is free.
         static = _static_partner_class_types()
         return sorted(ct for ct in used if ct in static)
+    static_fallback = _static_partner_class_types() if not catalog_complete else frozenset()
     for ct in used:
         info = object_info.get(ct)
         if not isinstance(info, dict):
+            if ct in static_fallback:
+                out.append(ct)
             continue
         if info.get("api_node") is True:
             out.append(ct)

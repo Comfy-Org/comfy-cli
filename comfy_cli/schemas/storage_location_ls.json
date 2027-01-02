@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/storage_location_ls.json",
+  "title": "comfy storage location ls --json data payload",
+  "description": "Every page of Asset Manager's storage location list, in every state, newest first. Each item is as the admin API answered it.",
+  "type": "object",
+  "required": [
+    "storage_locations"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "storage_locations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "storage_location_id",
+          "provider",
+          "bucket",
+          "prefix",
+          "state",
+          "created_at"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "storage_location_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "provider": {
+            "type": "string",
+            "description": "The storage service holding the bucket, such as gcs."
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string",
+            "description": "Where in the bucket the location's files sit; empty for the whole bucket."
+          },
+          "principal": {
+            "type": "string",
+            "description": "The identity Comfy's storage daemons act as in the bucket; absent where none is recorded."
+          },
+          "state": {
+            "type": "string",
+            "description": "pending, active, denied, removing or removed; treat any other state as one the location cannot be used in."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "When it was registered, RFC 3339."
+          }
+        }
+      }
+    }
+  }
+}

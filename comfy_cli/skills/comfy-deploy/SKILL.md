@@ -385,8 +385,10 @@ comfy deploy models rm <deployment> <name> [--yes]
   `removing`). A failed file was not added: remove it, wait until `ls` no
   longer lists it, then add it again. Why it failed is in comfy-deploy's log,
   never in the output.
-- **`rm` deletes the file from the deployment's disk.** Jobs that name it fail;
-  one already running may finish. It asks first; `--yes` answers, and refusing
+- **`rm` deletes the file from the deployment's disk,** or, where the
+  deployment uses its workspace's model storage, takes it off the deployment
+  and leaves it in that storage, still counting toward its limit; the question
+  says which. Jobs that name it fail; one already running may finish. It asks first; `--yes` answers, and refusing
   without it is `deploy_model_remove_needs_confirm`. Name the file as
   `<folder>/<name>` or by id where two folders hold the same name.
 - **A job naming a file still being added** is refused by `comfy deploy run`
@@ -474,8 +476,9 @@ comfy deploy status <dir>
 
 The rest are narrower:
 
-- **`show`** — the raw control-plane record, unnormalized. For debugging when
-  `status` has clearly lost something.
+- **`show`** — the raw control-plane record, unnormalized, with `name`, `build`,
+  `release`, `pendingMove` (the update it waits on, or `null`) and `target` (the
+  `--where` value) beside it. Takes `--deployment <id>` or `deployment:<id>`.
 - **`logs`** — ComfyUI's captured log snapshot with a `capturedAt`. Periodic, not
   real-time, and `capturedAt` may be null if nothing was ever captured.
 - **`events`** — the ordered status transitions with timestamps and messages.
@@ -490,7 +493,17 @@ The rest are narrower:
   `workspace`). `--all` includes soft-deleted ones, `--workspace` covers every Build (rows there
   keep only the `releaseId`), `--status` filters server-side, `--limit` defaults
   to 20 and caps at 100. Reach for `--workspace` when hunting for compute nobody
-  accounted for.
+  accounted for. Every row carries `deployment`, `target`, `release` and `build`
+  as namespaced ids, and the payload a `nextCursor` (pass back as `--cursor` with
+  the same flags) and `complete`.
+
+**Finding a deployment the user names.** `comfy --json deploy ls --build studio
+--name render` (no folder needed) returns every deployment named exactly
+`render` in every Build named exactly `studio`; `--build` also takes an id or
+`build:<id>`. Without `--build`, `--name` searches the workspace, at most 10
+pages, and `complete: false` says the search stopped early (`nextCursor` reads
+on). Several matches are all returned: ask the user to choose by name, Build and
+project, never by id, then pass the chosen row's `target` as `--where`.
 
 ## Giving compute back
 

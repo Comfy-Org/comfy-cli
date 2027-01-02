@@ -62,9 +62,12 @@ DeploymentArgument = Annotated[
 
 _NOT_ON: Final = "Adding models to a deployment is not on for this workspace yet."
 _REMOVE_QUESTION: Final = (
-    "Remove {file}? It is deleted from this deployment's disk, and jobs that name it will fail. A job already "
+    "Remove {file}? {fate}, and jobs that name it will fail. A job already "
     "running may still finish, and a worker that already loaded it may keep using it for a few minutes."
 )
+# What a removal does to the file, worded as comfy-deploy's spec words it.
+_DELETED: Final = "It is deleted from this deployment's disk"
+_STAYS_IN_STORE: Final = "It is removed from this deployment and stays in your workspace's model storage"
 _BUILDER_REFUSED: Final = "the builder answered and refused it; change what its message names, then run it again"
 _KNOWN_NOT_FOUND: Final = frozenset({"NOT_FOUND", "UPLOAD_NOT_FOUND"})
 MODEL_WAIT_SECONDS: Final = 1800.0
@@ -101,6 +104,8 @@ class DeploymentModelsClient(DeploymentListClient, Protocol):
     def list_deployment_models(self, deployment_id: str, /) -> JsonObject: ...
 
     def remove_deployment_model(self, deployment_id: str, model_id: str, /) -> JsonObject: ...
+
+    def get_deployment(self, deployment_id: str, /) -> JsonObject: ...
 
 
 class ModelsUnavailableError(DeployResolveError):
@@ -503,6 +508,21 @@ def models_ls_cmd(deployment: DeploymentArgument) -> None:
         renderer.emit({"deploymentId": deployment_id, "models": rows}, command="deploy models ls", changed=False)
 
 
+def _remove_question(client: DeploymentModelsClient, deployment_id: str, file: str) -> str:
+    """Ask before removing, worded by where the file goes.
+
+    On a deployment that reads its workspace's model store the file stays on
+    the store and still counts toward its limit. An older comfy-deploy sends no
+    `readsWorkspaceModelStore`, and a failed read keeps the disk wording, since
+    the question only words the removal and never stops it.
+    """
+    try:
+        reads_store = client.get_deployment(deployment_id).get("readsWorkspaceModelStore") is True
+    except (DeployAPIError, ResponseTooLarge, http.client.HTTPException, OSError):
+        reads_store = False
+    return _REMOVE_QUESTION.format(file=file, fate=_STAYS_IN_STORE if reads_store else _DELETED)
+
+
 def _named(models: list[JsonObject], name: str) -> list[JsonObject]:
     return [
         entry
@@ -511,7 +531,11 @@ def _named(models: list[JsonObject], name: str) -> list[JsonObject]:
     ]
 
 
-@app.command("rm", help="Remove a model file added to a deployment, deleting it from the deployment's disk.")
+@app.command(
+    "rm",
+    help="Remove a model file added to a deployment, deleting it from the deployment's disk, or, where the "
+    "deployment uses its workspace's model storage, leaving it there.",
+)
 @tracking.track_command("deploy")
 def models_rm_cmd(
     ctx: typer.Context,
@@ -529,7 +553,7 @@ def models_rm_cmd(
         if len(matches) != 1:
             raise ModelNotFoundError(deployment_id, file, matches)
         entry = matches[0]
-        question = _REMOVE_QUESTION.format(file=required_string(entry, "filename"))
+        question = _remove_question(client, deployment_id, required_string(entry, "filename"))
         details = {"deploymentId": deployment_id, "modelId": required_string(entry, "id")}
         if not confirm(question, yes=yes, error_code="deploy_model_remove_needs_confirm", details=details, ctx=ctx):
             renderer.info("Aborted.")

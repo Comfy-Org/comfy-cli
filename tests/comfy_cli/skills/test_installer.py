@@ -1026,7 +1026,9 @@ def test_plan_install_filters_by_skill(tmp_path: Path):
 
 
 def test_install_writes_every_skill_to_every_target(tmp_path: Path):
-    results = install(scope="project", project_root=tmp_path)
+    # Named explicitly: a bare install keeps AGENTS.md to the parent skill
+    # (see test_default_install_writes_only_the_parent_skill_into_agents_md).
+    results = install(scope="project", project_root=tmp_path, skills=list(bundled_skill_names()))
     for r in results:
         assert r.action == "wrote", f"unexpected action for {r.skill}/{r.kind}: {r.action}"
         assert r.path.exists()
@@ -1057,8 +1059,9 @@ def test_install_one_skill_only(tmp_path: Path):
 
 
 def test_install_is_idempotent_across_skills(tmp_path: Path):
-    install(scope="project", project_root=tmp_path)
-    install(scope="project", project_root=tmp_path)
+    for _ in range(2):
+        install(scope="project", project_root=tmp_path)
+        install(scope="project", project_root=tmp_path, skills=list(bundled_skill_names()))
     agents_md = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
     for name in bundled_skill_names():
         assert agents_md.count(f"<!-- {name}:start -->") == 1
@@ -2462,3 +2465,171 @@ def test_a_skill_directory_gets_the_same_guidance_as_its_skill_md():
         with pytest.raises(typer.BadParameter) as refused:
             _kinds([token])
         assert f"--target {kind}" in str(refused.value), str(refused.value)
+
+
+def test_default_install_writes_only_the_parent_skill_into_agents_md(tmp_path: Path):
+    """Every AGENTS.md loads whole each session, so a bare install keeps it to `comfy`."""
+    import comfy_cli.skills as skills_pkg
+
+    results = install(scope="project", project_root=tmp_path)
+    fenced = {r.skill for r in results if r.kind == "agents-md" and r.action == "wrote"}
+    assert fenced == set(skills_pkg.FENCED_DEFAULT_SKILLS)
+    claude = {r.skill for r in results if r.kind == "claude-code" and r.action == "wrote"}
+    assert claude == set(bundled_skill_names()), "on-demand hosts still get the whole set"
+
+    text = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    for name in bundled_skill_names():
+        start, _ = skills_pkg._agents_fence(name)
+        assert (start in text) == (name in skills_pkg.FENCED_DEFAULT_SKILLS), name
+    assert "`comfy skills show <name>`" in text
+    full = sum(len(skills_pkg.skill_content(n)) for n in bundled_skill_names())
+    assert len(text) < full / 2, "the lean file must be well under the whole bundled set"
+
+
+def test_default_codex_install_writes_only_the_parent_skill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    (tmp_path / "codex").mkdir()
+    results = install(scope="user", targets=["codex"])
+    assert [r.skill for r in results if r.action == "wrote"] == ["comfy"]
+
+
+def test_naming_skills_still_writes_them_into_agents_md(tmp_path: Path):
+    results = install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy", "comfy-debug"])
+    assert {r.skill for r in results if r.action == "wrote"} == {"comfy", "comfy-debug"}
+    text = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    assert "carries only the `comfy` skill" not in text, "an explicit pick gets no lean-install note"
+
+
+def test_bare_uninstall_still_removes_blocks_an_older_full_install_wrote(tmp_path: Path):
+    install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=list(bundled_skill_names()))
+    uninstall(scope="project", project_root=tmp_path)
+    text = (tmp_path / "AGENTS.md").read_text(encoding="utf-8") if (tmp_path / "AGENTS.md").exists() else ""
+    import comfy_cli.skills as skills_pkg
+
+    for name in bundled_skill_names():
+        start, _ = skills_pkg._agents_fence(name)
+        assert start not in text, name
+
+
+_LEAN_NOTE = "carries only the `comfy` skill"
+
+
+def test_bare_install_prunes_sibling_blocks_an_older_full_install_wrote(tmp_path: Path):
+    """Upgrading users re-run a bare install; the file must shrink, not keep stale siblings."""
+    import comfy_cli.skills as skills_pkg
+
+    install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=list(bundled_skill_names()))
+    results = install(scope="project", project_root=tmp_path, targets=["agents-md"])
+    removed = {r.skill for r in results if r.action == "removed"}
+    assert removed == set(bundled_skill_names()) - set(skills_pkg.FENCED_DEFAULT_SKILLS)
+    text = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    for name in bundled_skill_names():
+        start, _ = skills_pkg._agents_fence(name)
+        assert (start in text) == (name in skills_pkg.FENCED_DEFAULT_SKILLS), name
+    assert text.count(_LEAN_NOTE) == 1, "the note is true once the siblings are gone"
+
+
+def test_bare_install_dry_run_reports_the_prune_without_writing(tmp_path: Path):
+    install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy", "comfy-debug"])
+    before = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    results = install(scope="project", project_root=tmp_path, targets=["agents-md"], dry_run=True)
+    assert ("comfy-debug", "would_remove") in {(r.skill, r.action) for r in results}
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == before
+
+
+def test_lean_note_is_written_once_per_file_across_two_fenced_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    (tmp_path / "home").mkdir()
+    (tmp_path / "codex").mkdir()
+    install(scope="user", targets=["agents-md", "codex"])
+    for f in (tmp_path / "home" / "AGENTS.md", tmp_path / "codex" / "AGENTS.md"):
+        assert f.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1, f
+
+
+def test_lean_note_follows_the_blocks_in_the_file_not_the_call(tmp_path: Path):
+    agents = tmp_path / "AGENTS.md"
+    install(scope="project", project_root=tmp_path, targets=["agents-md"])
+    install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy"])
+    assert agents.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1, "re-picking comfy keeps the pointer"
+    install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-debug"])
+    assert _LEAN_NOTE not in agents.read_text(encoding="utf-8"), "a sibling block makes the note false"
+    uninstall(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-debug"], dry_run=True)
+    assert _LEAN_NOTE not in agents.read_text(encoding="utf-8"), "a dry run writes nothing"
+    uninstall(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-debug"])
+    assert agents.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1, "removing the last sibling restores the note"
+    install(scope="project", project_root=tmp_path, targets=["agents-md"])
+    assert agents.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1
+
+
+def test_status_reports_an_absent_agents_md_block_as_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json as _json
+
+    from comfy_cli.skills.command import app
+
+    monkeypatch.chdir(tmp_path)
+    install(scope="project", project_root=tmp_path, targets=["agents-md"])
+    _force_json_renderer()
+    try:
+        out = CliRunner().invoke(app, ["status", "--scope", "project"])
+    finally:
+        reset_renderer_for_testing()
+    assert out.exit_code == 0, out.output
+    lines = [ln for ln in out.output.splitlines() if ln.strip()]
+    rows = {r["skill"]: r for r in _json.loads(lines[-1])["data"]["targets"] if r["kind"] == "agents-md"}
+    assert rows["comfy"]["installed"] is True
+    assert rows["comfy-debug"]["installed"] is False
+    assert rows["comfy-debug"]["state"] == "missing"
+
+
+def test_unrelated_fence_does_not_suppress_the_pointer(tmp_path: Path):
+    agents = tmp_path / "AGENTS.md"
+    agents.write_text("<!-- notes:start -->\nmy notes\n<!-- notes:end -->\n", encoding="utf-8")
+    install(scope="project", project_root=tmp_path, targets=["agents-md"])
+    text = agents.read_text(encoding="utf-8")
+    assert text.count(_LEAN_NOTE) == 1, "a user's own fenced block is not a sibling skill"
+    assert "my notes" in text
+
+
+def test_reference_skill_block_counts_as_a_sibling(tmp_path: Path):
+    agents = tmp_path / "AGENTS.md"
+    install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy", "comfy-build-pins"])
+    text = agents.read_text(encoding="utf-8")
+    assert "<!-- comfy-build-pins:start -->" in text
+    assert _LEAN_NOTE not in text, "a reference skill block makes the note false"
+    uninstall(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-build-pins"])
+    assert agents.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1, "removing it restores the note"
+
+
+def test_failed_pointer_sync_is_reported_and_a_retry_repairs_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import comfy_cli.skills as skills_pkg
+
+    agents = tmp_path / "AGENTS.md"
+    install(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy", "comfy-debug"])
+    real = skills_pkg._sync_sibling_note
+
+    def boom(path: Path) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(skills_pkg, "_sync_sibling_note", boom)
+    results = uninstall(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-debug"])
+    failed = [r for r in results if r.action == "skipped" and r.skill == "comfy"]
+    assert failed and "disk full" in (failed[0].reason or ""), results
+    assert _LEAN_NOTE not in agents.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(skills_pkg, "_sync_sibling_note", real)
+    retry = uninstall(scope="project", project_root=tmp_path, targets=["agents-md"], skills=["comfy-debug"])
+    assert ("comfy-debug", "absent") in {(r.skill, r.action) for r in retry}
+    assert agents.read_text(encoding="utf-8").count(_LEAN_NOTE) == 1, "the retry restores the pointer"
+
+
+def test_failed_pointer_sync_on_install_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import comfy_cli.skills as skills_pkg
+
+    def boom(path: Path) -> None:
+        raise OSError("read-only")
+
+    monkeypatch.setattr(skills_pkg, "_sync_sibling_note", boom)
+    results = install(scope="project", project_root=tmp_path, targets=["agents-md"])
+    assert any(r.action == "skipped" and "read-only" in (r.reason or "") for r in results), results

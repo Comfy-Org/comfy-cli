@@ -542,15 +542,53 @@ def test_list_all_deployments_collects_all_three_pages_on_top_of_the_iterator(mo
 
 
 def test_public_pagination_primitives_do_not_expose_the_raw_cursor():
-    # Given / When
+    # Given / When: only the page walk takes a cursor, and only as where it starts
+    # (`deploy ls --cursor` resumes a listing); the client still follows every page itself.
     signatures = [
         inspect.signature(DeployClient.list_deployments),
-        inspect.signature(DeployClient.iter_deployments),
         inspect.signature(DeployClient.list_all_deployments),
     ]
 
     # Then
     assert all("after" not in signature.parameters for signature in signatures)
+
+
+def test_a_walk_resumed_from_a_cursor_still_refuses_to_page_back_to_it(monkeypatch):
+    # Given: the server answers the start cursor with itself.
+    calls: list[str] = []
+
+    def page_request(url, target, **kwargs):
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        calls.append(query.get("after", [""])[0])
+        return 200, {"deployments": [{"id": "dep-1"}], "nextCursor": "resume"}
+
+    monkeypatch.setattr("comfy_cli.deploy_api.request_json", page_request)
+
+    # When / Then
+    with pytest.raises(DeployAPIError) as exc_info:
+        list(DeployClient(_BASE_URL, "jwt-token").iter_deployments(after="resume"))
+    assert exc_info.value.details["cursor"] == "resume"
+    assert calls == ["resume"]
+
+
+def test_a_walk_resends_the_build_and_name_filters_with_every_page(monkeypatch):
+    # Given
+    queries: list[dict[str, list[str]]] = []
+    pages = {"": "c1", "c1": None}
+
+    def page_request(url, target, **kwargs):
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        queries.append(query)
+        next_cursor = pages[query.get("after", [""])[0]]
+        return 200, {"deployments": [], **({"nextCursor": next_cursor} if next_cursor else {})}
+
+    monkeypatch.setattr("comfy_cli.deploy_api.request_json", page_request)
+
+    # When
+    list(DeployClient(_BASE_URL, "jwt-token").iter_deployments(build_id="bld-1", name="render"))
+
+    # Then
+    assert [(query["buildId"], query["name"]) for query in queries] == [(["bld-1"], ["render"])] * 2
 
 
 def test_a_stale_revision_keeps_the_server_code_beside_deploy_conflict(monkeypatch):

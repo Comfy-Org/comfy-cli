@@ -45,6 +45,12 @@ ASCII digits on an INT widget is minted and replayed as the integer, with a
 that applied before still applies the same way, and every other string on an
 INT widget is still rejected.
 
+Amendment v1.20 converts JSON text of a box and four-number lists on a
+`BOUNDING_BOX` widget to the `{x, y, width, height}` object. Minting records
+a `normalized_value` warning on the new operation. Replay converts the value
+without adding a warning. Both reject other non-object values, so some
+operations from older producers no longer apply.
+
 ## Alternatives considered
 
 - Treat Python functions as the contract. Rejected because remote producers

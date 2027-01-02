@@ -338,11 +338,10 @@ def _load_object_info(renderer, *, input_path: str | None, host: str | None, por
         from comfy_cli import where as where_module
         from comfy_cli.cql.loader import resilient_load_object_info
 
-        # ``_or_exit``: no per-command --where flag here either, so a bad
-        # COMFY_WHERE / project / persisted where_default emits a clean
-        # `where_invalid` envelope instead of escaping as a traceback (the
-        # handler below is for object_info failures, not routing ones).
-        decision = where_module.resolve_default_or_exit()
+        # `workflow decompose` is a file-only Ignore command: a deployment
+        # target from global `--where`, `COMFY_WHERE`, or saved defaults is
+        # ignored without error, while malformed values still emit `where_invalid`.
+        decision = where_module.resolve_for_ignore_command(command="workflow decompose")
         mode = "cloud" if decision.target is where_module.WhereTarget.CLOUD else "local"
         # Routing resolved — stamp it so the `object_info_unavailable` envelope
         # below names the catalog this conversion routed to, the same way

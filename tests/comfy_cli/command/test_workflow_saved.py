@@ -385,6 +385,37 @@ class TestLocalGet:
 
 
 class TestLocalSave:
+    @pytest.mark.parametrize("key", ["my draft.json", "a&b%value%^$draft.json", "folder/my draft.json"])
+    def test_unconfirmed_hint_keeps_id_separate_from_shell_command(
+        self, local_target, tmp_path, monkeypatch, capsys, key
+    ):
+        wf = tmp_path / "src.json"
+        wf.write_text(json.dumps(_LOCAL_WORKFLOW))
+        _patch_urlopen(monkeypatch, {"/userdata/": (b"invalid", 200)})
+        data = _run(["save", str(wf), "--name", key, "--where", "local"], capsys)["data"]
+        message = data["warnings"][0]["message"]
+        assert "workflow get --where local" in message
+        assert "one argument" in message
+        assert message.endswith(json.dumps(key))
+        assert data["workflow_id"] == key
+
+    def test_pretty_unconfirmed_names_literal_file(self, local_target, tmp_path, monkeypatch):
+        wf = tmp_path / "src.json"
+        wf.write_text(json.dumps(_LOCAL_WORKFLOW))
+        _patch_urlopen(monkeypatch, {"/userdata/": (b"\xff", 200)})
+        renderer = Renderer.resolve(
+            is_stdout_tty=True, env={}, caller=Caller(kind="user", agentic=False, source_env=None), json_flag=False
+        )
+        renderer.mode = OutputMode.PRETTY
+        set_renderer(renderer)
+        result = CliRunner().invoke(
+            workflow_cmd.app, ["save", str(wf), "--name", "[blue]draft", "--where", "local"], standalone_mode=False
+        )
+        assert result.exception is None
+        assert "save unconfirmed" in result.stdout
+        assert "[blue]draft.json" in result.stdout
+        assert "✓" not in result.stdout
+
     def test_posts_file_bytes_and_appends_json_ext(self, local_target, tmp_path, monkeypatch, capsys):
         monkeypatch.setenv("COMFY_WORKFLOW_SOURCE", "run_on_cloud")
         wf = tmp_path / "src.json"
@@ -408,6 +439,52 @@ class TestLocalSave:
         env = _run(["save", str(wf), "--name", "flux.json", "--description", "hi", "--where", "local"], capsys)
         assert env["ok"] is True
         assert any(w["code"] == "description_ignored" for w in env["data"].get("warnings", []))
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            (b"<html>ok</html>", 200),
+            (b"\xff", 200),
+            {"path": ""},
+            {"path": "workflows/"},
+            {"path": "other.json", "size": 100},
+            "workflows/other.json",
+        ],
+    )
+    def test_unreadable_2xx_body_warns_save_unconfirmed(self, local_target, tmp_path, monkeypatch, capsys, reply):
+        # A 2xx that is not FileInfo (proxy page, truncated reply) must not read as a clean save.
+        wf = tmp_path / "src.json"
+        wf.write_text(json.dumps(_LOCAL_WORKFLOW))
+        _patch_urlopen(monkeypatch, {"/userdata/": reply})
+        env = _run(["save", str(wf), "--name", "flux", "--where", "local"], capsys)
+        assert env["ok"] is True
+        codes = [w["code"] for w in env["data"]["warnings"]]
+        assert codes == ["workflow_save_unconfirmed"]
+        assert "workflow get --where local" in env["data"]["warnings"][0]["message"]
+        assert env["data"]["warnings"][0]["message"].endswith(json.dumps("flux.json"))
+        assert env["data"]["confirmed"] is False
+        assert env.get("changed") is None
+        assert env["data"]["size"] is None
+        assert env["data"]["workflow_id"] == "flux.json"
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            {"path": "workflows/flux.json", "size": 1},
+            "workflows/flux.json",
+            "flux.json",
+            r"workflows\flux.json",
+            {"path": r"workflows\flux.json"},
+        ],
+    )
+    def test_matching_path_confirms_save(self, local_target, tmp_path, monkeypatch, capsys, reply):
+        wf = tmp_path / "src.json"
+        wf.write_text(json.dumps(_LOCAL_WORKFLOW))
+        _patch_urlopen(monkeypatch, {"/userdata/": reply})
+        env = _run(["save", str(wf), "--name", "flux", "--where", "local"], capsys)
+        assert env["data"]["confirmed"] is True
+        assert env["changed"] is True
+        assert "warnings" not in env["data"]
 
     def test_invalid_json_file(self, local_target, tmp_path, monkeypatch, capsys):
         wf = tmp_path / "bad.json"
@@ -496,7 +573,8 @@ class TestLocalTooLargeHints:
         assert env["ok"] is False
         assert env["error"]["code"] == "workflow_too_large"
         assert env["error"]["details"]["operation"] == verb
-        assert env["error"]["hint"] == workflow_cmd._LOCAL_TOO_LARGE_HINTS[verb]
+        template = workflow_cmd._LOCAL_TOO_LARGE_HINTS[verb]
+        assert env["error"]["hint"].startswith(template.split("{addr}")[0])
 
     def test_list_hint_does_not_name_a_single_workflow(self):
         # The listing is the whole workflows/ dir — "the saved workflow" (the old
@@ -757,6 +835,62 @@ class TestSave:
         assert sent["name"] == "my workflow"
         assert sent["workflow_json"] == wf_data
 
+    @pytest.mark.parametrize("deployment_id", [None, "dep_9"])
+    def test_missing_id_recovers_in_same_project(self, cloud_target, tmp_path, monkeypatch, capsys, deployment_id):
+        import shlex
+        from dataclasses import replace
+
+        name = """Bob's "demo" $draft"""
+
+        def resolve(*args, **kwargs):
+            if deployment_id:
+                workflow_cmd.get_renderer().deployment_receipt["deployment_id"] = deployment_id
+            return replace(cloud_target, project_id="project-one")
+
+        monkeypatch.setattr(workflow_cmd, "_resolve_where_target", resolve)
+        wf = tmp_path / "wf.json"
+        wf.write_text(json.dumps({"1": {"class_type": "KSampler", "inputs": {}}}))
+        _patch_urlopen(monkeypatch, {"/api/features": _FLAG_OFF, "/api/workflows": {}})
+        route = "deployment:dep_9" if deployment_id else "cloud"
+        env = _run(["save", str(wf), "--name", name, "--where", route, "--cloud-project", "project-one"], capsys)
+        hint = env["data"]["warnings"][0]["message"].split("`")[1]
+        assert shlex.split(hint) == [
+            "comfy",
+            "--json",
+            "workflow",
+            "list",
+            "--where",
+            route,
+            "--cloud-project",
+            "project-one",
+            "--name",
+            name,
+        ]
+
+    @pytest.mark.parametrize(
+        "created",
+        [
+            pytest.param({"name": "x", "latest_version": 1}, id="no-id"),
+            pytest.param({"id": None}, id="null-id"),
+            pytest.param({"id": ""}, id="empty-id"),
+            pytest.param({"id": "  "}, id="blank-id"),
+            pytest.param({"id": 7}, id="non-string-id"),
+            pytest.param([], id="list-body"),
+        ],
+    )
+    def test_a_save_with_no_record_id_says_so(self, cloud_target, tmp_path, monkeypatch, capsys, created):
+        # A 2xx with no usable id: the record probably exists, so this is not an
+        # error, but a clean "saved -> None" invites a retry that duplicates it.
+        wf_path = tmp_path / "wf.json"
+        wf_path.write_text(json.dumps({"1": {"class_type": "KSampler", "inputs": {"steps": 20}}}))
+        _patch_urlopen(monkeypatch, {"/api/features": _FLAG_OFF, "/api/workflows": created})
+        env = _run(["save", str(wf_path), "--name", "demo", "--where", "cloud"], capsys)
+        assert env["ok"] is True
+        assert env["data"]["workflow_id"] is None
+        codes = [w["code"] for w in env["data"].get("warnings", [])]
+        assert codes == ["workflow_id_missing"]
+        assert "workflow list --where cloud --name demo" in env["data"]["warnings"][0]["message"]
+
     def test_invalid_json_file_surfaces_workflow_invalid_json(self, cloud_target, tmp_path, monkeypatch, capsys):
         wf_path = tmp_path / "bad.json"
         wf_path.write_text("not valid json")
@@ -924,6 +1058,8 @@ def test_cloud_save_source(
         expected_query = f"workspace=ws_123&{link_query}&deployment=standard"
         if expected:
             expected_query += "&utm_source=comfy_local&utm_medium=run_on_cloud"
+        else:
+            expected_query += "&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
         assert urllib.parse.urlsplit(url).query == expected_query
 
 
@@ -944,7 +1080,10 @@ class TestSaveToSidebarFolder:
         assert data["name"] == "flux/flux"
         assert data["workspace_id"] == "ws_123"
         assert data["deployment"] == "standard"
-        assert data["url"] == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard"
+        assert (
+            data["url"]
+            == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
         assert data["url_opens"] == "folder"
         assert data["folder_link_reason"] == "workflow_links_off"
         assert "warnings" not in data
@@ -984,11 +1123,30 @@ class TestSaveToSidebarFolder:
         assert env["data"]["latest_version"] is None
         assert [w["code"] for w in env["data"]["warnings"]] == ["workflow_record_unknown"]
 
+    def test_run_on_cloud_link_does_not_record_cli_handoff(self, cloud_target, wf_path, monkeypatch, capsys):
+        monkeypatch.setenv("COMFY_WORKFLOW_SOURCE", "run_on_cloud")
+        notes = []
+        monkeypatch.setattr(workflow_cmd.tracking, "note_finished", lambda **props: notes.append(props))
+        _patch_cloud(monkeypatch, _sidebar())
+        env = _run(["save", str(wf_path), "--name", "flux", "--where", "cloud"], capsys)
+        assert "utm_medium=run_on_cloud" in env["data"]["url"]
+        assert all("handoff" not in props for props in notes)
+
+    def test_offered_link_records_the_save_handoff(self, cloud_target, wf_path, monkeypatch, capsys):
+        notes = []
+        monkeypatch.setattr(workflow_cmd.tracking, "note_finished", lambda **props: notes.append(props))
+        _patch_cloud(monkeypatch, _sidebar())
+        env = _run(["save", str(wf_path), "--name", "flux", "--where", "cloud"], capsys)
+        assert env["data"]["url"]
+        assert {"handoff": "workflow_save"} in notes
+
     def test_deployment_option_goes_into_the_link(self, cloud_target, wf_path, monkeypatch, capsys):
         _patch_cloud(monkeypatch, _sidebar())
         env = _run(["save", str(wf_path), "--name", "flux", "--deployment", "dep_9", "--where", "cloud"], capsys)
         assert env["data"]["deployment"] == "dep_9"
-        assert env["data"]["url"].endswith("&deployment=dep_9")
+        assert env["data"]["url"].endswith(
+            "&deployment=dep_9&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
 
     def test_bad_deployment_id_is_refused_before_any_request(self, cloud_target, wf_path, monkeypatch, capsys):
         calls = _patch_cloud(monkeypatch, _sidebar())
@@ -1195,7 +1353,10 @@ class TestSaveToSidebarFolder:
         env = _run(["save", str(wf_path), "--name", "flux", "--where", "cloud"], capsys)
         assert env["ok"] is True
         assert env["data"]["workspace_id"] is None
-        assert env["data"]["url"] == "https://cloud.example.com/?workflows=flux"
+        assert (
+            env["data"]["url"]
+            == "https://cloud.example.com/?workflows=flux&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
         assert [w["code"] for w in env["data"]["warnings"]] == ["workspace_unknown"]
 
     def test_a_failed_write_is_an_error_not_a_retry(self, cloud_target, wf_path, monkeypatch, capsys):
@@ -1382,7 +1543,7 @@ class TestSaveLinksTheWorkflow:
         assert env["ok"] is True
         data = env["data"]
         assert data["url"] == (
-            f"https://cloud.example.com/?workspace=ws_123&workflowId={_WORKFLOW_UUID}&deployment=standard"
+            f"https://cloud.example.com/?workspace=ws_123&workflowId={_WORKFLOW_UUID}&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
         )
         assert data["url_opens"] == "workflow"
         assert data["folder_link_reason"] is None
@@ -1419,8 +1580,7 @@ class TestSaveLinksTheWorkflow:
         )
         assert result.exception is None
         out = capsys.readouterr().out + (result.stdout or "")
-        # Rich may wrap the long URL; compare with whitespace removed.
-        assert f"openit:{json_url}" in "".join(out.split())
+        assert f"open it: {json_url}" in out.splitlines()
 
     def test_a_numbered_folder_links_its_own_record(self, cloud_target, wf_path, monkeypatch, capsys):
         _patch_cloud(monkeypatch, _sidebar(_LINKS_ON, taken={"flux"}, ids={"flux (2)/flux": _WORKFLOW_UUID}))
@@ -1434,13 +1594,16 @@ class TestSaveLinksTheWorkflow:
         _patch_cloud(monkeypatch, _sidebar(_LINKS_ON, ids={"flux/flux": _WORKFLOW_UUID}))
         env = self._save(wf_path, capsys, "--deployment", "dep_9")
         assert env["data"]["url"] == (
-            f"https://cloud.example.com/?workspace=ws_123&workflowId={_WORKFLOW_UUID}&deployment=dep_9"
+            f"https://cloud.example.com/?workspace=ws_123&workflowId={_WORKFLOW_UUID}&deployment=dep_9&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
         )
 
     def test_an_unknown_workspace_leaves_it_out_of_the_workflow_link(self, cloud_target, wf_path, monkeypatch, capsys):
         _patch_cloud(monkeypatch, _sidebar(_LINKS_ON, workspace={}, ids={"flux/flux": _WORKFLOW_UUID}))
         env = self._save(wf_path, capsys)
-        assert env["data"]["url"] == f"https://cloud.example.com/?workflowId={_WORKFLOW_UUID}"
+        assert (
+            env["data"]["url"]
+            == f"https://cloud.example.com/?workflowId={_WORKFLOW_UUID}&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
         (warning,) = env["data"]["warnings"]
         assert warning["code"] == "workspace_unknown"
         assert "opens the workflow in" in warning["message"]
@@ -1459,7 +1622,10 @@ class TestSaveLinksTheWorkflow:
         _patch_cloud(monkeypatch, _sidebar(features, ids={"flux/flux": _WORKFLOW_UUID}))
         env = self._save(wf_path, capsys)
         data = env["data"]
-        assert data["url"] == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard"
+        assert (
+            data["url"]
+            == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
         assert data["url_opens"] == "folder"
         assert data["folder_link_reason"] == "workflow_links_off"
         # The record is still found and reported as before.
@@ -1496,7 +1662,10 @@ class TestSaveLinksTheWorkflow:
         env = self._save(wf_path, capsys)
         assert env["ok"] is True
         data = env["data"]
-        assert data["url"] == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard"
+        assert (
+            data["url"]
+            == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
         assert data["url_opens"] == "folder"
         assert data["folder_link_reason"] == reason
         assert data["workflow_id"] is None
@@ -1642,13 +1811,13 @@ class TestSaveReplace:
         [
             pytest.param(
                 _FLAG_ON,
-                "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard",
+                "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save",
                 "folder",
                 id="folder-link",
             ),
             pytest.param(
                 _LINKS_ON,
-                f"https://cloud.example.com/?workspace=ws_123&workflowId={_WORKFLOW_UUID}&deployment=standard",
+                f"https://cloud.example.com/?workspace=ws_123&workflowId={_WORKFLOW_UUID}&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save",
                 "workflow",
                 id="workflow-link",
             ),
@@ -1715,7 +1884,10 @@ class TestSaveReplace:
         data = env["data"]
         assert data["replaced"] is True
         assert data["workflow_id"] == _WORKFLOW_UUID
-        assert data["url"] == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard"
+        assert (
+            data["url"]
+            == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
         assert data["url_opens"] == "folder"
         assert data["folder_link_reason"] == "record_stale"
         assert [w["code"] for w in data["warnings"]] == ["workflow_record_stale"]
@@ -2244,3 +2416,126 @@ class TestListMalformedShape:
         env = _run(["list", "--where", "cloud"], capsys)
         assert env["ok"] is True
         assert env["data"]["count"] == 0
+
+
+class TestLocalHostFlag:
+    """`--host`/`--port` pick the local server for the saved-workflow verbs."""
+
+    def _capture(self, monkeypatch):
+        from comfy_cli.target import Target
+
+        seen: dict[str, Any] = {}
+
+        def fake_local(host=None, port=None):
+            seen.update({"host": host, "port": port})
+            host = host or "127.0.0.1"
+            port = port or 8188
+            return Target(
+                kind="local",
+                base_url=f"http://{host}:{port}",
+                path_prefix="",
+                history_path="history",
+                host=host,
+                port=port,
+            )
+
+        def fake_resolve(**kw):
+            seen.update(kw)
+            return fake_local()
+
+        monkeypatch.setattr("comfy_cli.target.local_target", fake_local)
+        monkeypatch.setattr("comfy_cli.target.resolve_target", fake_resolve)
+        monkeypatch.setenv("COMFY_WHERE", "local")
+        monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
+        return seen
+
+    def test_list_host_port_reach_the_target(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        calls = _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        env = _run(["list", "--where", "local", "--host", "10.0.0.5:8190"], capsys)
+        assert env["ok"] is True
+        assert (seen["host"], seen["port"]) == ("10.0.0.5", 8190)
+        assert calls[0]["url"].startswith("http://10.0.0.5:8190/")
+
+    def test_explicit_port_beats_port_in_host(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local", "--host", "10.0.0.5:8190", "--port", "9000"], capsys)
+        assert seen["port"] == 9000
+
+    def test_unreachable_remote_host_names_it_not_comfy_launch(self, monkeypatch, capsys):
+        # `comfy launch` would start a server on this machine, not on 10.0.0.5.
+        self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": urllib.error.URLError(ConnectionRefusedError(111, "refused"))})
+        env = _run(["list", "--where", "local", "--host", "10.0.0.5:8190"], capsys)
+        assert env["error"]["code"] == "server_not_running"
+        assert "http://10.0.0.5:8190" in env["error"]["message"]
+        assert "comfy launch" not in env["error"]["hint"]
+        assert "10.0.0.5:8190" in env["error"]["hint"]
+
+    def test_unreachable_loopback_still_says_comfy_launch(self, monkeypatch, capsys):
+        self._capture(monkeypatch)
+        monkeypatch.setattr("comfy_cli.local_hints._install_hint", lambda launch: None)
+        _patch_urlopen(monkeypatch, {"/userdata": urllib.error.URLError(ConnectionRefusedError(111, "refused"))})
+        env = _run(["get", "abc", "--where", "local", "--port", "8190"], capsys)
+        assert env["error"]["code"] == "server_not_running"
+        assert "comfy launch" in env["error"]["hint"]
+
+    def test_no_flag_keeps_old_resolution(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local"], capsys)
+        assert seen["where"] == "local"
+        assert seen["host"] is None and seen["port"] is None
+
+    def test_port_alone_leaves_host_unresolved_for_local_target(self, monkeypatch, capsys):
+        """The missing half resolves like a bare `--where local`, not from config.background."""
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local", "--port", "8190"], capsys)
+        assert (seen["host"], seen["port"]) == (None, 8190)
+
+    def test_unicode_host_is_sent_as_idna(self, monkeypatch, capsys):
+        seen = self._capture(monkeypatch)
+        _patch_urlopen(monkeypatch, {"/userdata": _USERDATA_LIST_RESPONSE})
+        _run(["list", "--where", "local", "--host", "例え.test"], capsys)
+        assert seen["host"] == "例え.test".encode("idna").decode("ascii")
+
+    def test_cloud_refusal_builds_no_target(self, monkeypatch, capsys):
+        """A refused `--host` with the cloud store must not touch credentials."""
+
+        def boom(**kw):
+            raise AssertionError("resolve_target must not run for a refused cloud --host")
+
+        monkeypatch.setattr("comfy_cli.target.resolve_target", boom)
+        env = _run(["list", "--where", "cloud", "--host", "10.0.0.5"], capsys)
+        assert env["error"]["code"] == "invalid_argument"
+
+    def test_host_with_cloud_target_is_refused(self, cloud_target, monkeypatch, capsys):
+        env = _run(["list", "--where", "cloud", "--host", "10.0.0.5"], capsys)
+        assert env["ok"] is False
+        assert env["error"]["code"] == "invalid_argument"
+
+
+class TestRecoveryHintsCarryAddress:
+    """A hint that says "confirm with list" must read the server the write went to."""
+
+    def test_flags_name_the_resolved_host_and_port(self):
+        from comfy_cli.target import Target
+
+        t = Target(kind="local", base_url="http://10.0.0.5:8190", host="10.0.0.5", port=8190)
+        assert workflow_cmd._local_addr_flags(t) == " --host 10.0.0.5 --port 8190"
+        hint = workflow_cmd._LOCAL_TOO_LARGE_HINTS["save"].format(addr=workflow_cmd._local_addr_flags(t))
+        assert "workflow list --host 10.0.0.5 --port 8190" in hint
+
+    def test_ipv6_host_is_bare_and_round_trips(self):
+        # Bare so the hint works unquoted in cmd.exe and is no POSIX glob.
+        from comfy_cli.host_port import parse_host_port_arg
+        from comfy_cli.target import Target
+
+        t = Target(kind="local", base_url="http://[::1]:8188", host="::1", port=8188)
+        assert workflow_cmd._local_addr_flags(t) == " --host ::1 --port 8188"
+        assert parse_host_port_arg("::1") == ("::1", None)
+
+    def test_no_target_keeps_the_bare_command(self):
+        assert workflow_cmd._local_addr_flags(None) == ""

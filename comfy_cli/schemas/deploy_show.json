@@ -2,12 +2,37 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://comfy.org/schemas/deploy_show.json",
   "title": "comfy deploy show --json data payload",
-  "description": "The raw deployment record returned by GET /v1/deployments/{id}.",
+  "description": "The raw deployment record returned by GET /v1/deployments/{id}, with discovery's fields beside it: namespaced ids, the Build, the pending move and the run target.",
   "type": "object",
   "required": ["id", "releaseId", "status"],
   "additionalProperties": true,
   "properties": {
     "id": {"type": "string", "minLength": 1},
+    "name": {"type": ["string", "null"], "description": "The deployment's name; null where it has none."},
+    "deployment": {"type": "string", "pattern": "^deployment:.+", "description": "The deployment, as deployment:<id>."},
+    "target": {
+      "type": "string",
+      "pattern": "^deployment:.+",
+      "description": "The value `--where` takes to run on this deployment."
+    },
+    "release": {"type": "string", "pattern": "^release:.+", "description": "The release it serves, as release:<id>."},
+    "build": {
+      "type": ["string", "null"],
+      "pattern": "^build:.+",
+      "description": "Its Build, as build:<id>, from the builder's release label; null where the builder could not say."
+    },
+    "buildName": {"type": ["string", "null"]},
+    "pendingMove": {
+      "type": ["object", "null"],
+      "description": "The update the deployment waits on (its pendingUpdate), or null. While one is pending, traffic can reach either release.",
+      "properties": {
+        "releaseId": {"type": ["string", "null"]},
+        "release": {"type": ["string", "null"]},
+        "kind": {"type": ["string", "null"]},
+        "status": {"type": ["string", "null"]},
+        "since": {"type": ["string", "null"]}
+      }
+    },
     "status": {"type": "string", "minLength": 1},
     "releaseId": {"type": "string", "minLength": 1},
     "computeConfig": {"type": ["object", "null"]},

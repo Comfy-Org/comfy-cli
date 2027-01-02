@@ -1,0 +1,1 @@
+- `comfy download --url-only` no longer pitches Cloud links as ready for other tools: Cloud output URLs need your API key or sign-in, and an unauthenticated fetch gets 401. The help says so, and the `--json` result carries `urls_need_credential`: true on Cloud, false locally, and on a deployment true when any link is on the deployment endpoint (storage links open without it).

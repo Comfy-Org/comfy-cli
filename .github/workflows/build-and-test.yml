@@ -7,7 +7,10 @@ on:
       - "comfy_cli/**"
       - "tests/e2e/**"
       - "tests/comfy_cli/command/test_jobs_pid_alive.py"
-      - "!.github/**"
+      - "tests/conftest.py"
+      - "tests/comfy_cli/conftest.py"
+      - "tests/comfy_cli/jobs/test_jobs.py"
+      - ".github/workflows/build-and-test.yml"
       - "!.coveragerc"
       - "!.gitignore"
   pull_request:
@@ -17,7 +20,10 @@ on:
       - "comfy_cli/**"
       - "tests/e2e/**"
       - "tests/comfy_cli/command/test_jobs_pid_alive.py"
-      - "!.github/**"
+      - "tests/conftest.py"
+      - "tests/comfy_cli/conftest.py"
+      - "tests/comfy_cli/jobs/test_jobs.py"
+      - ".github/workflows/build-and-test.yml"
       - "!.coveragerc"
       - "!.gitignore"
 
@@ -42,7 +48,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
@@ -62,11 +68,33 @@ jobs:
         run: |
           uv run --locked --extra dev pytest tests/comfy_cli/command/test_jobs_pid_alive.py -v
 
+      - name: Test Cloud job listing and watch errors
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: >-
+          uv run --locked --extra dev pytest -v
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_not_signed_in_exits_nonzero
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_preflight_exit_is_not_swallowed
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_http_error_is_classified
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_deeply_nested_forbidden_body
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_non_json_200_is_classified
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_invalid_job_data
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_truncated_read
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_session_expired
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_deeply_nested_response
+          tests/comfy_cli/jobs/test_jobs.py::test_watch_cloud_failure_exits_before_showing_cached_rows
+
       - name: Test model upload and resume
         env:
           PYTHONPATH: ${{ github.workspace }}
         run: |
           uv run --locked --extra dev pytest tests/comfy_cli/command/test_assets_library.py tests/comfy_cli/command/test_model_upload_resume.py
+
+      - name: Test storage daemon credentials, locations and grants
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          uv run --locked --extra dev pytest tests/comfy_cli/command/test_storage_daemon_credential.py tests/comfy_cli/command/test_storage_location.py tests/comfy_cli/command/test_storage_grant.py -v
 
       - name: Test e2e
         env:

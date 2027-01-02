@@ -62,7 +62,7 @@ show      Show a Build and its full definition.
 quota     Releases and active deployments the workspace holds, against its limits.
 validate  Validate the local spec without contacting the builder.
 delete    Delete a Build (soft-delete).
-release   create · ls · show · logs · manifest · delete
+release   create · ls · show · logs · manifest · catalog · delete
 refs      resolve · base-images · build-targets · model-dirs
 blob      ls                                    (hidden; workspace private blobs)
 ```
@@ -72,6 +72,14 @@ blob      ls                                    (hidden; workspace private blobs
   `blob` are workspace-level and take none, and `release delete` takes the
   release id instead. Once the spec exists it carries the Build id, so nothing
   after `init` needs an id from you. `--id` overrides it.
+- **Finding without a folder.** `comfy --json build ls --name <name>` returns
+  every Build named exactly that (several may share a name; it never picks
+  one). `release ls --id <build>`, `release show <release>`, `release logs
+  <release> --tail N` and `release catalog <release> --query <text>` need no
+  folder; `catalog` lists the release's node classes with `coverage`
+  (`complete`, `partial` or `unavailable`: only `complete` proves a node
+  missing). Rows carry `build:<id>` / `release:<id>`, which these commands
+  also accept. `--limit`/`--cursor` page; pass `nextCursor` back unchanged.
 - **`comfy which` names the install** when the user has not said where it is.
 - **Only sign in when told to.** On `build_not_signed_in`, do what its hint
   says. Run `comfy cloud login` only when nobody is signed in or the sign-in

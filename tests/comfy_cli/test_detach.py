@@ -18,6 +18,7 @@ import pytest
 from comfy_cli import detach
 
 DETACHED = 0x00000008
+NO_WINDOW = 0x08000000
 NEW_GROUP = 0x00000200
 BREAKAWAY = 0x01000000
 
@@ -40,18 +41,37 @@ def win32(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     # These constants only exist on Windows builds of the stdlib.
     monkeypatch.setattr(subprocess, "DETACHED_PROCESS", DETACHED, raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", NO_WINDOW, raising=False)
     monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", NEW_GROUP, raising=False)
     monkeypatch.delattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", raising=False)
 
 
 class TestWindows:
+    def test_child_gets_a_hidden_console_not_none(self, win32, popen):
+        # comfy-cli#1304: DETACHED_PROCESS leaves the child with no console, so a
+        # venv launcher python.exe re-spawning the real interpreter gets a new,
+        # visible one. CREATE_NO_WINDOW gives a hidden console its children
+        # inherit; Windows ignores it if DETACHED_PROCESS is also set.
+        detach.popen_detached(["worker"])
+
+        flags = popen.call_args.kwargs["creationflags"]
+        assert flags & NO_WINDOW
+        assert not flags & DETACHED
+
+    def test_falls_back_to_literal_no_window_flag(self, win32, popen, monkeypatch):
+        monkeypatch.delattr(subprocess, "CREATE_NO_WINDOW", raising=False)
+
+        detach.popen_detached(["worker"])
+
+        assert popen.call_args.kwargs["creationflags"] == NO_WINDOW | NEW_GROUP | BREAKAWAY
+
     def test_passes_breakaway_flag(self, win32, popen):
         proc = detach.popen_detached(["worker"], stdin=subprocess.DEVNULL, close_fds=True)
 
         assert proc is sentinel.proc
         popen.assert_called_once()
         kwargs = popen.call_args.kwargs
-        assert kwargs["creationflags"] == DETACHED | NEW_GROUP | BREAKAWAY
+        assert kwargs["creationflags"] == NO_WINDOW | NEW_GROUP | BREAKAWAY
         assert "start_new_session" not in kwargs
         assert kwargs["stdin"] is subprocess.DEVNULL
         assert kwargs["close_fds"] is True
@@ -62,7 +82,7 @@ class TestWindows:
 
         detach.popen_detached(["worker"])
 
-        assert popen.call_args.kwargs["creationflags"] == DETACHED | NEW_GROUP | 0x4000000
+        assert popen.call_args.kwargs["creationflags"] == NO_WINDOW | NEW_GROUP | 0x4000000
 
     def test_access_denied_retries_without_breakaway(self, win32, popen):
         popen.side_effect = [_access_denied(), sentinel.proc]
@@ -72,8 +92,8 @@ class TestWindows:
         assert proc is sentinel.proc
         assert popen.call_count == 2
         first, second = popen.call_args_list
-        assert first.kwargs["creationflags"] == DETACHED | NEW_GROUP | BREAKAWAY
-        assert second.kwargs["creationflags"] == DETACHED | NEW_GROUP
+        assert first.kwargs["creationflags"] == NO_WINDOW | NEW_GROUP | BREAKAWAY
+        assert second.kwargs["creationflags"] == NO_WINDOW | NEW_GROUP
         assert second.args == (["worker"],)
         assert second.kwargs["stdout"] is subprocess.DEVNULL
 
@@ -81,7 +101,7 @@ class TestWindows:
         popen.side_effect = [PermissionError(13, "Access is denied"), sentinel.proc]
 
         assert detach.popen_detached(["worker"]) is sentinel.proc
-        assert popen.call_args.kwargs["creationflags"] == DETACHED | NEW_GROUP
+        assert popen.call_args.kwargs["creationflags"] == NO_WINDOW | NEW_GROUP
 
     def test_retry_failure_propagates(self, win32, popen):
         popen.side_effect = [_access_denied(), _access_denied()]

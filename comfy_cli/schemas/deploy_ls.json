@@ -10,13 +10,27 @@
   "else": {"not": {"required": ["buildId"]}},
   "properties": {
     "scope": {
-      "enum": ["build", "workspace"],
-      "description": "What was listed: `build` for one Build's deployments (the spec at PATH or in the current folder), `workspace` for every Build's (`--workspace`, or a bare `deploy ls` with no spec in the current folder). The CLI always sends it; it is optional here so a payload from a CLI before it still validates."
+      "enum": ["build", "builds", "workspace"],
+      "description": "What was listed: `build` for one Build's deployments (the spec at PATH or in the current folder, or `--build`), `builds` for the deployments of several Builds sharing the `--build` name (a `--name` search only), `workspace` for every Build's (`--workspace`, or a bare `deploy ls` with no spec in the current folder). The CLI always sends it; it is optional here so a payload from a CLI before it still validates."
     },
     "buildId": {
       "type": "string",
       "minLength": 1,
       "description": "The Build whose deployments were listed. Present only when `scope` is `build`."
+    },
+    "buildIds": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1},
+      "description": "The Builds searched when `scope` is `builds`: every Build holding the `--build` name."
+    },
+    "name": {"type": "string", "description": "The `--name` searched for. Every row's name equals it exactly."},
+    "nextCursor": {
+      "type": ["string", "null"],
+      "description": "Pass as `--cursor`, with the same flags, to read on; null when nothing follows, or when a search across several Builds stopped early (then name one Build with `--build build:<id>`)."
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "False when pages remained unread, so more rows may follow. A name search reads at most 10 pages of 100 rows."
     },
     "deployments": {
       "type": "array",
@@ -32,10 +46,17 @@
         ],
         "additionalProperties": true,
         "properties": {
+          "build": {
+            "type": ["string", "null"],
+            "pattern": "^build:.+",
+            "description": "Its Build, as build:<id>; null where the builder could not say (a workspace listing reads it from the builder's release labels, best effort)."
+          },
+          "buildName": {"type": ["string", "null"], "description": "Its Build's name, where known."},
           "computeConfig": {"type": ["object", "null"]},
           "createdAt": {"type": "string", "format": "date-time"},
           "deletedAt": {"type": ["string", "null"], "format": "date-time"},
           "deletedBy": {"type": ["string", "null"]},
+          "deployment": {"type": "string", "pattern": "^deployment:.+", "description": "The deployment, as deployment:<id>."},
           "editor": {
             "type": ["boolean", "null"],
             "description": "Whether the deployment keeps a CPU server for the editor; null where comfy-deploy did not say."
@@ -47,6 +68,7 @@
             "minLength": 1,
             "description": "The deployment's name, unique among its Build's live deployments; null where it has none or comfy-deploy does not serve names yet."
           },
+          "release": {"type": "string", "pattern": "^release:.+", "description": "The release it serves, as release:<id>."},
           "releaseId": {"type": "string", "minLength": 1},
           "releaseVersion": {
             "type": "integer",
@@ -55,6 +77,11 @@
           },
           "status": {
             "enum": ["queued", "provisioning", "starting", "ready", "unhealthy", "stopping", "stop_failed", "stopped", "failed"]
+          },
+          "target": {
+            "type": "string",
+            "pattern": "^deployment:.+",
+            "description": "The value `--where` takes to run on this deployment."
           },
           "updatedAt": {"type": "string", "format": "date-time"}
         }

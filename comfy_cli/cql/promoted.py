@@ -37,6 +37,8 @@ import uuid as _uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from comfy_cli import node_address
+
 #: LiteGraph's id for the virtual subgraph *input* node inside a definition.
 SUBGRAPH_INPUT_NODE_ID = -10
 
@@ -1082,7 +1084,7 @@ def resolve_write(
       the link to its source (a primitive's single widget, through reroutes);
       a source that is not a primitive is refused by name, because no widget
       write could take effect.
-    * ``<instance>/<inner>.<widget>`` whose interior input is fed by the
+    * ``<instance>:<inner>.<widget>`` whose interior input is fed by the
       subgraph input node (``-10``) — the same host value, so it redirects
       there (``redirected_from`` records the given address). An interior
       widget fed by another interior node is refused the same way.
@@ -1102,7 +1104,7 @@ def resolve_write(
         parent = _navigate(workflow, segments[:-1], defs)
         parent_def = defs.get(str(parent.get("type", "")))
         target_def = defs.get(str(target.get("type", "")))
-        given = f"{'/'.join(segments)}.{widget}"
+        given = f"{node_address.format_execution_id(segments)}.{widget}"
         if parent_def is not None:
             # Checked BEFORE the interior-feeder refusal below on purpose: a
             # widget a legacy entry owns is repaired by the frontend on load,
@@ -1165,7 +1167,8 @@ def resolve_write(
                 origin = link.get("origin_id")
                 origin_node = _inner_node(parent_def, origin)
                 raise ValueError(
-                    f"{given} is fed by interior node {'/'.join(segments[:-1])}/{origin} "
+                    f"{given} is fed by interior node "
+                    f"{node_address.format_execution_id([*segments[:-1], origin])} "
                     f"({origin_node.get('type') if origin_node else '?'}) — that link supplies the value, so a widget "
                     f"write there would be ignored; edit that node's own widgets instead (see `comfy workflow slots`)"
                 )
@@ -1926,7 +1929,7 @@ def planned_repair_for_interior(
     workflow: dict, instance: dict, graph, inner_id: str, widget: str, defs: dict[str, dict] | None = None
 ):
     """The repairable legacy entry whose value the interior address
-    ``<instance>/<inner>.<widget>`` would edit: the entry's own source widget,
+    ``<instance>:<inner>.<widget>`` would edit: the entry's own source widget,
     or one of a primitive's fan-out targets."""
     defs = defs if defs is not None else defs_by_id(workflow)
     sg = defs.get(str(instance.get("type", "")))
@@ -2003,6 +2006,106 @@ def plan_repair_ids(instance_path: list, plan: list) -> dict[str, dict]:
         if e.repairable and e.key not in out:
             out[e.key] = repair_ids(instance_path, e.source_node, e.widget, max(1, len(e.targets)))
     return out
+
+
+def plan_repair_payload(sg: dict, instance: dict, plan: list, ids: dict[str, dict]) -> dict | None:
+    """``promoted.repair.plan``: the resolved migration a doc host applies
+    together with the value (comfy-multi-player's promoted-repair
+    contract).
+
+    ``sg`` and ``instance`` are the definition and host BEFORE the flush; ``plan`` is
+    :func:`plan_proxy_migration` over it and ``ids`` is
+    :func:`plan_repair_ids`. Every ``proxyWidgets`` entry lands in exactly
+    one of ``declarations`` (a new input, its one boundary link and its
+    backing slot), ``consumed`` (already linked), ``skipped`` (quarantined,
+    with the reason) or ``remaining`` (left pending).
+
+    ``None`` when the plan holds a repair the host's plan shape does not
+    describe (or two create entries share a repair key, an existing backing
+    slot is fed by an interior link the flush drops, or a catalog-gap entry
+    holds a value the flush stashes), so the op keeps the ids-only payload and the host refuses it
+    whole (``promoted_repair_unresolved``) instead of storing a different
+    repair than :func:`flush_proxy_migration` writes here: a primitive
+    bypass (several boundary links), a nested instance source (the slot is
+    named for the projecting input), or an entry whose resolved widget or
+    node differs from the tuple.
+    """
+    declarations: list[dict] = []
+    consumed: list[list] = []
+    skipped: list[dict] = []
+    remaining: list[list] = []
+    appended: dict[str, int] = {}
+    created_keys: set[str] = set()
+    # The flush keeps an existing record for an already-quarantined tuple, so
+    # the plan reports that record (``appendQuarantine`` dedupes by tuple).
+    # Exact tuples only, as the flush compares them.
+    kept = {
+        tuple(q["originalEntry"]): q
+        for q in (instance.get("properties") or {}).get(QUARANTINE_PROPERTY) or []
+        if isinstance(q, dict)
+        and isinstance(q.get("originalEntry"), list)
+        and all(isinstance(x, str) for x in q["originalEntry"])
+    }
+    for e in plan:
+        original = [str(x) for x in e.original]
+        if e.plan == PLAN_PRIMITIVE:
+            return None
+        if e.plan == PLAN_QUARANTINE and e.catalog_unresolvable and e.host_value is not UNSET:
+            return None  # the flush stashes this value; ``remaining`` has no place for it
+        if e.plan == PLAN_PREVIEW or (e.plan == PLAN_QUARANTINE and e.catalog_unresolvable):
+            remaining.append(original)
+        elif e.plan == PLAN_QUARANTINE:
+            record = kept.get(tuple(e.original)) if all(isinstance(x, str) for x in e.original) else None
+            if record is not None:
+                skip = {"entry": original, "reason": str(record.get("reason"))}
+                if "hostValue" in record:
+                    skip["host_value"] = record["hostValue"]
+            else:
+                skip = {"entry": original, "reason": str(e.reason)}
+                if e.host_value is not UNSET:
+                    skip["host_value"] = e.host_value
+            skipped.append(skip)
+        elif e.plan == PLAN_ALREADY_LINKED:
+            consumed.append(original)
+        else:  # createSubgraphInput
+            if e.source_input is not None or original[:2] != [str(e.source_node), str(e.widget)]:
+                return None
+            if e.key in created_keys:
+                # ``plan_repair_ids`` mints one id pair per key, so two tuples
+                # that differ only in the disambiguator would share an input
+                # id and a link: no plan describes that flush.
+                return None
+            created_keys.add(e.key)
+            minted = ids[e.key]
+            if e.slot_index is None:
+                source = _inner_node(sg, e.source_node)
+                count = len((source or {}).get("inputs") or [])
+                slot = count + appended.get(e.source_node, 0)
+                appended[e.source_node] = appended.get(e.source_node, 0) + 1
+            else:
+                source = _inner_node(sg, e.source_node)
+                slots = (source or {}).get("inputs") or []
+                existing = slots[e.slot_index] if 0 <= e.slot_index < len(slots) else None
+                if isinstance(existing, dict) and existing.get("link") is not None:
+                    return None  # the flush drops the incumbent interior link; the plan cannot say so
+                slot = e.slot_index
+            new_input: dict = {"id": minted["input"], "name": str(e.name), "type": str(e.type)}
+            if e.label is not None:
+                new_input["label"] = e.label
+            declarations.append(
+                {
+                    "entry": original,
+                    "input": new_input,
+                    "links": [minted["links"][0]],
+                    "backing": {
+                        "node": str(e.source_node),
+                        "slot": slot,
+                        "widget": str(e.widget),
+                        "create": e.slot_index is None,
+                    },
+                }
+            )
+    return {"declarations": declarations, "consumed": consumed, "skipped": skipped, "remaining": remaining}
 
 
 def _remove_link(sg: dict, link_id: Any) -> None:

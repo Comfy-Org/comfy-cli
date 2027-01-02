@@ -37,15 +37,94 @@ def test_endpoint_validation_rejects_every_untrusted_shape(endpoint_url: str) ->
 
 
 @pytest.mark.parametrize(
-    ("endpoint_url", "expected"),
+    ("cloud_base_url", "endpoint_url", "expected"),
     [
-        ("https://dep-id.run.comfy.app", "https://dep-id.run.comfy.app"),
-        ("https://dep-id.stg.run.comfy.app/", "https://dep-id.stg.run.comfy.app"),
+        (None, "https://dep-id.run.comfy.app", "https://dep-id.run.comfy.app"),
+        ("https://cloud.comfy.org", "https://dep-id.run.comfy.app", "https://dep-id.run.comfy.app"),
+        ("https://stagingcloud.comfy.org", "https://dep-id.stg.run.comfy.app/", "https://dep-id.stg.run.comfy.app"),
     ],
 )
-def test_endpoint_validation_accepts_both_builtin_gateway_suffixes(endpoint_url: str, expected: str) -> None:
-    # Given / When / Then
+def test_endpoint_validation_accepts_only_the_selected_environment_gateway_suffix(
+    cloud_base_url: str | None,
+    endpoint_url: str,
+    expected: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given
+    monkeypatch.delenv("COMFY_DEPLOY_HOST_SUFFIXES", raising=False)
+    if cloud_base_url is None:
+        monkeypatch.delenv("COMFY_CLOUD_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("COMFY_CLOUD_BASE_URL", cloud_base_url)
+
+    # When / Then
     assert deploy_download.validate_endpoint_origin("dep-id", endpoint_url) == expected
+
+
+@pytest.mark.parametrize(
+    ("cloud_base_url", "endpoint_url"),
+    [
+        ("https://cloud.comfy.org", "https://dep-id.stg.run.comfy.app"),
+        ("https://stagingcloud.comfy.org", "https://dep-id.run.comfy.app"),
+        ("https://cloud.comfy.org", "https://dep-id.dev.run.comfy.app"),
+        ("https://stagingcloud.comfy.org", "https://dep-id.dev.run.comfy.app"),
+        ("https://custom.example", "https://dep-id.run.comfy.app"),
+        ("https://custom.example", "https://dep-id.stg.run.comfy.app"),
+    ],
+    ids=[
+        "prod-refuses-staging-host",
+        "staging-refuses-prod-host",
+        "prod-refuses-non-published-host",
+        "staging-refuses-non-published-host",
+        "non-published-authority-refuses-prod-host",
+        "non-published-authority-refuses-staging-host",
+    ],
+)
+def test_endpoint_validation_refuses_cross_environment_and_non_published_hosts(
+    cloud_base_url: str,
+    endpoint_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given
+    monkeypatch.delenv("COMFY_DEPLOY_HOST_SUFFIXES", raising=False)
+    monkeypatch.setenv("COMFY_CLOUD_BASE_URL", cloud_base_url)
+
+    # When
+    with pytest.raises(DeployAPIError) as exc_info:
+        deploy_download.validate_endpoint_origin("dep-id", endpoint_url)
+
+    # Then
+    assert exc_info.value.code == "deploy_endpoint_unknown"
+    assert exc_info.value.details["deployment_id"] == "dep-id"
+    assert "dep-id" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "endpoint_url",
+    [
+        None,
+        "",
+        "https://dep_legacy.run.comfy.app",
+        "https://dep-legacy.run.comfy.app",
+        "https://api.runpod.ai/v2/legacy",
+    ],
+)
+def test_legacy_underscore_deployment_without_conforming_hostname_names_deployment(
+    endpoint_url: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given
+    monkeypatch.delenv("COMFY_DEPLOY_HOST_SUFFIXES", raising=False)
+    monkeypatch.setenv("COMFY_CLOUD_BASE_URL", "https://cloud.comfy.org")
+
+    # When
+    with pytest.raises(DeployAPIError) as exc_info:
+        deploy_download.validate_endpoint_origin("dep_legacy", endpoint_url)
+
+    # Then
+    assert exc_info.value.code == "deploy_endpoint_unknown"
+    assert exc_info.value.details["deployment_id"] == "dep_legacy"
+    assert "dep_legacy" in str(exc_info.value)
 
 
 def test_endpoint_validation_rejects_empty_suffix_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -59,6 +138,83 @@ def test_endpoint_validation_rejects_empty_suffix_configuration(monkeypatch: pyt
     # Then
     assert exc_info.value.code == "deploy_endpoint_unknown"
     assert "COMFY_DEPLOY_HOST_SUFFIXES" in str(exc_info.value)
+
+
+def test_staging_deploy_url_with_unset_cloud_base_url_trusts_only_staging_suffix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COMFY_DEPLOY_HOST_SUFFIXES", raising=False)
+    monkeypatch.delenv("COMFY_CLOUD_BASE_URL", raising=False)
+    monkeypatch.setenv("COMFY_DEPLOY_URL", "https://stagingplatformapi.comfy.org/deploy")
+
+    assert (
+        deploy_download.validate_endpoint_origin("dep-id", "https://dep-id.stg.run.comfy.app")
+        == "https://dep-id.stg.run.comfy.app"
+    )
+    with pytest.raises(DeployAPIError) as exc_info:
+        deploy_download.validate_endpoint_origin("dep-id", "https://dep-id.run.comfy.app")
+    assert exc_info.value.code == "deploy_endpoint_unknown"
+    assert exc_info.value.details["deployment_id"] == "dep-id"
+
+
+@pytest.mark.parametrize(
+    ("cloud_url", "deploy_url", "sign_in_url"),
+    [
+        ("https://stagingcloud.comfy.org", "https://platformapi.comfy.org/deploy", None),
+        ("https://cloud.comfy.org", "https://stagingplatformapi.comfy.org/deploy", None),
+        (None, "https://stagingplatformapi.comfy.org/deploy", "https://cloud.comfy.org"),
+        ("https://stagingcloud.comfy.org", None, "https://cloud.comfy.org"),
+    ],
+)
+def test_conflicting_cloud_deploy_and_signin_authorities_are_refused(
+    cloud_url: str | None,
+    deploy_url: str | None,
+    sign_in_url: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COMFY_DEPLOY_HOST_SUFFIXES", raising=False)
+    if cloud_url is None:
+        monkeypatch.delenv("COMFY_CLOUD_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("COMFY_CLOUD_BASE_URL", cloud_url)
+    if deploy_url is None:
+        monkeypatch.delenv("COMFY_DEPLOY_URL", raising=False)
+    else:
+        monkeypatch.setenv("COMFY_DEPLOY_URL", deploy_url)
+
+    with pytest.raises(DeployAPIError) as exc_info:
+        deploy_download.validate_endpoint_origin(
+            "dep-id",
+            "https://dep-id.stg.run.comfy.app",
+            sign_in_base_url=sign_in_url,
+        )
+    assert exc_info.value.code == "deploy_endpoint_unknown"
+    assert exc_info.value.details["deployment_id"] == "dep-id"
+
+
+@pytest.mark.parametrize(
+    "bad_cloud_url",
+    [
+        "https://[",
+        "https://alice:top-secret-pw@cloud.comfy.org",
+        "https://cloud.comfy.org?api_key=top-secret-tok#top-secret-frag",
+    ],
+)
+def test_rejected_cloud_authority_converts_parse_errors_and_redacts_secrets(
+    bad_cloud_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COMFY_DEPLOY_HOST_SUFFIXES", raising=False)
+    monkeypatch.delenv("COMFY_DEPLOY_URL", raising=False)
+    monkeypatch.setenv("COMFY_CLOUD_BASE_URL", bad_cloud_url)
+
+    with pytest.raises(DeployAPIError) as exc_info:
+        deploy_download.validate_endpoint_origin("dep-id", _ENDPOINT)
+
+    assert exc_info.value.code == "deploy_endpoint_unknown"
+    assert exc_info.value.details["deployment_id"] == "dep-id"
+    assert "top-secret" not in str(exc_info.value)
+    assert "top-secret" not in repr(exc_info.value.details)
 
 
 @pytest.mark.parametrize(

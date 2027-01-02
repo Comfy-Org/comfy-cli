@@ -663,7 +663,10 @@ def status_cmd(
     rows = []
     for p in plans:
         state = _compute_skill_state(p.path, p.skill, manifest)
-        if p.kind == "codex":
+        # Both AGENTS.md kinds hold one fenced block per skill, so the file
+        # existing says nothing about whether this skill's block is in it.
+        fenced = p.kind in ("codex", "agents-md")
+        if fenced:
             try:
                 block = _agents_block_present(p.path, p.skill)
             except (OSError, UnicodeDecodeError):
@@ -676,7 +679,7 @@ def status_cmd(
                 "kind": p.kind,
                 "scope": p.scope,
                 "path": str(p.path),
-                "installed": p.exists if p.kind != "codex" else state != "missing",
+                "installed": state != "missing" if fenced else p.exists,
                 "state": state,
             }
         )

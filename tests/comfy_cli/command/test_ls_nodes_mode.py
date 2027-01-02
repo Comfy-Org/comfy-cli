@@ -134,12 +134,12 @@ def test_interior_node_mode_is_reported(patched_graph, tmp_path, capsys):
     """(i) a live instance 10 whose definition has interior node 9 with mode 2."""
     env = _env(tmp_path, _sg_workflow(), capsys)
     by_path = {r["path"]: r for r in env["data"]["subgraph_nodes"]}
-    assert by_path["10/9"]["instance"] == "10"
-    assert by_path["10/9"]["id"] == 9
-    assert by_path["10/9"]["mode"] == "mute"
-    assert by_path["10/9"]["type"] == "CLIPTextEncode"
+    assert by_path["10:9"]["instance"] == "10"
+    assert by_path["10:9"]["id"] == 9
+    assert by_path["10:9"]["mode"] == "mute"
+    assert by_path["10:9"]["type"] == "CLIPTextEncode"
     # a normally-executing interior stays label-free, same as the top-level rows
-    assert "mode" not in by_path["10/11"], by_path["10/11"]
+    assert "mode" not in by_path["10:11"], by_path["10:11"]
 
 
 def test_top_level_nodes_unchanged_by_interiors(patched_graph, tmp_path, capsys):
@@ -166,20 +166,20 @@ def test_nested_instance_two_levels_deep(patched_graph, tmp_path, capsys):
     )
     env = _env(tmp_path, wf, capsys)
     by_path = {r["path"]: r for r in env["data"]["subgraph_nodes"]}
-    assert by_path["10/3/7"]["mode"] == "bypass"
-    assert by_path["10/3/7"]["instance"] == "10", "instance stays the TOP-LEVEL id"
-    assert by_path["10/3/7"]["id"] == 7
+    assert by_path["10:3:7"]["mode"] == "bypass"
+    assert by_path["10:3:7"]["instance"] == "10", "instance stays the TOP-LEVEL id"
+    assert by_path["10:3:7"]["id"] == 7
     # the nested instance itself is a row too, so a reader can see the chain
-    assert by_path["10/3"]["type"] == SG_UUID_2
+    assert by_path["10:3"]["type"] == SG_UUID_2
 
 
 def test_two_instances_of_same_definition_both_emit(patched_graph, tmp_path, capsys):
     """(iii) 10 and 11 share one definition — both must appear, addressed apart."""
     env = _env(tmp_path, _sg_workflow(instance_ids=(10, 11)), capsys)
     by_path = {r["path"]: r for r in env["data"]["subgraph_nodes"]}
-    assert by_path["10/9"]["mode"] == by_path["11/9"]["mode"] == "mute"
-    assert by_path["10/9"]["instance"] == "10"
-    assert by_path["11/9"]["instance"] == "11"
+    assert by_path["10:9"]["mode"] == by_path["11:9"]["mode"] == "mute"
+    assert by_path["10:9"]["instance"] == "10"
+    assert by_path["11:9"]["instance"] == "11"
 
 
 def test_no_definitions_emits_empty_list(patched_graph, tmp_path, capsys):
@@ -197,7 +197,7 @@ def test_self_referencing_definition_terminates(patched_graph, tmp_path, capsys)
     wf["definitions"]["subgraphs"][0]["nodes"].append({"id": 5, "type": SG_UUID})
     env = _env(tmp_path, wf, capsys)
     paths = [r["path"] for r in env["data"]["subgraph_nodes"]]
-    assert "10/5" in paths
+    assert "10:5" in paths
     assert len(paths) == len(set(paths)), "addresses must stay unique"
     assert len(paths) < 100, f"cycle was not bounded: {len(paths)} rows"
 
@@ -223,7 +223,7 @@ def test_depth_cap_stops_a_long_nesting_chain(patched_graph, tmp_path, capsys):
         "definitions": {"subgraphs": subgraphs},
     }
     env = _env(tmp_path, wf, capsys)
-    levels = {r["path"].count("/") for r in env["data"]["subgraph_nodes"]}
+    levels = {r["path"].count(":") for r in env["data"]["subgraph_nodes"]}
     assert max(levels) == _MAX_SUBGRAPH_DEPTH, sorted(levels)
 
 
@@ -236,7 +236,7 @@ def test_malformed_definitions_do_not_crash(patched_graph, tmp_path, capsys):
     wf["definitions"]["subgraphs"].append("not-a-subgraph")
     wf["definitions"]["subgraphs"][0]["nodes"].append(None)
     env = _env(tmp_path, wf, capsys)
-    assert [r["path"] for r in env["data"]["subgraph_nodes"]] == ["10/9", "10/11"]
+    assert [r["path"] for r in env["data"]["subgraph_nodes"]] == ["10:9", "10:11"]
 
 
 # ---------------------------------------------------------------------------

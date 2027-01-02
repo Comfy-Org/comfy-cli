@@ -99,7 +99,7 @@ class TestGalleryTemplateSlots:
         return graph.get_template_schema(QWEN, _load_template(QWEN))
 
     def test_surfaces_subgraph_interior_slots(self, qwen_schema):
-        interior = [s for s in qwen_schema["slots"] if "/" in s["address"]]
+        interior = [s for s in qwen_schema["slots"] if ":" in s["address"]]
         assert interior, f"no subgraph-interior slots surfaced; got {[s['address'] for s in qwen_schema['slots']]}"
 
     def test_promoted_prompt_and_seed_are_addressed_at_the_host(self, qwen_schema):
@@ -112,10 +112,10 @@ class TestGalleryTemplateSlots:
         assert "141.prompt" in by_addr, f"missing promoted prompt slot; got {sorted(by_addr)}"
         assert by_addr["141.prompt"]["current_value"].startswith("Change the style")
         assert by_addr["141.seed"]["current_value"] == 392667428726572
-        assert "141/132.prompt" not in by_addr
-        assert "141/137.seed" not in by_addr
+        assert "141:132.prompt" not in by_addr
+        assert "141:137.seed" not in by_addr
         # unpromoted interior widgets stay reachable
-        assert by_addr["141/137.steps"]["current_value"] == 4
+        assert by_addr["141:137.steps"]["current_value"] == 4
 
     def test_top_level_slots_still_present(self, qwen_schema):
         by_addr = {s["address"]: s for s in qwen_schema["slots"]}
