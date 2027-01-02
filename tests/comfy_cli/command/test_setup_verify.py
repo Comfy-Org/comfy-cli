@@ -101,3 +101,17 @@ def test_refused_project_is_not_verified_and_names_the_project(cloud, status, re
     assert "check the API key" not in text
     # Server text is printed literally, not parsed as Rich markup.
     assert "\\[no]" in text
+
+
+def test_refused_project_message_cannot_drive_the_terminal(cloud):
+    # Rich's escape() handles markup only; a raw CSI in the server text would
+    # reach the terminal and could clear earlier setup diagnostics.
+    printed = cloud(
+        comfy_client.CloudProjectRefused(
+            404, "refused", project_id="proj-stale", reason="not_found", server_message="\x1b[2Jrefused"
+        )
+    )
+    assert setup_inner._verify_cloud(None) is False
+    text = "\n".join(printed)
+    assert "\x1b" not in text
+    assert "proj-stale" in text

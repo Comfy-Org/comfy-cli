@@ -655,12 +655,11 @@ def _verify_cloud(console) -> bool:
         # Before HTTPError, which it subclasses: a 404/400 on the selected
         # project is a refusal, not "reachable", and a 403 on it is about the
         # project, not the credential.
-        from rich.markup import escape
-
         from comfy_cli.command._cloud_errors import cloud_project_refused_error
+        from comfy_cli.output.sanitize import sanitize_markup
 
         err = cloud_project_refused_error(exc.project_id, exc.reason, exc.server_message, {"status": exc.status})
-        pprint(f"  [bold red]✗[/bold red] {escape(err['message'])} — {escape(err['hint'])}")
+        pprint(f"  [bold red]✗[/bold red] {sanitize_markup(err['message'])} — {sanitize_markup(err['hint'])}")
         return False
     except HTTPError as exc:
         if exc.status in (401, 403):
