@@ -948,6 +948,8 @@ def test_cloud_save_source(
         expected_query = f"workspace=ws_123&{link_query}&deployment=standard"
         if expected:
             expected_query += "&utm_source=comfy_local&utm_medium=run_on_cloud"
+        else:
+            expected_query += "&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
         assert urllib.parse.urlsplit(url).query == expected_query
 
 
@@ -968,7 +970,10 @@ class TestSaveToSidebarFolder:
         assert data["name"] == "flux/flux"
         assert data["workspace_id"] == "ws_123"
         assert data["deployment"] == "standard"
-        assert data["url"] == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard"
+        assert (
+            data["url"]
+            == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
         assert data["url_opens"] == "folder"
         assert data["folder_link_reason"] == "workflow_links_off"
         assert "warnings" not in data
@@ -1008,11 +1013,30 @@ class TestSaveToSidebarFolder:
         assert env["data"]["latest_version"] is None
         assert [w["code"] for w in env["data"]["warnings"]] == ["workflow_record_unknown"]
 
+    def test_run_on_cloud_link_does_not_record_cli_handoff(self, cloud_target, wf_path, monkeypatch, capsys):
+        monkeypatch.setenv("COMFY_WORKFLOW_SOURCE", "run_on_cloud")
+        notes = []
+        monkeypatch.setattr(workflow_cmd.tracking, "note_finished", lambda **props: notes.append(props))
+        _patch_cloud(monkeypatch, _sidebar())
+        env = _run(["save", str(wf_path), "--name", "flux", "--where", "cloud"], capsys)
+        assert "utm_medium=run_on_cloud" in env["data"]["url"]
+        assert all("handoff" not in props for props in notes)
+
+    def test_offered_link_records_the_save_handoff(self, cloud_target, wf_path, monkeypatch, capsys):
+        notes = []
+        monkeypatch.setattr(workflow_cmd.tracking, "note_finished", lambda **props: notes.append(props))
+        _patch_cloud(monkeypatch, _sidebar())
+        env = _run(["save", str(wf_path), "--name", "flux", "--where", "cloud"], capsys)
+        assert env["data"]["url"]
+        assert {"handoff": "workflow_save"} in notes
+
     def test_deployment_option_goes_into_the_link(self, cloud_target, wf_path, monkeypatch, capsys):
         _patch_cloud(monkeypatch, _sidebar())
         env = _run(["save", str(wf_path), "--name", "flux", "--deployment", "dep_9", "--where", "cloud"], capsys)
         assert env["data"]["deployment"] == "dep_9"
-        assert env["data"]["url"].endswith("&deployment=dep_9")
+        assert env["data"]["url"].endswith(
+            "&deployment=dep_9&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
 
     def test_bad_deployment_id_is_refused_before_any_request(self, cloud_target, wf_path, monkeypatch, capsys):
         calls = _patch_cloud(monkeypatch, _sidebar())
@@ -1219,7 +1243,10 @@ class TestSaveToSidebarFolder:
         env = _run(["save", str(wf_path), "--name", "flux", "--where", "cloud"], capsys)
         assert env["ok"] is True
         assert env["data"]["workspace_id"] is None
-        assert env["data"]["url"] == "https://cloud.example.com/?workflows=flux"
+        assert (
+            env["data"]["url"]
+            == "https://cloud.example.com/?workflows=flux&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
         assert [w["code"] for w in env["data"]["warnings"]] == ["workspace_unknown"]
 
     def test_a_failed_write_is_an_error_not_a_retry(self, cloud_target, wf_path, monkeypatch, capsys):
@@ -1406,7 +1433,7 @@ class TestSaveLinksTheWorkflow:
         assert env["ok"] is True
         data = env["data"]
         assert data["url"] == (
-            f"https://cloud.example.com/?workspace=ws_123&workflowId={_WORKFLOW_UUID}&deployment=standard"
+            f"https://cloud.example.com/?workspace=ws_123&workflowId={_WORKFLOW_UUID}&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
         )
         assert data["url_opens"] == "workflow"
         assert data["folder_link_reason"] is None
@@ -1443,8 +1470,7 @@ class TestSaveLinksTheWorkflow:
         )
         assert result.exception is None
         out = capsys.readouterr().out + (result.stdout or "")
-        # Rich may wrap the long URL; compare with whitespace removed.
-        assert f"openit:{json_url}" in "".join(out.split())
+        assert f"open it: {json_url}" in out.splitlines()
 
     def test_a_numbered_folder_links_its_own_record(self, cloud_target, wf_path, monkeypatch, capsys):
         _patch_cloud(monkeypatch, _sidebar(_LINKS_ON, taken={"flux"}, ids={"flux (2)/flux": _WORKFLOW_UUID}))
@@ -1458,13 +1484,16 @@ class TestSaveLinksTheWorkflow:
         _patch_cloud(monkeypatch, _sidebar(_LINKS_ON, ids={"flux/flux": _WORKFLOW_UUID}))
         env = self._save(wf_path, capsys, "--deployment", "dep_9")
         assert env["data"]["url"] == (
-            f"https://cloud.example.com/?workspace=ws_123&workflowId={_WORKFLOW_UUID}&deployment=dep_9"
+            f"https://cloud.example.com/?workspace=ws_123&workflowId={_WORKFLOW_UUID}&deployment=dep_9&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
         )
 
     def test_an_unknown_workspace_leaves_it_out_of_the_workflow_link(self, cloud_target, wf_path, monkeypatch, capsys):
         _patch_cloud(monkeypatch, _sidebar(_LINKS_ON, workspace={}, ids={"flux/flux": _WORKFLOW_UUID}))
         env = self._save(wf_path, capsys)
-        assert env["data"]["url"] == f"https://cloud.example.com/?workflowId={_WORKFLOW_UUID}"
+        assert (
+            env["data"]["url"]
+            == f"https://cloud.example.com/?workflowId={_WORKFLOW_UUID}&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
         (warning,) = env["data"]["warnings"]
         assert warning["code"] == "workspace_unknown"
         assert "opens the workflow in" in warning["message"]
@@ -1483,7 +1512,10 @@ class TestSaveLinksTheWorkflow:
         _patch_cloud(monkeypatch, _sidebar(features, ids={"flux/flux": _WORKFLOW_UUID}))
         env = self._save(wf_path, capsys)
         data = env["data"]
-        assert data["url"] == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard"
+        assert (
+            data["url"]
+            == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
         assert data["url_opens"] == "folder"
         assert data["folder_link_reason"] == "workflow_links_off"
         # The record is still found and reported as before.
@@ -1520,7 +1552,10 @@ class TestSaveLinksTheWorkflow:
         env = self._save(wf_path, capsys)
         assert env["ok"] is True
         data = env["data"]
-        assert data["url"] == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard"
+        assert (
+            data["url"]
+            == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
         assert data["url_opens"] == "folder"
         assert data["folder_link_reason"] == reason
         assert data["workflow_id"] is None
@@ -1666,13 +1701,13 @@ class TestSaveReplace:
         [
             pytest.param(
                 _FLAG_ON,
-                "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard",
+                "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save",
                 "folder",
                 id="folder-link",
             ),
             pytest.param(
                 _LINKS_ON,
-                f"https://cloud.example.com/?workspace=ws_123&workflowId={_WORKFLOW_UUID}&deployment=standard",
+                f"https://cloud.example.com/?workspace=ws_123&workflowId={_WORKFLOW_UUID}&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save",
                 "workflow",
                 id="workflow-link",
             ),
@@ -1739,7 +1774,10 @@ class TestSaveReplace:
         data = env["data"]
         assert data["replaced"] is True
         assert data["workflow_id"] == _WORKFLOW_UUID
-        assert data["url"] == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard"
+        assert (
+            data["url"]
+            == "https://cloud.example.com/?workspace=ws_123&workflows=flux&deployment=standard&utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save"
+        )
         assert data["url_opens"] == "folder"
         assert data["folder_link_reason"] == "record_stale"
         assert [w["code"] for w in data["warnings"]] == ["workflow_record_stale"]
