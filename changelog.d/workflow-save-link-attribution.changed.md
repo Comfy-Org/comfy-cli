@@ -1,0 +1,1 @@
+- `comfy workflow save --where cloud`: the Cloud editor link it prints (and returns as `url`) now carries `utm_source=comfy_cli&utm_medium=cli&utm_campaign=workflow_save` outside Run on Cloud, and the command's `command_finished` event records `handoff=workflow_save` when that link is offered. Run on Cloud links keep their own attribution.

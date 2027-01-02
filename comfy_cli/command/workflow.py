@@ -1871,6 +1871,11 @@ def _cloud_workspace_id(target) -> str | None:
     return _cloud_link_id(body.get("id")) if isinstance(body, dict) else None
 
 
+#: ``utm_campaign`` on the Cloud editor link ``workflow save`` prints, and the
+#: ``handoff`` recorded on its ``command_finished`` when that link is offered.
+SAVE_LINK_CAMPAIGN = "workflow_save"
+
+
 def _cloud_save_link(
     target, *, workspace_id: str | None, folder: str, deployment: str, workflow_id: str | None = None
 ) -> str | None:
@@ -1898,6 +1903,12 @@ def _cloud_save_link(
     if is_run_on_cloud():
         query["utm_source"] = "comfy_local"
         query["utm_medium"] = RUN_ON_CLOUD_SOURCE
+    else:
+        # Attribute the editor link like the other CLI handoffs, so a landing
+        # from a CLI or agent save is not read as direct traffic.
+        query["utm_source"] = "comfy_cli"
+        query["utm_medium"] = "cli"
+        query["utm_campaign"] = SAVE_LINK_CAMPAIGN
     encoded = urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
     return urllib.parse.urlunsplit((origin.scheme, origin.netloc, "/", encoded, ""))
 
@@ -2277,6 +2288,8 @@ def _emit_cloud_sidebar_save(
         workflow_id=link_workflow_id,
     )
     url_opens = None if url is None else ("workflow" if link_workflow_id else "folder")
+    if url is not None and not is_run_on_cloud():
+        tracking.note_finished(handoff=SAVE_LINK_CAMPAIGN)
     folder_link_reason = None
     if url_opens == "folder":
         if record_stale:
@@ -2351,7 +2364,7 @@ def _emit_cloud_sidebar_save(
             + (f" → [dim]{sanitize_markup(workflow_id)}[/dim]" if workflow_id else "")
         )
         if url is not None:
-            rprint(f"open it: {sanitize_markup(url)}")
+            renderer.console().print(f"open it: {url}", markup=False, soft_wrap=True, highlight=False)
         for w in warnings:
             rprint(f"[yellow]![/yellow] {sanitize_markup(w['message'])}")
     renderer.emit(payload, command="workflow save", where="cloud", changed=True)
