@@ -633,9 +633,10 @@ Current contract, pinned:
   links plus their endpoint references. It refuses a shared definition rather
   than deleting from every instance, and refuses a node that backs a promoted
   widget. A later interior `set_widget` on the deleted node is a no-op (delete
-  wins). The CLI only adds nodes at the top level. An `add_node` batch spec
-  with a `path` key fails before the batch is saved. Use the ComfyUI editor
-  to add a node inside a subgraph.
+  wins).
+* **`add_node` accepts a subgraph instance as its destination** (amendment
+  v1.22, §31). Its op carries the instance `path` and its node-presence
+  identity is scoped by that path. It refuses a shared definition.
 * An interior **widget** write to a shared definition forks the definition at
   apply time (`engine._isolate_shared_subgraph`): the definition is deep-copied
   under `"sg-" + sha256(def_id + "\x00" + instance_id)[:32]` — deterministic,
@@ -2046,3 +2047,62 @@ harmless there.
 `FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched.
 `tests/comfy_cli/command/test_workflow_edit_repair_plan.py` pins the plan
 against the host's checks and against the local flush.
+
+## 31. Amendment v1.22 — 2027-01-02 (`add_node` inside a subgraph)
+
+Most image and video templates keep the model loader, LoRA and sampler inside
+one subgraph. `connect`, `disconnect`, `set_widget` and `delete_node` could
+already edit that interior; `add_node` could not, so "add a LoRA to this
+template" had no CLI path (https://github.com/Comfy-Org/comfy-cli/issues/1355).
+
+**Spec form.** An `add_node` spec takes an optional `path`, the subgraph
+instance to add into: an execution ID or its segments.
+
+```json
+[{"op": "add_node", "class_type": "LoraLoaderModelOnly", "path": "90", "as": "lora"},
+ {"op": "connect", "from": "90:78.MODEL", "to": "$lora.model"},
+ {"op": "connect", "from": "$lora.MODEL", "to": "90:83.model"}]
+```
+
+`comfy workflow add-node --path 90` is the standalone form. The head of the
+path may be a template id, resolved as for every other node target. A batch
+resolves every `path` before its first edit, so an earlier delete cannot change
+which instance it means. An address with two readings is refused. An alias
+declared with `path` stands for the interior address (`90:<node_id>`), so later
+specs in the batch can wire, set or delete the node.
+
+**Minted op.** The op carries `path`, the resolved instance path as a non-empty
+list of strings. `node_id` stays the bare id inside the definition. Without
+`at`, the position is chosen beside the nodes of that definition, clear of its
+input and output panels.
+
+**Write target.** `("node", path, node_id)`, the same register an interior
+`delete_node` claims. Deleting an instance on the add's `path` also conflicts
+with it: the definition outlives the instance, so the result depends on order.
+
+**Replay.** The node is appended to the definition's `nodes` (and to its
+`node_order` when it has one). The document's `last_node_id` does not move. A
+missing instance, a definition that is now shared, or a node id the definition
+already holds is a no-op. A `path` that is present but is not a non-empty list of
+strings, or a `node.id` that differs from `node_id`, is a `malformed_op`.
+`canonical` orders a definition's nodes and `node_order` by id, as it does the
+top-level nodes.
+
+**Refused at mint time.** A `path` that is null or malformed, that names no
+node, or that names a node that is not a subgraph; a definition used by more
+than one live instance; and a subgraph definition as the `class_type` (reuse
+stays top-level only, §19). Nothing is added at the top level instead.
+
+**Mixed versions.** The op kind is unchanged, so a consumer that predates
+`path` cannot reject it and adds the node at the top level. Send interior adds
+only to a doc host on comfy-multi-player 0.3.6 or later. That host also matches
+the lifetime of the head instance: this CLI does not mint
+`container_incarnation`, so it refuses an interior add under an instance that a
+live editor created, rather than guessing which instance was meant.
+
+**Still out of scope.** Changing a definition's promoted inputs, a link across
+the subgraph boundary, and saving a `define_subgraph` op to a local file.
+
+**No change to §§2-7.** No op kind was added, removed, or re-scoped;
+`FROZEN_OPS` / `DEFERRED_OPS` / `BATCHABLE_OPS` are untouched.
+`tests/comfy_cli/command/test_add_node_interior.py` pins the contract.

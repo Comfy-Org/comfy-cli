@@ -427,6 +427,14 @@ def add_node_cmd(
             help="Body text for a Note / MarkdownNote (annotation nodes; no catalog entry). Invalid for other classes.",
         ),
     ] = None,
+    path: Annotated[
+        str | None,
+        typer.Option(
+            "--path",
+            show_default=False,
+            help="Add the node inside this subgraph instance, e.g. 90 (nested: 70:5). Default: top level.",
+        ),
+    ] = None,
     actor: ActorOpt = "cli",
     base_version: BaseVersionOpt = 0,
     stdout: StdoutOpt = False,
@@ -461,6 +469,7 @@ def add_node_cmd(
             base_version=base_version,
             allow_deprecated=allow_deprecated,
             text=text,
+            path=path,
         )
     except workflow_ops.DeprecatedNodeType as e:
         renderer.error(
@@ -1498,7 +1507,13 @@ def apply_cmd(
         payload = {
             "count": len(ops),
             "ops_by_kind": ops_by_kind,
-            "nodes_added": [op["node_id"] for op in ops if op["op"] == "add_node"],
+            # An interior add is reported by its address; its bare id names
+            # nothing at the top level.
+            "nodes_added": [
+                node_address.format_execution_id([*op["path"], op["node_id"]]) if op.get("path") else op["node_id"]
+                for op in ops
+                if op["op"] == "add_node"
+            ],
             "nodes_deleted": [op["node_id"] for op in ops if op["op"] == "delete_node"],
             "aliases": aliases,
             "base_version": base_version,
@@ -1524,7 +1539,9 @@ def apply_cmd(
     # written, so a receipt that cannot be scored is dropped, never turned into
     # a failed apply.
     try:
-        placement = layout_quality.placement_summary(workflow, [op["node_id"] for op in ops if op["op"] == "add_node"])
+        placement = layout_quality.placement_summary(
+            workflow, [op["node_id"] for op in ops if op["op"] == "add_node" and not op.get("path")]
+        )
     except Exception:  # noqa: BLE001 — telemetry only; the edit already succeeded
         logging.debug("placement receipt skipped: scoring raised", exc_info=True)
         placement = None
@@ -1542,7 +1559,7 @@ def apply_cmd(
             if kinds:
                 rprint(f"  [dim]{kinds}[/dim]")
             for alias, node_id in aliases.items():
-                rprint(f"  [dim]alias {alias} → {node_id}[/dim]")
+                rprint(f"  [dim]alias {sanitize_markup(alias)} → {sanitize_markup(node_id)}[/dim]")
     renderer.emit(payload, command="workflow apply", changed=not stdout)
 
 
