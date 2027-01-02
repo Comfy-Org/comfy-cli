@@ -35,7 +35,7 @@ from comfy_cli.credentials import DataPlaneToken
 from comfy_cli.host_port import report_usage_error, validate_host, validate_port
 from comfy_cli.http import NoRedirectHandler, add_target_local_headers, build_http_only_opener, same_origin
 from comfy_cli.http import target_auth_headers as _auth_headers
-from comfy_cli.local_address import local_headers, parse_local_url_parts
+from comfy_cli.local_address import _LOOPBACK_SPELLINGS, _same_local_host, local_headers, parse_local_url_parts
 from comfy_cli.output import get_renderer
 from comfy_cli.output import rprint as pprint
 from comfy_cli.target import Target, local_target, resolve_target
@@ -922,6 +922,25 @@ def _recorded_local_target(state: jobs_state.JobState) -> Target | None:
         return None
 
 
+def _same_configured_local_endpoint(recorded: Target, configured: Target) -> bool:
+    """Compare logical local endpoints without widening proxy credential scope."""
+    try:
+        r_scheme, r_host, r_port, r_prefix = parse_local_url_parts(recorded.base_url)
+        c_scheme, c_host, c_port, c_prefix = parse_local_url_parts(configured.base_url)
+    except ValueError:
+        return False
+    if r_port is None or (r_scheme, r_port, r_prefix) != (c_scheme, c_port, c_prefix):
+        return False
+    # Use local_address's explicitly supported loopback spellings only;
+    # wildcard bind addresses and arbitrary DNS resolution are not authority
+    # equivalence for a proxy credential. The caller will use the configured
+    # URL, even when this comparison accepts a different loopback spelling.
+    r_host, c_host = r_host.lower(), c_host.lower()
+    return r_host == c_host or (
+        r_host in _LOOPBACK_SPELLINGS and c_host in _LOOPBACK_SPELLINGS and _same_local_host(r_host, c_host)
+    )
+
+
 def execute_download(
     prompt_id: str | None = None,
     *,
@@ -1037,15 +1056,21 @@ def execute_download(
                 if recorded_target is not None:
                     # A local proxy credential belongs to the configured
                     # server, not a different address from a saved job.
-                    if recorded_target.base_url != target.base_url and local_headers():
-                        renderer.error(
-                            code="download_failed",
-                            message="The recorded job address differs from the configured local ComfyUI address",
-                            hint="configure the recorded ComfyUI address and its matching headers, then retry",
-                            details={"prompt_id": prompt_id, "stage": "history"},
-                        )
-                        raise typer.Exit(code=1)
-                    target = recorded_target
+                    if local_headers():
+                        if not _same_configured_local_endpoint(recorded_target, target):
+                            renderer.error(
+                                code="download_failed",
+                                message="The recorded job address differs from the configured local ComfyUI address",
+                                hint="configure the recorded ComfyUI address and its matching headers, then retry",
+                                details={"prompt_id": prompt_id, "stage": "history"},
+                            )
+                            raise typer.Exit(code=1)
+                        # Keep the explicitly configured authority for both
+                        # history and downloads. A logically equivalent local
+                        # spelling must not redirect the proxy credential to
+                        # the address read from the saved job record.
+                    else:
+                        target = recorded_target
             try:
                 client = Client(target, clear_session_on_auth_failure=False)
                 record = client.get_history(prompt_id)
