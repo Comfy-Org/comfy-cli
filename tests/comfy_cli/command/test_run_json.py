@@ -2841,18 +2841,79 @@ class TestCloudRateLimited:
         assert err["details"]["status"] == 401
         assert "invalid api key" in err["details"]["body"]
 
-    @pytest.mark.parametrize("status", [400, 500, 503])
-    def test_submit_other_statuses_keep_cloud_http_error(self, monkeypatch, workflow_file, capsys, status):
+    def test_submit_400_keeps_cloud_http_error(self, monkeypatch, workflow_file, capsys):
         from comfy_cli.comfy_client import HTTPError
 
-        exc = HTTPError(status, "nope", "body", retry_after=5.0)
+        exc = HTTPError(400, "nope", "body", retry_after=5.0)
         _install_cloud_stubs(monkeypatch, client_cls=_fake_client(submit_exc=exc))
         lines, _ = _cloud_capture(capsys, workflow_file, wait=False, timeout=5)
 
         err = _envelope(lines)["error"]
         assert err["code"] == "cloud_http_error"
         assert err["hint"] == "check the workflow is valid and the cloud server has the required nodes"
+        assert err["details"] == {"status": 400, "body": "body"}
+
+    @pytest.mark.parametrize("status", [500, 502, 503])
+    def test_submit_5xx_is_cloud_not_the_workflow(self, monkeypatch, workflow_file, capsys, status):
+        """A 5xx is Cloud being unavailable; the old hint sent an agent to edit
+        a valid workflow. The job may still exist, so check before re-running."""
+        from comfy_cli.comfy_client import HTTPError
+
+        exc = HTTPError(status, "Service Unavailable", "body", retry_after=5.0)
+        _install_cloud_stubs(monkeypatch, client_cls=_fake_client(submit_exc=exc))
+        lines, _ = _cloud_capture(capsys, workflow_file, wait=False, timeout=5)
+
+        err = _envelope(lines)["error"]
+        assert err["code"] == "cloud_http_error"
+        assert "workflow is valid" not in err["hint"]
+        assert "comfy jobs ls --where cloud" in err["hint"]
+        assert "could not take the submit" in err["message"]
         assert err["details"] == {"status": status, "body": "body"}
+
+    def test_submit_queue_limit_says_nothing_was_queued_with_clouds_reason(self, monkeypatch, workflow_file, capsys):
+        """Cloud returns QUEUE_LIMIT before creating the job, so the hint can say
+        nothing was queued, and the message carries Cloud's own reason."""
+        from comfy_cli.comfy_client import HTTPError
+
+        body = (
+            '{"error":{"message":"Maximum queued jobs limit reached (10 jobs in this workspace)",'
+            '"details":"Please wait for some jobs to complete","type":"QUEUE_LIMIT"}}'
+        )
+        exc = HTTPError(429, "Too Many Requests", body)
+        _install_cloud_stubs(monkeypatch, client_cls=_fake_client(submit_exc=exc))
+        lines, _ = _cloud_capture(capsys, workflow_file, wait=False, timeout=5)
+
+        err = _envelope(lines)["error"]
+        assert err["code"] == "cloud_rate_limited"
+        assert "Maximum queued jobs limit reached" in err["message"]
+        assert "Nothing was queued" in err["hint"]
+        assert "not queued twice" not in err["hint"]
+        assert err["details"]["reason"] == "QUEUE_LIMIT"
+
+    def test_submit_429_other_reason_keeps_the_check_first_hint(self, monkeypatch, workflow_file, capsys):
+        from comfy_cli.comfy_client import HTTPError
+
+        body = '{"error":{"message":"Billing is temporarily unavailable","type":"BILLING_UNAVAILABLE"}}'
+        exc = HTTPError(429, "Too Many Requests", body, retry_after=5.0)
+        _install_cloud_stubs(monkeypatch, client_cls=_fake_client(submit_exc=exc))
+        lines, _ = _cloud_capture(capsys, workflow_file, wait=False, timeout=5)
+
+        err = _envelope(lines)["error"]
+        assert "Billing is temporarily unavailable" in err["message"]
+        assert "Nothing was queued" not in err["hint"]
+        assert "comfy jobs ls --where cloud" in err["hint"]
+
+    def test_submit_429_far_future_retry_after_is_not_printed_as_seconds(self, monkeypatch, workflow_file, capsys):
+        from comfy_cli.comfy_client import HTTPError
+
+        exc = HTTPError(429, "Too Many Requests", "", retry_after=340818619.0)
+        _install_cloud_stubs(monkeypatch, client_cls=_fake_client(submit_exc=exc))
+        lines, _ = _cloud_capture(capsys, workflow_file, wait=False, timeout=5)
+
+        err = _envelope(lines)["error"]
+        assert "340818619s" not in err["hint"]
+        assert "retry later" in err["hint"]
+        assert err["details"]["retry_after"] == 340818619
 
     def test_poll_429_is_cloud_rate_limited(self, monkeypatch, workflow_file, capsys):
         from comfy_cli.comfy_client import HTTPError

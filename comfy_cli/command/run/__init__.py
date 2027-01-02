@@ -2249,8 +2249,17 @@ def _submit_cloud_prompt(
             status=e.status,
             retry_after=e.retry_after,
             operation="submit",
-            message=f"Cloud server rejected the workflow (HTTP {e.status}): {e.message}",
-            hint="check the workflow is valid and the cloud server has the required nodes",
+            message=(
+                f"Comfy Cloud could not take the submit (HTTP {e.status}): {e.message}"
+                if e.status >= 500
+                else f"Cloud server rejected the workflow (HTTP {e.status}): {e.message}"
+            ),
+            # A 5xx is Cloud, not the workflow: editing it cannot help.
+            hint=(
+                "wait and re-run; check `comfy jobs ls --where cloud` first, in case the submit went through"
+                if e.status >= 500
+                else "check the workflow is valid and the cloud server has the required nodes"
+            ),
             details={"status": e.status, "body": e.body[:2000]},
             # Detection reads the whole body; only the rendered detail is capped.
             scope_body=e.body,

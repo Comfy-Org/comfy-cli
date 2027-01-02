@@ -728,7 +728,23 @@ def emit_status_error(
             **payment_required_error(operation, 429, reason, server_message, details, cause, full_body=scope_body)
         )
         return
-    renderer.error(**rate_limited_error(operation, retry_after, details, next_step=rate_limited_next_step))
+    renderer.error(
+        **rate_limited_error(
+            operation,
+            retry_after,
+            details,
+            next_step=rate_limited_next_step,
+            reason=reason,
+            server_message=server_message,
+        )
+    )
+
+
+# A longer Retry-After is shown as "later", not as a number of seconds.
+_MAX_SHOWN_RETRY_AFTER_SECONDS = 3600
+# Cloud's workspace queue cap (``/api/prompt``; ``/api/v2/jobs`` relabels it).
+# Cloud returns it before creating the job, so nothing was queued.
+_QUEUE_FULL_TYPES = frozenset({"QUEUE_LIMIT", "QUEUE_FULL"})
 
 
 def rate_limited_error(
@@ -737,8 +753,15 @@ def rate_limited_error(
     details: dict,
     *,
     next_step: str = _DEFAULT_RATE_LIMITED_NEXT_STEP,
+    reason: str | None = None,
+    server_message: str | None = None,
 ) -> dict:
     """The ``cloud_rate_limited`` envelope fields (``code``/``message``/``hint``/``details``).
+
+    ``reason`` / ``server_message`` are the body's ``error.type`` and
+    ``error.message``. The message carries Cloud's own reason, so a full queue
+    and a billing outage no longer read the same. A ``QUEUE_LIMIT`` refusal is
+    returned before the job is created, so its hint says nothing was queued.
 
     Shared by :func:`emit_status_error` and callers that record the error
     rather than render it (the job state file), so both carry the same shape:
@@ -746,14 +769,26 @@ def rate_limited_error(
     ``Retry-After`` when it sent one.
     """
     rate_details = {**details, "status": 429}
+    if reason:
+        rate_details["reason"] = reason
     if retry_after is not None:
         rate_details["retry_after"] = int(retry_after) if float(retry_after).is_integer() else retry_after
-        wait = f"wait {rate_details['retry_after']}s (`details.retry_after`)"
+        if float(retry_after) > _MAX_SHOWN_RETRY_AFTER_SECONDS:
+            # A far-future HTTP-date parsed as "wait 340818619s" is not advice.
+            wait = "wait and retry later (the server's `details.retry_after` is unusually long)"
+        else:
+            wait = f"wait {rate_details['retry_after']}s (`details.retry_after`)"
     else:
         wait = "wait a few seconds"
+    if reason and reason.upper() in _QUEUE_FULL_TYPES:
+        next_step = (
+            "re-run. Nothing was queued: the workspace's queue is full, so cancel or wait for "
+            "queued jobs (`comfy jobs ls --where cloud`)"
+        )
+    shown = server_message.strip()[:300] if isinstance(server_message, str) and server_message.strip() else ""
     return {
         "code": "cloud_rate_limited",
-        "message": f"Comfy Cloud rate-limited the {operation} request (HTTP 429): too many requests",
+        "message": f"Comfy Cloud rate-limited the {operation} request (HTTP 429): {shown or 'too many requests'}",
         "hint": f"{wait}, then {next_step}",
         "details": rate_details,
     }

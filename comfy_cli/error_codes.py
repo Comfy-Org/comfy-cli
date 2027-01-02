@@ -1484,7 +1484,7 @@ REGISTRY: tuple[ErrorCode, ...] = (
         "The partner-proxy API rejected the call or returned an unusable response (auth failure, "
         "non-2xx status, non-JSON body). `details.status` / `details.body` carry the response when "
         "the failure was an HTTP status.",
-        "check `comfy cloud login` / COMFY_API_KEY and the reported status; retry if it was a 5xx",
+        "a 401/403 means check `comfy cloud login` / COMFY_API_KEY; a 429 or 5xx means wait and retry",
     ),
     ErrorCode(
         "generate_network_error",
