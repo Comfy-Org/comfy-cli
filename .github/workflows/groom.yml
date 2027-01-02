@@ -149,7 +149,7 @@ jobs:
       # Omitting it rejects the run outright ("requesting 'actions: read', but is
       # only allowed 'actions: none'").
       actions: read
-    uses: Comfy-Org/github-workflows/.github/workflows/groom.yml@9cbbaa9f3b99ec14f80630f0b6e8ad0e1791287e # main @ 9cbbaa9
+    uses: Comfy-Org/github-workflows/.github/workflows/groom.yml@06a2d012bfb2b299b2e568d3e668c48a5c3ad462 # main @ 06a2d01
     with:
       # File as cloud-code-bot (App token) rather than github-actions[bot]. Absent
       # APP_ID degrades to github-actions[bot] instead of failing.
@@ -157,7 +157,7 @@ jobs:
       # Keep the assets ref (finder and verifier briefs plus dedup ledger) in
       # lock-step with the `uses:` ref above, so a run always loads the briefs
       # that match the workflow filing the issues.
-      workflows_ref: 9cbbaa9f3b99ec14f80630f0b6e8ad0e1791287e
+      workflows_ref: 06a2d012bfb2b299b2e568d3e668c48a5c3ad462
       # Manual dispatch can dry-run; the scheduled run always files live.
       #
       # BOTH comparisons are load-bearing, and the `inputs` context is NOT usable
