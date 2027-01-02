@@ -1,0 +1,1 @@
+- On Windows, comfy-cli now uses the Python of an activated conda environment; it looked for `Scripts\python.exe`, but conda keeps `python.exe` in the environment root.
