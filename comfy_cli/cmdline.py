@@ -2567,6 +2567,18 @@ def download(
             help="Emit output URLs without downloading files. Local URLs open as-is; Cloud URLs need your API key or sign-in to fetch, so a tool without it gets 401.",
         ),
     ] = False,
+    keep_names: Annotated[
+        bool,
+        typer.Option(
+            "--keep-names",
+            show_default=False,
+            help=(
+                "Save outputs under the server-side filename from each view URL "
+                "(sanitized; a collision gets a numeric suffix) instead of the "
+                "positional prompt-id name."
+            ),
+        ),
+    ] = False,
     cloud_project: CloudProjectOption = None,
 ):
     config = ConfigManager()
@@ -2642,7 +2654,9 @@ def download(
     if effective_where == "cloud":
         where_module.cloud_preflight_or_exit()
 
-    transfer_inner.execute_download(prompt_id, out_dir=out_dir, where=effective_where, url_only=url_only)
+    transfer_inner.execute_download(
+        prompt_id, out_dir=out_dir, where=effective_where, url_only=url_only, keep_names=keep_names
+    )
 
 
 @app.command("run-cli", help="Walk through the CLI surface in realtime with a tiny no-model workflow.")
