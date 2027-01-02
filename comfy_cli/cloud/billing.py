@@ -62,6 +62,16 @@ UNCONFIRMED_MESSAGE = (
     "New to Comfy Cloud? Subscribe at {url}."
 )
 
+# UNCONFIRMED_MESSAGE for a caller whose workspace role is known and is not
+# owner. Cloud lets only the workspace owner subscribe or change the plan
+# (`requireWorkspaceOwner`; a Workspace admin does not pass), so "Subscribe at"
+# is a step a member cannot take. Point them at the person who can.
+UNCONFIRMED_NON_OWNER_MESSAGE = (
+    "Couldn't confirm an active subscription or balance for this workspace. "
+    "If it already subscribes, it may be mid-migration; contact Comfy support. "
+    "Only the workspace owner can subscribe or change its plan, so ask them."
+)
+
 # Appended whenever the workspace is still on the pre-migration billing rail,
 # whether or not the trust guard fired: figures on that rail can be partial.
 LEGACY_RAIL_NOTE = "This workspace is on the legacy billing rail, so balance data may be incomplete pending migration."
@@ -72,6 +82,66 @@ LEGACY_RAIL_NOTE = "This workspace is on the legacy billing rail, so balance dat
 BALANCE_UNAVAILABLE_NOTE = (
     "Couldn't reach the balance service, so no credit balance is shown. Everything else here is current."
 )
+
+# Shown when the balance endpoint answered 403 and ``GET /api/billing/capabilities``
+# confirms the caller's role cannot see it. Cloud's ingest openapi: in a team
+# workspace with Projects enabled only owners and Workspace admins see the
+# balance, and an ordinary member gets 403 ``FORBIDDEN``. That is a role limit,
+# not an outage, and not something signing in again or subscribing fixes.
+BALANCE_ROLE_LIMIT_NOTE = (
+    "Only workspace owners and Workspace admins can see this workspace's credit balance, "
+    "so none is shown. Ask a workspace owner or admin. Everything else here is current."
+)
+
+# Shown when the balance endpoint answered 403 with an RFC 6750
+# ``insufficient_scope`` challenge: this sign-in's grant lacks the balance
+# route's scope. Only a new authorize flow widens a grant.
+BALANCE_SCOPE_NOTE = (
+    "This sign-in was not granted permission to read the credit balance, so none is shown. "
+    "Run `comfy cloud login` to re-authorize. Everything else here is current."
+)
+
+# Shown when the balance endpoint answered 401: the credential stopped working
+# between the status read and the balance read. Retrying will not help.
+BALANCE_UNAUTHORIZED_NOTE = (
+    "Comfy Cloud rejected the credential when reading the credit balance (HTTP 401), so none is shown. "
+    "Run `comfy cloud login`. Everything else here is current."
+)
+
+# Shown when the balance endpoint answered 403 and the role limit could not be
+# confirmed. Still a refusal, not an unreachable service.
+BALANCE_REFUSED_NOTE = (
+    "The balance service refused this request (HTTP 403), so no credit balance is shown. "
+    "Everything else here is current."
+)
+
+
+# ``denied_reasons.can_view_workspace_usage`` values that mean "your role in this
+# workspace cannot see usage". Cloud's billing policy can also deny it with
+# ``not_a_member``, which is not something an owner or admin can fix.
+_ROLE_DENIAL_REASONS = frozenset({"not_workspace_owner"})
+
+
+def balance_role_limited(capabilities_body: Any) -> bool:
+    """True when billing capabilities say this caller's role may not view workspace usage.
+
+    Needs both ``capabilities.can_view_workspace_usage`` false and
+    ``denied_reasons.can_view_workspace_usage`` naming a role reason. Any other
+    reason, or a missing or malformed body, is not a confirmation, so it
+    returns False and the caller falls back to the plain refusal.
+    """
+    if not isinstance(capabilities_body, Mapping):
+        return False
+    caps = capabilities_body.get("capabilities")
+    reasons = capabilities_body.get("denied_reasons")
+    reason = reasons.get("can_view_workspace_usage") if isinstance(reasons, Mapping) else None
+    return (
+        isinstance(caps, Mapping)
+        and caps.get("can_view_workspace_usage") is False
+        and isinstance(reason, str)
+        and reason in _ROLE_DENIAL_REASONS
+    )
+
 
 # Values of ``subscription_status`` that mean "there is no subscription", as
 # opposed to one that exists but is lapsed/cancelled. Kept tight on purpose:
@@ -291,8 +361,36 @@ def balance_is_confirmed(
     return balance_micros is not None
 
 
-def unconfirmed_message(manage_url: str) -> str:
-    return UNCONFIRMED_MESSAGE.format(url=manage_url)
+# Query on the subscribe link inside the trust-guard ``message`` only, so a
+# landing from it can be counted apart from other billing visits. The envelope's
+# ``manage_url`` and the panel's Manage row stay bare: agents and comfy-mcp's
+# ``billing_status`` relay that field verbatim. Campaign naming follows
+# comfy-cloud-mcp-server's billing links (``pricing``, ``billing_manage``).
+SUBSCRIBE_LINK_QUERY = "utm_source=comfy_cli&utm_medium=cli&utm_campaign=billing_subscribe"
+
+
+def subscribe_link(manage_url: str) -> str:
+    """``manage_url`` with the subscribe-link attribution query appended."""
+    sep = "&" if "?" in manage_url else "?"
+    return f"{manage_url}{sep}{SUBSCRIBE_LINK_QUERY}"
+
+
+def unconfirmed_message(manage_url: str, *, role: Any = None) -> str:
+    """The trust-guard copy, without a subscribe step for a known non-owner.
+
+    ``role`` is ``cloud_workspace.role`` from ``GET /api/workspaces/current``.
+    Null (bare API-key auth, or the read failed) and ``owner`` keep the
+    subscribe link: an unknown role must not hide the only next step from an
+    owner.
+    """
+    if is_known_non_owner(role):
+        return UNCONFIRMED_NON_OWNER_MESSAGE
+    return UNCONFIRMED_MESSAGE.format(url=subscribe_link(manage_url))
+
+
+def is_known_non_owner(role: Any) -> bool:
+    """True only for a role string that is present and is not ``owner``."""
+    return isinstance(role, str) and bool(role.strip()) and role.strip().lower() != "owner"
 
 
 def manage_url(base_url: str) -> str:

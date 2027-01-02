@@ -595,6 +595,137 @@ def refuse_deployment_target(
     raise typer.Exit(code=1)
 
 
+#: Top-level commands that install, start, stop or configure the ComfyUI on
+#: this machine. An explicit global ``--where cloud`` or ``--where
+#: deployment:<id>`` cannot be honoured by them, so it is refused rather than
+#: silently run here (ROUTING-0025: no silent fallback to ``local``). Ambient
+#: targets (``COMFY_WHERE``, saved defaults) are still ignored.
+MACHINE_LOCAL_COMMANDS = frozenset(
+    {"install", "update", "launch", "stop", "standalone", "manager", "extension", "outdated"}
+)
+
+#: ``comfy node`` leaves that read or change this machine's custom nodes.
+#: The rest (``init``, ``scaffold``, ``pack``, ``publish``, ``validate``,
+#: ``registry-list``, ``check-compatibility``, ``deps-in-workflow``,
+#: ``update-cache``) do not depend on a run target.
+MACHINE_LOCAL_NODE_COMMANDS = frozenset(
+    {
+        "install",
+        "uninstall",
+        "update",
+        "enable",
+        "disable",
+        "fix",
+        "reinstall",
+        "registry-install",
+        "install-deps",
+        "restore-dependencies",
+        "restore-snapshot",
+        "save-snapshot",
+        "uv-sync",
+        "show",
+        "simple-show",
+        "deps",
+        "bisect",
+    }
+)
+
+#: ``comfy model`` leaves that read or delete files in this machine's models
+#: folder. The rest route by target themselves (``download``,
+#: ``list-folder(s)``, ``search``, ``show``, ``upload``).
+MACHINE_LOCAL_MODEL_COMMANDS = frozenset({"list", "remove"})
+
+#: ``comfy model`` leaves that read or stop this machine's download records.
+#: A Comfy Cloud import keeps no record here: its task lives in Comfy Cloud,
+#: keyed on the user and the source url, so the way back to one is the same
+#: ``model download --where cloud`` again. A deployment downloads nothing.
+MACHINE_LOCAL_DOWNLOAD_RECORD_COMMANDS = frozenset({"downloads", "download-status", "download-cancel"})
+
+#: The hint a refused download-record leaf gives instead of the generic one.
+DOWNLOAD_RECORD_HINT = (
+    "download records are this machine's: omit --where, or pass --where local. "
+    "A Comfy Cloud import has no record here; run the same `comfy model download --where cloud --url <url> "
+    "--type <folder>` again to check on it (it re-attaches, it does not download twice)"
+)
+
+
+#: ``ctx.meta`` key under which the root group records the unparsed subcommand argv.
+SUBCOMMAND_ARGS_META_KEY = "comfy_cli.subcommand_args"
+
+
+def _ctx_requests_help(ctx: Any) -> bool:
+    """True when the subcommand's own parser would read ``--help`` as its help flag.
+
+    A raw token test is not enough: ``launch -- --help`` forwards ``--help``
+    to ComfyUI, and an option may take ``--help`` as its value.
+    """
+    meta = getattr(ctx, "meta", None) or {}
+    remaining = list(meta.get(SUBCOMMAND_ARGS_META_KEY) or [])
+    if "--help" not in remaining:
+        return False
+    name = getattr(ctx, "invoked_subcommand", None)
+    try:
+        # The root group records its argv; a nested group sees the same list,
+        # so the leaf's arguments start after the leaf's own name.
+        leaf_args = remaining[remaining.index(name) + 1 :]
+        import click
+
+        cmd = ctx.command.get_command(ctx, name)
+        parent = ctx
+        while True:
+            sub = click.Context(cmd, info_name=name, parent=parent, resilient_parsing=True)
+            opts, rest, _ = cmd.make_parser(sub).parse_args(leaf_args)
+            if opts.get("help") or not hasattr(cmd, "get_command") or not rest:
+                break
+            # A group's parser stops at its subcommand's name; follow it so
+            # `manager disable --help` is read by the leaf that owns it.
+            name, leaf_args, parent = rest[0], rest[1:], sub
+            cmd = cmd.get_command(sub, name)
+            if cmd is None:
+                return False
+    except Exception:
+        # Unparseable argv: the leaf will report the usage error itself.
+        # Only a --help before the `--` separator counts.
+        head = remaining[: remaining.index("--")] if "--" in remaining else remaining
+        return "--help" in head
+    return bool(opts.get("help"))
+
+
+def refuse_explicit_remote_flag(ctx: Any, *, command: str, hint: str = "omit --where, or pass --where local") -> None:
+    """Refuse an explicit global ``--where cloud|deployment:<id>`` on a machine-local command.
+
+    Only the global flag is checked: it is the one target a caller asked for
+    by name. ``--help`` and shell completion pass through.
+    """
+    flag = get_global_flag()
+    if not flag or getattr(ctx, "resilient_parsing", False) or _ctx_requests_help(ctx):
+        return
+    try:
+        target, _, raw = parse_target(flag, source="global_flag")
+    except ValueError:
+        return  # already refused by the root callback
+    if target is WhereTarget.LOCAL:
+        return
+    import typer
+
+    from comfy_cli.output import get_renderer
+
+    renderer = get_renderer()
+    renderer.where = None
+    details = refusal_details(command=command, target=raw, source="global_flag", supported=("local",))
+    # A group callback runs before the leaf's context exists, so the active
+    # click path names only the group; keep the leaf the caller typed.
+    details["command"] = command
+    renderer.error(
+        code="where_unsupported",
+        message=f"`{command}` acts on the ComfyUI installed on this machine and cannot run on {raw}",
+        hint=hint,
+        details=details,
+        command=command,
+    )
+    raise typer.Exit(code=1)
+
+
 def ambient_deployment(
     *,
     command: str,

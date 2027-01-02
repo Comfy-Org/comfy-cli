@@ -28,6 +28,7 @@ from comfy_cli.caller import usage_source
 from comfy_cli.http import (
     NoRedirectHandler,
     ResponseTooLarge,
+    add_target_local_headers,
     build_http_only_opener,
     read_capped,
     target_auth_headers,
@@ -319,6 +320,9 @@ class Client:
             req.add_header(header, value)
         for header, value in (headers or {}).items():
             req.add_header(header, value)
+        # COMFY_LOCAL_HEADERS (e.g. a reverse proxy's API key) for a local
+        # target only; the CLI's own headers above win.
+        add_target_local_headers(req, self.target)
         try:
             with _OPENER.open(req, timeout=timeout or self.timeout) as resp:
                 # Bounded read: without a ceiling the server on the other end
@@ -507,7 +511,7 @@ class Client:
         # Local: fall through to caller — jobs.py already has the merging logic.
         raise NotImplementedError("local list_jobs uses /queue + /history merge — call jobs._gather_jobs")
 
-    def get_job_status(self, prompt_id: str, *, timeout: float | None = None) -> dict | None:
+    def get_job_status(self, prompt_id: str, *, timeout: float | None = None, missing: Any = None) -> dict | None:
         """Cloud-only: GET {prefix}/jobs/<id>.
 
         Hits the canonical plural jobs-detail endpoint (``JobDetailResponse``,
@@ -533,7 +537,9 @@ class Client:
             return self._request("GET", (self.target.jobs_path, encoded_id), timeout=timeout)
         except HTTPError as e:
             if e.status == 404 and not isinstance(e, CloudProjectRefused):
-                return None
+                # ``missing`` lets a caller tell an explicit 404 from the None
+                # `_request` also returns for an empty or `null` 200 body.
+                return missing
             raise
 
     # ----- resource management -----

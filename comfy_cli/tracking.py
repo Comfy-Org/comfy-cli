@@ -1108,6 +1108,17 @@ def _finish(run: _OpenCommand) -> None:
     track_event("command_finished", properties=finished)
 
 
+def note_finished(**props: Any) -> None:
+    """Add ``props`` to the innermost open command's ``command_finished``.
+
+    For results only known once the command has run (how many rows a search
+    found). A no-op outside a ``track_command`` command. Callers pass counts and
+    fixed labels, never a path, URL or message.
+    """
+    if _open_commands:
+        _open_commands[-1][0].update(props)
+
+
 def track_command(sub_command: str | None = None):
     """
     A decorator factory that records a command run as two events: the command's

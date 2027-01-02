@@ -312,9 +312,13 @@ def ls_cmd(
         typer.Option("--label", help="Filter by behavioral label (e.g. 'WritesToDisk', 'NetworkAccess')."),
     ] = None,
     cloud_disabled: Annotated[
-        bool,
-        typer.Option("--cloud-disabled/--cloud-enabled", show_default=False, help="Filter by cloud availability."),
-    ] = False,
+        bool | None,
+        typer.Option(
+            "--cloud-disabled/--cloud-enabled",
+            show_default=False,
+            help="Only nodes Comfy Cloud refuses to run, or only nodes it runs. Default: both.",
+        ),
+    ] = None,
     api_only: Annotated[
         bool,
         typer.Option("--api-only", show_default=False, help="Only partner API nodes."),
@@ -374,7 +378,7 @@ def ls_cmd(
             continue
         if label and label not in m.labels:
             continue
-        if cloud_disabled and not m.cloud_disabled:
+        if cloud_disabled is not None and m.cloud_disabled != cloud_disabled:
             continue
         if api_only and not m.is_api_node:
             continue
@@ -405,7 +409,7 @@ def ls_cmd(
             "category": category,
             "pack": pack,
             "label": label,
-            "cloud_disabled": cloud_disabled if cloud_disabled else None,
+            "cloud_disabled": cloud_disabled,
             "api_only": api_only if api_only else None,
             "output_only": output_only if output_only else None,
             "include_deprecated": include_deprecated if include_deprecated else None,

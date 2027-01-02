@@ -43,6 +43,16 @@
         }
       },
       "required": ["prompt_id", "files"]
+    },
+    {
+      "type": "object",
+      "description": "comfy download --url-only: output URLs, nothing downloaded",
+      "properties": {
+        "prompt_id": {"type": "string"},
+        "urls": {"type": "array", "items": {"type": "string"}},
+        "urls_need_credential": {"type": "boolean", "description": "true when fetching a URL needs the caller's Cloud API key or sign-in (Cloud and deployment targets), so a tool without it gets 401; false for local ComfyUI"}
+      },
+      "required": ["prompt_id", "urls", "urls_need_credential"]
     }
   ]
 }

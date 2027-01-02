@@ -280,6 +280,56 @@ def _finite_int(value: Any) -> int | None:
     return int(value)
 
 
+#: The keys of ComfyUI's ``BOUNDING_BOX`` object, in the order a list of four
+#: numbers is read: the order ``PrimitiveBoundingBox`` takes them as inputs.
+_BOUNDING_BOX_KEYS = ("x", "y", "width", "height")
+
+
+def _is_box_number(value: Any) -> bool:
+    # ``math.isfinite`` raises OverflowError on an int past float range.
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+
+
+def _finite_json_float(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite number {text}")
+    return number
+
+
+def _refuse_json_constant(name: str) -> Any:
+    raise ValueError(f"non-finite number {name}")
+
+
+def _bounding_box_from(value: Any) -> dict | None:
+    """The ``{x, y, width, height}`` object that JSON text of a box or a list
+    of four numbers stands for, else ``None``.
+
+    Text counts only when it holds a flat object with all four keys as finite
+    numbers, so the stored box nests no deeper than an op may carry. ``None``
+    for any other value, an object included.
+    """
+    if isinstance(value, list):
+        if len(value) == len(_BOUNDING_BOX_KEYS) and all(_is_box_number(v) for v in value):
+            return dict(zip(_BOUNDING_BOX_KEYS, value))
+        return None
+    if not isinstance(value, str):
+        return None
+    try:
+        # A non-finite number in any key would be saved as a bare ``Infinity``
+        # or ``NaN``, which strict JSON readers refuse.
+        parsed = json.loads(value, parse_float=_finite_json_float, parse_constant=_refuse_json_constant)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict) or any(isinstance(v, dict | list) for v in parsed.values()):
+        return None
+    if all(_is_box_number(parsed.get(k)) for k in _BOUNDING_BOX_KEYS):
+        return parsed
+    return None
+
+
 @dataclass
 class PortOptions:
     min: float | None = None
@@ -929,12 +979,18 @@ class Port:
         """``value`` as an edit should write it: an INT port given a string of
         ASCII digits (optional leading ``-``, surrounding whitespace ignored)
         gets the int, so ``"424242"`` is stored as the JSON number ``424242``.
-        Anything else comes back unchanged for :meth:`validate_shape` to judge.
+        A BOUNDING_BOX port given JSON text of a box or a list of four numbers
+        gets the object (:func:`_bounding_box_from`), since the node reads only
+        an object. Anything else comes back unchanged for :meth:`validate_shape`
+        to judge.
 
         Narrower than :meth:`server_coercion`: ``int()`` also takes ``"+5"``,
         ``"4_2"`` and non-ASCII digits, which an edit should not rewrite
         silently. Python ints are unbounded, so a seed above 2**53 stays exact.
         """
+        if self.type == "BOUNDING_BOX":
+            box = _bounding_box_from(value)
+            return value if box is None else box
         if self.type != "INT" or not isinstance(value, str):
             return value
         text = value.strip()
@@ -945,14 +1001,18 @@ class Port:
 
     def coerce_with_note(self, value: Any, field: str) -> tuple[Any, dict | None]:
         """:meth:`coerce` plus the ``normalized_value`` warning that records the
-        rewrite (op-vocabulary amendment v1.18), or ``None`` when nothing changed."""
+        rewrite (op-vocabulary amendments v1.18 and v1.20), or ``None`` when nothing changed."""
         coerced = self.coerce(value)
         if coerced is value:
             return value, None
+        if self.type == "BOUNDING_BOX":
+            message = f"{field} is a BOUNDING_BOX widget; wrote {value!r} as the object {coerced!r}"
+        else:
+            message = f"{field} is an INT widget; wrote {value!r} as the number {coerced}"
         return coerced, {
             "code": "normalized_value",
             "field": field,
-            "message": f"{field} is an INT widget; wrote {value!r} as the number {coerced}",
+            "message": message,
             "from": value,
             "to": coerced,
         }
@@ -983,6 +1043,15 @@ class Port:
             # bool and container/None shapes are a true mismatch.
             if isinstance(value, bool) or not isinstance(value, str | int | float):
                 return f"{self.name}: expected COMBO (string or number), got {type(value).__name__}"
+        elif self.type == "BOUNDING_BOX":
+            # A value :meth:`coerce` converts passes, so ``validate`` refuses no
+            # saved workflow whose node never reads it; the edit paths store the
+            # object.
+            if not isinstance(value, dict) and _bounding_box_from(value) is None:
+                return (
+                    f"{self.name}: expected BOUNDING_BOX, an object {{x, y, width, height}}, "
+                    f"got {type(value).__name__} {value!r}"
+                )
         elif self.type == "BOOLEAN":
             if isinstance(value, str) and value.strip().lower() == "true":
                 # The server coerces with bool(), so the string "True" runs as
@@ -3084,6 +3153,15 @@ class Graph:
                 errors.extend(dyn_errors)
                 errors.extend(group_errors)
 
+        # A V3 match-type group (the If/Else switch's on_true/on_false, which
+        # share template_id "switch") resolves to ONE concrete type. Each edge
+        # into it passes the wildcard check above, so a group fed INT on one
+        # input and FLOAT on the other validated clean, and the frontend then
+        # refused the links on load ("invalid connection"). Advisory: the
+        # server runs whichever branch is taken, so this never blocks a run;
+        # it tells the author to make the inputs agree.
+        warnings.extend(_matchtype_group_mismatches(workflow, self))
+
         # No-outputs check: the server rejects any prompt with zero output
         # nodes (execution.py:1155-1162, prompt_no_outputs) — including an
         # empty/node-less prompt. Suppress it only when an unknown_class_type
@@ -3437,6 +3515,94 @@ def _dependency_cycle(workflow: dict[str, Any], reachable: set[str], graph: Grap
                 if src_id in reachable and state.get(src_id) != 1:
                     stack.append((src_id, False))
     return None
+
+
+def _matchtype_template_id(port: Port) -> str | None:
+    """The ``template_id`` of a V3 match-type input, or None for any other port."""
+    if not is_wildcard_type(port.type) or port.type == "*":
+        return None
+    template = port.options.template
+    template_id = template.get("template_id") if isinstance(template, dict) else None
+    return template_id if isinstance(template_id, str) and template_id else None
+
+
+def _socket_type_alternatives(type_id: str) -> frozenset[str]:
+    """The concrete types a socket type stands for: a comma-separated union
+    splits, and the compare is case-insensitive like ``_is_valid_connection``."""
+    return frozenset(t.strip().upper() for t in type_id.split(",") if t.strip())
+
+
+def _matchtype_group_mismatches(workflow: dict[str, Any], graph: Graph) -> list[dict]:
+    """``matchtype_group_mismatch`` warnings: one per match-type group whose
+    linked inputs carry concrete types that cannot share one socket type.
+
+    Only concrete source types are compared. A wildcard source (another
+    switch's output, a reroute) is unresolved here and is skipped, and a union
+    overlap (``INT,FLOAT`` with ``FLOAT``) is compatible, so the check stays on
+    the permissive side like the edge check.
+    """
+    found: list[dict] = []
+    for node_id, node_data in workflow.items():
+        if node_id == "_meta" or not isinstance(node_data, dict):
+            continue
+        class_type = node_data.get("class_type")
+        m = graph.node(class_type) if isinstance(class_type, str) and class_type else None
+        if m is None:
+            continue
+        node_inputs = node_data.get("inputs")
+        if not isinstance(node_inputs, dict):
+            continue
+        groups: dict[str, list[tuple[str, str, str]]] = {}
+        for port in m.inputs:
+            template_id = _matchtype_template_id(port)
+            if template_id is None:
+                continue
+            value = node_inputs.get(port.name)
+            if not (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)):
+                continue
+            out_idx = value[1]
+            if not isinstance(out_idx, int) or isinstance(out_idx, bool):
+                continue
+            src_data = workflow.get(value[0])
+            src_class = src_data.get("class_type") if isinstance(src_data, dict) else None
+            src_m = graph.node(src_class) if isinstance(src_class, str) and src_class else None
+            if src_m is None or not 0 <= out_idx < len(src_m.outputs):
+                continue
+            src_type = src_m.outputs[out_idx].type
+            if not src_type or any(is_wildcard_type(t.strip()) for t in src_type.split(",")):
+                continue
+            groups.setdefault(template_id, []).append((port.name, src_type, f"{src_class}[{out_idx}]"))
+        for template_id, members in groups.items():
+            # The types every member so far can share. A union source
+            # (``INT,FLOAT``) narrows it; an empty intersection is the
+            # conflict, whatever order the inputs are declared in.
+            common = _socket_type_alternatives(members[0][1])
+            earlier = [members[0][0]]
+            for name, src_type, src in members[1:]:
+                narrowed = common & _socket_type_alternatives(src_type)
+                if narrowed:
+                    common = narrowed
+                    earlier.append(name)
+                    continue
+                shared = ",".join(sorted(common))
+                others = ", ".join(repr(n) for n in earlier)
+                found.append(
+                    {
+                        "node_id": node_id,
+                        "field": name,
+                        "code": "matchtype_group_mismatch",
+                        "message": (
+                            f"{class_type} node {node_id}: input {name!r} gets {src_type} from {src}, but the "
+                            f"inputs it must share one type with (group {template_id!r}: {others}) only allow {shared}"
+                        ),
+                        "hint": (
+                            f"wire {name!r} from an output of type {shared}, or rewire {others} to match "
+                            f"{src_type}; the frontend refuses links that disagree"
+                        ),
+                    }
+                )
+                break
+    return found
 
 
 def _output_reachable_node_ids(workflow: dict[str, Any], graph: Graph) -> set[str]:
@@ -4642,10 +4808,11 @@ def _load_from_target(*, mode: str = "local", host: str | None = None, port: int
     req.add_header("Accept", "application/json")
 
     # Auth headers (cloud only — local has no auth)
-    from comfy_cli.http import target_auth_headers
+    from comfy_cli.http import add_target_local_headers, target_auth_headers
 
     for k, v in target_auth_headers(target).items():
         req.add_header(k, v)
+    add_target_local_headers(req, target)
 
     try:
         with _opener.open(req, timeout=30.0) as resp:
@@ -6228,6 +6395,16 @@ def promoted_source_port(sg: dict, pi: Any, defs: dict[str, dict], graph: Graph)
     return class_type, next((p for p in m.inputs if p.name == widget), None)
 
 
+def promoted_box_port(pi: Any, host_name: str) -> Port | None:
+    """The BOUNDING_BOX port a promoted host write is checked against, named as
+    the host shows it, or ``None`` when the input declares another type.
+
+    Decided by the subgraph input's declared type alone, never the catalog, so
+    a replica with or without the source's schema stores the same value.
+    """
+    return Port(name=host_name, type="BOUNDING_BOX") if getattr(pi, "type", None) == "BOUNDING_BOX" else None
+
+
 def _resolve_proxy_value(instance: dict, subgraph: dict, input_name: str, graph: Graph):
     """Navigate proxyWidgets to find the current widget value.
 
@@ -7129,6 +7306,7 @@ def _apply_one_slot_impl(workflow: dict, addr: str, value: Any, graph: Graph) ->
         else:
             pi = _promoted.find_promoted(sg, _subgraph_defs_by_id(workflow), target.widget)
         _class, port = promoted_source_port(sg, pi, _subgraph_defs_by_id(workflow), graph)
+        port = promoted_box_port(pi, str(target.widget)) or port
         warnings: list[dict] = []
         if port is not None:
             value, note = port.coerce_with_note(value, addr)

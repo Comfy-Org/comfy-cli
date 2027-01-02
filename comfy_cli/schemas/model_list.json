@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://comfy.org/schemas/model_list.json",
+  "title": "comfy model list --json data payload",
+  "description": "Model files on this machine under the workspace's model directory, sorted by path. `path` is relative to `model_dir` and is what `comfy model remove --model-names` takes.",
+  "type": "object",
+  "required": ["model_dir", "models"],
+  "additionalProperties": true,
+  "properties": {
+    "model_dir": { "type": "string" },
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "path", "type", "size_bytes"],
+        "additionalProperties": true,
+        "properties": {
+          "name": { "type": "string" },
+          "path": { "type": "string" },
+          "type": { "type": "string", "description": "The model's folder relative to `model_dir` (e.g. `checkpoints`); empty for a file at its root." },
+          "size_bytes": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  }
+}

@@ -807,6 +807,29 @@ def _types_compatible(link_type: Any, dst_type: Any) -> bool:
     return bool(src & dst)
 
 
+class EditCauseError(ValueError):
+    """An edit refusal with a closed-vocabulary cause code (``edge_type_mismatch``,
+    ``unknown_input``).
+
+    The command layer keeps the envelope's top-level code at
+    ``workflow_edit_invalid`` (callers key repeat detection on it) and puts the
+    cause in ``error.details.errors[].code``, the per-error record agent
+    telemetry already exports. Subclasses ValueError so existing handlers and
+    ``pytest.raises(ValueError)`` still match.
+    """
+
+    def __init__(self, message: str, *, cause: str):
+        super().__init__(message)
+        self.cause = cause
+
+
+def _keep_cause(e: Exception, message: str) -> ValueError:
+    """A re-worded copy of ``e`` that keeps its cause code, if it has one."""
+    if isinstance(e, EditCauseError):
+        return EditCauseError(message, cause=e.cause)
+    return ValueError(message)
+
+
 def _enrich_resolution_error(e: ValueError, workflow: dict, graph, *, widget: Any = None) -> ValueError:
     """Turn a *not-found* edit error into an actionable one.
 
@@ -826,15 +849,17 @@ def _enrich_resolution_error(e: ValueError, workflow: dict, graph, *, widget: An
 
         addrs = _suggest_slots_for_input(workflow, str(widget), graph)
         if addrs:
-            return ValueError(
+            return _keep_cause(
+                e,
                 f"{msg}. Did you mean: {'; '.join(addrs)}? "
-                "Copy the address verbatim from `comfy workflow slots` — never rebuild it."
+                "Copy the address verbatim from `comfy workflow slots` — never rebuild it.",
             )
     nodes_hint = _available_nodes_hint(workflow)
     if nodes_hint:
-        return ValueError(
+        return _keep_cause(
+            e,
             f"{msg}. Nodes in this workflow: {nodes_hint}. "
-            "Use an id from `comfy workflow slots` / `ls-nodes` — never rebuild it."
+            "Use an id from `comfy workflow slots` / `ls-nodes` — never rebuild it.",
         )
     return e
 
@@ -883,7 +908,7 @@ def _rehint_discarded_batch(e: Exception, pre_batch_hint: str) -> ValueError:
         finding = dict(e.finding)
         finding["message"] = rendered
         return FatalFindingError(finding, class_type=e.class_type, input_name=e.input_name)
-    return ValueError(rendered)
+    return _keep_cause(e, rendered)
 
 
 def _find_by_str(workflow: dict, node_id: Any) -> dict | None:
@@ -1803,6 +1828,20 @@ def _bool_combo_option(port, value: Any) -> str | None:
     return next(o for o in opts if o.lower() == want)
 
 
+def _drop_unbounded_repair_plan(op: dict) -> None:
+    """Keep the ids-only repair when ``promoted.repair.plan`` would push the op
+    past the payload bounds. A skipped entry's host value rides in the plan, and
+    a value that big would refuse the whole write here. The doc host refuses an
+    ids-only repair whole, which is no worse than before the plan existed."""
+    repair = (op.get("promoted") or {}).get("repair")
+    if not isinstance(repair, dict) or "plan" not in repair:
+        return
+    try:
+        _canonical_op(op)
+    except ValueError:
+        del repair["plan"]
+
+
 def _set_widget_impl(
     workflow: dict,
     graph,
@@ -1842,10 +1881,14 @@ def _set_widget_impl(
             # from the interior widget the repair will link.
             entry = target.repair
             plan = _promoted.plan_proxy_migration(workflow, instance, graph, defs)
-            promoted_meta["repair"] = {
-                "entry": list(entry.original),
-                "ids": _promoted.plan_repair_ids(list(target.segments), plan),
-            }
+            ids = _promoted.plan_repair_ids(list(target.segments), plan)
+            promoted_meta["repair"] = {"entry": list(entry.original), "ids": ids}
+            # The resolved plan, so a doc host applies the declaration with
+            # the value (comfy-multi-player's promoted-repair contract); it refuses
+            # an ids-only repair as promoted_repair_unresolved.
+            resolved = _promoted.plan_repair_payload(sg, instance, plan, ids)
+            if resolved is not None:
+                promoted_meta["repair"]["plan"] = resolved
             pi = entry.as_promoted_input(sg)
             old = _promoted.entry_effective_value(workflow, sg, entry, graph, defs)
         else:
@@ -1881,11 +1924,17 @@ def _set_widget_impl(
             # over an op that would not have written anything structural.
             # https://github.com/Comfy-Org/comfy-cli/pull/1168#discussion_r4623941911
             if any(e.repairable for e in plan):
-                promoted_meta["repair"] = {
-                    "ids": _promoted.plan_repair_ids(list(target.segments), plan),
-                }
+                ids = _promoted.plan_repair_ids(list(target.segments), plan)
+                promoted_meta["repair"] = {"ids": ids}
+                resolved = _promoted.plan_repair_payload(sg, instance, plan, ids)
+                if resolved is not None:
+                    promoted_meta["repair"]["plan"] = resolved
         inner_type, port = _engine.promoted_source_port(sg, pi, defs, graph)
-        value, norm_note = _normalize_combo(graph, inner_type, port.name if port else widget, value)
+        box_port = _engine.promoted_box_port(pi, widget)
+        if box_port is None:
+            value, norm_note = _normalize_combo(graph, inner_type, port.name if port else widget, value)
+        else:
+            port, norm_note = box_port, None
         warnings: list[dict] = []
         if port is not None:
             # A no-op when _normalize_combo already resolved this port.
@@ -1914,6 +1963,7 @@ def _set_widget_impl(
         )
         if warnings:
             op["warnings"] = warnings
+        _drop_unbounded_repair_plan(op)
         workflow = apply_op(workflow, op, graph)
         # Captured before the enrichment below mutates ``op``: it is how
         # ``_rebind_op_digest`` recognizes the ledger entry as this call's own.
@@ -1932,6 +1982,8 @@ def _set_widget_impl(
         # resolution is the pre-fork sibling, not the written one.
         written = _engine._resolve_node_path(workflow, list(target.segments), _engine._subgraph_defs_by_id(workflow))
         op["promoted"]["host_widgets_values"] = _promoted.host_widgets_values(written)
+        # Again with the host array in: the finished op must still replay.
+        _drop_unbounded_repair_plan(op)
         _rebind_op_digest(workflow, op, applied_digest)
         return workflow, op
     if target.kind == "legacy_primitive":
@@ -2500,9 +2552,10 @@ def _connect_impl(
     if in_idx is not None:
         dst_type = (dst.get("inputs") or [])[in_idx].get("type")
         if not _input_accepts(link_type, (dst.get("inputs") or [])[in_idx]):
-            raise ValueError(
+            raise EditCauseError(
                 f"type mismatch: {link_type} output of node {from_node} cannot connect to "
-                f"{dst_type} input {(dst.get('inputs') or [])[in_idx].get('name')!r} of node {to_node}"
+                f"{dst_type} input {(dst.get('inputs') or [])[in_idx].get('name')!r} of node {to_node}",
+                cause="edge_type_mismatch",
             )
     op = _new_op(
         "connect",
@@ -2766,11 +2819,12 @@ def _connect_interior(
         )
     dst_type = (dst.get("inputs") or [])[in_idx].get("type")
     if not _input_accepts(link_type, (dst.get("inputs") or [])[in_idx]):
-        raise ValueError(
+        raise EditCauseError(
             f"type mismatch: {link_type} output of node "
             f"{node_address.format_execution_id([*scope['path'], src.get('id')])} cannot connect "
             f"to {dst_type} input {(dst.get('inputs') or [])[in_idx].get('name')!r} of node "
-            f"{node_address.format_execution_id([*scope['path'], dst.get('id')])}"
+            f"{node_address.format_execution_id([*scope['path'], dst.get('id')])}",
+            cause="edge_type_mismatch",
         )
     op = _new_op(
         "connect",
@@ -4421,6 +4475,10 @@ def _apply_set_widget(workflow: dict, op: dict, graph) -> bool | None:
                     return  # interior host concurrently deleted => no-op (delete wins)
                 raise
         defs_by_id = _engine._subgraph_defs_by_id(workflow)
+        # Checked on the read-only instance: resolving the writable one forks a
+        # shared definition, which a refused value must not leave behind.
+        readable = _navigate_subgraph_path(workflow, instance_path)
+        value = _promoted_bounding_box_value(workflow, readable, op["widget"], op["value"], graph, defs_by_id)
         instance = _engine._resolve_node_path(workflow, instance_path, defs_by_id)
         # Legacy ``proxyWidgets`` promotion: repair the instance's definition
         # (the frontend's forward migration) before the host write, the same
@@ -4486,7 +4544,7 @@ def _apply_set_widget(workflow: dict, op: dict, graph) -> bool | None:
         if not _lww_gate(workflow, op):
             return
         if _engine._subgraph_defs_by_id(workflow).get(str(instance.get("type", ""))) is not None:
-            _promoted.set_host_value(workflow, instance, op["widget"], op["value"], graph)
+            _promoted.set_host_value(workflow, instance, op["widget"], value, graph)
         else:
             # Not a subgraph instance (a frontend-only PrimitiveNode): a plain
             # positional write, aligned from the op's materialized array.
@@ -4551,6 +4609,37 @@ def _apply_set_widget(workflow: dict, op: dict, graph) -> bool | None:
     if refusal is not None:
         return False
     _lww_commit(workflow, op)
+
+
+def _promoted_bounding_box_value(
+    workflow: dict, instance: dict, widget: str, value: Any, graph, defs_by_id: dict
+) -> Any:
+    """The value a promoted host replay writes when the input is a
+    BOUNDING_BOX: converted, or refused with ``ValueError`` before the replay
+    changes anything (op-vocabulary amendment v1.20). Any other value comes
+    back unchanged, since a promoted host replay applies no other type's check.
+    """
+    from comfy_cli.cql import engine as _engine
+    from comfy_cli.cql import promoted as _promoted
+
+    sg = defs_by_id.get(str(instance.get("type", "")))
+    if sg is None:
+        return value
+    pi = _promoted.find_promoted(sg, defs_by_id, widget)
+    if pi is None and graph is not None:
+        plan = _promoted.plan_proxy_migration(workflow, instance, graph, defs_by_id)
+        legacy = next((e for e in plan if e.name == widget), None)
+        pi = legacy.as_promoted_input(sg) if legacy is not None else None
+    if pi is None:
+        return value
+    box = _engine.promoted_box_port(pi, widget)
+    if box is None:
+        return value
+    value = box.coerce(value)
+    err = box.validate_shape(value)
+    if err:
+        raise ValueError(err)
+    return value
 
 
 def _apply_set_node_field(workflow: dict, op: dict) -> None:
@@ -5766,13 +5855,13 @@ def _resolve_input_slot(node: dict, graph, slot: Any) -> int:
     if isinstance(slot, int) or (isinstance(slot, str) and slot.lstrip("-").isdigit()):
         i = int(slot)
         if not (0 <= i < len(ins)):
-            raise ValueError(f"input slot {i} out of range for node {node.get('id')}")
+            raise EditCauseError(f"input slot {i} out of range for node {node.get('id')}", cause="unknown_input")
         return i
     for i, inp in enumerate(ins):
         if inp.get("name") == slot:
             return i
     names = [inp.get("name") for inp in ins]
-    raise ValueError(f"input {slot!r} not found on node {node.get('id')}; inputs: {names}")
+    raise EditCauseError(f"input {slot!r} not found on node {node.get('id')}; inputs: {names}", cause="unknown_input")
 
 
 _INPUTCOUNT_KEY_RE = re.compile(r"^(.+)_(\d+)$")
@@ -5901,6 +5990,11 @@ def _resolve_input_target(
         return idx, None
     except _DynamicLinkTypeMismatch:
         raise
+    except EditCauseError as e:
+        # A type mismatch found while resolving an autogrow base addressed by
+        # index is the real cause; falling through would report unknown_input.
+        if e.cause == "edge_type_mismatch":
+            raise
     except ValueError:
         pass
     # Dotted autogrow key (images.image0) or a base that has no concrete slot yet.
@@ -5940,9 +6034,10 @@ def _resolve_input_target(
         declared = _socketed_widget_type(graph, node_type, slot)
         if declared is not None:
             if not _types_compatible(elem_type, declared):
-                raise ValueError(
+                raise EditCauseError(
                     f"type mismatch: {elem_type} output cannot connect to {declared} input {slot!r} "
-                    f"of node {node.get('id')}"
+                    f"of node {node.get('id')}",
+                    cause="edge_type_mismatch",
                 )
             return None, {"name": slot, "type": declared, "widget": slot}
         return None, {"name": slot, "type": elem_type or "*", "widget": slot}
@@ -6001,10 +6096,10 @@ def _resolve_input_target(
                 f"grow sequentially; use the next free key {next_key!r}"
             )
     names = [i.get("name") for i in ins]
-    raise ValueError(f"input {slot!r} not found on node {node.get('id')}; inputs: {names}")
+    raise EditCauseError(f"input {slot!r} not found on node {node.get('id')}; inputs: {names}", cause="unknown_input")
 
 
-class _DynamicLinkTypeMismatch(ValueError):
+class _DynamicLinkTypeMismatch(EditCauseError):
     """The selected option declares a sub-input whose type the source does not
     match. Unlike a stale (unselected) sub-input, this must not fall back to
     the saved concrete slot, whose type may have drifted."""
@@ -6050,7 +6145,8 @@ def _resolve_dynamic_link_input(
         )
     if elem_type and not _types_compatible(elem_type, hit.type):
         raise _DynamicLinkTypeMismatch(
-            f"type mismatch: {elem_type} output cannot connect to {hit.type} input {slot!r} of node {node.get('id')}"
+            f"type mismatch: {elem_type} output cannot connect to {hit.type} input {slot!r} of node {node.get('id')}",
+            cause="edge_type_mismatch",
         )
     # ONE register keyed by the sub-input's full name, not an autogrow family:
     # the socket either exists under exactly this name or not at all, so two
@@ -6130,9 +6226,10 @@ def _resolve_promoted_target(workflow: dict, node: dict, slot: Any, elem_type: s
     # save) is reachable, not a mismatch: skip the check and stamp the slot
     # with the source type, as the frontend would infer it.
     if elem_type and pi.type and not _types_compatible(elem_type, pi.type):
-        raise ValueError(
+        raise EditCauseError(
             f"type mismatch: {elem_type} output cannot connect to {pi.type} input {slot!r} "
-            f"of subgraph node {node.get('id')}"
+            f"of subgraph node {node.get('id')}",
+            cause="edge_type_mismatch",
         )
     grow: dict[str, Any] = {"name": slot, "type": pi.type or elem_type or "*", "promoted": True}
     if pi.is_widget:
@@ -6178,9 +6275,10 @@ def _resolve_schema_autogrow(
             continue
         declared = port.autogrow_element_type
         if elem_type and declared and not _types_compatible(elem_type, declared):
-            raise ValueError(
+            raise EditCauseError(
                 f"type mismatch: {elem_type} output cannot connect to autogrow input {base!r} of node "
-                f"{node.get('id')} — its slots take {declared}"
+                f"{node.get('id')} — its slots take {declared}",
+                cause="edge_type_mismatch",
             )
         _lo, hi = port.autogrow_limits
         n = 0

@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -47,6 +49,13 @@ from comfy_cli.env_checker import check_comfy_server_running
 from comfy_cli.host_port import report_usage_error
 from comfy_cli.host_port import resolve_host_port as _resolve_host_port
 from comfy_cli.http import ResponseTooLarge, authed_urlopen, plain_urlopen, read_capped
+from comfy_cli.local_address import (
+    add_local_headers,
+    encode_path_prefix,
+    local_base_url,
+    local_ws_connect,
+    local_ws_url,
+)
 from comfy_cli.local_hints import local_not_running_hint
 from comfy_cli.output import get_renderer
 from comfy_cli.output.sanitize import sanitize, sanitize_markup
@@ -152,7 +161,34 @@ def _server_or_error(host: str, port: int, *, raise_on_missing: bool = True) -> 
     raise typer.Exit(code=1)
 
 
-def _http_get_json(url: str, *, timeout: float = 10.0) -> Any:
+def _read_before_deadline(resp, url: str, deadline: float) -> bytes:
+    # A socket timeout only limits idle time. Interrupt the underlying
+    # socket even if a buffered read keeps receiving individual bytes.
+    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or sock is None:
+        raise RuntimeError("cannot read response within deadline")
+
+    def interrupt() -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # response already closed
+
+    timer = threading.Timer(remaining, interrupt)
+    timer.daemon = True
+    timer.start()
+    try:
+        body = read_capped(resp, url)
+        # Shutdown can look like EOF even with a valid JSON prefix.
+        if time.monotonic() >= deadline:
+            raise RuntimeError("response deadline expired")
+        return body
+    finally:
+        timer.cancel()
+
+
+def _http_get_json(url: str, *, timeout: float = 10.0, deadline: float | None = None) -> Any:
     """GET a JSON body from the local ComfyUI server.
 
     The read is capped (``read_capped``) so a server streaming an endless
@@ -169,10 +205,14 @@ def _http_get_json(url: str, *, timeout: float = 10.0) -> Any:
     covers its siblings that are not ``OSError`` at all (``IncompleteRead``,
     ``BadStatusLine``).
     """
-    req = urllib.request.Request(url)
+    req = add_local_headers(urllib.request.Request(url))
     try:
         with plain_urlopen(req, timeout=timeout) as resp:
-            return json.loads(read_capped(resp, url))
+            body = read_capped(resp, url) if deadline is None else _read_before_deadline(resp, url, deadline)
+            result = json.loads(body)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RuntimeError("response deadline expired")
+            return result
     except (OSError, http.client.HTTPException) as e:
         raise RuntimeError(f"failed to GET {url}: {e}") from e
     except ResponseTooLarge as e:
@@ -593,7 +633,7 @@ def _gather_jobs(host: str, port: int, *, limit: int) -> list[JobRow]:
     """Pull running + pending + recent history; merge into a single ordered list."""
     rows: list[JobRow] = []
     try:
-        queue = _http_get_json(f"http://{host}:{port}/api/queue")
+        queue = _http_get_json(f"{local_base_url(host, port)}/api/queue")
     except RuntimeError:
         queue = {"queue_running": [], "queue_pending": []}
 
@@ -623,7 +663,7 @@ def _gather_jobs(host: str, port: int, *, limit: int) -> list[JobRow]:
         )
 
     try:
-        history = _http_get_json(f"http://{host}:{port}/api/history")
+        history = _http_get_json(f"{local_base_url(host, port)}/api/history")
     except RuntimeError:
         history = {}
     if not isinstance(history, dict):
@@ -783,14 +823,13 @@ def ls_cmd(
         h, p = _resolve_host_port(host, port)
     if not local_only:
         if target_where == "cloud":
-            try:
-                cloud_preflight_or_exit()
-                client = _cloud_client()
-                server_rows = [_cloud_job_to_row(j) for j in client.list_jobs(limit=limit)]
-            except typer.Exit:
-                # Preflight surfaced an error envelope already. Fall through
-                # to state-only view; the local files are still useful.
-                pass
+            # A missing or rejected credential already emitted an error envelope
+            # (preflight, `_cloud_client`, or `_cloud_list_rows`); exit non-zero
+            # like `jobs status --where cloud` instead of falling through to a
+            # state-only view that would exit 0 after an `ok: false` envelope.
+            cloud_preflight_or_exit()
+            client = _cloud_client()
+            server_rows = _cloud_list_rows(client, limit)
         else:
             try:
                 _server_or_error(h, p, raise_on_missing=False)
@@ -818,6 +857,53 @@ def ls_cmd(
     )
 
 
+def _cloud_list_rows(client, limit: int) -> list[JobRow]:
+    """``client.list_jobs`` with a refused or unreadable response as a classified envelope."""
+    from comfy_cli.comfy_client import CloudProjectRefused, HTTPError, Unauthenticated
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    renderer = get_renderer()
+    try:
+        return [_cloud_job_to_row(job) for job in client.list_jobs(limit=limit)]
+    except CloudProjectRefused:
+        # Preserve the project-specific envelope handled by the root command.
+        raise
+    except Unauthenticated as e:
+        renderer.error(code="cloud_unauthorized", message=str(e), hint="run: comfy cloud login")
+        raise typer.Exit(code=1) from e
+    except HTTPError as e:
+        emit_status_error(
+            renderer,
+            status=e.status,
+            retry_after=e.retry_after,
+            operation="list",
+            message=f"Cloud server refused the job listing (HTTP {e.status}): {e.message}",
+            hint="check `details.body` for the server's message",
+            details={"status": e.status, "body": (e.body or "")[:1000], "operation": "list"},
+            scope_body=e.body,
+            www_authenticate=getattr(e, "www_authenticate", None),
+            is_cloud=True,
+            classify_auth=True,
+        )
+        raise typer.Exit(code=1) from e
+    except (
+        http.client.HTTPException,
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+    ) as e:
+        renderer.error(
+            code="cloud_http_error",
+            message="Could not read the Cloud job list.",
+            hint="check network / `comfy cloud whoami`",
+            details={"operation": "list"},
+        )
+        raise typer.Exit(code=1) from e
+
+
 def _watch_ls(*, host, port, limit, where, local_only, state_where=None, orphaned_only=False):
     """Rich Live refresh of the jobs table every 2s until Ctrl-C.
 
@@ -842,21 +928,24 @@ def _watch_ls(*, host, port, limit, where, local_only, state_where=None, orphane
     # wants exactly what click already does — the usage panel on stderr, once.
     h, p = _resolve_host_port(host, port)
 
+    cloud = _is_cloud(where)
+    if cloud and not local_only:
+        cloud_preflight_or_exit()
+
     def build_table() -> Table:
         state_rows = _gather_local_state_files(limit=limit, where=state_where, orphaned_only=orphaned_only)
         server_rows: list[JobRow] = []
         if not local_only:
-            try:
-                if _is_cloud(where):
-                    client = _cloud_client()
-                    server_rows = [_cloud_job_to_row(j) for j in client.list_jobs(limit=limit)]
-                else:
+            if cloud:
+                server_rows = _cloud_list_rows(_cloud_client(), limit)
+            else:
+                try:
                     server_rows = _gather_jobs(h, p, limit=limit)
-            except (RuntimeError, Exception):  # noqa: BLE001 — best effort, keep refreshing
-                pass
+                except Exception:  # noqa: BLE001 — keep watching when the local server is offline
+                    pass
         rows = _merge_jobs(state_rows, server_rows)[:limit]
 
-        title_loc = "cloud.comfy.org" if _is_cloud(where) else f"{h}:{p}"
+        title_loc = "cloud.comfy.org" if cloud else f"{h}:{p}"
         tbl = Table(
             title=f"Jobs ({title_loc}) — refreshing every 2s · Ctrl-C to exit",
             show_header=True,
@@ -1329,7 +1418,23 @@ def _canonical_local_host(host: str) -> str:
     return "127.0.0.1" if h in _LOOPBACK_HOST_SPELLINGS else h
 
 
-def _state_file_for_local_target(prompt_id: str, *, host: str, port: int) -> JobState | None:
+def _read_wait_receipt(prompt_id: str) -> JobState | None:
+    """Only return None for a missing file. An unreadable receipt cannot prove absence."""
+    record = jobs_state.read(prompt_id)
+    if record is not None:
+        return record
+    # read() also returns None for malformed or unreadable files. stat()
+    # distinguishes a missing path from a permission or other I/O failure.
+    try:
+        jobs_state.state_path(prompt_id).stat()
+    except FileNotFoundError:
+        return None
+    raise OSError("unreadable job state")
+
+
+def _state_file_for_local_target(
+    prompt_id: str, *, host: str, port: int, require_readable: bool = False
+) -> JobState | None:
     """Read `prompt_id`'s state file, but only if it answers for THIS local target.
 
     The file is keyed by prompt_id alone, so an unscoped read will happily
@@ -1341,10 +1446,16 @@ def _state_file_for_local_target(prompt_id: str, *, host: str, port: int) -> Job
     from comfy_cli import jobs_state
 
     try:
-        st = jobs_state.read(prompt_id)
+        st = _read_wait_receipt(prompt_id) if require_readable else jobs_state.read(prompt_id)
+    except UnicodeDecodeError:
+        if require_readable:
+            raise
+        return None
     except ValueError:  # unsafe prompt_id — no state file to read
         return None
     except OSError:
+        if require_readable:
+            raise
         # `read` goes through `state_path` -> `state_dir`, which mkdirs the
         # config root and can fail (read-only or permission-denied home). A
         # traceback here would replace a clean envelope, so treat it as absent
@@ -1353,6 +1464,13 @@ def _state_file_for_local_target(prompt_id: str, *, host: str, port: int) -> Job
     if st is None or not _record_answers_for_local_target(st, prompt_id, host=host, port=port):
         return None
     return st
+
+
+def _wait_local_untracked(prompt_id: str, *, host: str, port: int) -> bool:
+    try:
+        return _state_file_for_local_target(prompt_id, host=host, port=port, require_readable=True) is None
+    except (OSError, UnicodeDecodeError):
+        return False
 
 
 def _record_answers_for_local_target(st: JobState, prompt_id: str, *, host: str, port: int) -> bool:
@@ -1372,7 +1490,36 @@ def _record_answers_for_local_target(st: JobState, prompt_id: str, *, host: str,
         return False
     if st.port is not None and str(st.port) != str(port):
         return False
+    # Two ComfyUI instances behind one proxy share host:port and differ only
+    # in path prefix (or scheme). base_url is None on local records written
+    # before it was recorded, so those keep the host:port answer above.
+    # A malformed saved value (hand-edited, or a non-string the reader kept as
+    # is) cannot say which instance ran the job, so the record does not answer;
+    # it must not abort the query or a `jobs wait --all` scan either.
+    if st.base_url is not None:
+        saved = _scheme_and_prefix(st.base_url)
+        if saved is None or saved != _scheme_and_prefix(local_base_url(host, port)):
+            return False
     return True
+
+
+def _scheme_and_prefix(url: object) -> tuple[str, str] | None:
+    """The scheme and path prefix of a local base URL, for same-server checks.
+
+    Host and port are compared separately with their own canonicalization
+    (``localhost`` and ``127.0.0.1`` are one server), so only the parts that
+    tell two instances on one address apart are returned here. ``None`` when
+    ``url`` is not a parseable string.
+    """
+    if not isinstance(url, str):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        # Records written before prefixes were percent-encoded hold the raw
+        # spelling (`/a{b}`); encode both sides so they still match (`/a%7Bb%7D`).
+        return parts.scheme.lower(), encode_path_prefix(parts.path).rstrip("/")
+    except ValueError:
+        return None
 
 
 def _record_terminal_snapshot(prompt_id: str, snap: dict, *, host: str, port: int) -> None:
@@ -1483,7 +1630,7 @@ def _hint_for_missing_local(prompt_id: str, default: str) -> str:
     return f"this prompt_id is tracked as a cloud job — try: comfy jobs status {prompt_id} --where cloud"
 
 
-def _server_confirms_no_record(host: str, port: int, prompt_id: str) -> bool:
+def _server_confirms_no_record(host: str, port: int, prompt_id: str, *, deadline: float | None = None) -> bool:
     """True only if both `/queue` and `/history` answered and neither knows `prompt_id`.
 
     `_snapshot` returns None for two very different things: the server has no
@@ -1495,20 +1642,43 @@ def _server_confirms_no_record(host: str, port: int, prompt_id: str) -> bool:
     equally careful here (it keeps a grace window before drawing the same
     conclusion), so this demands a positive confirmation rather than trusting
     an absence of evidence.
+
+    ``deadline`` (a ``time.monotonic()`` instant) bounds both requests: none is
+    started once it has passed, and each is capped to the time left, so the
+    check cannot outlive a caller's overall timeout. Out of time is "not
+    confirmed".
     """
+
+    def get_json(url: str) -> Any:
+        if deadline is None:
+            return _http_get_json(url)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("confirmation deadline expired")
+        return _http_get_json(url, timeout=min(10.0, remaining), deadline=deadline)
+
     try:
-        q = _http_get_json(f"http://{host}:{port}/api/queue")
-        hist = _http_get_json(f"http://{host}:{port}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
+        q = get_json(f"{local_base_url(host, port)}/api/queue")
+        hist = get_json(f"{local_base_url(host, port)}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
     except RuntimeError:
         return False
+    return _responses_confirm_absence(q, hist, prompt_id)
+
+
+def _responses_confirm_absence(q: Any, hist: Any, prompt_id: str) -> bool:
     if not isinstance(q, dict) or not isinstance(hist, dict):
         return False
-    if prompt_id in hist:
+    if hist:
+        # The per-id endpoint returns {} for a miss. An error object or a
+        # record for some other id is not confirmation.
         return False
     for key in ("queue_running", "queue_pending"):
-        for entry in q.get(key) or []:
+        entries = q.get(key)
+        if not isinstance(entries, list):
+            return False
+        for entry in entries:
             pid, _wf = _safe_queue_entry(entry)
-            if pid == prompt_id:
+            if pid in ("?", prompt_id) or not isinstance(entry[1], str):
                 return False
     return True
 
@@ -1669,24 +1839,29 @@ def status_cmd(
     renderer.emit(snapshot, command="jobs status")
 
 
-def _snapshot(host: str, port: int, prompt_id: str, *, deadline: float | None = None) -> dict | None:
+def _snapshot(
+    host: str, port: int, prompt_id: str, *, deadline: float | None = None, inconclusive: Any = None
+) -> dict | None:
     def get_json(url: str) -> Any:
         if deadline is None:
             return _http_get_json(url)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError("snapshot deadline expired")
-        # urllib applies this timeout to the connected socket too, so the
-        # capped response-body read cannot outlive the same remaining budget.
-        return _http_get_json(url, timeout=remaining)
+        # Preserve the ordinary per-request cap while ensuring the request
+        # cannot outlive the wait command's shared deadline.
+        return _http_get_json(url, timeout=min(10.0, remaining), deadline=deadline)
 
     # First: is it in the queue?
     try:
-        q = get_json(f"http://{host}:{port}/api/queue")
+        q = get_json(f"{local_base_url(host, port)}/api/queue")
     except RuntimeError:
         q = {}
     for state, key in (("running", "queue_running"), ("pending", "queue_pending")):
-        for entry in q.get(key) or []:
+        entries = q.get(key) if isinstance(q, dict) else None
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
             pid, wf = _safe_queue_entry(entry)
             if pid == prompt_id:
                 return {
@@ -1703,14 +1878,14 @@ def _snapshot(host: str, port: int, prompt_id: str, *, deadline: float | None = 
 
     # Then: history.
     try:
-        h = get_json(f"http://{host}:{port}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
+        h = get_json(f"{local_base_url(host, port)}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
     except RuntimeError:
-        return None
+        return inconclusive
     if not isinstance(h, dict) or prompt_id not in h:
-        return None
+        return None if _responses_confirm_absence(q, h, prompt_id) else inconclusive
     body = h[prompt_id]
     if not isinstance(body, dict):
-        return None
+        return inconclusive
     status_obj = body.get("status") or {}
     completed = bool(status_obj.get("completed"))
     error_detail = None
@@ -1730,7 +1905,7 @@ def _snapshot(host: str, port: int, prompt_id: str, *, deadline: float | None = 
     node_outputs: list[dict] = []
     for entry in extract_output_entries(body):
         q = urllib.parse.urlencode({k: entry[k] for k in ("filename", "subfolder", "type")})
-        node_outputs.append({**entry, "url": f"http://{host}:{port}/api/view?{q}"})
+        node_outputs.append({**entry, "url": f"{local_base_url(host, port)}/api/view?{q}"})
     output_urls = [o["url"] for o in node_outputs]
     # The compose item_map (foreach item -> node ids) lives on the job state
     # file, written at submit time by `comfy run`.
@@ -1870,8 +2045,63 @@ def _render_status_pretty(snap: dict, *, host: str, port: int) -> None:
 # ---------------------------------------------------------------------------
 
 
+_WAIT_NODE_ERROR_FIELDS = ("node_id", "node_type", "exception_type", "exception_message")
+
+
+def _wait_node_error_for_export(record: dict) -> dict:
+    """Select scalar node diagnostics and a bounded traceback from ``record``."""
+    exported = {
+        key: value
+        for key in _WAIT_NODE_ERROR_FIELDS
+        if key in record and ((value := record[key]) is None or isinstance(value, (str, int, float, bool)))
+    }
+    for key in ("traceback", "traceback_tail"):
+        value = record.get(key)
+        frames = [value] if isinstance(value, str) else value
+        if isinstance(frames, (list, tuple)):
+            exported[key] = [str(frame) for frame in frames[-2:]]
+    return exported
+
+
+def _wait_error_for_export(record: dict) -> dict:
+    """Project a structured failure to the diagnostics a wait row exports.
+
+    Live local/cloud snapshots carry the execution-error record directly.
+    State files written by older releases carry the same record under the
+    persisted envelope's ``details.error``.  State files written today also
+    keep the full failure snapshot in ``details``.  Select fields at this
+    output boundary so workflow text, inputs and arbitrary metadata stay in
+    storage and the full ``jobs status`` view, not in a wait result.
+    """
+    details = record.get("details")
+    is_envelope = any(key in record for key in ("code", "message", "hint")) or (
+        isinstance(details, dict) and isinstance(details.get("error"), dict)
+    )
+    if not is_envelope:
+        return _wait_node_error_for_export(record)
+
+    exported = {
+        key: value
+        for key in ("code", "message", "hint")
+        if key in record and ((value := record[key]) is None or isinstance(value, (str, int, float, bool)))
+    }
+    if not isinstance(details, dict):
+        return exported
+    exported_details = _wait_node_error_for_export(details)
+    if isinstance(details.get("error"), dict):
+        exported_details["error"] = _wait_node_error_for_export(details["error"])
+    exported["details"] = exported_details
+    return exported
+
+
 def _wait_fetch_snapshot(
-    prompt_id: str, *, cloud: bool, host: str | None, port: int | None, server_up: bool
+    prompt_id: str,
+    *,
+    cloud: bool,
+    host: str | None,
+    port: int | None,
+    server_up: bool,
+    deadline: float | None = None,
 ) -> dict | None:
     """Best-effort single-job status snapshot for the wait loop.
 
@@ -1879,27 +2109,52 @@ def _wait_fetch_snapshot(
     else fall back to the on-disk state file the async watcher maintains.
     """
     if cloud:
-        return _cloud_status_snapshot(prompt_id)
+        return _cloud_status_snapshot(prompt_id, missing=_WAIT_CLOUD_404)
+    snap = None
     if server_up and host is not None and port is not None:
-        snap = _snapshot(host, port, prompt_id)
-        if snap is not None:
+        snap = (
+            _snapshot(host, port, prompt_id, deadline=deadline, inconclusive=_WAIT_INCONCLUSIVE)
+            if deadline is not None
+            else _snapshot(host, port, prompt_id)
+        )
+        if snap is not None and snap is not _WAIT_INCONCLUSIVE:
             _record_terminal_snapshot(prompt_id, snap, host=host, port=port)
             return snap
-    from comfy_cli import jobs_state
-
-    try:
-        st = jobs_state.read(prompt_id)
-    except ValueError:
-        st = None
-    if st is None:
+    if host is None or port is None:
         return None
+    st = _state_file_for_local_target(prompt_id, host=host, port=port)
+    if st is None:
+        return snap
     err_msg = st.error.get("message") if isinstance(st.error, dict) else None
     return {
         "prompt_id": prompt_id,
         "status": st.status,
         "outputs": list(st.outputs or []),
         "error_message": err_msg,
+        # Match `jobs status`'s state-file fallback: this is the persisted
+        # error envelope, including its already-redacted structured cause when
+        # the watcher recorded one.
+        "error": st.error,
     }
+
+
+# Internal snapshot marker (never published as a row status) for an id the
+# target has positively disowned. Not a job status (no job exists), so it is
+# not in `jobs_state.TERMINAL_STATUSES`; the wait loop settles on it so a
+# mistyped or foreign id answers in seconds instead of blocking for the whole
+# `--timeout` and then saying "may still be running". The row publishes it as
+# the existing `unknown` status plus the additive `reason: "not_found"`, so the
+# closed `status` vocabulary of envelope/1 does not change.
+_WAIT_NOT_FOUND = "not_found"
+# Even a zero poll interval must leave time for a concurrent submit to enqueue.
+_WAIT_LOCAL_CONFIRM_DELAY_S = 1.0
+# Comfy Cloud can 404 a just-submitted job while it replicates, so a cloud id
+# settles as not found only after it has been missing this long.
+_WAIT_CLOUD_NOT_FOUND_GRACE_S = 60.0
+# Returned by `_wait_fetch_snapshot` for an explicit cloud 404, as opposed to
+# None (an empty or `null` 200 body, which says nothing about absence).
+_WAIT_CLOUD_404: Any = object()
+_WAIT_INCONCLUSIVE: Any = object()
 
 
 def _wait_loop(prompt_ids, fetch, *, poll_interval: float, deadline: float, renderer):
@@ -1918,9 +2173,10 @@ def _wait_loop(prompt_ids, fetch, *, poll_interval: float, deadline: float, rend
         for pid in pending:
             snap = fetch(pid)
             status = (snap or {}).get("status")
-            if status in jobs_state.TERMINAL_STATUSES:
+            if status in jobs_state.TERMINAL_STATUSES or status == _WAIT_NOT_FOUND:
                 snapshots[pid] = snap if isinstance(snap, dict) else {"prompt_id": pid, "status": status}
-                renderer.event("settled", prompt_id=pid, status=status, settled=len(snapshots), total=total)
+                fields = {"status": "unknown", "reason": status} if status == _WAIT_NOT_FOUND else {"status": status}
+                renderer.event("settled", prompt_id=pid, settled=len(snapshots), total=total, **fields)
             else:
                 still.append(pid)
         pending = still
@@ -1932,11 +2188,10 @@ def _wait_loop(prompt_ids, fetch, *, poll_interval: float, deadline: float, rend
     return snapshots, pending
 
 
-def _gather_waitable_ids(cloud: bool) -> list[str]:
-    """Every non-terminal locally-tracked prompt_id whose ``where`` matches routing."""
+def _gather_waitable_ids(cloud: bool, *, host: str | None, port: int | None) -> list[str]:
+    """Every non-terminal tracked prompt_id for the resolved wait target."""
     from comfy_cli import jobs_state
 
-    want = "cloud" if cloud else "local"
     out: list[str] = []
     try:
         paths = sorted(jobs_state.state_dir().glob("*.json"))
@@ -1944,7 +2199,17 @@ def _gather_waitable_ids(cloud: bool) -> list[str]:
         return out
     for path in paths:
         st = jobs_state.read(path.stem)
-        if st is None or st.where != want or st.is_terminal:
+        if st is None:
+            continue
+        if cloud:
+            if st.where != "cloud":
+                continue
+        elif host is None or port is None:
+            if st.where != "local":
+                continue
+        elif not _record_answers_for_local_target(st, path.stem, host=host, port=port):
+            continue
+        if st.is_terminal:
             continue
         out.append(st.prompt_id)
     return out
@@ -2005,9 +2270,14 @@ def wait_cmd(
     deployment = where_label == "deployment"
     deployment_decision = _deployment_decision(where, command="jobs wait") if deployment else None
 
+    h: str | None = None
+    p: int | None = None
     ids = list(prompt_ids or [])
     if wait_all:
-        ids.extend(_gather_waitable_ids(cloud))
+        if not cloud and not deployment:
+            with report_usage_error(renderer, command="jobs wait"):
+                h, p = _resolve_host_port(host, port)
+        ids.extend(_gather_waitable_ids(cloud, host=h, port=p))
     ids = list(dict.fromkeys(ids))  # de-dup, preserve order
     if not ids:
         renderer.error(
@@ -2017,24 +2287,92 @@ def wait_cmd(
         )
         raise typer.Exit(code=2)
 
-    h: str | None = None
-    p: int | None = None
     server_up = False
     if cloud:
         cloud_preflight_or_exit()
     elif not deployment:
-        with report_usage_error(renderer, command="jobs wait"):
-            h, p = _resolve_host_port(host, port)
+        if h is None or p is None:
+            with report_usage_error(renderer, command="jobs wait"):
+                h, p = _resolve_host_port(host, port)
         server_up = _server_or_error(h, p, raise_on_missing=False)
+        if not server_up:
+            # In a mixed request keep polling the state files. A failed
+            # startup probe cannot establish that any id is missing.
+            untracked = [pid for pid in ids if _wait_local_untracked(pid, host=h, port=p)]
+            if len(untracked) == len(ids):
+                renderer.error(
+                    code="server_not_running",
+                    message=f"ComfyUI not running on {h}:{p}",
+                    hint=_hint_for_missing_local(
+                        untracked[0], local_not_running_hint(f"{h}:{p}", launch="run: comfy launch")
+                    ),
+                    details={"host": h, "port": p, "untracked_prompt_ids": untracked},
+                    command="jobs wait",
+                )
+                raise typer.Exit(code=1)
 
     start = time.time()
     deadline = start + timeout
+    snapshot_deadline = time.monotonic() + max(0.0, timeout)
+
+    local_absences: dict[str, float] = {}
+    cloud_missing_since: dict[str, float] = {}
 
     def fetch(pid: str) -> dict | None:
         if deployment:
             assert deployment_decision is not None
             return _deployment_snapshot(pid, deployment_decision)
-        return _wait_fetch_snapshot(pid, cloud=cloud, host=h, port=p, server_up=server_up)
+        snap = _wait_fetch_snapshot(
+            pid,
+            cloud=cloud,
+            host=h,
+            port=p,
+            server_up=server_up,
+            deadline=snapshot_deadline,
+        )
+        if snap is _WAIT_INCONCLUSIVE:
+            # A failed poll breaks the sequence even inside the one-second delay.
+            local_absences.pop(pid, None)
+            return None
+        if snap is _WAIT_CLOUD_404:
+            first_miss = cloud_missing_since.setdefault(pid, time.monotonic())
+            if time.monotonic() - first_miss >= _WAIT_CLOUD_NOT_FOUND_GRACE_S:
+                # A receipt is evidence of submission even during a long
+                # replication delay. Do not invite a duplicate paid run.
+                try:
+                    receipt_id = pid.strip()  # Client.get_job_status strips the same id.
+                    record = _read_wait_receipt(receipt_id)
+                except (OSError, UnicodeDecodeError):
+                    return None
+                except ValueError:
+                    record = None  # not a valid state file name
+                if record is not None and record.prompt_id == receipt_id and record.where == "cloud":
+                    return None
+                return {"prompt_id": pid, "status": _WAIT_NOT_FOUND}
+            return None
+        if snap is not None:
+            local_absences.pop(pid, None)
+            cloud_missing_since.pop(pid, None)
+            return snap
+        if cloud:
+            # An empty or `null` 200 body is not a 404: no verdict, and it
+            # breaks any run of 404s.
+            cloud_missing_since.pop(pid, None)
+            return None
+        # A failed fetch is not an absence: only a server that answered both
+        # /queue and /history without this id, for an id no state file tracks,
+        # counts (the same bar `jobs status` sets before saying not found).
+        if server_up and h is not None and p is not None and _wait_local_untracked(pid, host=h, port=p):
+            first = local_absences.get(pid)
+            if first is not None and time.monotonic() - first < _WAIT_LOCAL_CONFIRM_DELAY_S:
+                return None
+            if _server_confirms_no_record(h, p, pid, deadline=snapshot_deadline):
+                if first is not None:
+                    return {"prompt_id": pid, "status": _WAIT_NOT_FOUND}
+                local_absences[pid] = time.monotonic()
+                return None
+        local_absences.pop(pid, None)
+        return None
 
     if renderer.is_pretty():
         renderer.console().print(
@@ -2050,11 +2388,30 @@ def wait_cmd(
             continue
         snap = snapshots.get(pid) or {"prompt_id": pid, "status": "unknown"}
         status = str(snap.get("status") or "unknown")
+        if status == _WAIT_NOT_FOUND:
+            jobs_list.append({"prompt_id": pid, "status": "unknown", "ok": False, "reason": _WAIT_NOT_FOUND})
+            continue
         row: dict = {"prompt_id": pid, "status": status, "ok": status == "completed"}
         if snap.get("outputs"):
             row["outputs"] = snap["outputs"]
         if snap.get("error_message"):
             row["error_message"] = snap["error_message"]
+        if status == "error":
+            # Keep each snapshot's published structured-error key: local
+            # /history snapshots call it `error`, while cloud job details call
+            # it `execution_error`.  The row is the complete result of a wait,
+            # so dropping either one forces a second `jobs status` call to find
+            # the failed node and exception.  Redact local `current_inputs`
+            # before this machine-readable error envelope reaches logs.
+            for key in ("error", "execution_error"):
+                if isinstance(snap.get(key), dict):
+                    # ``execution_error`` is the cloud detail endpoint's flat
+                    # node record.  A scalar field named ``code`` there is
+                    # upstream diagnostic metadata, not proof that the object
+                    # is one of our persisted local envelopes.  The snapshot
+                    # key supplies the provenance that the object alone cannot.
+                    projector = _wait_node_error_for_export if key == "execution_error" else _wait_error_for_export
+                    row[key] = projector(snap[key])
         if snap.get("note"):
             # Without this the row is a bare `completed` with no `outputs`, and
             # the caller has to go and ask `jobs status` the same question it
@@ -2075,12 +2432,14 @@ def wait_cmd(
     failed = sum(1 for r in jobs_list if r["status"] == "error")
     cancelled = sum(1 for r in jobs_list if r["status"] == "cancelled")
     timed_out = sum(1 for r in jobs_list if r["status"] == "timed_out")
+    not_found = sum(1 for r in jobs_list if r.get("reason") == _WAIT_NOT_FOUND)
     summary = {
         "total": len(ids),
         "completed": completed,
         "failed": failed,
         "cancelled": cancelled,
         "timed_out": timed_out,
+        "not_found": not_found,
         "elapsed_seconds": round(time.time() - start, 2),
         "jobs": jobs_list,
     }
@@ -2097,7 +2456,7 @@ def wait_cmd(
                 if jobs_list and k in jobs_list[0]
             },
         }
-    if failed == 0 and cancelled == 0 and timed_out == 0:
+    if failed == 0 and cancelled == 0 and timed_out == 0 and not_found == 0:
         renderer.emit(summary, command="jobs wait", where=None if deployment else where_label)
         return
 
@@ -2105,12 +2464,33 @@ def wait_cmd(
     # AST-scan them. execution_error/cancelled are already registered; wait_timeout
     # is registered alongside no_prompt_ids in comfy_cli/error_codes.py.
     msg = f"{completed}/{len(ids)} completed — {failed} failed, {cancelled} cancelled, {timed_out} timed out"
+    if not_found:
+        msg += f", {not_found} not found"
     if failed:
         renderer.error(code="execution_error", message=msg, details=summary, exit_code=1, command="jobs wait")
         raise typer.Exit(code=1)
     if cancelled:
         renderer.error(code="cancelled", message=msg, details=summary, exit_code=130, command="jobs wait")
         raise typer.Exit(code=130)
+    if not_found:
+        missing = next(r["prompt_id"] for r in jobs_list if r.get("reason") == _WAIT_NOT_FOUND)
+        if cloud:
+            hint = (
+                f"Comfy Cloud did not know this id for {_WAIT_CLOUD_NOT_FOUND_GRACE_S:.0f}s — check the "
+                "prompt_id and that it was submitted from this account; `comfy jobs ls --where cloud` lists them"
+            )
+        else:
+            hint = _hint_for_missing_local(
+                missing,
+                f"{h}:{p} has no record of this id in /queue or /history and no local state file tracks it — "
+                "check the prompt_id with `comfy jobs ls`",
+            )
+        if timed_out:
+            hint += f". Timed out and may still be running: {', '.join(pending)}. Check status before resubmitting."
+        renderer.error(
+            code="prompt_not_found", message=msg, hint=hint, details=summary, exit_code=1, command="jobs wait"
+        )
+        raise typer.Exit(code=1)
     renderer.error(
         code="wait_timeout",
         message=msg,
@@ -2172,7 +2552,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
     typo'd id is indistinguishable from a real cancel.
     """
     renderer = get_renderer()
-    base = f"http://{host}:{port}"
+    base = local_base_url(host, port)
     from comfy_cli import jobs_state
 
     # 0. An empty/whitespace id can never name a real prompt, and it would turn
@@ -2236,7 +2616,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
     )
     queue_ok = True
     try:
-        with plain_urlopen(queue_req, timeout=10) as resp:
+        with plain_urlopen(add_local_headers(queue_req), timeout=10) as resp:
             _ = resp.read()
     except (urllib.error.HTTPError, urllib.error.URLError, OSError):
         # Server refused the delete; common when the prompt isn't in queue.
@@ -2268,7 +2648,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
     if is_running:
         interrupt_req = urllib.request.Request(f"{base}/api/interrupt", method="POST")
         try:
-            with plain_urlopen(interrupt_req, timeout=10) as resp:
+            with plain_urlopen(add_local_headers(interrupt_req), timeout=10) as resp:
                 _ = resp.read()
         except (urllib.error.HTTPError, urllib.error.URLError, OSError):
             interrupt_ok = False
@@ -2541,7 +2921,7 @@ def _submitted_extra_data(host: str, port: int, prompt_id: str) -> _SubmittedRec
     treating a body that merely failed to mention the prompt as a conclusive
     absence, which is the very inference this exists to refuse.
     """
-    queue = _get_json_object(f"http://{host}:{port}/api/queue")
+    queue = _get_json_object(f"{local_base_url(host, port)}/api/queue")
     sections = [queue.get(key) for key in ("queue_running", "queue_pending")]
     # Both, not either: a borrowed run sitting in the section we could not walk
     # would be missing from the census without the census knowing it.
@@ -2567,7 +2947,7 @@ def _submitted_extra_data(host: str, port: int, prompt_id: str) -> _SubmittedRec
     if hit is not None:
         return _SubmittedRecord(hit[0], hit[1], frozenset(borrowed), queue_read)
 
-    history = _get_json_object(f"http://{host}:{port}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
+    history = _get_json_object(f"{local_base_url(host, port)}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
     body = history.get(prompt_id)
     prompt = body.get("prompt") if isinstance(body, dict) else None
     if isinstance(prompt, list) and len(prompt) > 3 and isinstance(prompt[3], dict):
@@ -2667,7 +3047,7 @@ def _history_completed_nodes(host: str, port: int, prompt_id: str) -> set[str]:
     """
     nodes: set[str] = set()
     try:
-        h = _http_get_json(f"http://{host}:{port}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
+        h = _http_get_json(f"{local_base_url(host, port)}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
     except RuntimeError:
         return nodes
     body = h.get(prompt_id) if isinstance(h, dict) else None
@@ -2844,7 +3224,7 @@ def _watch_executed(state: _WatchState, data: dict[str, Any]) -> None:
         for item in output.get(key) or []:
             if isinstance(item, dict) and "filename" in item:
                 q = urllib.parse.urlencode({k: item[k] for k in ("filename", "subfolder", "type") if k in item})
-                url = f"http://{state.host}:{state.port}/api/view?{q}"
+                url = f"{local_base_url(state.host, state.port)}/api/view?{q}"
                 state.outputs.append(url)
                 if renderer.is_pretty():
                     renderer.console().print(f"[bold green]✓[/bold green] output: [cyan]{url}[/cyan]")
@@ -3035,7 +3415,8 @@ def watch_cmd(
         ws = WebSocket()
         ws_client_id = attached_client_id or str(uuid.uuid4())
         try:
-            ws.connect(f"ws://{h}:{p}/ws?clientId={urllib.parse.quote(ws_client_id, safe='')}")
+            ws_url = local_ws_url(h, p, f"/ws?clientId={urllib.parse.quote(ws_client_id, safe='')}")
+            local_ws_connect(ws, ws_url)
         except (WebSocketException, ConnectionError, OSError) as e:
             renderer.error(
                 code="ws_disconnected",
@@ -3522,15 +3903,88 @@ def _print_snapshot_warnings(renderer, snap: dict) -> None:
             renderer.console().print(f"[yellow]⚠ {sanitize_markup(str(w['message']))}[/yellow]")
 
 
-def _cloud_status_snapshot(prompt_id: str) -> dict | None:
-    """Compose a cloud snapshot from /api/jobs/<id> + /api/history_v2/<id>."""
+def _emit_cloud_check_refused(prompt_id: str, e) -> None:
+    """Render a refused status check of a cloud job with the same verdicts as ``run --wait``'s poll.
+
+    A 402 gets ``cloud_poll_payment_required`` rather than "nothing was queued",
+    a 429 says to check again, and every other status keeps ``cloud_http_error``
+    with the job id. Unhandled, the ``HTTPError`` became ``internal_error`` with a
+    "report as a comfy-cli bug" hint and no reason.
+
+    ``jobs status/wait/watch`` take typed ids, so "the job was accepted, do not
+    re-run it" is said only when this machine holds the job's submit record
+    (``jobs_state``, written by ``comfy run``); a refused read of any other id
+    does not show the job exists. The follow-up command keeps ``--where cloud``
+    and the resolved project, so following it asks the same place.
+    """
+    import shlex
+
     from comfy_cli import jobs_state
-    from comfy_cli.comfy_client import _group_outputs, extract_text_outputs
+    from comfy_cli.cloud_project import get_project_id
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    # The same id ``get_job_status`` sent: it strips surrounding whitespace, and
+    # ``jobs_state`` rejects an id it would not have written.
+    prompt_id = (prompt_id or "").strip()
+    project = get_project_id()
+    check = f"comfy jobs status {shlex.quote(prompt_id)} --where cloud" + (
+        f" --cloud-project {shlex.quote(project)}" if project else ""
+    )
+    try:
+        known = jobs_state.read(prompt_id) is not None
+    except (OSError, ValueError):
+        # An unreadable state dir (read-only config root) or an id no submit
+        # record could carry leaves the id unknown; it must not replace the
+        # server's refusal with an internal error.
+        known = False
+    if known:
+        hint = f"the job was accepted; do not re-run it. Check it again with `{check}`"
+        next_step = f"check it again with `{check}`; the job was accepted and may still be running"
+    else:
+        hint = f"the refusal does not show whether job {prompt_id} exists. Check it again with `{check}`"
+        next_step = f"check it again with `{check}`"
+    details: dict = {"status": e.status, "prompt_id": prompt_id}
+    if project:
+        details["cloud_project"] = project
+    emit_status_error(
+        get_renderer(),
+        status=e.status,
+        retry_after=e.retry_after,
+        operation="poll",
+        message=f"Cloud server refused the status check for job {prompt_id} (HTTP {e.status}): {e.message}",
+        hint=hint,
+        details=details,
+        rate_limited_next_step=next_step,
+        unauthorized_next_step=next_step,
+        scope_body=e.body,
+        www_authenticate=getattr(e, "www_authenticate", None),
+        is_cloud=True,
+        submitted_prompt_id=prompt_id,
+        cloud_project=project,
+        submission_known=known,
+    )
+
+
+def _cloud_status_snapshot(prompt_id: str, *, missing: Any = None) -> dict | None:
+    """Compose a cloud snapshot from /api/jobs/<id> + /api/history_v2/<id>.
+
+    Returns None when there is nothing usable. ``missing`` is returned instead
+    for an explicit HTTP 404 only, so a caller can tell an absent job from an
+    empty or `null` 200 body (both of which stay None).
+    """
+    from comfy_cli import jobs_state
+    from comfy_cli.comfy_client import HTTPError, _group_outputs, extract_text_outputs
 
     client = _cloud_client()
-    status = client.get_job_status(prompt_id)
-    if status is None:
-        return None
+    try:
+        status = (
+            client.get_job_status(prompt_id) if missing is None else client.get_job_status(prompt_id, missing=missing)
+        )
+    except HTTPError as e:
+        _emit_cloud_check_refused(prompt_id, e)
+        raise typer.Exit(code=1) from e
+    if status is None or status is missing:
+        return status
     raw = (status.get("status") or "").lower()
     # The shared alias map: /api/jobs serves ingest's filter enum, whose
     # `in_progress` is not in the published `status` enum and whose `cancelled`
@@ -3557,7 +4011,11 @@ def _cloud_status_snapshot(prompt_id: str) -> dict | None:
     targeted_warnings: list[dict] | None = None
     record: Any = None
     if state == "completed":
-        record = client.get_history(prompt_id)
+        try:
+            record = client.get_history(prompt_id)
+        except HTTPError as e:
+            _emit_cloud_check_refused(prompt_id, e)
+            raise typer.Exit(code=1) from e
         if record:
             # The raw map, for `_nothing_to_show_note`'s own census — see there
             # for why WHICH note is chosen cannot be decided on the extracted

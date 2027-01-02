@@ -1,14 +1,16 @@
 """Help JSON coverage: every visible Typer command appears."""
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Annotated
 
 import pytest
 import typer
 
 from comfy_cli.cmdline import app
-from comfy_cli.help_json import build_help_json, iter_command_paths
+from comfy_cli.help_json import _param_type_info, build_help_json, iter_command_paths
 
 
 def test_help_json_includes_top_level_commands():
@@ -188,3 +190,26 @@ def test_every_param_type_is_a_nonempty_string():
             walk(sub)
 
     walk({"params": doc["root"]["params"], "subcommands": doc["commands"]})
+
+
+@pytest.mark.parametrize(
+    ("annotation", "flag", "expected"),
+    [
+        (list[int], "is_list", "int"),
+        (list[int], "is_variadic", "int"),
+        (tuple[int, ...], "is_variadic", "int"),
+        (tuple[str, int], None, "<str int>"),
+    ],
+)
+def test_collection_option_without_click_type(annotation, flag, expected):
+    # Exercise the descriptor fallback even when CI installs the pinned Typer.
+    @dataclass
+    class Descriptor:
+        annotation: object
+        parameter_info: object
+
+    descriptor = Descriptor(annotation, typer.Option(None))
+    if flag:
+        setattr(descriptor, flag, True)
+    option = SimpleNamespace(type_descriptor=descriptor)
+    assert _param_type_info(option) == {"type": expected}

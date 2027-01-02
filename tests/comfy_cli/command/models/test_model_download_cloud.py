@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -453,3 +454,228 @@ def test_a_task_poll_that_keeps_failing_does_not_show_the_token(monkeypatch, jso
 
     assert rc == 1 and env["error"]["details"]["status"] == 502
     assert "SECRET" not in json_renderer.machine_stream.getvalue() + json_renderer.pretty_stream.getvalue()
+
+
+class _Interrupt:
+    """A task-poll answer that interrupts the wait the way a person or an agent's timeout does."""
+
+    def __init__(self, how: str):
+        self.how = how
+
+    def __call__(self):
+        import os
+        import signal
+
+        if self.how == "SIGINT":
+            raise KeyboardInterrupt
+        os.kill(os.getpid(), signal.SIGTERM)
+        return {"id": _TASK, "status": "running"}
+
+
+@pytest.mark.parametrize(
+    ("how", "exit_code"),
+    [
+        ("SIGINT", 130),
+        # On Windows os.kill(SIGTERM) is TerminateProcess: it would end the test run, not raise.
+        pytest.param("SIGTERM", 143, marks=pytest.mark.skipif(sys.platform == "win32", reason="no catchable SIGTERM")),
+    ],
+)
+def test_an_interrupted_wait_names_the_task_and_how_to_resume(monkeypatch, json_renderer, how, exit_code):
+    import signal
+
+    before = signal.getsignal(signal.SIGTERM)
+    routes = dict(_ROUTES)
+    poll = _Interrupt(how)
+    cloud = _Cloud(routes)
+    real = cloud.__call__
+
+    def fake(req, timeout=None):
+        if "/api/tasks/" in req.full_url:
+            cloud.calls.append((req.get_method(), "/api/tasks/" + _TASK, None))
+            return _Resp(200, poll())
+        return real(req, timeout)
+
+    _patch_open(monkeypatch, fake)
+    result = runner.invoke(models.app, ["download", "--url", _HF_URL, "--where", "cloud", "--type", "loras"])
+    lines = json_renderer.machine_stream.getvalue().strip().splitlines()
+    assert len(lines) == 1, f"expected one envelope, got {lines!r} (exc={result.exception!r})"
+    env = json.loads(lines[0])
+
+    assert result.exit_code == exit_code
+    assert env["ok"] is False and env["command"] == "model download"
+    assert env["error"]["code"] == "model_import_interrupted"
+    assert env["error"]["details"] == {"task_id": _TASK, "url": _HF_URL, "type": "loras", "signal": how}
+    assert "same command again" in env["error"]["hint"]
+    # Only one import was started, and the wait's SIGTERM handler is gone again.
+    assert cloud.paths().count("/api/assets/download") == 1
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+@pytest.fixture
+def global_where():
+    from comfy_cli import where as where_module
+
+    yield where_module.set_global_flag
+    where_module.set_global_flag(None)
+
+
+def test_the_global_where_cloud_flag_imports_like_the_leaf_flag(monkeypatch, json_renderer, global_where):
+    """`comfy --where cloud model download` downloaded into the local models folder."""
+    global_where("cloud")
+    env, rc, cloud = _import(monkeypatch, json_renderer, ["--url", _HF_URL, "--type", "loras"], dict(_ROUTES))
+
+    assert rc == 0 and env["ok"] is True and env["where"] == "cloud"
+    assert cloud.calls[1] == ("POST", "/api/assets/download", {"source_url": _HF_URL, "tags": ["models", "loras"]})
+
+
+def test_the_global_where_cloud_flag_refuses_local_only_options(monkeypatch, json_renderer, global_where):
+    global_where("cloud")
+    args = ["--url", _HF_URL, "--type", "loras", "--filename", "x.safetensors"]
+    env, rc, cloud = _import(monkeypatch, json_renderer, args, {})
+
+    assert rc == 1 and env["error"]["code"] == "model_download_option_conflict"
+    assert cloud.calls == []
+
+
+def test_the_global_where_local_flag_stays_local(monkeypatch, json_renderer, global_where):
+    global_where("local")
+    monkeypatch.setattr(assets_library, "run_import", lambda *a, **k: pytest.fail("routed to cloud"))
+    env, rc, cloud = _import(monkeypatch, json_renderer, ["--url", "https://huggingface.co/org/repo"], {})
+
+    assert rc == 1 and env["error"]["code"] == "hf_not_a_file"
+    assert cloud.calls == []
+
+
+@pytest.mark.parametrize(("target", "args"), [("deployment:dep-1", ["--host", "127.0.0.1"]), ("bogus:x", [])])
+def test_a_global_where_refusal_names_the_global_flag(monkeypatch, json_renderer, global_where, target, args):
+    """Honouring the global flag must not relabel it as the leaf's own `--where`."""
+    global_where(target)
+    env, rc, cloud = _import(monkeypatch, json_renderer, ["--url", _HF_URL, *args], {})
+
+    assert rc != 0 and env["ok"] is False, env
+    assert env["error"]["details"]["source"] == "global_flag", env["error"]
+    assert cloud.calls == []
+
+
+class _Signals:
+    """Per-signal handler table standing in for the ``signal`` module's install/read calls."""
+
+    def __init__(self, monkeypatch, on_replace=None):
+        import signal
+
+        self.table = {signal.SIGINT: signal.default_int_handler, signal.SIGTERM: signal.SIG_DFL}
+        self.on_replace = on_replace or (lambda sig, old, new: None)
+        monkeypatch.setattr(signal, "getsignal", lambda sig: self.table[sig])
+        monkeypatch.setattr(signal, "signal", self.replace)
+
+    def replace(self, sig, handler):
+        old = self.table[sig]
+        self.table[sig] = handler
+        self.on_replace(sig, old, handler)
+        return old
+
+
+def _call_wait(renderer):
+    from comfy_cli.command import assets_library
+
+    return assets_library._wait_for_import(
+        renderer, None, _TASK, None, redact=None, shown_url=_HF_URL, folder="loras", command="model download"
+    )
+
+
+@pytest.mark.parametrize("phase", ["install", "poll"])
+def test_sigterm_survives_recovery_and_restores_handler(monkeypatch, phase):
+    import signal
+    from unittest.mock import Mock
+
+    import typer
+
+    from comfy_cli.command import assets_library
+
+    fired = False
+
+    def interrupt():
+        nonlocal fired
+        if not fired:
+            fired = True
+            signals.table[signal.SIGTERM](signal.SIGTERM, None)
+
+    def on_replace(sig, old, new):
+        if phase == "install" and sig == signal.SIGTERM and new is not signal.SIG_DFL and new is not signal.SIG_IGN:
+            interrupt()
+
+    signals = _Signals(monkeypatch, on_replace)
+
+    def poll(*args, **kwargs):
+        if phase == "poll":
+            try:
+                interrupt()
+            except Exception:
+                return {}  # Best-effort recovery, as in OAuth refresh.
+        return {}
+
+    monkeypatch.setattr(assets_library, "_wait_for_task", poll)
+    renderer = Mock()
+    with pytest.raises(typer.Exit) as exc:
+        _call_wait(renderer)
+    assert exc.value.exit_code == 143
+    assert signals.table[signal.SIGTERM] is signal.SIG_DFL
+    assert signals.table[signal.SIGINT] is signal.default_int_handler
+    renderer.error.assert_called_once()
+    assert renderer.error.call_args.kwargs["code"] == "model_import_interrupted"
+    assert renderer.error.call_args.kwargs["details"]["task_id"] == _TASK
+
+
+def test_a_signal_during_handler_restore_keeps_the_finished_import(monkeypatch):
+    """The task ended; a SIGTERM landing while the old handler goes back must not report an interruption."""
+    import signal
+    from unittest.mock import Mock
+
+    from comfy_cli.command import assets_library
+
+    fired = False
+
+    def on_replace(sig, old, new):
+        nonlocal fired
+        if sig == signal.SIGTERM and new is signal.SIG_DFL and not fired:
+            fired = True
+            old(signal.SIGTERM, None)
+
+    signals = _Signals(monkeypatch, on_replace)
+    task = {"id": _TASK, "status": "completed", "result": {"asset_id": "a1"}}
+    monkeypatch.setattr(assets_library, "_wait_for_task", lambda *a, **k: task)
+    renderer = Mock()
+
+    assert _call_wait(renderer) is task
+    assert fired
+    renderer.error.assert_not_called()
+    assert signals.table[signal.SIGTERM] is signal.SIG_DFL
+
+
+def test_a_second_signal_cannot_interrupt_the_interruption_envelope(monkeypatch):
+    """Both signals are ignored while the envelope is written, then restored."""
+    import signal
+    from unittest.mock import Mock
+
+    import typer
+
+    from comfy_cli.command import assets_library
+
+    signals = _Signals(monkeypatch)
+    seen = {}
+
+    def error(**kwargs):
+        seen.update({sig: signals.table[sig] for sig in (signal.SIGINT, signal.SIGTERM)})
+
+    def poll(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(assets_library, "_wait_for_task", poll)
+    renderer = Mock()
+    renderer.error.side_effect = error
+    with pytest.raises(typer.Exit) as exc:
+        _call_wait(renderer)
+    assert exc.value.exit_code == 130
+    assert seen == {signal.SIGINT: signal.SIG_IGN, signal.SIGTERM: signal.SIG_IGN}
+    assert signals.table[signal.SIGINT] is signal.default_int_handler
+    assert signals.table[signal.SIGTERM] is signal.SIG_DFL

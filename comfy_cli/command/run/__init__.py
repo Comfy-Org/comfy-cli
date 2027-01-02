@@ -7,11 +7,14 @@ sibling submodules; nothing else should import from those directly so the
 patch surface stays stable.
 """
 
+import http.client
 import json
 import logging
 import shlex
+import socket
 import sys
 import time
+import urllib.error
 import uuid
 from datetime import timedelta
 from urllib import request  # noqa: F401 — patch target for tests (run.request.urlopen)
@@ -24,7 +27,7 @@ from websocket import (  # noqa: F401 — patch target for tests (run.WebSocket)
     WebSocketTimeoutException,
 )
 
-from comfy_cli import cancellation, execution_errors, jobs_state, tracking
+from comfy_cli import cancellation, downloaded_models, execution_errors, jobs_state, tracking
 from comfy_cli.caller import stream_is_tty
 from comfy_cli.command.run.execution import ExecutionProgress as ExecutionProgress
 from comfy_cli.command.run.execution import WorkflowExecution as WorkflowExecution
@@ -51,6 +54,7 @@ from comfy_cli.command.run.watcher import _tail_state_file as _tail_state_file
 # Re-exports — names patched by tests live at this namespace.
 from comfy_cli.credentials import resolve_partner_credential as _resolve_partner_credential
 from comfy_cli.env_checker import check_comfy_server_running
+from comfy_cli.local_address import local_base_url
 from comfy_cli.output import get_renderer
 from comfy_cli.output import rprint as pprint
 from comfy_cli.output.sanitize import sanitize_markup
@@ -358,6 +362,12 @@ def execute(
     # What actually runs: a targeted run executes only the targets' subgraph,
     # so a broken node in a skipped branch must not fail it.
     run_graph = target_subgraph(workflow, output_node_ids) if output_node_ids else workflow
+    from comfy_cli.cql._net import is_loopback_host
+
+    loopback = is_loopback_host(host.strip("[]"))
+    # Match the graph that runs, and only when its server can read this machine's files.
+    if loopback:
+        downloaded_models.note_run(run_graph)
 
     partner_nodes = _detect_partner_nodes(run_graph, object_info)
     # Spend gate: partner-API nodes spend Comfy credits. Require
@@ -375,9 +385,6 @@ def execute(
     extra_data: dict | None = None
     if api_key:
         extra_data = {"api_key_comfy_org": api_key}
-    from comfy_cli.cql._net import is_loopback_host
-
-    loopback = is_loopback_host(host.strip("[]"))
     # With no catalog, detections come only from the bundled list of names an
     # untrusted workflow can spell. Gate spend on them (above), but never use
     # them to send the user's stored credential to a non-loopback host over
@@ -541,6 +548,7 @@ def execute(
                 where="local",
                 host=host,
                 port=port,
+                base_url=local_base_url(host, port),
                 client_id_borrowed=execution.borrowed_client_id,
             )
             wait_state.item_map = (compose_meta or {}).get("items")
@@ -626,6 +634,7 @@ def execute(
                 compose_meta=compose_meta,
                 host=host,
                 port=port,
+                base_url=local_base_url(host, port),
                 client_id_borrowed=execution.borrowed_client_id,
             )
             # No record means nothing for a watcher to update: `_watch-job`
@@ -1337,9 +1346,11 @@ def execute_cloud(
     from comfy_cli.comfy_client import Client, CloudProjectRefused, HTTPError, Unauthenticated, _group_outputs
     from comfy_cli.command._cloud_errors import (
         cloud_project_refused_error,
+        cloud_unauthorized_error,
         emit_status_error,
         free_tier_refusal,
         insufficient_scope_error,
+        poll_payment_required_error,
     )
     from comfy_cli.target import resolve_target
 
@@ -1521,49 +1532,17 @@ def execute_cloud(
     # event. The contractual `queued` is emitted after submit *and* after the
     # job state file is written, below.
 
-    try:
-        if not wait and renderer.is_pretty():
-            with renderer.console().status("[cyan]Submitting to Comfy Cloud…", spinner="dots"):
-                submit = client.submit_prompt(
-                    parsed_workflow,
-                    client_id,
-                    workflow_id=workflow_id,
-                    output_node_ids=output_node_ids,
-                    extra_data=submit_extra_data,
-                )
-        else:
-            submit = client.submit_prompt(
-                parsed_workflow,
-                client_id,
-                workflow_id=workflow_id,
-                output_node_ids=output_node_ids,
-                extra_data=submit_extra_data,
-            )
-    except Unauthenticated as e:
-        renderer.error(code="cloud_unauthorized", message=str(e), hint="run: comfy cloud login")
-        raise typer.Exit(code=1) from e
-    except HTTPError as e:
-        emit_status_error(
-            renderer,
-            status=e.status,
-            retry_after=e.retry_after,
-            operation="submit",
-            message=f"Cloud server rejected the workflow (HTTP {e.status}): {e.message}",
-            hint="check the workflow is valid and the cloud server has the required nodes",
-            details={"status": e.status, "body": e.body[:2000]},
-            # Detection reads the whole body; only the rendered detail is capped.
-            scope_body=e.body,
-            www_authenticate=getattr(e, "www_authenticate", None),
-            is_cloud=target.is_cloud,
-            # A 429 alone does not prove the submit had no effect, and the
-            # client never repeats a submit on its own. Look for the job before
-            # re-running so one that did get through is not queued twice.
-            rate_limited_next_step=(
-                "check `comfy jobs ls --where cloud` for this job before re-running, "
-                "so a submit that did go through is not queued twice"
-            ),
-        )
-        raise typer.Exit(code=1) from e
+    submit = _submit_cloud_prompt(
+        renderer,
+        client,
+        target,
+        parsed_workflow,
+        client_id,
+        wait=wait,
+        workflow_id=workflow_id,
+        output_node_ids=output_node_ids,
+        submit_extra_data=submit_extra_data,
+    )
 
     if submit.node_errors:
         # Parse per-node errors into readable hint lines. Every field here is
@@ -1776,6 +1755,11 @@ def execute_cloud(
                     {"status": e.status, "prompt_id": submit.prompt_id},
                     submitted_prompt_id=submit.prompt_id,
                 )
+            elif e.status == 401 and target.is_cloud:
+                # The server accepted the job. Keep it pollable after the user fixes the credential.
+                state.error = cloud_unauthorized_error(
+                    {"status": 401, "prompt_id": submit.prompt_id}, next_step=follow_up
+                )
             elif e.status == 429:
                 # Throttled polling says nothing about the job, which was
                 # accepted and may still be running. Leave the record
@@ -1801,6 +1785,17 @@ def execute_cloud(
                         details={"status": e.status, "prompt_id": submit.prompt_id},
                     )
                     or free_tier_refusal("poll", e.status, e.body, {"status": e.status, "prompt_id": submit.prompt_id})
+                    or (
+                        poll_payment_required_error(
+                            submit.prompt_id,
+                            e.status,
+                            e.body,
+                            {"status": e.status},
+                            cloud_project=target.project_id,
+                        )
+                        if e.status == 402
+                        else None
+                    )
                     or {"code": "cloud_http_error", "message": str(e)}
                 )
             jobs_state.write(state)
@@ -1816,9 +1811,12 @@ def execute_cloud(
                 hint=None,
                 details={"status": e.status, "prompt_id": submit.prompt_id},
                 rate_limited_next_step=follow_up,
+                unauthorized_next_step=follow_up,
                 scope_body=e.body,
                 www_authenticate=getattr(e, "www_authenticate", None),
                 is_cloud=target.is_cloud,
+                submitted_prompt_id=submit.prompt_id,
+                cloud_project=target.project_id,
             )
             raise typer.Exit(code=1) from e
         except KeyboardInterrupt:
@@ -2205,6 +2203,114 @@ def execute_deployment(
         },
         command="run",
         where=None,
+    )
+
+
+def _submit_cloud_prompt(
+    renderer,
+    client,
+    target,
+    parsed_workflow,
+    client_id,
+    *,
+    wait,
+    workflow_id,
+    output_node_ids,
+    submit_extra_data,
+):
+    """POST the prompt to Cloud, or emit the one terminal envelope and exit."""
+    from comfy_cli.comfy_client import HTTPError, Unauthenticated
+    from comfy_cli.command._cloud_errors import emit_status_error
+
+    try:
+        if not wait and renderer.is_pretty():
+            with renderer.console().status("[cyan]Submitting to Comfy Cloud…", spinner="dots"):
+                submit = client.submit_prompt(
+                    parsed_workflow,
+                    client_id,
+                    workflow_id=workflow_id,
+                    output_node_ids=output_node_ids,
+                    extra_data=submit_extra_data,
+                )
+        else:
+            submit = client.submit_prompt(
+                parsed_workflow,
+                client_id,
+                workflow_id=workflow_id,
+                output_node_ids=output_node_ids,
+                extra_data=submit_extra_data,
+            )
+    except Unauthenticated as e:
+        renderer.error(code="cloud_unauthorized", message=str(e), hint="run: comfy cloud login")
+        raise typer.Exit(code=1) from e
+    except HTTPError as e:
+        emit_status_error(
+            renderer,
+            status=e.status,
+            retry_after=e.retry_after,
+            operation="submit",
+            message=f"Cloud server rejected the workflow (HTTP {e.status}): {e.message}",
+            hint="check the workflow is valid and the cloud server has the required nodes",
+            details={"status": e.status, "body": e.body[:2000]},
+            # Detection reads the whole body; only the rendered detail is capped.
+            scope_body=e.body,
+            www_authenticate=getattr(e, "www_authenticate", None),
+            is_cloud=target.is_cloud,
+            # A 429 alone does not prove the submit had no effect, and the
+            # client never repeats a submit on its own. Look for the job before
+            # re-running so one that did get through is not queued twice.
+            rate_limited_next_step=(
+                "check `comfy jobs ls --where cloud` for this job before re-running, "
+                "so a submit that did go through is not queued twice"
+            ),
+        )
+        raise typer.Exit(code=1) from e
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+        # `Client._request` converts only HTTP errors, so a refused connection,
+        # a DNS failure or a timeout used to escape as `internal_error` ("report
+        # this as a comfy-cli bug"). It is a network state, not a bug. Whether
+        # the submit could have reached Cloud decides the next step: a refused
+        # connection or an unresolvable host sent nothing, so re-running is
+        # safe; a timeout, a reset or a truncated response (`IncompleteRead`,
+        # an `HTTPException`, not an `OSError`) may have queued a paid job.
+        _emit_cloud_submit_unreachable(renderer, e, base_url=target.base_url, project_id=target.project_id)
+        raise typer.Exit(code=1) from e
+    return submit
+
+
+def _cloud_submit_never_sent(exc: BaseException) -> bool:
+    """True when the submit failed before any byte of the request left.
+
+    Only a refused connection and a host that does not resolve prove that.
+    Anything else (a timeout, a reset, a TLS error mid-stream) may have
+    happened after Cloud read the request.
+    """
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+
+
+def _emit_cloud_submit_unreachable(
+    renderer, exc: BaseException, *, base_url: str, project_id: str | None = None
+) -> None:
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    never_sent = _cloud_submit_never_sent(exc)
+    if never_sent:
+        hint = "nothing was sent; check your network and `comfy cloud status`, then re-run"
+    else:
+        # Ask the project the submit went to, not the default one, or an
+        # accepted job is missed and queued again.
+        ls_command = "comfy jobs ls --where cloud" + (
+            f" --cloud-project {shlex.quote(project_id)}" if project_id else ""
+        )
+        hint = (
+            f"the submit may have reached Comfy Cloud; check `{ls_command}` "
+            "for this job before re-running, so it is not queued twice"
+        )
+    renderer.error(
+        code="connection_error",
+        message=f"Could not reach Comfy Cloud to submit the workflow: {reason}",
+        hint=hint,
+        details={"operation": "submit", "base_url": base_url, "may_have_queued": not never_sent},
     )
 
 

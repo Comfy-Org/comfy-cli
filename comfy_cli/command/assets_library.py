@@ -403,7 +403,9 @@ _UNANSWERED_WINDOW_SECONDS = 60.0
 _TASK_DONE = frozenset({"completed", "failed", "cancelled"})
 _REFUSAL_HINTS = {
     "FEATURE_DISABLED": "this workspace cannot take model uploads yet",
-    "MODEL_STORAGE_LIMIT_REACHED": "delete models you no longer need, or move to a plan with more model storage",
+    # Every plan has the same cap today (cloud common/billing limits.go: 1 TB,
+    # no per-plan row), so upgrading frees nothing; same advice as the import path.
+    "MODEL_STORAGE_LIMIT_REACHED": "delete models you no longer use in the Model Library, then upload again",
     "UNSUPPORTED_FILE_TYPE": "convert the model to .safetensors",
     "UNSUPPORTED_MODEL_TYPE": "pass a --type from `model_upload_folders` in GET /api/features",
     "FILE_TOO_LARGE": "use a file within the size limit in the server message",
@@ -631,10 +633,12 @@ def _http_failure(
             details={"status": 401, "operation": operation, "reason": "account_replaced"},
         )
     elif e.code == 401:
+        from comfy_cli.error_codes import CLOUD_401_HINT
+
         renderer.error(
             code="cloud_unauthorized",
             message=f"HTTP 401 during {operation}",
-            hint="re-run `comfy cloud login`",
+            hint=CLOUD_401_HINT,
             details={"status": 401, "operation": operation},
         )
     else:
@@ -1694,6 +1698,72 @@ def _import_refusal(renderer, e, hide: Callable[[str], str], shown_url: str, fol
     return typer.Exit(code=1)
 
 
+class _StoppedWaiting(BaseException):
+    """SIGTERM while waiting on an import task, raised so the wait can report it."""
+
+
+def _wait_for_import(
+    renderer, target, task_id: str, sign_in, *, redact, shown_url: str, folder: str, command: str
+) -> dict:
+    """``_wait_for_task`` for an import, reporting an interrupted wait instead of exiting silently.
+
+    Ctrl-C or SIGTERM (an agent's tool timeout) stops only the wait: the import
+    goes on in Comfy Cloud. Without this the process died with nothing on
+    stdout, so a ``--json`` caller lost the task and the way back to it. Comfy
+    Cloud keys an import task on the user and the source url, so running the
+    same command again re-attaches to the running task rather than starting a
+    second download; the envelope says so.
+    """
+    import signal
+    import threading
+
+    def on_term(signum, frame):
+        raise _StoppedWaiting()
+
+    previous = signal.getsignal(signal.SIGTERM) if threading.current_thread() is threading.main_thread() else None
+    done, result = False, None
+    try:
+        try:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, on_term)
+            result = _wait_for_task(
+                renderer, target, task_id, sign_in, reporter=_ImportReporter(renderer), redact=redact
+            )
+            done = True
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
+    except (KeyboardInterrupt, _StoppedWaiting) as e:
+        # A signal can interrupt restoration itself before the old handler takes effect.
+        if previous is not None and signal.getsignal(signal.SIGTERM) is on_term:
+            signal.signal(signal.SIGTERM, previous)
+        if done:
+            # The task ended before the signal landed: report the import, not an interruption.
+            return result
+        name, exit_code = ("SIGINT", 130) if isinstance(e, KeyboardInterrupt) else ("SIGTERM", 143)
+        # Hold further signals while the one terminal envelope is written, so a second
+        # Ctrl-C cannot emit a second envelope or a `cancelled` one without the task id.
+        held = (
+            {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+            if previous is not None
+            else {}
+        )
+        try:
+            renderer.error(
+                code="model_import_interrupted",
+                message="Stopped waiting; Comfy Cloud is still importing the model.",
+                hint="run the same command again to keep waiting: it re-attaches to this import, "
+                "it does not start a second download",
+                details={"task_id": task_id, "url": shown_url, "type": folder, "signal": name},
+                command=command,
+            )
+        finally:
+            for sig, handler in held.items():
+                signal.signal(sig, handler)
+        raise typer.Exit(code=exit_code) from None
+    return result
+
+
 def run_import(url: str, folder: str, *, shown_url: str, command: str, where: str = "cloud") -> None:
     """Import the model at ``url`` into ``folder`` of the Comfy Cloud model library, server side.
 
@@ -1783,7 +1853,9 @@ def run_import(url: str, folder: str, *, shown_url: str, command: str, where: st
                 f"Comfy Cloud is downloading the model. Task id: {task_id}\n"
                 "Ctrl-C stops waiting; the download goes on in Comfy Cloud."
             )
-        task = _wait_for_task(renderer, target, task_id, sign_in, reporter=_ImportReporter(renderer), redact=hide)
+        task = _wait_for_import(
+            renderer, target, task_id, sign_in, redact=hide, shown_url=shown_url, folder=folder, command=command
+        )
         result = task.get("result") if isinstance(task.get("result"), dict) else {}
         if task["status"] != "completed" or result.get("success") is False:
             reason = task.get("error_message") or result.get("error") or f"the task ended {task['status']}"

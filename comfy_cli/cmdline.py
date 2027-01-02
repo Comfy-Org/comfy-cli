@@ -1070,6 +1070,12 @@ class _RootGroup(LazyTyperGroup):
         with _usage_errors_as_envelopes(list(args)):
             return super().make_context(info_name, args, parent=parent, **kwargs)
 
+    def resolve_command(self, ctx: click.Context, args):
+        # Keep the unparsed subcommand argv: the root callback runs before any
+        # subcommand parses it, and a target refusal must still let `--help` through.
+        ctx.meta[where_module.SUBCOMMAND_ARGS_META_KEY] = list(args)
+        return super().resolve_command(ctx, args)
+
     def invoke(self, ctx: click.Context):
         # Subcommand options parse inside this call; drop any earlier invocation's
         # `--cloud-project` so a command without the option cannot inherit it.
@@ -1316,6 +1322,8 @@ def entry(
                 hint="use --where local, --where cloud, or --where deployment:<id>",
             ) from e
         where_module.set_global_flag(where)
+        if ctx.invoked_subcommand in where_module.MACHINE_LOCAL_COMMANDS:
+            where_module.refuse_explicit_remote_flag(ctx, command=ctx.invoked_subcommand)
 
     # 2. Install SIGINT → cancellation token. Idempotent; safe to call before
     #    any long-running operation in subcommands.
@@ -2113,6 +2121,9 @@ def run(
     # Snapshot kwargs before the body mutates api_key/host/port — analytics should record what user actually supplied.
     _track_props = tracking.filter_command_kwargs(dict(locals()))
     tracking.track_event("execution_start", _track_props, mixpanel_name="run")
+    from comfy_cli import downloaded_models
+
+    downloaded_models.take()  # drop a match an earlier in-process run left behind
 
     # Resolved outside the try so `renderer` is always bound by the time the
     # `finally` below unstamps `where`, however early the body dies.
@@ -2349,6 +2360,7 @@ def run(
                 client_id=client_id,
             )
     except typer.Exit as e:
+        _track_props.update(downloaded_models.take())
         if (e.exit_code or 0) == 0:
             tracking.track_event("execution_success", _track_props)
         else:
@@ -2358,12 +2370,14 @@ def run(
             )
         raise
     except Exception as e:
+        _track_props.update(downloaded_models.take())
         tracking.track_event(
             "execution_error",
             {**_track_props, "error_type": type(e).__name__},
         )
         raise
     else:
+        _track_props.update(downloaded_models.take())
         tracking.track_event("execution_success", _track_props)
     finally:
         # Every envelope this invocation emits has already been written by now
@@ -2550,7 +2564,7 @@ def download(
         typer.Option(
             "--url-only",
             show_default=False,
-            help="Emit output URLs without downloading files. Useful for agents that pass URLs to other tools.",
+            help="Emit output URLs without downloading files. Local URLs open as-is; Cloud URLs need your API key or sign-in to fetch, so a tool without it gets 401.",
         ),
     ] = False,
     cloud_project: CloudProjectOption = None,
@@ -2591,8 +2605,12 @@ def download(
         status, _raw = deployment_target.gateway_status(job)
         outputs = job.get("outputs") if isinstance(job.get("outputs"), list) else []
         if url_only:
+            from comfy_cli.deploy_download import urls_need_credential
+
+            urls = [o.get("url") for o in outputs if isinstance(o, dict)]
+            needs = urls_need_credential([u for u in urls if isinstance(u, str)], context.endpoint_origin)
             renderer.emit(
-                {"prompt_id": prompt_id, "urls": [o.get("url") for o in outputs if isinstance(o, dict)], **receipt},
+                {"prompt_id": prompt_id, "urls": urls, "urls_need_credential": needs, **receipt},
                 command="download",
                 where=None,
             )

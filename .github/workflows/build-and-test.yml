@@ -7,7 +7,10 @@ on:
       - "comfy_cli/**"
       - "tests/e2e/**"
       - "tests/comfy_cli/command/test_jobs_pid_alive.py"
-      - "!.github/**"
+      - "tests/conftest.py"
+      - "tests/comfy_cli/conftest.py"
+      - "tests/comfy_cli/jobs/test_jobs.py"
+      - ".github/workflows/build-and-test.yml"
       - "!.coveragerc"
       - "!.gitignore"
   pull_request:
@@ -17,7 +20,10 @@ on:
       - "comfy_cli/**"
       - "tests/e2e/**"
       - "tests/comfy_cli/command/test_jobs_pid_alive.py"
-      - "!.github/**"
+      - "tests/conftest.py"
+      - "tests/comfy_cli/conftest.py"
+      - "tests/comfy_cli/jobs/test_jobs.py"
+      - ".github/workflows/build-and-test.yml"
       - "!.coveragerc"
       - "!.gitignore"
 
@@ -61,6 +67,22 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}
         run: |
           uv run --locked --extra dev pytest tests/comfy_cli/command/test_jobs_pid_alive.py -v
+
+      - name: Test Cloud job listing and watch errors
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: >-
+          uv run --locked --extra dev pytest -v
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_not_signed_in_exits_nonzero
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_preflight_exit_is_not_swallowed
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_http_error_is_classified
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_deeply_nested_forbidden_body
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_non_json_200_is_classified
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_invalid_job_data
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_truncated_read
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_session_expired
+          tests/comfy_cli/jobs/test_jobs.py::test_ls_cloud_deeply_nested_response
+          tests/comfy_cli/jobs/test_jobs.py::test_watch_cloud_failure_exits_before_showing_cached_rows
 
       - name: Test model upload and resume
         env:

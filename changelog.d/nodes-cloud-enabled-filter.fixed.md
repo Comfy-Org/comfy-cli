@@ -1,0 +1,1 @@
+- `comfy nodes ls --cloud-enabled` now lists only the nodes Comfy Cloud runs. It filtered nothing before: it listed every node, including the ones Comfy Cloud refuses, and the envelope reported `filter.cloud_disabled: null`. The envelope now reports `false` for `--cloud-enabled`, `true` for `--cloud-disabled` and `null` with neither.

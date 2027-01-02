@@ -18,6 +18,7 @@ live under ``comfy auth`` since they're not cloud-specific.
 
 from __future__ import annotations
 
+import json
 import re
 import urllib.error
 from datetime import datetime, timezone
@@ -412,20 +413,111 @@ def _billing_get_optional(url: str, target, *, timeout: float = 30.0) -> tuple[A
     URL without validation. Note ``JSONDecodeError`` is a ``ValueError``
     subclass, so naming the parent covers it.
     """
+    body, failed, _error = _billing_get_optional_status(url, target, timeout=timeout)
+    return body, failed
+
+
+def _billing_get_optional_status(url: str, target, *, timeout: float = 30.0) -> tuple[Any, bool, Any]:
+    """:func:`_billing_get_optional`, plus the ``HTTPError`` of a refusal.
+
+    The third value is the ``urllib.error.HTTPError`` when the server answered
+    with an HTTP error, and ``None`` on success or when no HTTP answer arrived.
+    The balance read needs it: a 403 there is a role limit or a scope
+    challenge, and a 401 is a dead credential, not an unreachable service.
+    ``http.client.HTTPException`` (for example a truncated chunked body) is a
+    failed read like any other, never an internal error.
+    """
+    import http.client
     import urllib.error
 
     from comfy_cli.http import ResponseTooLarge
 
     try:
-        return _billing_get(url, target, timeout=timeout), False
+        return _billing_get(url, target, timeout=timeout), False, None
+    except urllib.error.HTTPError as exc:
+        return None, True, exc
     except (
-        urllib.error.HTTPError,
         urllib.error.URLError,
         OSError,
         ValueError,
         ResponseTooLarge,
+        http.client.HTTPException,
     ):
-        return None, True
+        return None, True, None
+
+
+# Cloud's session-guard refusal codes (services/ingest authentication) whose
+# repair is known. Matched case-insensitively; any other code gets the default.
+_STATUS_REFUSAL_HINTS = {
+    "sso_required": (
+        "this account signs in only through its organization's single sign-on: run `comfy cloud login` and "
+        "sign in with single sign-on. A personal API key (`COMFY_CLOUD_API_KEY` or a stored key) cannot pass "
+        "this check, so unset or replace it"
+    ),
+    "personal_workspace_disabled": (
+        "your organization does not allow personal workspaces: run `comfy cloud login` and choose the "
+        "organization's workspace"
+    ),
+    "account_outside_organization": (
+        "this account's email is not on a domain of the organization that manages the workspace, so signing in "
+        "again with it will not help and workspace membership cannot admit it; sign in with an account on the "
+        "organization's domain"
+    ),
+}
+
+_STATUS_REFUSAL_DEFAULT_HINT = (
+    "this account cannot use the workspace it is signed in to: ask a workspace owner for access, or run "
+    "`comfy cloud login` and choose a workspace you can use; contact Comfy support if the workspace is blocked"
+)
+
+
+def _status_refusal_hint(server_code: str | None) -> str:
+    """Recovery for a 403 on billing status, by Cloud's refusal code."""
+    return _STATUS_REFUSAL_HINTS.get((server_code or "").lower(), _STATUS_REFUSAL_DEFAULT_HINT)
+
+
+def _refusal_code_and_message(body: str) -> tuple[str | None, str | None]:
+    """``(code, message)`` from a Cloud refusal body, in either shape Cloud sends.
+
+    Cloud's HTTP error handler writes ``{"code": "FORBIDDEN", "message": ...}``;
+    the job routes write ``{"error": {"type": ..., "message": ...}}``. Anything
+    else degrades to ``(None, None)``.
+    """
+    try:
+        parsed = json.loads(body) if body and body.strip() else None
+    except (ValueError, RecursionError):
+        return None, None
+    if not isinstance(parsed, dict):
+        return None, None
+    inner = parsed.get("error")
+    source = inner if isinstance(inner, dict) else parsed
+    code = source.get("code") if isinstance(source.get("code"), str) else source.get("type")
+    message = source.get("message")
+    return (
+        code if isinstance(code, str) and code else None,
+        message.strip()[:300] if isinstance(message, str) and message.strip() else None,
+    )
+
+
+def _balance_withheld_reason(balance_error, target) -> str:
+    """Why a failed balance read published no figure: see ``balance_withheld_reason`` in the schema."""
+    status = getattr(balance_error, "code", None)
+    if status == 401:
+        return "unauthorized"
+    if status != 403:
+        return "unavailable"
+    from comfy_cli.cloud import billing
+    from comfy_cli.command._cloud_errors import insufficient_scope_error, read_unauthorized_body
+
+    scope_body, _ = read_unauthorized_body(balance_error)
+    if insufficient_scope_error(403, scope_body, getattr(balance_error, "headers", None)) is not None:
+        return "scope"
+    # A 403 is how Cloud tells an ordinary member of a team workspace that only
+    # owners and Workspace admins see the balance. Confirm the role limit from
+    # the capabilities read the openapi points to; anything short of that
+    # confirmation stays a plain refusal.
+    capabilities_body, _ = _billing_get_optional(target.url("billing", "capabilities"), target)
+    return "role" if billing.balance_role_limited(capabilities_body) else "refused"
 
 
 @app.command(
@@ -474,18 +566,36 @@ def status_cmd(
         if e.code in (401, 403):
             from comfy_cli.command._cloud_errors import insufficient_scope_error, read_unauthorized_body
 
-            scope_body, _ = read_unauthorized_body(e)
+            scope_body, display_body = read_unauthorized_body(e)
             scope_error = insufficient_scope_error(
                 e.code, scope_body, getattr(e, "headers", None), details={"url": status_url}
             )
             if scope_error is not None:
                 renderer.error(**scope_error)
                 raise typer.Exit(code=1) from e
+            if e.code == 401:
+                from comfy_cli.error_codes import CLOUD_401_HINT
+
+                renderer.error(
+                    code="cloud_unauthorized",
+                    message="Comfy Cloud rejected the credential (HTTP 401).",
+                    hint=CLOUD_401_HINT,
+                    details={"status": 401, "url": status_url},
+                )
+                raise typer.Exit(code=1) from e
+            # Any member of a workspace may read billing status, so a 403 here
+            # is not a role limit: Cloud accepted who the caller is and refused
+            # where or how. Relay Cloud's own reason, and pick the recovery from
+            # it, because some refusals are repaired by a sign-in and some not.
+            server_code, server_message = _refusal_code_and_message(scope_body)
             renderer.error(
                 code="cloud_unauthorized",
-                message=f"Comfy Cloud rejected the credential (HTTP {e.code}).",
-                hint="run `comfy cloud login`",
-                details={"status": e.code, "url": status_url},
+                message=(
+                    "Comfy Cloud accepted the credential but refused the billing status read (HTTP 403)"
+                    + (f": {server_message}" if server_message else ".")
+                ),
+                hint=_status_refusal_hint(server_code),
+                details={"status": 403, "url": status_url, "reason": server_code, "body": display_body},
             )
             raise typer.Exit(code=1) from e
         renderer.error(
@@ -521,7 +631,8 @@ def status_cmd(
         raise typer.Exit(code=1)
 
     # Everything below degrades independently.
-    balance_body, balance_failed = _billing_get_optional(target.url("billing", "balance"), target)
+    balance_body, balance_failed, balance_error = _billing_get_optional_status(target.url("billing", "balance"), target)
+    balance_withheld_reason = _balance_withheld_reason(balance_error, target) if balance_failed else None
     features_body, _ = _billing_get_optional(target.url("features"), target)
     workspace_body, _ = _billing_get_optional(target.url("workspaces", "current"), target)
     plans_body, _ = _billing_get_optional(target.url("billing", "plans"), target)
@@ -555,13 +666,23 @@ def status_cmd(
 
     message: str | None = None
     if unconfirmed:
-        message = billing.unconfirmed_message(manage_url)
+        role = workspace_body.get("role") if isinstance(workspace_body, dict) else None
+        message = billing.unconfirmed_message(manage_url, role=role)
+        if not billing.is_known_non_owner(role):
+            # The subscribe copy carries an attributed link; record that it was
+            # offered so landings can be read against offers.
+            tracking.note_finished(handoff="billing_subscribe")
         if legacy_rail:
             message = f"{message} {billing.LEGACY_RAIL_NOTE}"
     elif balance_failed:
         # A request-level failure, so say that plainly instead of borrowing the
         # mid-migration wording, which would be a claim about the account.
-        message = billing.BALANCE_UNAVAILABLE_NOTE
+        message = {
+            "role": billing.BALANCE_ROLE_LIMIT_NOTE,
+            "refused": billing.BALANCE_REFUSED_NOTE,
+            "scope": billing.BALANCE_SCOPE_NOTE,
+            "unauthorized": billing.BALANCE_UNAUTHORIZED_NOTE,
+        }.get(balance_withheld_reason or "", billing.BALANCE_UNAVAILABLE_NOTE)
         if legacy_rail:
             message = f"{message} {billing.LEGACY_RAIL_NOTE}"
     elif legacy_rail:
@@ -617,6 +738,7 @@ def status_cmd(
         "effective_balance_micros": balance_micros if balance_confirmed else None,
         "currency": "USD",
         "balance_confirmed": balance_confirmed,
+        "balance_withheld_reason": balance_withheld_reason,
         "subscription": {
             "tier": subscription_tier if isinstance(subscription_tier, str) else None,
             "status": subscription_status if isinstance(subscription_status, str) else None,
@@ -856,10 +978,14 @@ RoleOption = Annotated[
 ]
 
 
-def _management_target(renderer):
-    """The signed-in cloud Target with no project selected: these calls name the project in the path."""
+def _management_target(renderer, command: str):
+    """The signed-in cloud Target with no project selected: these calls name the project in the path.
+
+    Sets ``renderer.command`` first, so a refusal's envelope names the subcommand, not the bare group.
+    """
     from comfy_cli.target import resolve_target
 
+    renderer.command = command
     target = resolve_target(where="cloud", with_project=False)
     renderer.where = target.kind
     if not target.auth_token and not target.api_key:
@@ -1040,7 +1166,7 @@ def _dicts(value: Any) -> list[dict]:
 @tracking.track_command("cloud")
 def project_list_cmd():
     renderer = get_renderer()
-    target = _management_target(renderer)
+    target = _management_target(renderer, "cloud project list")
     _, body = _management_call(renderer, target, "list")
     if not isinstance(body, dict) or not isinstance(body.get("projects"), list):
         raise _unexpected_response(renderer, "list")
@@ -1081,7 +1207,7 @@ def project_create_cmd(
     ] = None,
 ):
     renderer = get_renderer()
-    target = _management_target(renderer)
+    target = _management_target(renderer, "cloud project create")
     request: dict[str, str] = {"name": project_name}
     if project_description is not None:
         request["description"] = project_description
@@ -1107,7 +1233,7 @@ def project_create_cmd(
 @tracking.track_command("cloud")
 def project_members_cmd(project_id: ProjectIdArg):
     renderer = get_renderer()
-    target = _management_target(renderer)
+    target = _management_target(renderer, "cloud project members")
     _, body = _management_call(renderer, target, "members", project_id, "members")
     if not isinstance(body, dict) or not isinstance(body.get("members"), list):
         raise _unexpected_response(renderer, "members")
@@ -1136,7 +1262,7 @@ def project_members_cmd(project_id: ProjectIdArg):
 @tracking.track_command("cloud")
 def project_set_role_cmd(project_id: ProjectIdArg, user_id: UserIdArg, role: RoleOption):
     renderer = get_renderer()
-    target = _management_target(renderer)
+    target = _management_target(renderer, "cloud project set-role")
     _, body = _management_call(
         renderer, target, "set-role", project_id, "members", user_id, method="PUT", body={"role": role}
     )
@@ -1160,7 +1286,7 @@ def project_set_role_cmd(project_id: ProjectIdArg, user_id: UserIdArg, role: Rol
 @tracking.track_command("cloud")
 def project_remove_member_cmd(project_id: ProjectIdArg, user_id: UserIdArg):
     renderer = get_renderer()
-    target = _management_target(renderer)
+    target = _management_target(renderer, "cloud project remove-member")
     _management_call(renderer, target, "remove-member", project_id, "members", user_id, method="DELETE")
     if renderer.is_pretty():
         from comfy_cli.output.sanitize import sanitize_markup

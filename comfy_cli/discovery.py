@@ -193,6 +193,9 @@ COMMAND_SCHEMAS: dict[str, str] = {
     "comfy model download-status": "download_status",
     "comfy model download-cancel": "download_status",
     "comfy model downloads": "downloads",
+    # local model files on this machine
+    "comfy model list": "model_list",
+    "comfy model remove": "model_remove",
     # one local model file into the Comfy Cloud model library
     "comfy model upload": "model_upload",
     # partner-model discovery (`comfy generate`'s two read-only sub-actions —
