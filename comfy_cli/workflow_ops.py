@@ -1237,8 +1237,13 @@ def add_node(
     allow_deprecated: bool = False,
     text: str | None = None,
     agent_note: bool = False,
+    path: Any = None,
 ) -> tuple[dict, dict]:
     """Mint one node and apply it.
+
+    ``path`` names a subgraph instance (``"90"``, ``"70:5"`` or ``["70", "5"]``);
+    the node is then added inside that instance's definition and the op carries
+    the resolved instance path. ``None`` adds at the top level.
 
     ``agent_note`` marks an annotation node as written by an agent
     (``properties.agent_note``), so a later turn can tell its own notes from a
@@ -1260,6 +1265,7 @@ def add_node(
     # backend class with that name must not turn an agent's note into an
     # executable node.
     is_note = class_type in AUTHORABLE_VIRTUAL_NODE_TYPES
+    scope = None if path is None else _interior_add_scope(workflow, graph, path)
     m = None if is_note else graph.node(class_type)
     subgraph_template = None
     if is_note:
@@ -1272,6 +1278,11 @@ def add_node(
         if class_type in UI_ONLY_NODE_TYPES:
             raise UnknownNodeType(class_type, ui_only=True)
         subgraph_template = _reusable_subgraph_instance(workflow, class_type)
+        if subgraph_template is not None and scope is not None:
+            raise ValueError(
+                f"{class_type!r} is a subgraph definition; add-node can reuse one at the top level only, "
+                "not inside another subgraph"
+            )
         if subgraph_template is not None:
             if text is not None:
                 raise ValueError("`text` is not valid for a subgraph instance; edit its promoted widgets by name")
@@ -1313,7 +1324,7 @@ def add_node(
         # Layout-aware default: right of the current graph, collision-free.
         # Decided at mint time so the position freezes into the op and replay
         # stays convergent (P1). Existing nodes are never moved.
-        pos = layout.cascade_pos(workflow, size)
+        pos = layout.cascade_pos(workflow if scope is None else scope["definition"], size)
     pos = _coerce_pos(pos)
     if (
         not isinstance(pos, (list, tuple))
@@ -1360,6 +1371,7 @@ def add_node(
         class_type=class_type,
         pos=node["pos"],
         node=node,
+        **({"path": list(scope["path"])} if scope is not None else {}),
         **({"subgraph_reuse": subgraph_reuse} if subgraph_reuse is not None else {}),
         **({"mode": mode} if mode else {}),
         **({"title": title} if title is not None else {}),
@@ -2749,6 +2761,45 @@ def _interior_delete_scope(workflow: dict, node_id: Any) -> dict | None:
     }
 
 
+def _interior_add_scope(workflow: dict, graph, path: Any) -> dict:
+    """Resolve the subgraph instance an ``add_node`` ``path`` names.
+
+    Accepts an execution ID (``70``, ``"70:5"``) or its segments (``["70", "5"]``).
+    The head may be a template id, as for every other node target. Returns the
+    resolved instance path and its definition. Every failure raises: falling
+    back to the top level would put the node somewhere the caller did not ask.
+    """
+    from comfy_cli.cql import engine as _engine
+
+    def is_id(value: Any) -> bool:
+        return isinstance(value, (int, str)) and not isinstance(value, bool) and str(value).strip() != ""
+
+    if isinstance(path, (list, tuple)) and path and all(is_id(segment) for segment in path):
+        segments = [str(segment) for segment in path]
+    elif is_id(path):
+        target = str(_template_id(workflow, path, graph))
+        _refuse_ambiguous(workflow, target)
+        segments = node_address.split_node_address(workflow, target)
+    else:
+        raise ValueError(f'`path` must name a subgraph instance by id, for example "90" or ["70", "5"], got {path!r}')
+    segments[0] = str(_template_id(workflow, segments[0], graph))
+    address = node_address.format_execution_id(segments)
+    host = _navigate_subgraph_path(workflow, segments)
+    definition = _engine._subgraph_defs_by_id(workflow).get(str(host.get("type", "")))
+    if definition is None:
+        raise ValueError(
+            f"node {address} is a {host.get('type')!r} node, not a subgraph; nothing can be added inside it"
+        )
+    instances = _definition_instance_count(workflow, str(host.get("type", "")))
+    if instances > 1:
+        raise ValueError(
+            f"subgraph {address} shares its definition {definition.get('id')} with {instances} instances, "
+            f"so a node added inside it would appear in all {instances} at once — add-node refuses that; "
+            "edit a single-instance copy (unpack or duplicate the subgraph in the editor)"
+        )
+    return {"path": segments, "definition": definition}
+
+
 def _definition_instance_count(workflow: dict, def_id: str) -> int:
     """How many live instances of definition ``def_id`` the workflow holds.
 
@@ -4017,10 +4068,12 @@ def apply_specs(
             # wrap it so the batch/recipe caller learns WHICH spec and op are malformed.
             try:
                 if kind == "add_node":
-                    if "path" in spec:
+                    # Present but null is a malformed destination, not "top level":
+                    # the caller meant to name a subgraph.
+                    if "path" in spec and spec["path"] is None:
                         raise ValueError(
-                            f"spec #{i} (add_node): `path` is unsupported. The CLI can only add nodes at the top level. "
-                            "To add a node inside a subgraph, use the ComfyUI editor."
+                            f"spec #{i} (add_node): `path` must name a subgraph instance, got null; "
+                            "omit the key to add at the top level"
                         )
                     # `add_node(text=None)` means "omitted" (empty note). A recipe that
                     # spells out `"text": null` is malformed, not shorthand for "" — the
@@ -4049,6 +4102,7 @@ def apply_specs(
                         allow_deprecated=bool(spec.get("allow_deprecated")),
                         text=spec.get("text"),
                         agent_note=_agent_note_flag(spec, i),
+                        path=spec.get("path"),
                     )
                     alias = spec.get("as")
                     if alias:
@@ -4058,7 +4112,13 @@ def apply_specs(
                         # fail loudly instead.
                         if alias in aliases:
                             raise ValueError(f"spec #{i}: alias {alias!r} is already defined by an earlier spec")
-                        aliases[alias] = op["node_id"]
+                        # An interior node is addressed through its instance, so the
+                        # alias works in a later connect/set_widget/delete_node.
+                        aliases[alias] = (
+                            node_address.format_execution_id([*op["path"], op["node_id"]])
+                            if op.get("path")
+                            else op["node_id"]
+                        )
                 elif kind == "connect":
                     fn, fs = _split_ref_slot(spec["from"], aliases)
                     tn, ts = _split_ref_slot(spec["to"], aliases)
@@ -4429,7 +4489,32 @@ def _retry_deferred_widget_ops(workflow: dict, graph) -> None:
         workflow.pop("_deferred_widget_ops", None)
 
 
+def _apply_interior_add_node(workflow: dict, op: dict) -> None:
+    """Apply a path-scoped add inside one single-instance definition."""
+    from comfy_cli.cql import engine as _engine
+
+    try:
+        host = _navigate_subgraph_path(workflow, [str(seg) for seg in op["path"]])
+    except ValueError:
+        return  # instance concurrently deleted => delete wins
+    def_id = str(host.get("type", ""))
+    definition = _engine._subgraph_defs_by_id(workflow).get(def_id)
+    if definition is None or _definition_instance_count(workflow, def_id) > 1:
+        return
+    if not isinstance(definition.get("nodes"), list):
+        definition["nodes"] = []
+    nodes = definition["nodes"]
+    if any(isinstance(n, dict) and str(n.get("id")) == str(op["node_id"]) for n in nodes):
+        return
+    nodes.append(copy.deepcopy(op["node"]))
+    if isinstance(definition.get("node_order"), list):
+        definition["node_order"] = [*definition["node_order"], op["node_id"]]
+
+
 def _apply_add_node(workflow: dict, op: dict) -> None:
+    if op.get("path"):
+        _apply_interior_add_node(workflow, op)
+        return
     # Node identity is compared as a STRING everywhere in the apply path
     # (amendment v1.2): ids are legitimately either JSON type, and an exact
     # ``==`` made ``7`` and ``"7"`` two different nodes.

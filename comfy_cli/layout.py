@@ -600,6 +600,8 @@ def assign_positions(workflow: dict, graph, specs: list, *, unknown_size_resolve
     for i, spec in enumerate(out):
         if not (isinstance(spec, dict) and spec.get("op") == "add_node"):
             continue
+        if "path" in spec:
+            continue  # placed inside its subgraph at mint time, not on this canvas
         class_type = spec.get("class_type")
         # Name decides before the catalog (mirrors workflow_ops.add_node): a
         # backend class that happens to be called "Note" still sizes as a note.

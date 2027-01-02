@@ -1,1 +1,0 @@
-- `comfy workflow apply` and `foreach` now reject an `add_node` spec with a `path` key. Previously the CLI ignored the path and added the node at the top level, even when the caller specified a subgraph.

@@ -565,11 +565,13 @@ comfy --json download --out-dir ./out < run.json                      # pull the
   in place.
 - **`delete-node` ≠ `delete`:** `delete-node` removes a *node from the graph file*;
   `comfy workflow delete` deletes a *saved workflow from Comfy Cloud*. Do not confuse them.
-- `add-node` operates on **top-level** nodes only. `connect` (between two
-  nodes of the same subgraph) and `delete-node`/`delete-nodes` also accept the
-  interior addresses `workflow print` shows (e.g. `70:22`), but only inside a
-  subgraph definition used by a single instance; a shared definition is
-  refused rather than edited in every instance. `set-widget` additionally
+- `add-node --path 70` (batch: `"path": "70"`) adds the node **inside** subgraph
+  instance `70`; without it the node lands at the top level. Address the new
+  node as `70:<node_id>`, or by its `as` alias in the same batch. `connect`
+  (between two nodes of the same subgraph) and `delete-node`/`delete-nodes` also
+  accept the interior addresses `workflow print` shows (e.g. `70:22`). All of
+  them need a subgraph definition used by a single instance; a shared definition
+  is refused rather than edited in every instance. `set-widget` additionally
   resolves values **inside a subgraph** directly — use the flat promoted
   address `slots` advertises (e.g. `57.text`) or the nested form
   (`57:27.text`); no decompose needed.
