@@ -176,8 +176,8 @@ class TestLocalSnapshotGroupedOutputs:
             "12": {"videos": [{"filename": "v.mp4", "subfolder": "", "type": "output"}]},
         },
     }
-    URL_A = "http://h:8188/view?filename=a.png&subfolder=&type=output"
-    URL_V = "http://h:8188/view?filename=v.mp4&subfolder=&type=output"
+    URL_A = "http://h:8188/api/view?filename=a.png&subfolder=&type=output"
+    URL_V = "http://h:8188/api/view?filename=v.mp4&subfolder=&type=output"
 
     def _patch_history(self, monkeypatch, prompt_id):
         def fake_get(url, timeout=10.0):
@@ -263,7 +263,7 @@ class TestLocalSnapshotTextOutputs:
         # Full, untruncated strings grouped by producing node.
         assert snap["text_outputs"] == {"7": ["a detailed image description that stays untruncated"]}
         # Existing media keys are byte-identical to before — additive only.
-        assert snap["outputs"] == ["http://h:8188/view?filename=a.png&subfolder=&type=output"]
+        assert snap["outputs"] == ["http://h:8188/api/view?filename=a.png&subfolder=&type=output"]
 
     def test_history_snapshot_without_text_emits_empty(self, monkeypatch):
         body = {
@@ -415,7 +415,7 @@ def test_jobs_status_server_down_terminal_state_emits_ok_envelope(monkeypatch: p
     monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: False)
     st = jobs_state.new(prompt_id="done-run", client_id="c", workflow="/tmp/wf.json", where="local")
     st.status = "completed"
-    st.outputs = ["http://127.0.0.1:8188/view?filename=out.png"]
+    st.outputs = ["http://127.0.0.1:8188/api/view?filename=out.png"]
     jobs_state.write(st)
 
     result = _invoke_status("done-run", "--host", "127.0.0.1", "--port", "65431")
@@ -427,7 +427,7 @@ def test_jobs_status_server_down_terminal_state_emits_ok_envelope(monkeypatch: p
     assert data["status"] == "completed"
     assert data["server_running"] is False
     assert data["source"] == "state_file"
-    assert data["outputs"] == ["http://127.0.0.1:8188/view?filename=out.png"]
+    assert data["outputs"] == ["http://127.0.0.1:8188/api/view?filename=out.png"]
     assert data["error"] is None
     assert data["workflow"] == "/tmp/wf.json"
     assert data["submitted_at"] == st.submitted_at
@@ -576,14 +576,14 @@ class TestStatusServerUpNoRecord:
         self._server_up_with_no_record(monkeypatch)
         st = jobs_state.new(prompt_id="pruned-run", client_id="c", workflow="/tmp/wf.json", where="local")
         st.status = "completed"
-        st.outputs = ["http://127.0.0.1:8188/view?filename=out.png"]
+        st.outputs = ["http://127.0.0.1:8188/api/view?filename=out.png"]
         jobs_state.write(st)
 
         result = _invoke_status("pruned-run", "--host", "127.0.0.1", "--port", "8188")
         assert result.exit_code == 0, result.output
         data = _last_json(result.stdout)["data"]
         assert data["status"] == "completed"
-        assert data["outputs"] == ["http://127.0.0.1:8188/view?filename=out.png"]
+        assert data["outputs"] == ["http://127.0.0.1:8188/api/view?filename=out.png"]
         assert data["error"] is None
         assert data["source"] == "state_file"
         assert data["server_running"] is True
@@ -730,7 +730,7 @@ class TestStatusServerUpNoRecord:
         self._server_up_with_no_record(monkeypatch)
         st = jobs_state.new(prompt_id="a_b", client_id="c", workflow="/tmp/wf.json", where="local")
         st.status = "completed"
-        st.outputs = ["http://127.0.0.1:8188/view?filename=ab.png"]
+        st.outputs = ["http://127.0.0.1:8188/api/view?filename=ab.png"]
         jobs_state.write(st)
 
         result = _invoke_status("a/b", "--host", "127.0.0.1", "--port", "8188")
@@ -822,7 +822,7 @@ class TestStatusServerUpNoRecord:
             port=8188,
         )
         st.status = "completed"
-        st.outputs = ["http://192.168.1.50:8188/view?filename=remote.png"]
+        st.outputs = ["http://192.168.1.50:8188/api/view?filename=remote.png"]
         jobs_state.write(st)
 
         result = _invoke_status("remote-run", "--host", "127.0.0.1", "--port", "8188")
@@ -4805,7 +4805,7 @@ def test_watch_executed_collects_output_urls_with_host_port():
     }
     jobs_mod._watch_executed(st, data)
     assert st.completed_nodes == {"9"}
-    assert st.outputs == ["http://127.0.0.1:8188/view?filename=out.png&subfolder=&type=output"]
+    assert st.outputs == ["http://127.0.0.1:8188/api/view?filename=out.png&subfolder=&type=output"]
     assert ("output", {"url": st.outputs[0], "prompt_id": "pid"}) in r.events
     assert ("executed", {"node": "9", "prompt_id": "pid"}) in r.events
 
@@ -5191,7 +5191,7 @@ def test_watch_live_completion_copies_snapshot_note_without_replacing_stream_pay
     assert result.exit_code == 0, result.output
     payload = lines[-1]["data"]
     assert payload["note"] == note
-    assert payload["outputs"] == ["http://127.0.0.1:8188/view?filename=preview.png&subfolder=&type=output"]
+    assert payload["outputs"] == ["http://127.0.0.1:8188/api/view?filename=preview.png&subfolder=&type=output"]
     assert payload["completed_nodes"] == ["7"]
     assert payload["attached"] is True and payload["client_id"] == "cid-sub"
     assert "clientId=cid-sub" in ws.url
@@ -5643,7 +5643,7 @@ def test_probe_classifies_failures_without_inventing_a_death(monkeypatch, exc, e
     assert job_watcher._probe_local_server("127.0.0.1", 8188) == expected
     # ...and the probe stays cheap: the unbounded /history body grows without
     # limit on a long-lived server, which would time the probe out by itself.
-    assert urls == ["http://127.0.0.1:8188/history?max_items=1"]
+    assert urls == ["http://127.0.0.1:8188/api/history?max_items=1"]
 
 
 @pytest.mark.parametrize("status, expected", [(200, "alive"), (404, "unresponsive"), (500, "unresponsive")])
@@ -5874,7 +5874,7 @@ def test_http_get_json_reads_with_a_cap_not_unbounded(monkeypatch: pytest.Monkey
     resp = _CapRecordingResp(b'{"queue_running": []}')
     monkeypatch.setattr(http_mod._PLAIN_OPENER, "open", lambda req, timeout=None: resp)
 
-    assert jobs_mod._http_get_json("http://127.0.0.1:8188/queue") == {"queue_running": []}
+    assert jobs_mod._http_get_json("http://127.0.0.1:8188/api/queue") == {"queue_running": []}
     # One byte past the cap, so a body that exactly fills it is still complete.
     assert resp.requested == [http_mod.MAX_RESPONSE_BYTES + 1]
 
@@ -5894,8 +5894,8 @@ def test_http_get_json_oversize_body_is_a_runtime_error_not_a_truncated_parse(mo
     )
 
     with pytest.raises(RuntimeError) as exc_info:
-        jobs_mod._http_get_json("http://127.0.0.1:8188/history")
-    assert "http://127.0.0.1:8188/history" in str(exc_info.value)
+        jobs_mod._http_get_json("http://127.0.0.1:8188/api/history")
+    assert "http://127.0.0.1:8188/api/history" in str(exc_info.value)
 
 
 @pytest.mark.parametrize(
@@ -5926,8 +5926,8 @@ def test_http_get_json_turns_a_hangup_into_the_one_failure_family(monkeypatch: p
     monkeypatch.setattr(http_mod._PLAIN_OPENER, "open", boom)
 
     with pytest.raises(RuntimeError) as exc_info:
-        jobs_mod._http_get_json("http://127.0.0.1:8188/queue")
-    assert "http://127.0.0.1:8188/queue" in str(exc_info.value)
+        jobs_mod._http_get_json("http://127.0.0.1:8188/api/queue")
+    assert "http://127.0.0.1:8188/api/queue" in str(exc_info.value)
 
 
 def test_watch_polls_when_a_hangup_hides_the_borrowed_marker(monkeypatch: pytest.MonkeyPatch):
@@ -5982,13 +5982,13 @@ def test_state_file_payload_carries_the_grouped_output_keys(monkeypatch: pytest.
     monkeypatch.setattr(jobs_mod, "check_comfy_server_running", lambda port, host: False)
     st = jobs_state.new(prompt_id="shape-run", client_id="c", workflow="/tmp/wf.json", where="local")
     st.status = "completed"
-    st.outputs = ["http://127.0.0.1:8188/view?filename=out.png"]
+    st.outputs = ["http://127.0.0.1:8188/api/view?filename=out.png"]
     jobs_state.write(st)
 
     result = _invoke_status("shape-run", "--host", "127.0.0.1", "--port", "65431")
     assert result.exit_code == 0, result.output
     data = _last_json(result.stdout)["data"]
-    assert data["outputs"] == ["http://127.0.0.1:8188/view?filename=out.png"]
+    assert data["outputs"] == ["http://127.0.0.1:8188/api/view?filename=out.png"]
     assert data["outputs_by_node"] == {}
     assert data["outputs_by_item"] == {}
     assert data["workflow_size"] is None
@@ -6554,7 +6554,7 @@ class TestALiveFailureWithoutATracebackIsRedacted:
 # (https://github.com/Comfy-Org/comfy-cli/issues/1258)
 # ---------------------------------------------------------------------------
 
-_DONE_OUTPUTS = [{"filename": "out.png", "url": "http://127.0.0.1:8188/view?filename=out.png"}]
+_DONE_OUTPUTS = [{"filename": "out.png", "url": "http://127.0.0.1:8188/api/view?filename=out.png"}]
 
 
 def _completed_snapshot(h, p, pid):

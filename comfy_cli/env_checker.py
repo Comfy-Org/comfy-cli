@@ -119,7 +119,7 @@ def check_comfy_server_running(port=8188, host="localhost", timeout: float = 5.0
 
     try:
         base = f"http://{_bracket_host(host)}:{port}" if plain else local_base_url(host, port)
-        url = f"{base}/history"
+        url = f"{base}/api/history"
         # A plain probe asks about a port on this machine, not the configured proxy,
         # so the proxy's headers are not sent there.
         headers = {} if plain else local_headers_for(url)

@@ -61,7 +61,7 @@ class TestCheckComfyServerRunning:
     def test_custom_port_and_host(self, mock_probe):
         check_comfy_server_running(port=9999, host="0.0.0.0")
         mock_probe.assert_called_once()
-        assert mock_probe.call_args.args == ("http://0.0.0.0:9999/history",)
+        assert mock_probe.call_args.args == ("http://0.0.0.0:9999/api/history",)
         # Pin the default timeout — a silent change to this value would
         # alter user-visible "is the server up?" behaviour on slow hosts.
         assert mock_probe.call_args.kwargs["timeout"] == 5.0
@@ -73,12 +73,12 @@ class TestCheckComfyServerRunning:
         # the port free.
         monkeypatch.setenv("COMFY_LOCAL_URL", "https://localhost/comfyui")
         check_comfy_server_running(8188, plain=True)
-        assert mock_probe.call_args.args == ("http://localhost:8188/history",)
+        assert mock_probe.call_args.args == ("http://localhost:8188/api/history",)
         check_comfy_server_running(8188, host="::1", plain=True)
-        assert mock_probe.call_args.args == ("http://[::1]:8188/history",)
+        assert mock_probe.call_args.args == ("http://[::1]:8188/api/history",)
         # Without `plain`, the env address keeps its scheme and prefix.
         check_comfy_server_running(443, host="localhost")
-        assert mock_probe.call_args.args == ("https://localhost:443/comfyui/history",)
+        assert mock_probe.call_args.args == ("https://localhost:443/comfyui/api/history",)
 
     @patch(_PROBE, return_value=200)
     def test_plain_probe_does_not_send_proxy_headers(self, mock_probe, monkeypatch):
@@ -101,14 +101,14 @@ class TestCheckComfyServerRunning:
         # A bare IPv6 literal must be bracketed or the probe URL is malformed
         # (``http://::1:8189/history``) and the server always reads as "down".
         check_comfy_server_running(port=8189, host="::1")
-        assert mock_probe.call_args.args == ("http://[::1]:8189/history",)
+        assert mock_probe.call_args.args == ("http://[::1]:8189/api/history",)
 
     @patch(_PROBE, return_value=200)
     def test_already_bracketed_ipv6_host_is_not_double_bracketed(self, mock_probe):
         # Callers that pre-bracket (e.g. host_port.resolve_host_port) must not
         # yield ``http://[[::1]]:8189``.
         check_comfy_server_running(port=8189, host="[::1]")
-        assert mock_probe.call_args.args == ("http://[::1]:8189/history",)
+        assert mock_probe.call_args.args == ("http://[::1]:8189/api/history",)
 
 
 class TestEnvChecker:

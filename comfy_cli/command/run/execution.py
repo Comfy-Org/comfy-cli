@@ -291,7 +291,7 @@ class WorkflowExecution:
             data["extra_data"][jobs_state.BORROWED_CLIENT_ID_KEY] = True
         else:
             data["extra_data"].pop(jobs_state.BORROWED_CLIENT_ID_KEY, None)
-        req = request.Request(f"{self._base_url()}/prompt", json.dumps(data).encode("utf-8"))
+        req = request.Request(f"{self._base_url()}/api/prompt", json.dumps(data).encode("utf-8"))
         req.add_header("Comfy-Usage-Source", "comfy-cli")
         if "://" not in self.host:
             from comfy_cli.local_address import add_local_headers
@@ -515,7 +515,7 @@ class WorkflowExecution:
 
     def _view_url(self, filename: str, subfolder: str, file_type: str) -> str:
         params = {"filename": filename, "subfolder": subfolder, "type": file_type}
-        return f"{self._base_url()}/view?{urllib.parse.urlencode(params)}"
+        return f"{self._base_url()}/api/view?{urllib.parse.urlencode(params)}"
 
     def _base_url(self) -> str:
         if "://" in self.host:

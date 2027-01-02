@@ -300,7 +300,7 @@ class TestProbeSystemStats:
 
         with patch.object(stop_port, "_open_url", side_effect=_fake_open):
             stop_port.probe_system_stats(8188, host="[::1]")
-        assert seen == ["http://[::1]:8188/system_stats"]
+        assert seen == ["http://[::1]:8188/api/system_stats"]
 
     def test_connection_refused_is_not_answered(self):
         with patch.object(stop_port, "_open_url", side_effect=urllib.error.URLError("refused")):

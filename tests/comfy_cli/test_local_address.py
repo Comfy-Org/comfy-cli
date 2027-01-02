@@ -260,7 +260,7 @@ def test_local_target_carries_https_and_prefix(monkeypatch):
     with patch("comfy_cli.local_address.resolve_local_host_port", return_value=("proxy.test", 8443)):
         t = local_target()
     assert t.base_url == "https://proxy.test:8443/comfyui"
-    assert t.url("history") == "https://proxy.test:8443/comfyui/history"
+    assert t.url("history") == "https://proxy.test:8443/comfyui/api/history"
 
 
 def test_parse_local_url_rejects_control_chars_in_path():
@@ -503,9 +503,9 @@ def test_run_execution_urls_follow_the_env_scheme_and_prefix(monkeypatch):
     ex = WorkflowExecution.__new__(WorkflowExecution)
     ex.host, ex.port = "proxy.test", 8443
     assert ex._base_url() == "https://proxy.test:8443/comfyui"
-    assert ex._view_url("a.png", "", "output").startswith("https://proxy.test:8443/comfyui/view?")
+    assert ex._view_url("a.png", "", "output").startswith("https://proxy.test:8443/comfyui/api/view?")
     ex.host, ex.port = "127.0.0.1", 8188  # a --host elsewhere is unchanged
-    assert ex._view_url("a.png", "", "output").startswith("http://127.0.0.1:8188/view?")
+    assert ex._view_url("a.png", "", "output").startswith("http://127.0.0.1:8188/api/view?")
 
 
 def test_run_websocket_follows_the_env_scheme_and_prefix(monkeypatch):
@@ -529,7 +529,7 @@ def test_server_probe_follows_the_env_scheme_and_prefix(monkeypatch):
     monkeypatch.setenv(ENV_LOCAL_URL, "https://proxy.test:8443/comfyui")
     with patch("comfy_cli.http.local_probe_status", return_value=200) as probe:
         assert check_comfy_server_running(8443, "proxy.test") is True
-    assert probe.call_args[0][0] == "https://proxy.test:8443/comfyui/history"
+    assert probe.call_args[0][0] == "https://proxy.test:8443/comfyui/api/history"
 
 
 def test_resolve_invalid_env_warning_omits_query_and_fragment(capsys):

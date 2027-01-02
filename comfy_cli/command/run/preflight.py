@@ -66,7 +66,7 @@ def fetch_object_info(host, port, timeout):
     renderer = get_renderer()
     from comfy_cli.local_address import add_local_headers, local_base_url, local_headers
 
-    url = f"{local_base_url(host, port)}/object_info"
+    url = f"{local_base_url(host, port)}/api/object_info"
     # A bare URL unless COMFY_LOCAL_HEADERS adds something to send.
     target = add_local_headers(urllib.request.Request(url)) if local_headers() else url
     try:

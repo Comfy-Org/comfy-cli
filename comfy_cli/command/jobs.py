@@ -633,7 +633,7 @@ def _gather_jobs(host: str, port: int, *, limit: int) -> list[JobRow]:
     """Pull running + pending + recent history; merge into a single ordered list."""
     rows: list[JobRow] = []
     try:
-        queue = _http_get_json(f"{local_base_url(host, port)}/queue")
+        queue = _http_get_json(f"{local_base_url(host, port)}/api/queue")
     except RuntimeError:
         queue = {"queue_running": [], "queue_pending": []}
 
@@ -663,7 +663,7 @@ def _gather_jobs(host: str, port: int, *, limit: int) -> list[JobRow]:
         )
 
     try:
-        history = _http_get_json(f"{local_base_url(host, port)}/history")
+        history = _http_get_json(f"{local_base_url(host, port)}/api/history")
     except RuntimeError:
         history = {}
     if not isinstance(history, dict):
@@ -1658,8 +1658,8 @@ def _server_confirms_no_record(host: str, port: int, prompt_id: str, *, deadline
         return _http_get_json(url, timeout=min(10.0, remaining), deadline=deadline)
 
     try:
-        q = get_json(f"{local_base_url(host, port)}/queue")
-        hist = get_json(f"{local_base_url(host, port)}/history/{urllib.parse.quote(prompt_id, safe='')}")
+        q = get_json(f"{local_base_url(host, port)}/api/queue")
+        hist = get_json(f"{local_base_url(host, port)}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
     except RuntimeError:
         return False
     return _responses_confirm_absence(q, hist, prompt_id)
@@ -1854,7 +1854,7 @@ def _snapshot(
 
     # First: is it in the queue?
     try:
-        q = get_json(f"{local_base_url(host, port)}/queue")
+        q = get_json(f"{local_base_url(host, port)}/api/queue")
     except RuntimeError:
         q = {}
     for state, key in (("running", "queue_running"), ("pending", "queue_pending")):
@@ -1878,7 +1878,7 @@ def _snapshot(
 
     # Then: history.
     try:
-        h = get_json(f"{local_base_url(host, port)}/history/{urllib.parse.quote(prompt_id, safe='')}")
+        h = get_json(f"{local_base_url(host, port)}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
     except RuntimeError:
         return inconclusive
     if not isinstance(h, dict) or prompt_id not in h:
@@ -1905,7 +1905,7 @@ def _snapshot(
     node_outputs: list[dict] = []
     for entry in extract_output_entries(body):
         q = urllib.parse.urlencode({k: entry[k] for k in ("filename", "subfolder", "type")})
-        node_outputs.append({**entry, "url": f"{local_base_url(host, port)}/view?{q}"})
+        node_outputs.append({**entry, "url": f"{local_base_url(host, port)}/api/view?{q}"})
     output_urls = [o["url"] for o in node_outputs]
     # The compose item_map (foreach item -> node ids) lives on the job state
     # file, written at submit time by `comfy run`.
@@ -2571,7 +2571,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
     # 1. Existence probe, BEFORE mutating anything — the queue delete in step 2
     #    would erase the only evidence that a pending prompt ever existed.
     try:
-        queue = _http_get_json(f"{base}/queue")
+        queue = _http_get_json(f"{base}/api/queue")
         queue_reachable_pre = True
     except RuntimeError:
         queue = {}
@@ -2593,7 +2593,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
         # id into the path so a hostile value can't escape the segment — same
         # defense in depth as the cloud path.
         try:
-            history = _http_get_json(f"{base}/history/{urllib.parse.quote(prompt_id, safe='')}")
+            history = _http_get_json(f"{base}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
             found = isinstance(history, dict) and bool(history)
         except RuntimeError:
             # Unreachable is not "absent" — absence of evidence isn't evidence
@@ -2612,7 +2612,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
     # 2. Remove from the pending queue (no-op if not pending).
     queue_body = json.dumps({"delete": [prompt_id]}).encode("utf-8")
     queue_req = urllib.request.Request(
-        f"{base}/queue", data=queue_body, method="POST", headers={"Content-Type": "application/json"}
+        f"{base}/api/queue", data=queue_body, method="POST", headers={"Content-Type": "application/json"}
     )
     queue_ok = True
     try:
@@ -2632,7 +2632,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
     #    (missing it = silent cancel failure) or a different prompt can take
     #    over the running slot (interrupting it = cancelling A instead of B).
     try:
-        queue_now = _http_get_json(f"{base}/queue")
+        queue_now = _http_get_json(f"{base}/api/queue")
         queue_reachable = True
         if not isinstance(queue_now, dict):
             queue_now = {}
@@ -2646,7 +2646,7 @@ def _local_cancel(prompt_id: str, host: str, port: int) -> None:
 
     interrupt_ok = True
     if is_running:
-        interrupt_req = urllib.request.Request(f"{base}/interrupt", method="POST")
+        interrupt_req = urllib.request.Request(f"{base}/api/interrupt", method="POST")
         try:
             with plain_urlopen(add_local_headers(interrupt_req), timeout=10) as resp:
                 _ = resp.read()
@@ -2921,7 +2921,7 @@ def _submitted_extra_data(host: str, port: int, prompt_id: str) -> _SubmittedRec
     treating a body that merely failed to mention the prompt as a conclusive
     absence, which is the very inference this exists to refuse.
     """
-    queue = _get_json_object(f"{local_base_url(host, port)}/queue")
+    queue = _get_json_object(f"{local_base_url(host, port)}/api/queue")
     sections = [queue.get(key) for key in ("queue_running", "queue_pending")]
     # Both, not either: a borrowed run sitting in the section we could not walk
     # would be missing from the census without the census knowing it.
@@ -2947,7 +2947,7 @@ def _submitted_extra_data(host: str, port: int, prompt_id: str) -> _SubmittedRec
     if hit is not None:
         return _SubmittedRecord(hit[0], hit[1], frozenset(borrowed), queue_read)
 
-    history = _get_json_object(f"{local_base_url(host, port)}/history/{urllib.parse.quote(prompt_id, safe='')}")
+    history = _get_json_object(f"{local_base_url(host, port)}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
     body = history.get(prompt_id)
     prompt = body.get("prompt") if isinstance(body, dict) else None
     if isinstance(prompt, list) and len(prompt) > 3 and isinstance(prompt[3], dict):
@@ -3047,7 +3047,7 @@ def _history_completed_nodes(host: str, port: int, prompt_id: str) -> set[str]:
     """
     nodes: set[str] = set()
     try:
-        h = _http_get_json(f"{local_base_url(host, port)}/history/{urllib.parse.quote(prompt_id, safe='')}")
+        h = _http_get_json(f"{local_base_url(host, port)}/api/history/{urllib.parse.quote(prompt_id, safe='')}")
     except RuntimeError:
         return nodes
     body = h.get(prompt_id) if isinstance(h, dict) else None
@@ -3224,7 +3224,7 @@ def _watch_executed(state: _WatchState, data: dict[str, Any]) -> None:
         for item in output.get(key) or []:
             if isinstance(item, dict) and "filename" in item:
                 q = urllib.parse.urlencode({k: item[k] for k in ("filename", "subfolder", "type") if k in item})
-                url = f"{local_base_url(state.host, state.port)}/view?{q}"
+                url = f"{local_base_url(state.host, state.port)}/api/view?{q}"
                 state.outputs.append(url)
                 if renderer.is_pretty():
                     renderer.console().print(f"[bold green]✓[/bold green] output: [cyan]{url}[/cyan]")

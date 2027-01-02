@@ -339,7 +339,7 @@ def _probe_local_server(host: str, port: int) -> str:
         # ``host`` arrives already bracketed from _resolve_watch_target.
         from comfy_cli.local_address import local_base_url, local_headers_for
 
-        url = f"{local_base_url(host, port)}/history?max_items=1"
+        url = f"{local_base_url(host, port)}/api/history?max_items=1"
         headers = local_headers_for(url)
         # Same opener and trust store as the /history and /queue reads the
         # watcher polls with, so a CA those calls trust never reads as a probe

@@ -136,7 +136,7 @@ def test_preflight_object_info_sends_the_headers(monkeypatch):
     with patch.object(preflight, "plain_urlopen", return_value=resp) as op:
         preflight.fetch_object_info("127.0.0.1", 8188, 5)
     req = op.call_args[0][0]
-    assert req.full_url == "http://127.0.0.1:8188/object_info"
+    assert req.full_url == "http://127.0.0.1:8188/api/object_info"
     assert req.get_header("X-api-key") == "k"
 
 
@@ -420,7 +420,7 @@ def test_probe_without_headers_keeps_following_redirects(monkeypatch):
     ):
         assert env_checker.check_comfy_server_running(8188, "127.0.0.1")
     no_redirect.assert_not_called()
-    assert plain.call_args.args[0].full_url == "http://127.0.0.1:8188/history"
+    assert plain.call_args.args[0].full_url == "http://127.0.0.1:8188/api/history"
 
 
 def test_refused_redirect_reads_as_its_status(monkeypatch):
