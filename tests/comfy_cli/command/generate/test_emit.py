@@ -313,7 +313,9 @@ EMIT_REFUSED_FLAGS = {
         "voice_list",
         "watermark_info",
     ],
-    "nano-banana": [],
+    # `model`: an explicit value the emitted node's combo does not offer
+    # used to fall back to the alias default silently; it is refused now.
+    "nano-banana": ["model"],
     "seedance": ["fps", "return_last_frame"],
 }
 
@@ -329,7 +331,13 @@ def test_emit_refused_flags_per_alias(model):
         try:
             emit.build_workflow(model, values)
         except emit.EmitError as e:
-            assert f"--{flag.name}" in str(e)
+            if flag.name == "model":
+                # the model-value guard refuses a value the emitted node's
+                # combo does not offer: its message names the value and the
+                # emittable set, not the flag spelling
+                assert "gemini-2.5-flash-image" in str(e)
+            else:
+                assert f"--{flag.name}" in str(e)
             refused.append(flag.name)
     assert sorted(refused) == EMIT_REFUSED_FLAGS.get(model)
 

@@ -113,3 +113,32 @@ def test_unknown_model_suggests_nothing():
     with pytest.raises(emit.UnsupportedModelError) as ei:
         emit.build_workflow("no-such-model", {"prompt": "x"})
     assert ei.value.suggested == []
+
+
+def test_an_unemittable_model_value_is_refused_not_silently_substituted():
+    """The CLI enum accepts gemini-3-pro-image and gemini-3.1-flash-image, but
+    the recorded partner catalog offers neither on the Gemini image nodes - the
+    emitted workflow used to fall back to the alias default (gemini-2.5-flash-image),
+    so it silently ran a different model than the request named. It now refuses
+    with the emittable set."""
+    with pytest.raises(emit.UnsupportedModelError) as exc:
+        emit.build_workflow("nano-banana", {"prompt": "a fox", "model": "gemini-3-pro-image"})
+    message = str(exc.value)
+    assert "gemini-3-pro-image" in message
+    assert "gemini-2.5-flash-image" in message and "gemini-3-pro-image-preview" in message
+    assert exc.value.supported == ["gemini-2.5-flash-image", "gemini-3-pro-image-preview"]
+
+
+def test_an_emittable_model_value_still_emits_its_own_node():
+    """The variant key keeps routing to GeminiImage2Node - the guard must not
+    refuse a value the catalog does offer."""
+    wf = emit.build_workflow("nano-banana", {"prompt": "a fox", "model": "gemini-3-pro-image-preview"})
+    assert wf["1"]["class_type"] == "GeminiImage2Node"
+    assert wf["1"]["inputs"]["model"] == "gemini-3-pro-image-preview"
+
+
+def test_an_open_combo_node_takes_any_model_id():
+    """The partner API nodes (ByteDance here) take an open model id: no enum is
+    recorded, so the request's value passes through as before."""
+    wf = emit.build_workflow("seedance", {"prompt": "drift", "image": "f.png", "model": "seedance-1-0-lite-i2v-250428"})
+    assert wf["1"]["inputs"]["model"] == "seedance-1-0-lite-i2v-250428"
