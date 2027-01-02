@@ -633,9 +633,15 @@ Current contract, pinned:
   links plus their endpoint references. It refuses a shared definition rather
   than deleting from every instance, and refuses a node that backs a promoted
   widget. A later interior `set_widget` on the deleted node is a no-op (delete
-  wins). The CLI only adds nodes at the top level. An `add_node` batch spec
-  with a `path` key fails before the batch is saved. Use the ComfyUI editor
-  to add a node inside a subgraph.
+  wins). The CLI only adds nodes at the top level. Batch specs for
+  `add_node`, `connect`, `disconnect`, `set_widget`, `set_dynamic_group_rows`,
+  `set_node_field`, and `delete_node` reject any `path` key — including `[]`
+  and `null` — before preflight and before the batch is saved; omit `path` for
+  a top-level node, or encode the interior address in the target field (for
+  example `70:22`, or legacy `70/22`) for `connect`, `disconnect`,
+  `set_widget`, `set_dynamic_group_rows`, and `delete_node`. `set_node_field`
+  remains top-level only. Use the ComfyUI editor to add a node inside a
+  subgraph.
 * An interior **widget** write to a shared definition forks the definition at
   apply time (`engine._isolate_shared_subgraph`): the definition is deep-copied
   under `"sg-" + sha256(def_id + "\x00" + instance_id)[:32]` — deterministic,
