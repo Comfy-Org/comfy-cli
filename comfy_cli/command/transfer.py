@@ -32,12 +32,13 @@ import typer
 from comfy_cli import jobs_state
 from comfy_cli.comfy_client import Client, Unauthenticated, extract_output_entries, extract_text_outputs
 from comfy_cli.credentials import DataPlaneToken
-from comfy_cli.host_port import report_usage_error, validate_host
+from comfy_cli.host_port import report_usage_error, validate_host, validate_port
 from comfy_cli.http import NoRedirectHandler, add_target_local_headers, build_http_only_opener, same_origin
 from comfy_cli.http import target_auth_headers as _auth_headers
+from comfy_cli.local_address import _LOOPBACK_SPELLINGS, _same_local_host, local_headers, parse_local_url_parts
 from comfy_cli.output import get_renderer
 from comfy_cli.output import rprint as pprint
-from comfy_cli.target import resolve_target
+from comfy_cli.target import Target, local_target, resolve_target
 
 
 def _default_out_dir() -> str:
@@ -884,6 +885,62 @@ def _job_outcome(state: Any, record: Any) -> str | None:
     return None
 
 
+def _recorded_local_target(state: jobs_state.JobState) -> Target | None:
+    """Resolve a recorded local job address, with a fallback only for legacy records.
+
+    Newer records carry the actual scheme and proxy prefix as well as host
+    and port. Validate the complete address against those separate fields
+    rather than reconstructing it using today's proxy configuration.
+    """
+    if state.where != "local":
+        return None
+    try:
+        if not isinstance(state.host, str) or type(state.port) is not int:
+            raise ValueError("missing or invalid saved host/port")
+        host = validate_host(state.host).strip("[]")
+        port = validate_port(state.port)
+        if state.base_url is None:
+            return local_target(host, port)
+        if not isinstance(state.base_url, str) or not state.base_url.startswith(("http://", "https://")):
+            raise ValueError("invalid saved base URL")
+        if "?" in state.base_url or "#" in state.base_url:
+            raise ValueError("invalid saved base URL")
+        scheme, saved_host, saved_port, prefix = parse_local_url_parts(state.base_url)
+        validate_host(saved_host)
+        if saved_host.lower() != host.lower() or saved_port != port:
+            raise ValueError("saved base URL does not match host/port")
+        url_host = f"[{host}]" if ":" in host else host
+        return replace(
+            local_target(host, port),
+            base_url=f"{scheme}://{url_host}:{port}{prefix}",
+        )
+    except (ValueError, typer.BadParameter):
+        if state.base_url is not None:
+            raise ValueError("invalid recorded job address") from None
+        # Old records may have no address, or a malformed host/port pair.
+        # Preserve the configured-target behavior for those records.
+        return None
+
+
+def _same_configured_local_endpoint(recorded: Target, configured: Target) -> bool:
+    """Compare logical local endpoints without widening proxy credential scope."""
+    try:
+        r_scheme, r_host, r_port, r_prefix = parse_local_url_parts(recorded.base_url)
+        c_scheme, c_host, c_port, c_prefix = parse_local_url_parts(configured.base_url)
+    except ValueError:
+        return False
+    if r_port is None or (r_scheme, r_port, r_prefix) != (c_scheme, c_port, c_prefix):
+        return False
+    # Use local_address's explicitly supported loopback spellings only;
+    # wildcard bind addresses and arbitrary DNS resolution are not authority
+    # equivalence for a proxy credential. The caller will use the configured
+    # URL, even when this comparison accepts a different loopback spelling.
+    r_host, c_host = r_host.lower(), c_host.lower()
+    return r_host == c_host or (
+        r_host in _LOOPBACK_SPELLINGS and c_host in _LOOPBACK_SPELLINGS and _same_local_host(r_host, c_host)
+    )
+
+
 def execute_download(
     prompt_id: str | None = None,
     *,
@@ -984,6 +1041,36 @@ def execute_download(
             # Fall back to querying the API. Download is an observer command —
             # often running in concurrent retry loops — so it must never clear
             # the shared OAuth session on a fatal refresh error.
+            recorded_target = None
+            if not target.is_cloud and state is not None and state.prompt_id == prompt_id:
+                try:
+                    recorded_target = _recorded_local_target(state)
+                except ValueError as exc:
+                    renderer.error(
+                        code="download_failed",
+                        message="The recorded job address is invalid",
+                        hint="check the saved job record and restore its original ComfyUI address",
+                        details={"prompt_id": prompt_id, "stage": "history"},
+                    )
+                    raise typer.Exit(code=1) from exc
+                if recorded_target is not None:
+                    # A local proxy credential belongs to the configured
+                    # server, not a different address from a saved job.
+                    if local_headers():
+                        if not _same_configured_local_endpoint(recorded_target, target):
+                            renderer.error(
+                                code="download_failed",
+                                message="The recorded job address differs from the configured local ComfyUI address",
+                                hint="configure the recorded ComfyUI address and its matching headers, then retry",
+                                details={"prompt_id": prompt_id, "stage": "history"},
+                            )
+                            raise typer.Exit(code=1)
+                        # Keep the explicitly configured authority for both
+                        # history and downloads. A logically equivalent local
+                        # spelling must not redirect the proxy credential to
+                        # the address read from the saved job record.
+                    else:
+                        target = recorded_target
             try:
                 client = Client(target, clear_session_on_auth_failure=False)
                 record = client.get_history(prompt_id)
@@ -1003,6 +1090,16 @@ def execute_download(
                     message=f"Job {prompt_id} not found in local state files and cloud auth is missing",
                     hint="run 'comfy cloud login' or check the prompt_id",
                     details={"prompt_id": prompt_id},
+                )
+                raise typer.Exit(code=1) from exc
+            except (OSError, http.client.HTTPException) as exc:
+                if recorded_target is None:
+                    raise
+                renderer.error(
+                    code="download_failed",
+                    message="Could not read job history from the recorded local ComfyUI server",
+                    hint="restore that server's connection and retry the download",
+                    details={"prompt_id": prompt_id, "stage": "history"},
                 )
                 raise typer.Exit(code=1) from exc
 

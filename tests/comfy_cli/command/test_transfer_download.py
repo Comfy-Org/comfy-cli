@@ -9,13 +9,16 @@ keys are omitted.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
+import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from typer.testing import CliRunner
 
 from comfy_cli import cmdline, comfy_client, jobs_state
 from comfy_cli.comfy_client import extract_output_entries, extract_text_outputs
@@ -134,6 +137,216 @@ def _run_download(fake_target, tmp_path, capsys) -> tuple[list[str], dict]:
     envelope = json.loads(lines[-1])
     assert envelope["type"] == "envelope"
     return paths, envelope["data"]
+
+
+@pytest.mark.parametrize(
+    ("recorded_where", "host", "port", "where", "expected"),
+    [
+        ("local", "render-box", 8190, "local", "http://render-box:8190"),
+        ("local", "[::1]", 8190, "local", "http://[::1]:8190"),
+        ("local", None, None, "local", "http://configured-box:8189"),
+        ("local", "render-box", None, "local", "http://configured-box:8189"),
+        ("local", "bad/host", 8190, "local", "http://configured-box:8189"),
+        ("local", "render-box", 0, "local", "http://configured-box:8189"),
+        ("local", "render-box", "8190", "local", "http://configured-box:8189"),
+        ("cloud", "render-box", 8190, "local", "http://configured-box:8189"),
+        ("local", "render-box", 8190, "cloud", "https://cloud.example.com"),
+    ],
+)
+def test_download_history_target(monkeypatch, fake_target, recorded_where, host, port, where, expected):
+    monkeypatch.setenv("COMFY_LOCAL_URL", "http://configured-box:8189")
+    monkeypatch.delenv("COMFY_LOCAL_HEADERS", raising=False)
+    state = jobs_state.new(
+        prompt_id=PROMPT_ID,
+        client_id=None,
+        workflow="/abs/workflow.json",
+        where=recorded_where,
+        host=host,
+        port=port,
+    )
+    assert jobs_state.write(state) is not None
+    # The async state is still queued with no cached output URLs.
+    assert state.status == "queued"
+    assert not state.outputs
+
+    if where == "cloud":
+        monkeypatch.setattr(transfer, "resolve_target", lambda **_: fake_target)
+    with patch.object(comfy_client.Client, "get_history", autospec=True, return_value=RECORD) as history:
+        urls = transfer.execute_download(PROMPT_ID, where=where, url_only=True)
+
+    history.assert_called_once()
+    client, prompt_id = history.call_args.args
+    assert prompt_id == PROMPT_ID
+    assert client.target.base_url == expected
+    assert urls and all(url.startswith(expected + "/") for url in urls)
+    if where == "cloud":
+        assert client.target is fake_target
+
+
+def _queued_local_state(base_url, host="127.0.0.1"):
+    state = jobs_state.new(
+        prompt_id=PROMPT_ID,
+        client_id=None,
+        workflow="/abs/workflow.json",
+        where="local",
+        host=host,
+        port=8190,
+        base_url=base_url,
+    )
+    assert jobs_state.write(state) is not None
+
+
+@pytest.mark.parametrize("url_only", [True, False])
+@pytest.mark.parametrize("configured", ["https://127.0.0.1:8190/worker-b", "https://localhost:8190/worker-a"])
+def test_download_uses_complete_recorded_address(monkeypatch, tmp_path, configured, url_only):
+    recorded = "https://127.0.0.1:8190/worker-a"
+    monkeypatch.setenv("COMFY_LOCAL_URL", configured)
+    monkeypatch.delenv("COMFY_LOCAL_HEADERS", raising=False)
+    _queued_local_state(recorded)
+
+    with (
+        patch.object(comfy_client.Client, "get_history", autospec=True, return_value=RECORD) as history,
+        patch.object(transfer._DOWNLOAD_OPENER, "open", side_effect=lambda req, timeout=None: _FakeResp()) as download,
+    ):
+        result = transfer.execute_download(PROMPT_ID, where="local", url_only=url_only, out_dir=str(tmp_path))
+    history.assert_called_once()
+    assert history.call_args.args[0].target.base_url == recorded
+    if url_only:
+        assert all(url.startswith(recorded + "/view?") for url in result)
+        download.assert_not_called()
+    else:
+        assert len(result) == 4
+        assert download.call_count == 4
+        assert all(call.args[0].full_url.startswith(recorded + "/view?") for call in download.call_args_list)
+        assert all(Path(path).read_bytes() == b"\x89PNG-fake" for path in result)
+
+
+@pytest.mark.parametrize(
+    "failure", [urllib.error.URLError("connection refused"), TimeoutError(), http.client.IncompleteRead(b"")]
+)
+def test_unreachable_recorded_history_has_recoverable_cli_error(monkeypatch, failure):
+    recorded = "http://127.0.0.1:8190"
+    monkeypatch.setenv("COMFY_LOCAL_URL", "http://127.0.0.1:8189")
+    monkeypatch.delenv("COMFY_LOCAL_HEADERS", raising=False)
+    _queued_local_state(recorded)
+    with patch.object(comfy_client.Client, "get_history", autospec=True, side_effect=failure) as history:
+        result = CliRunner().invoke(cmdline.app, ["--json", "download", PROMPT_ID, "--where", "local", "--url-only"])
+    assert result.exit_code == 1
+    envelope = json.loads(result.stdout)
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "download_failed"
+    assert envelope["error"]["details"] == {"prompt_id": PROMPT_ID, "stage": "history"}
+    assert "retry" in envelope["error"]["hint"]
+    history.assert_called_once()
+    assert history.call_args.args[0].target.base_url == recorded
+
+
+@pytest.mark.parametrize("recorded", ["invalid-address", "http://127.0.0.1:8191", 123])
+def test_invalid_complete_recorded_address_does_not_query_default(monkeypatch, recorded):
+    monkeypatch.setenv("COMFY_LOCAL_URL", "http://127.0.0.1:8189")
+    monkeypatch.delenv("COMFY_LOCAL_HEADERS", raising=False)
+    _queued_local_state(recorded)
+    with patch.object(comfy_client.Client, "get_history", autospec=True) as history:
+        result = CliRunner().invoke(cmdline.app, ["--json", "download", PROMPT_ID, "--where", "local", "--url-only"])
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["error"]["code"] == "download_failed"
+    history.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("configured", "stored_host"),
+    [
+        ("https://localhost:8189/worker-a", "127.0.0.1"),
+        ("https://localhost:8190/worker-b", "127.0.0.1"),
+        ("http://localhost:8190/worker-a", "127.0.0.1"),
+        ("https://proxy.example:8190/worker-a", "127.0.0.1"),
+        ("https://127.0.0.1:8190/worker-a", "0.0.0.0"),
+    ],
+)
+def test_recorded_address_change_requires_matching_header_configuration(monkeypatch, configured, stored_host):
+    monkeypatch.setenv("COMFY_LOCAL_URL", configured)
+    monkeypatch.setenv("COMFY_LOCAL_HEADERS", '{"X-Example": "fixture-header"}')
+    _queued_local_state(f"https://{stored_host}:8190/worker-a", host=stored_host)
+    with (
+        patch.object(comfy_client._OPENER, "open") as history,
+        patch.object(transfer._DOWNLOAD_OPENER, "open") as download,
+    ):
+        result = CliRunner().invoke(cmdline.app, ["--json", "download", PROMPT_ID, "--where", "local", "--url-only"])
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["error"]["code"] == "download_failed"
+    history.assert_not_called()
+    download.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("configured_host", "saved_host"),
+    [
+        ("127.0.0.1", "127.0.0.1"),
+        ("localhost", "127.0.0.1"),
+        ("127.0.0.1", "localhost"),
+        ("localhost", "[::1]"),
+    ],
+)
+@pytest.mark.parametrize("url_only", [True, False])
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_recorded_address_matches_configured_proxy(
+    monkeypatch, tmp_path, configured_host, saved_host, url_only, scheme
+):
+    configured = f"{scheme}://{configured_host}:8190/worker-a"
+    recorded = f"{scheme}://{saved_host}:8190/worker-a"
+    monkeypatch.setenv("COMFY_LOCAL_URL", configured)
+    monkeypatch.setenv("COMFY_LOCAL_HEADERS", '{"X-Example": "fixture-header"}')
+    _queued_local_state(recorded, host=saved_host)
+    # One synthetic output makes both the request destination and the number
+    # of requests explicit: zero output fetches in URL-only mode, one in the
+    # actual download mode.
+    record = {"status": RECORD["status"], "outputs": {"12": RECORD["outputs"]["12"]}}
+    args = ["--json", "download", PROMPT_ID, "--where", "local", "--out-dir", str(tmp_path)]
+    if url_only:
+        args.append("--url-only")
+    with (
+        patch.object(
+            comfy_client._OPENER, "open", return_value=_FakeResp(json.dumps({PROMPT_ID: record}).encode())
+        ) as history,
+        patch.object(transfer._DOWNLOAD_OPENER, "open", side_effect=lambda req, timeout=None: _FakeResp()) as download,
+    ):
+        result = CliRunner().invoke(cmdline.app, args)
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)["data"]
+    history.assert_called_once()
+    request = history.call_args.args[0]
+    assert request.full_url == configured + "/history/" + PROMPT_ID
+    assert request.get_header("X-example") == "fixture-header"
+    if url_only:
+        assert len(data["urls"]) == 1
+        assert data["urls"][0].startswith(configured + "/view?")
+        download.assert_not_called()
+    else:
+        assert len(data["files"]) == 1
+        assert Path(data["files"][0]["path"]).read_bytes() == b"\x89PNG-fake"
+        download.assert_called_once()
+        request = download.call_args.args[0]
+        assert request.full_url.startswith(configured + "/view?")
+        assert request.get_header("X-example") == "fixture-header"
+
+
+def test_unreachable_equivalent_configured_proxy_does_not_retry_saved_authority(monkeypatch):
+    configured = "https://localhost:8190/worker-a"
+    monkeypatch.setenv("COMFY_LOCAL_URL", configured)
+    monkeypatch.setenv("COMFY_LOCAL_HEADERS", '{"X-Example": "fixture-header"}')
+    _queued_local_state("https://127.0.0.1:8190/worker-a")
+    with (
+        patch.object(comfy_client._OPENER, "open", side_effect=urllib.error.URLError("connection refused")) as history,
+        patch.object(transfer._DOWNLOAD_OPENER, "open") as download,
+    ):
+        result = CliRunner().invoke(cmdline.app, ["--json", "download", PROMPT_ID, "--where", "local", "--url-only"])
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["error"]["code"] == "download_failed"
+    history.assert_called_once()
+    request = history.call_args.args[0]
+    assert request.full_url == configured + "/history/" + PROMPT_ID
+    assert request.get_header("X-example") == "fixture-header"
+    download.assert_not_called()
 
 
 class TestItemNamedDownloads:
