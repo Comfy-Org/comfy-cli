@@ -2784,8 +2784,10 @@ def _resolve_add_path(workflow: dict, graph, path: Any) -> list[str]:
 
     if isinstance(path, (list, tuple)) and path and all(is_id(segment) for segment in path):
         segments = [str(segment) for segment in path]
-        preflight_targets(workflow, graph, segments[0])
-        segments[0] = str(_template_id(workflow, segments[0], graph))
+        # A segment that is a real node id is that node, colons and all.
+        if _find_by_str(workflow, segments[0]) is None:
+            preflight_targets(workflow, graph, segments[0])
+            segments[0] = str(_template_id(workflow, segments[0], graph))
         _navigate_subgraph_path(workflow, segments)
         return segments
     if not is_id(path):
@@ -2816,6 +2818,10 @@ def _interior_add_scope(workflow: dict, segments: list[str]) -> dict:
     from comfy_cli.cql import engine as _engine
 
     address = node_address.format_execution_id(segments)
+    if len(segments) > _engine._MAX_SUBGRAPH_DEPTH:
+        raise ValueError(
+            f"subgraph {address} is nested too deep: a node added inside it would have an address no command resolves"
+        )
     host = _navigate_subgraph_path(workflow, segments)
     definition = _engine._subgraph_defs_by_id(workflow).get(str(host.get("type", "")))
     if definition is None:

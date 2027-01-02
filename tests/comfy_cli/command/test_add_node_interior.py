@@ -21,6 +21,7 @@ from test_workflow_edit import (  # type: ignore[import-not-found]
 
 from comfy_cli import workflow_ops
 from comfy_cli.command import workflow_edit
+from comfy_cli.cql import engine as _engine
 from comfy_cli.cql.engine import Graph
 
 OUTER = "5a1c362b-0000-4000-8000-000000000099"
@@ -355,3 +356,27 @@ def test_default_position_clears_the_output_panel():
     x, y = op["pos"]
     w, h = op["node"]["size"]
     assert x + w <= panel[0] or x >= panel[0] + panel[2] or y >= panel[1] + panel[3] or y + h <= panel[1]
+
+
+def test_a_list_path_takes_a_raw_id_verbatim():
+    for path in (["5:70"], ["5", "70"]):
+        _, op = workflow_ops.add_node(_two_readings(), _graph(), "StringSource", path=path)
+        assert op["path"] == path
+
+
+def test_every_accepted_depth_gives_an_address_that_resolves():
+    def chain(depth: int) -> dict:
+        host = {"type": "d0", "inputs": [], "outputs": []}
+        defs = [
+            {"id": f"d{i}", "name": f"D{i}", "nodes": [{**host, "id": 1, "type": f"d{i + 1}"}], "links": []}
+            for i in range(depth - 1)
+        ]
+        defs.append({"id": f"d{depth - 1}", "name": "leaf", "nodes": [], "links": []})
+        return {"nodes": [{**host, "id": 1}], "links": [], "definitions": {"subgraphs": defs}}
+
+    limit = _engine._MAX_SUBGRAPH_DEPTH
+    wf, op = workflow_ops.add_node(chain(limit), _graph(), "StringSource", path=["1"] * limit)
+    address = workflow_ops.node_address.format_execution_id([*op["path"], op["node_id"]])
+    assert workflow_ops.node_address.resolved_segments(wf, address) == [*op["path"], str(op["node_id"])]
+    with pytest.raises(ValueError, match="nested too deep"):
+        workflow_ops.add_node(chain(limit + 1), _graph(), "StringSource", path=["1"] * (limit + 1))
