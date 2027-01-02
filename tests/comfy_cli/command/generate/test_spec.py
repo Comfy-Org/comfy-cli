@@ -607,7 +607,10 @@ def test_find_property_descends_top_level_composition():
 # ── dead aliases — retired on /proxy, removed from the alias table ──
 
 
-@pytest.mark.parametrize("dead", ["kling-extend", "luma", "luma-i2v", "reve", "reve-edit"])
+@pytest.mark.parametrize(
+    "dead",
+    ["kling-extend", "luma", "luma-i2v", "reve", "reve-edit", "moonvalley-t2v", "moonvalley-i2v"],
+)
 def test_retired_aliases_removed(dead):
     """Aliases dead on /proxy are gone from both tables, and typing
     one yields the normal unknown-model error — not a silent skip."""
@@ -626,7 +629,16 @@ def test_retired_reve_endpoints_are_not_offered_or_resolved(endpoint_id):
         spec.get_endpoint(endpoint_id)
 
 
-@pytest.mark.parametrize(("dead", "polling"), [("kling-extend", "kling"), ("luma", "luma"), ("luma-i2v", "luma")])
+@pytest.mark.parametrize(
+    ("dead", "polling"),
+    [
+        ("kling-extend", "kling"),
+        ("luma", "luma"),
+        ("luma-i2v", "luma"),
+        ("moonvalley-t2v", "moonvalley"),
+        ("moonvalley-i2v", "moonvalley"),
+    ],
+)
 def test_retired_aliases_stay_resumable(dead, polling):
     """Retiring submit does not retire retrieval: /proxy still serves the GET a
     job is fetched by, so `resume` resolves the retired alias (and its endpoint
@@ -656,10 +668,10 @@ def test_resume_only_tables_agree_and_exist_in_vendored_spec(monkeypatch, tmp_pa
 
 
 def test_router_ids_exhaustive_over_aliases():
-    """Every alias has a Router-id row and vice versa (40 rows after the
-    dead-alias removal)."""
+    """Every alias has a Router-id row and vice versa (38 rows after the
+    dead-alias removal, counting the Moonvalley retirement)."""
     assert set(spec._ROUTER_IDS) == set(spec._ALIASES)
-    assert len(spec._ROUTER_IDS) == 40
+    assert len(spec._ROUTER_IDS) == 38
 
 
 def test_router_ids_match_router_segment_pattern():
@@ -677,9 +689,10 @@ def test_router_id_resolves_families_and_proxy_only():
     assert spec.router_id("recraft") == "recraft/recraftv3"
     assert spec.router_id("recraft", "recraftv4_pro") == "recraft/recraftv4_pro"
     assert spec.router_id("vidu") is None
-    # Moonvalley left the Router catalog but its routes stay on /proxy.
+    # Moonvalley is retired (2026-11-30): no alias and no Router id remain;
+    # the pre-retirement job is still resumable through the resume-only table.
     assert spec.router_id("moonvalley-t2v") is None
-    assert spec.get_endpoint("moonvalley-t2v").polling == "moonvalley"
+    assert spec.get_resume_endpoint("moonvalley-t2v").polling == "moonvalley"
     # i2v shares the base alias's id — Router selects image2video from the payload.
     assert spec.router_id("kling-i2v") == spec.router_id("kling")
     # A plain (non-family) id pins one model: naming that model resolves to it,
