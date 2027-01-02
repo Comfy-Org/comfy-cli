@@ -1,0 +1,1 @@
+- `comfy workflow save --where cloud` no longer prints `saved → None` when Cloud answers without a workflow id. It warns `workflow_id_missing` and provides a `workflow list` command for the same name, project and target to check before saving again, so a retry does not add a second record of the same name.
