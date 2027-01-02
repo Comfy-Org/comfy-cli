@@ -157,9 +157,10 @@ def execute(
     # ------------------------------------------------------------------
     # 6. Verify connectivity
     # ------------------------------------------------------------------
+    verified = False
     if not skip_verify:
         console.print()
-        _do_verify(console, where)
+        verified = _do_verify(console, where)
 
     # ------------------------------------------------------------------
     # Done
@@ -171,7 +172,10 @@ def execute(
         {
             "where": where,
             "skills_installed": not skip_skills,
-            "verified": not skip_verify,
+            # True only when the check itself passed: a refused credential or
+            # an unreachable target used to read as verified, because this
+            # reported "the step ran", not its outcome.
+            "verified": verified,
         },
         command="setup",
     )
@@ -610,8 +614,8 @@ def _pretty_target(kind: str) -> str:
     }.get(kind, kind)
 
 
-def _do_verify(console, where: str) -> None:
-    """Quick connectivity check."""
+def _do_verify(console, where: str) -> bool:
+    """Quick connectivity check. Returns True only if the check passed."""
     from comfy_cli.output.branding import BRAND_ACCENT
 
     pprint(f"  [bold {BRAND_ACCENT}]⑥ Verify connection[/bold {BRAND_ACCENT}]")
@@ -625,17 +629,17 @@ def _do_verify(console, where: str) -> None:
             catalog = load_deployment_catalog(where.partition(":")[2])
         except DeployAPIError as exc:
             pprint(f"  [bold red]✗[/bold red] Deployment verification failed ({exc.code})")
-            return
+            return False
         pprint(f"  [bold green]✓[/bold green] Deployment reachable, Release catalogue {catalog.coverage}")
-    elif where == "cloud":
-        _verify_cloud(console)
-    else:
-        _verify_local(console)
+        return True
+    if where == "cloud":
+        return _verify_cloud(console)
+    return _verify_local(console)
 
 
-def _verify_cloud(console) -> None:
-    """Check cloud auth + count available nodes."""
-    from comfy_cli.comfy_client import Client, Unauthenticated
+def _verify_cloud(console) -> bool:
+    """Check cloud auth + count available nodes. True if Cloud accepted the credential."""
+    from comfy_cli.comfy_client import Client, HTTPError, Unauthenticated
     from comfy_cli.target import resolve_target
 
     try:
@@ -646,10 +650,21 @@ def _verify_cloud(console) -> None:
         pprint("  [bold green]✓[/bold green] Cloud reachable")
     except Unauthenticated:
         pprint("  [bold red]✗[/bold red] Not authenticated — run [cyan]comfy cloud login[/cyan]")
-        return
-    except Exception:
-        # Even an error means we connected
+        return False
+    except HTTPError as exc:
+        if exc.status in (401, 403):
+            # A stored-but-refused key used to print "Cloud reachable" here,
+            # so a mistyped or revoked key passed setup silently.
+            pprint(
+                f"  [bold red]✗[/bold red] Comfy Cloud refused the credential ({exc.status}) — "
+                "check the API key, or run [cyan]comfy cloud login[/cyan]"
+            )
+            return False
+        # Any other HTTP answer (e.g. 404 on the probe id) means we connected.
         pprint("  [bold green]✓[/bold green] Cloud reachable")
+    except Exception as exc:  # noqa: BLE001
+        pprint(f"  [bold red]✗[/bold red] Could not reach Comfy Cloud ({type(exc).__name__})")
+        return False
 
     # Count nodes
     try:
@@ -669,9 +684,10 @@ def _verify_cloud(console) -> None:
             pprint(f"  [bold green]✓[/bold green] {total} nodes available")
     except Exception:
         pass
+    return True
 
 
-def _verify_local(console) -> None:
+def _verify_local(console) -> bool:
     """Check if local ComfyUI server is running."""
     from comfy_cli.config_manager import ConfigManager
     from comfy_cli.env_checker import _bracket_host, check_comfy_server_running
@@ -680,9 +696,10 @@ def _verify_local(console) -> None:
     host, port = resolve_local_host_port(None, None, background=ConfigManager().background)
     if check_comfy_server_running(port, host):
         pprint(f"  [bold green]✓[/bold green] Local server running on [cyan]{_bracket_host(host)}:{port}[/cyan]")
-    else:
-        pprint("  [dim yellow]⚠[/dim yellow] Local server not running")
-        pprint("  [dim]  Start it with: [cyan]comfy launch[/cyan][/dim]")
+        return True
+    pprint("  [dim yellow]⚠[/dim yellow] Local server not running")
+    pprint("  [dim]  Start it with: [cyan]comfy launch[/cyan][/dim]")
+    return False
 
 
 def _print_done(console, where: str) -> None:
